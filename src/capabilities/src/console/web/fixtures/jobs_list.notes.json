@@ -1,0 +1,26 @@
+{
+  "_recorded_ms": 1795850000000,
+  "instance": "notes",
+  "jobs": [
+    {
+      "id": "00000000000000000000000000000001",
+      "kind": "runner_check",
+      "dry_run": false,
+      "continues": null,
+      "provider": "digitalocean",
+      "machine": "droplet",
+      "region": "tor1",
+      "subject": "runner check",
+      "state": "done",
+      "label": "Done",
+      "provider_state": "absent",
+      "outcome": "passed",
+      "progress": null,
+      "estimated_usd": 0.004,
+      "audit_status": "stored",
+      "started_ms": 1795699000000,
+      "ended_ms": 1795700800000,
+      "revision": null
+    }
+  ]
+}

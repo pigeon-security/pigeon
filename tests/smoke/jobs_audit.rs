@@ -610,3 +610,65 @@ fn jobs_runner_self_stop_is_its_own_audit_outcome() {
     let old: PipelineOutcome = serde_json::from_value(json!("cancelled")).unwrap();
     assert!(matches!(old, PipelineOutcome::Cancelled));
 }
+
+#[test]
+fn jobs_console_replaces_ingest_and_plans_only_through_the_write_path() {
+    use pigeon_capabilities::console::page;
+    use pigeon_capabilities::console::sections::area_named;
+    use pigeon_capabilities::console::write::{Handler, Step, action};
+    use pigeon_capabilities::membership::{Need, write_need};
+
+    let asset = |name: &str| {
+        page::ASSETS
+            .iter()
+            .find(|(path, ..)| path.ends_with(name))
+            .unwrap()
+            .2
+    };
+    // Ingest left the nav; an old Ingest link opens Jobs with Kind preset to Copy.
+    assert!(area_named("ingest").is_none());
+    let shell = asset("/shell.js");
+    let redirect = shell
+        .find("asked.area === \"ingest\"")
+        .expect("the old route");
+    let body = &shell[redirect..redirect + 300];
+    assert!(body.contains("asked.area = \"jobs\""), "{body}");
+    assert!(body.contains("kind: \"copy\""), "{body}");
+    assert!(shell.contains("preset: preset?.area === area.id ? preset : null"));
+    let data = asset("/views/data.js");
+    assert!(data.contains("register(\"jobs\", \"runs\", jobs)"));
+    assert!(!data.contains("register(\"ingest\""));
+    assert!(data.contains("ctx.preset?.kind"));
+    assert!(data.contains("ctx.op(\"jobs_list\""));
+
+    // The plan buttons: a passkey write that calls data_ingest_plan for an operator, with only
+    // a run, its connection, a pick-up and sizes.
+    let plan = action("data-ingest-plan").unwrap();
+    assert_eq!(plan.handler, Handler::Tool("data_ingest_plan"));
+    assert!(matches!(
+        write_need(plan, &json!("demo")),
+        Need::On(Some(ref i), pigeon_capabilities::membership::Role::Operator) if i == "demo"
+    ));
+    let change = json!({
+        "continue": "20261128-b2-wg-6f3494", "connection": "b2", "only": "too_large",
+        "size_bytes": 1000, "max_live_bytes": 1000,
+    });
+    let checked = plan.change(&change, Step::Begin).unwrap();
+    assert_eq!(checked, change);
+    assert_eq!(
+        plan.args(&json!("demo"), &checked),
+        json!({
+            "instance": "demo", "continue": "20261128-b2-wg-6f3494", "connection": "b2",
+            "only": "too_large", "size_bytes": 1000, "max_live_bytes": 1000,
+        })
+    );
+    for bad in [
+        json!({ "continue": "../x", "connection": "b2" }),
+        json!({ "continue": "r1", "connection": "b2", "only": "everything" }),
+        json!({ "continue": "r1", "connection": "b2", "dry_run": false }),
+        json!({ "continue": "r1", "connection": "b2", "size_bytes": -1 }),
+        json!({ "continue": "r1" }),
+    ] {
+        assert!(plan.change(&bad, Step::Begin).is_err(), "{bad}");
+    }
+}

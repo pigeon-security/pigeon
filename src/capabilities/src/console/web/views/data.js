@@ -1,8 +1,9 @@
 /* The console's read-only data views of one instance: Storage › Buckets, Source › Repository,
- * CI › Jobs, Metrics › Workers, Jobs › Runs, Ingest › Runs and Email › Mailboxes. Each reads only through /app/op with the
+ * CI › Jobs, Metrics › Workers, Jobs › Runs and Email › Mailboxes. Each reads only through /app/op with the
  * selected instance, which binds the call to that instance's approved record exactly as its MCP
  * endpoint does (console/web/ops.rs), so no view can name another bucket,
- * repository, Worker or job. None of them writes. */
+ * repository, Worker or job. None of them writes, but for Jobs' plan buttons, which go through
+ * the console's one write path and only make a plan for the person's passkey. */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
@@ -248,7 +249,7 @@
       empty: "No jobs for this instance yet.",
       expand: (row) => ciJob(ctx, row),
       columns: [
-        { label: "Job", cell: (j) => [code(j.job), el("span", { class: "sub mono", text: short(j.id, 16) })] },
+        { label: "Job", cls: "nowrap", cell: (j) => [code(j.job), el("span", { class: "sub mono", text: short(j.id, 16) })] },
         { label: "State", cell: (j) => ciState(j.state) },
         { label: "Commit", cls: "mono", cell: (j) => short(j.commit, 9) },
         { label: "Task", cell: (j) => j.task || "—" },
@@ -336,127 +337,152 @@
       body);
   }
 
-  // ---- Ingest › Runs: the instance's runs (app_ingest_runs, which never deletes a VM, unlike
-  // data_ingest_status) and, per run, its report once it has finished.
-  const runTone = (s) => ({ done: "ok", failed: "bad", stopped: "warn", running: "info", listing: "info", starting: "info" })[s] || "plain";
-  function ingestReport(ctx, run) {
-    const node = el("div", { class: "section" });
-    loadInto(node, () => ctx.op("data_ingest_report", { instance: ctx.instance.id, run: run.run }), (r) => {
-      if (!r || r.report === null || !r.counters) return readOnly(r?.note || "There is no report yet: the run has not finished.");
-      const c = r.counters;
-      const lines = (rows, label) => (rows?.length ? el("div", { class: "section" }, el("h3", { text: label }), dataTable({
-        label, noun: label.toLowerCase(), load: rows,
-        columns: [
-          { label: "Key", cell: (l) => [code(l.origin?.key || l.norm_name || l.id), l.member?.path ? el("span", { class: "sub mono", text: l.member.path }) : null] },
-          { label: "Size", cls: "num", cell: (l) => bytes(l.size) },
-          { label: "Why", cell: (l) => l.error || String(l.reason || "—").replace(/_/g, " ") },
-        ],
-      })) : null);
-      const truncated = Object.entries(r.truncated_from || {}).map(([k, n]) => `${k.replace(/_/g, " ")} (${count(n)})`);
-      return [
-        el("div", { class: "toolbar" }, pill(r.state, runTone(r.state)), r.dry_run ? tag("Dry run") : null,
-          el("span", { class: "muted", text: `${when(r.started_ms)} to ${when(r.finished_ms)}` })),
-        el("div", { class: "cols" }, facts([
-          ["Listed", `${count(c.listed)} · ${bytes(c.listed_bytes)}`],
-          ["Read", bytes(c.bytes_read)],
-          r.dry_run ? ["Would copy", `${count(c.would_upload)} · ${bytes(c.would_upload_bytes)}`]
-            : ["Copied", `${count(c.uploaded)} · ${bytes(c.uploaded_bytes)}`],
-          ["Already in R2", `${count(c.duplicates)} · ${bytes(c.duplicate_bytes)}`],
-        ]), facts([
-          ["Conflicts", c.conflicts ? pill(count(c.conflicts), "warn") : "0"],
-          ["Failed", c.failed ? pill(count(c.failed), "bad") : "0"],
-          ["Skipped", count(c.skipped)],
-          ["Archives", `${count(c.archives_opened)} opened, ${count(c.archives_not_opened)} not`],
-        ])),
-        r.flags?.length ? el("p", {}, el("span", { class: "label", text: "Flags " }),
-          r.flags.map(([flag, n]) => tag(`${String(flag).replace(/_/g, " ")} ${count(n)}`))) : null,
-        lines(r.failures, "Failures"), lines(r.conflicts, "Conflicts"), lines(r.not_opened, "Not opened"),
-        truncated.length ? readOnly(`Lists cut short; in full: ${truncated.join(", ")}.`) : null,
-      ];
-    }, "the report");
-    return node;
-  }
-  function ingest(ctx) {
-    return el("div", { class: "view" },
-      readOnly("Read-only. Runs of this instance, newest first. Starting and stopping a run stay in MCP."),
-      dataTable({
-        label: "Ingest runs", noun: "ingest runs", filter: "Filter runs", signal: ctx.signal,
-        empty: "No ingest runs yet.",
-        expand: (run) => ingestReport(ctx, run),
-        columns: [
-          { label: "Run", cell: (r) => [code(r.run), el("span", { class: "sub mono", text: short(r.commit, 9) })] },
-          { label: "Kind", cell: (r) => tag(r.dry_run ? "Dry run" : "Copy") },
-          { label: "Host", cell: (r) => [r.host || "—", r.region ? el("span", { class: "sub", text: r.region }) : null] },
-          { label: "Source", cls: "mono", cell: (r) => r.bucket || "—" },
-          { label: "Started", cls: "num", cell: (r) => ago(r.started_ms) },
-          { label: "Host machine", cell: (r) => (r.host === "cloudflare" ? tag("Container")
-            : r.vm_deleted ? pill("deleted", "plain") : r.vm ? pill("running", "info") : "—") },
-        ],
-        load: async () => {
-          const data = await ctx.op("app_ingest_runs", { instance: ctx.instance.id });
-          return [...(data.runs || [])].sort((a, b) => (b.started_ms || 0) - (a.started_ms || 0));
-        },
-      }));
-  }
-
-  // ---- Jobs › Runs: durable history, independent of the provider's live connection.
+  // ---- Jobs › Runs (docs/plans/jobs-unified.md): everything the instance ran on temporary
+  // compute, newest first, from jobs_list; a row expands to jobs_get. Read-only, but for the
+  // plans a person can ask for next, each a console write of data_ingest_plan that only makes
+  // an approval for their passkey (Inbox); nothing runs from here.
   const estimatedUsd = (amount) => typeof amount === "number" && Number.isFinite(amount)
     ? (amount > 0 && amount < 0.01 ? "<0.01 USD" : `${amount.toFixed(2)} USD`) : "—";
-  const auditStatus = (status) => ({
-    not_configured: "No audit bucket",
-    retrying: "Delivery failed · retry scheduled",
-    pending: "Pending",
-    stored: "Stored in R2",
-    verified: "Verified in R2",
-  })[status] || status;
-  function jobHistory(ctx, row) {
+  const AUDIT = {
+    not_configured: ["No audit bucket", "plain"],
+    retrying: ["Delivery failed · retry scheduled", "warn"],
+    pending: ["Pending", "info"],
+    stored: ["Stored in R2", "ok"],
+    verified: ["Verified in R2", "ok"],
+  };
+  const auditPill = (status) => (status ? pill(...(AUDIT[status] || [status, "plain"])) : "—");
+  const STATE_TONE = { queued: "info", running: "info", cleaning_up: "info", done: "ok", failed: "bad", stopped: "warn", gone: "plain" };
+  const BAR_TONE = { done: "ok", failed: "bad", stopped: "warn" };
+  const PROVIDERS = { cloudflare: "Cloudflare", digitalocean: "DigitalOcean", scaleway: "Scaleway" };
+  const MACHINES = { container: "Container", droplet: "Droplet", instance: "Instance" };
+  const KIND_LABEL = {
+    copy: "Copy", dry_run: "Dry run", continuation: "Copy · continuation",
+    too_large_pickup: "Large-file pick-up", failed_pickup: "Failed-file pick-up", runner_check: "Runner check",
+  };
+  const kindLabel = (j) => (j.kind === "dry_run" && j.continues ? "Dry run · continuation" : KIND_LABEL[j.kind] || j.kind);
+  const KINDS = [
+    { id: "all", title: "All" }, { id: "copy", title: "Copy" }, { id: "dry_run", title: "Dry run" },
+    { id: "pickup", title: "Large-file pick-up" }, { id: "check", title: "Runner check" },
+  ];
+  const KIND_OF = { copy: ["copy", "continuation"], dry_run: ["dry_run"], pickup: ["too_large_pickup", "failed_pickup"], check: ["runner_check"] };
+  const HOSTS = [{ id: "all", title: "Any host" }, { id: "cloudflare", title: "Cloudflare" }, { id: "digitalocean", title: "DigitalOcean" }];
+  const statePill = (j) => pill(j.label || j.state, STATE_TONE[j.state] || "plain");
+  const shortId = (id) => (String(id).length > 24 ? `${String(id).slice(0, 12)}…${String(id).slice(-4)}` : String(id));
+  function progressCell(j) {
+    const p = j.progress;
+    if (!p) return j.kind === "runner_check" ? (j.provider_state || "—") : "—";
+    return [el("span", { text: `${count(p.files_done)} files · ${bytes(p.bytes_done)}` }),
+      p.percent != null ? el("span", { class: "sub" }, shell.bar([{ value: p.percent / 100, tone: BAR_TONE[j.state] || null }],
+        { label: `${p.percent}% of the listed files` })) : null];
+  }
+  // The plans a finished run offers, each through the one write path.
+  function planButton(ctx, job, actions, label, only, primary) {
+    const change = { continue: job.id, connection: actions.connection };
+    if (only) change.only = only;
+    if (actions.size_bytes) { change.size_bytes = actions.size_bytes; change.max_live_bytes = actions.size_bytes; }
+    return button(label, () => shell.confirm({
+      title: label, action: "data-ingest-plan", id: ctx.instance.id, change,
+      target: [["Instance", ctx.instance.id], ["After run", code(job.id)], ["Connection", actions.connection]],
+      effect: "This makes a plan and asks for your passkey approval in Inbox. Nothing runs until you approve it there.",
+      confirmLabel: "Make the plan with passkey",
+    }), { size: "sm", variant: primary ? "primary" : null });
+  }
+  function runFacts(j, d) {
+    const r = d.run;
+    if (!r) return readOnly("No counts yet: the run has not written its status.");
+    return facts([
+      ["Files", `${count(r.files_done)} of ${count(r.files_listed)}`],
+      j.dry_run ? ["Would copy", `${count(r.would_upload)} · ${bytes(r.would_upload_bytes)}`]
+        : ["Uploaded", `${count(r.uploaded)} · ${bytes(r.uploaded_bytes)}`],
+      ["Duplicates", count(r.duplicates)],
+      ["Too large", count(r.too_large)],
+      ["Failed", r.failed ? pill(count(r.failed), "bad") : "0"],
+      d.continues ? ["Continues", code(`…${shortId(d.continues).split("…").pop()}`)] : null,
+      ["Audit export", auditPill(j.audit_status)],
+      d.last_error ? ["Last error", d.last_error] : null,
+    ]);
+  }
+  const latency = (v) => (Number(v) >= 1000 ? `${(Number(v) / 1000).toFixed(Number(v) < 10000 ? 1 : 0).replace(/\.0$/, "")} s` : ms(v));
+  function stageRows(t) {
+    if (!t?.stages?.length) return readOnly("No stage timings were recorded.");
+    return t.stages.slice(0, 5).map((s) => el("div", { class: s.slowest ? "stage slowest" : "stage" },
+      el("span", { text: s.label }),
+      shell.bar([{ value: s.share, tone: s.slowest ? "bad" : null }], { label: `${s.label}: ${Math.round(s.share * 100)}% of the slowest stage` }),
+      el("span", { class: "muted", text: [s.p50_ms != null && `p50 ${latency(s.p50_ms)}`, s.p95_ms != null && `p95 ${latency(s.p95_ms)}`,
+        s.bytes ? bytes(s.bytes) : null, s.slowest && "slowest"].filter(Boolean).join(" · ") || duration(s.ms) })));
+  }
+  function ingestDetail(ctx, j, d) {
+    const a = d.actions || {};
+    const t = d.timings;
+    const plans = [
+      a.continue ? planButton(ctx, j, a, "Plan continue", null, !a.too_large) : null,
+      a.too_large ? planButton(ctx, j, a, `Plan pick-up of ${count(a.too_large)} large files`, "too_large", true) : null,
+      a.failed ? planButton(ctx, j, a, `Plan retry of ${count(a.failed)} failed files`, "failed", !a.too_large) : null,
+    ].filter(Boolean);
+    return [
+      el("div", { class: "jobrun" },
+        el("div", { class: "jobcol" }, el("span", { class: "label", text: "Run" }), runFacts(j, d)),
+        el("div", { class: "jobcol wide" },
+          el("span", { class: "label", text: t ? `Stage timings · ${count(t.workers)} workers · ${percent(t.busy_share)} busy` : "Stage timings" }),
+          stageRows(t)),
+        plans.length ? el("div", { class: "jobcol narrow" }, el("span", { class: "label", text: "Next (a plan for your passkey)" }), ...plans) : null),
+      d.shards?.length ? dataTable({
+        label: "Shards", noun: "shards", load: d.shards,
+        columns: [
+          { label: "Shard", cls: "mono", cell: (s) => code(s.id) },
+          { label: "State", cell: statePill },
+          { label: "Progress", cell: progressCell },
+        ],
+      }) : null,
+    ];
+  }
+  function checkDetail(j, d) {
+    const events = d.events || [];
+    return el("div", { class: "jobcol" },
+      el("span", { class: "label", text: "Runner stages" }),
+      events.length ? el("div", { class: "timeline" }, events.map((e, i) => el("span", {},
+        tag(`${e.stage} ${e.outcome}`), i < events.length - 1 ? el("span", { class: "muted", "aria-hidden": "true", text: " → " }) : null)))
+        : readOnly("No runner stages have been recorded."),
+      el("p", { class: "muted" }, `Provider state ${j.provider_state || "—"}`,
+        d.provider_observed_ms ? ` · checked ${ago(d.provider_observed_ms)}` : "", " · audit ", auditPill(j.audit_status)),
+      d.error ? el("p", { class: "error", text: d.error }) : null);
+  }
+  function jobDetail(ctx, j) {
     const node = el("div", { class: "section" });
-    loadInto(node, () => ctx.op("digitalocean_droplet_job", { instance: ctx.instance.id, id: row.id }), (data) => {
-      const job = data.job;
-      return [
-        facts([
-          ["Job", code(job.id)],
-          ["Job state", job.state || "—"],
-          ["Provider state", job.provider_state || "—"],
-          ...(job.provider_observed_ms ? [["Provider checked", when(job.provider_observed_ms)]] : []),
-          ["Runner stage", job.stage || "—"],
-          ["Estimated cost", estimatedUsd(job.estimated_usd)],
-          ["Started", when(job.started_ms)],
-          ["Deadline", when(job.deadline_ms)],
-          ...(job.audit_status ? [["Audit export", auditStatus(job.audit_status)]] : []),
-        ]),
-        job.error ? el("p", { class: "error", text: job.error }) : null,
-        dataTable({
-          label: "Job events", noun: "events", signal: ctx.signal,
-          empty: "No runner stages have been recorded.",
-          columns: [
-            { label: "Time", cell: (event) => when(event.at_ms) },
-            { label: "Stage", cell: (event) => event.stage },
-            { label: "Outcome", cell: (event) => event.outcome },
-          ],
-          load: job.events || [],
-        }),
-      ];
-    }, "the job history");
+    loadInto(node, () => ctx.op("jobs_get", { instance: ctx.instance.id, id: j.id }),
+      (d) => (j.kind === "runner_check" ? checkDetail(d.job || j, d) : ingestDetail(ctx, d.job || j, d)), "the job");
     return node;
   }
-
   function jobs(ctx) {
-    return el("div", { class: "view" }, dataTable({
-      label: "Job runs", noun: "runs", filter: "Filter runs", signal: ctx.signal,
-      empty: "No runs have been recorded for this instance.",
-      expand: (row) => jobHistory(ctx, row),
+    let kind = KIND_OF[ctx.preset?.kind] ? ctx.preset.kind : "all";
+    let host = "all";
+    let all = null;
+    const table = dataTable({
+      label: "Jobs", noun: "jobs", filter: "Filter jobs", signal: ctx.signal,
+      empty: "Nothing has run on temporary compute for this instance yet.",
+      expand: (j) => jobDetail(ctx, j),
       columns: [
-        { label: "Job", cls: "mono", cell: (job) => code(job.id) },
-        { label: "Provider", cell: () => "DigitalOcean" },
-        { label: "Job state", cell: (job) => job.state || "—" },
-        { label: "Provider state", cell: (job) => job.provider_state || "—" },
-        { label: "Runner stage", cell: (job) => job.stage || "—" },
-        { label: "Estimated cost", cls: "num", cell: (job) => estimatedUsd(job.estimated_usd) },
-        { label: "Started", cls: "num", cell: (job) => ago(job.started_ms) },
+        { label: "Job", cls: "nowrap", cell: (j) => [code(shortId(j.id)), el("span", { class: "sub mono", text: j.revision ? short(j.revision, 9) : "—" })] },
+        { label: "Kind", cell: (j) => tag(kindLabel(j)) },
+        { label: "Host", cls: "nowrap", cell: (j) => [PROVIDERS[j.provider] || j.provider,
+          el("span", { class: "sub", text: [MACHINES[j.machine] || j.machine, j.region].filter(Boolean).join(" · ") })] },
+        { label: "Subject", cls: "mono", cell: (j) => j.subject || "—" },
+        { label: "State", cell: statePill },
+        { label: "Progress", cls: "nowrap", cell: progressCell },
+        { label: "Estimated cost", cls: "num", cell: (j) => estimatedUsd(j.estimated_usd) },
+        { label: "Started", cls: "num", cell: (j) => ago(j.started_ms) },
       ],
-      load: async () => (await ctx.op("digitalocean_droplet_jobs", { instance: ctx.instance.id })).jobs || [],
-    }));
+      load: async () => {
+        all ??= (await ctx.op("jobs_list", { instance: ctx.instance.id })).jobs || [];
+        return all.filter((j) => (kind === "all" || KIND_OF[kind].includes(j.kind)) && (host === "all" || j.provider === host));
+      },
+    });
+    const kinds = segmented({ label: "Kind", options: KINDS, value: kind, onChange: (id) => { kind = id; table.reload(); } });
+    const hosts = segmented({ label: "Host", options: HOSTS, value: host, onChange: (id) => { host = id; table.reload(); } });
+    table.querySelector("[data-filter]")?.after(kinds, hosts);
+    return el("div", { class: "view" },
+      readOnly("Read-only. Everything this instance ran on temporary compute — copy runs, dry runs, large-file pick-ups and runner checks — newest first. Starting and stopping a run stay in MCP."),
+      table);
   }
 
   // ---- Email › Mailboxes (docs/plans/email.md): mailboxes on the left with their counts, the
@@ -555,6 +581,5 @@
   register("ci", "jobs", ci);
   register("metrics", "workers", metrics);
   register("jobs", "runs", jobs);
-  register("ingest", "runs", ingest);
   register("email", "mailboxes", email);
 })();

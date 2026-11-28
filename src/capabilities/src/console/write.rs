@@ -117,6 +117,10 @@ pub enum Change {
     /// `{members}`: 1 to [`MAX_MEMBERS`] ids of the grants an app's dialog listed
     /// (`crate::delegates`), sorted, so the passkey covers exactly those.
     Members,
+    /// `{continue, connection, only?, size_bytes?, max_live_bytes?}`: the plan Jobs › Runs asks
+    /// for after a run (docs/plans/jobs-unified.md): a continuation, or a pick-up of the files a
+    /// run skipped as too large (`only: too_large`) or failed (`only: failed`).
+    IngestPlan,
 }
 
 /// The most grants one app's disconnect names.
@@ -454,6 +458,16 @@ pub const ACTIONS: &[Action] = &[
         Target::Instance,
         Change::Rev,
     )),
+    // Jobs › Runs: plan what follows an ingest run. The plan only asks for the person's passkey
+    // approval (Inbox); nothing runs from here (docs/plans/jobs-unified.md).
+    act(
+        "data-ingest-plan",
+        "Plan what follows an ingest run",
+        Tool("data_ingest_plan"),
+        false,
+        Target::Instance,
+        Change::IngestPlan,
+    ),
     app(act(
         "run-stop",
         "Stop a run",
@@ -847,6 +861,46 @@ impl Action {
                 }
                 json!({ "members": ids })
             }
+            Change::IngestPlan => {
+                only(
+                    &o,
+                    &[
+                        "continue",
+                        "connection",
+                        "only",
+                        "size_bytes",
+                        "max_live_bytes",
+                    ],
+                    true,
+                )?;
+                let run = s("continue")
+                    .filter(|r| pigeon_ingest::container_job::valid_run(r))
+                    .ok_or("the change names the run to follow, `continue`")?;
+                let connection = s("connection")
+                    .filter(|n| crate::ingest::connections::valid_name(n))
+                    .ok_or("the change names the run's bucket connection")?;
+                let mut out = json!({ "continue": run, "connection": connection });
+                match o.get("only") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(w)) if w == "too_large" || w == "failed" => {
+                        out["only"] = json!(w);
+                    }
+                    Some(_) => return Err("`only` is too_large or failed".into()),
+                }
+                for k in ["size_bytes", "max_live_bytes"] {
+                    match o.get(k) {
+                        None | Some(Value::Null) => {}
+                        Some(v) => {
+                            let n = v
+                                .as_u64()
+                                .filter(|n| *n > 0)
+                                .ok_or_else(|| format!("`{k}` is a number of bytes"))?;
+                            out[k] = json!(n);
+                        }
+                    }
+                }
+                out
+            }
             Change::Extend => {
                 only(&o, EXTEND, true)?;
                 let ok = o.iter().all(|(k, v)| {
@@ -890,7 +944,7 @@ impl Action {
             _ => Map::new(),
         };
         match self.handler {
-            Handler::Tool("site_rollback" | "site_deploy") => {
+            Handler::Tool("site_rollback" | "site_deploy" | "data_ingest_plan") => {
                 args.insert("instance".into(), target.clone());
             }
             Handler::Tool("ai_agents_stop" | "ai_agents_note" | "ai_agents_extend") => {
@@ -1156,9 +1210,10 @@ pub async fn finish(
             if let Some(id) = crate::approvals::approve_own(cx.env, person, tool, &args).await? {
                 args[crate::approvals::ARG] = json!(id);
             }
+            // A plan is made for the person who asked, who approves it with their passkey.
             let caller = Caller {
                 user: person.clone(),
-                acting_for: None,
+                acting_for: (tool == "data_ingest_plan").then(|| person.clone()),
                 run: None,
             };
             let person_cx = Context {

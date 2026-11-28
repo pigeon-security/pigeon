@@ -1963,7 +1963,8 @@ fn console_manifest_ids_are_stable_and_data_only() {
             "ci",
             "metrics",
             "jobs",
-            "ingest",
+            // `ingest` is gone: Jobs › Runs replaced it, and the shell sends its old links
+            // there (docs/plans/jobs-unified.md).
             "email",
             "capabilities",
             "sessions",
@@ -1977,7 +1978,7 @@ fn console_manifest_ids_are_stable_and_data_only() {
     assert_eq!(
         keys,
         [
-            "i", "v", "w", "b", "r", "k", "m", "j", "e", "l", "x", "s", "c", "a", "n", "p"
+            "i", "v", "w", "b", "r", "k", "m", "j", "l", "x", "s", "c", "a", "n", "p"
         ]
     );
     let every = json!({

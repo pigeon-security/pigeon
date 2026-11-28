@@ -110,10 +110,10 @@
       ]
     },
     {
-      "id": "ingest",
-      "title": "Ingest",
+      "id": "jobs",
+      "title": "Jobs",
       "group": "instance",
-      "key": "e",
+      "key": "j",
       "views": [
         {
           "id": "runs",

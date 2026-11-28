@@ -32,11 +32,10 @@
   // ---- Contract (P15): every op the shell and its views read, and every write they make.
   const READS = Object.freeze(["console_manifest", "instances_list", "app_inbox", "app_linked_details", "app_jobs_audit_plan", "app_federation_people",
     "data_read_list_objects", "source_resolve_revision", "source_read_file", "ci_jobs", "ci_status",
-    "observability_worker_metrics", "app_ingest_runs", "data_ingest_report", "digitalocean_status", "digitalocean_verify",
+    "observability_worker_metrics", "jobs_list", "jobs_get", "digitalocean_status", "digitalocean_verify",
     "data_email_mailboxes", "data_email_list", "data_email_get", "data_read_get_object",
     "data_ingest_connections", "data_ingest_connection_verify",
     "digitalocean_spaces_status", "digitalocean_spaces_verify", "digitalocean_droplet_status",
-    "digitalocean_droplet_jobs", "digitalocean_droplet_job",
     "ai_agents_status", "ai_agents_compare", "cost_daily", "land_list",
     "site_releases", "app_site_hosts", "app_site_visitors", "capabilities_versions", "capabilities_upgrade_plan",
     // Access and Platform.
@@ -46,7 +45,8 @@
     "instance-put", "linked-unlink", "site-deploy", "site-rollback", "visitor-invite", "visitor-revoke",
     // Access and Platform.
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",
-    "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set", "digitalocean-droplet-start", "digitalocean-droplet-cancel"]);
+    "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set", "digitalocean-droplet-start", "digitalocean-droplet-cancel",
+    "data-ingest-plan"]);
 
   // ---- Fixture mode (P14) and routing base.
   const query = new URLSearchParams(location.search);
@@ -89,7 +89,6 @@
     ci: "M5.5 8.2l1.8 1.8 3.2-4M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0z",
     metrics: "M2 2v12h12M4.5 10.5l3-3.5 2 2L13 4.5",
     jobs: "M6 2h4v2H6zM5 3H3.5v11h9V3H11M5.5 7.5h.01M7.5 7.5h3M5.5 10.5h.01M7.5 10.5h3",
-    ingest: "M6 6H4v8h8V6h-2M8 2v7.5M5.5 7l2.5 2.5L10.5 7",
     email: "M2 3.5h12v9H2zM2 3.5l6 5 6-5",
     clip: "M10.5 5.5l-4 4a1.4 1.4 0 0 0 2 2l4.5-4.5a2.8 2.8 0 0 0-4-4L4.5 7.5a4.2 4.2 0 0 0 6 6l3-3",
     capabilities: "M3 5h2.5a1.5 1.5 0 1 1 3 0H11v2.5a1.5 1.5 0 1 1 0 3V13H3z",
@@ -525,7 +524,7 @@
   }
 
   // ---- Routes. In fixture mode the route lives in the hash, so a static server can serve it.
-  const STABLE = ["inbox", "overview", "site", "storage", "source", "ci", "metrics", "jobs", "ingest", "capabilities",
+  const STABLE = ["inbox", "overview", "site", "storage", "source", "ci", "metrics", "jobs", "capabilities",
     "sessions", "cost", "access", "instances", "platform"];
   function parseRoute() {
     const raw = FIXTURES ? location.hash.replace(/^#\/?/, "") : location.pathname.slice(base.length);
@@ -560,6 +559,8 @@
   let viewLoad = null;
   let switcherOpen = false;
   let accountOpen = false;
+  // What a redirected route presets in the view it opens, taken once.
+  let preset = null;
   let app, side, main;
 
   const isHome = (record) => record?.account?.kind === "home";
@@ -599,6 +600,13 @@
     try { list = await loadInstances(); } catch { /* The switcher shows only the current instance. */ }
     if (signal.aborted) return;
     const asked = parseRoute();
+    // Ingest › Runs became Jobs › Runs (docs/plans/jobs-unified.md): an old Ingest link opens
+    // Jobs with Kind preset to Copy.
+    if (asked.area === "ingest") {
+      asked.area = "jobs";
+      asked.view = "runs";
+      preset = { area: "jobs", kind: "copy" };
+    }
     const instanceId = asked.instance || list.find(isHome)?.id || null;
     let manifest;
     try {
@@ -823,7 +831,9 @@
       instance: inst, record: current.record, area: area.id, areaTitle: area.title, view, viewCount: views.length, manifest, signal,
       op: (name, args) => op(name, args, signal, true),
       nav, refresh: () => refresh(),
+      preset: preset?.area === area.id ? preset : null,
     };
+    preset = null;
     try {
       const node = await renderer(ctx);
       if (!signal.aborted) outlet.replaceChildren(node);

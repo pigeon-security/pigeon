@@ -23,16 +23,6 @@ pub mod scaleway_source;
 pub mod throughput;
 
 pub const NAME: &str = "data-ingest";
-/// Ingest › Runs, until Jobs › Runs replaces it (docs/plans/jobs-unified.md, slice b).
-const INGEST_VIEWS: &[crate::instances::tools::View] = &[crate::instances::tools::View {
-    area: "ingest",
-    id: "runs",
-    title: "Runs",
-    order: 10,
-    since: None,
-}];
-const INGEST_AND_JOBS_VIEWS: &[crate::instances::tools::View] =
-    &[INGEST_VIEWS[0], crate::jobs::VIEWS[0]];
 const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
     crate::instances::tools::Registration {
         name: connections::LIST,
@@ -119,9 +109,9 @@ pub fn data_instance_tools(
 ) -> serde_json::Result<crate::instances::tools::Enabled> {
     let on = data_enabled(instance);
     Ok(if crate::jobs::owned(instance) {
-        crate::instances::tools::Enabled::when(on, &DATA_TOOLS, INGEST_VIEWS)
+        crate::instances::tools::Enabled::when(on, &DATA_TOOLS, &[])
     } else {
-        crate::instances::tools::Enabled::when(on, &DATA_AND_JOBS, INGEST_AND_JOBS_VIEWS)
+        crate::instances::tools::Enabled::when(on, &DATA_AND_JOBS, crate::jobs::VIEWS)
     })
 }
 
