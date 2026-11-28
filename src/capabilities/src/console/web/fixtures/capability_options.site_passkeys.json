@@ -83,7 +83,22 @@
     }
   ],
   "connections": [],
-  "checks": [],
+  "checks": [
+    {
+      "kind": "read",
+      "id": "visitors:docs:docs.example.dev",
+      "label": "Visitors of docs.example.dev",
+      "read": {
+        "op": "app_site_visitors",
+        "args": {
+          "host": "docs.example.dev",
+          "instance": "docs",
+          "site": "docs"
+        }
+      },
+      "auto": true
+    }
+  ],
   "danger": {
     "can_disable": true,
     "effect": "Removes the passkey gate; the site answers every visitor again.",
@@ -99,7 +114,9 @@
     "change": null
   },
   "reads": [
-    "capability_options"
+    "capability_options",
+    "app_site_hosts",
+    "app_site_visitors"
   ],
   "writes": [
     "instance-put"

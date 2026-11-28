@@ -8,7 +8,9 @@
  * - optionsRow(row): a List row's Options cell, its summary and attention pill.
  * - drawer({...}): the standard drawer, its four sections in fixed order: Settings, Connections
  *   and credentials, Checks, Danger zone; a diff bar under them.
- * - settingField(setting, ...): one setting (text, choice, toggle, list, placement).
+ * - settingField(setting, ...): one setting (text, choice, toggle, list, placement, multi: several
+ *   of a set of choices, modes: one choice whose options each write several fields, which the
+ *   drawer writes all of from the chosen option's `writes`).
  * - rowsField(setting, ...): a `rows` setting, a list of rows or a map keyed by its key column.
  * - diffBar(...): the pending record diff, with Discard and Review and approve, which sends the
  *   drawer's `save` (instance-put) with {record} and any chosen ChoiceAnswer.change.
@@ -53,8 +55,9 @@
 
   // ---- 3. settingField: one setting's control. Answers { node, value(), error(), reset() }.
   // `onChange(value)` runs on each edit; `value` is a string, bool, array or null.
-  function settingField(s, { value = s.value, onChange, disabled = false, problem = null } = {}) {
-    let now = value;
+  function settingField(s, { value = s.value, onChange, disabled = false, problem = null, start } = {}) {
+    // `start`: a value staged before this draw (a mode chosen before its key was saved).
+    let now = start !== undefined ? start : value;
     const changed = () => JSON.stringify(blank(now) ? null : now) !== JSON.stringify(blank(value) ? null : value);
     const mark = (node) => node.classList.toggle("changed", changed());
     const say = el("small", { class: "bad-text", role: "status", hidden: !problem, text: problem || "" });
@@ -81,11 +84,30 @@
         options: [{ id: "off", title: "Off" }, { id: "on", title: "On" }], onChange: (id) => set(id === "on", control) });
       control = seg();
       reset = () => { now = value; const fresh = seg(); control.replaceWith(fresh); control = fresh; check(); };
-    } else {
-      // choice and placement: a segmented control for up to four, else a select.
+    } else if (s.kind === "multi") {
+      // Several choices: one checkbox each, in the choices' order.
       const choices = s.choices || [];
       const build = () => {
-        if (choices.length <= 4 && !s.optional) {
+        const group = el("div", { class: "opt-multi", role: "group", "aria-label": s.label });
+        for (const c of choices) {
+          const box = el("input", { type: "checkbox", value: c.value, checked: (now || []).includes(c.value), disabled });
+          box.addEventListener("change", () => set(choices.filter((x, i) => group.querySelectorAll("input")[i].checked).map((x) => x.value), group));
+          group.append(el("label", { class: "opt-check" }, box, el("span", { class: "mono", text: c.label })));
+        }
+        return group;
+      };
+      control = choices.length ? build() : el("small", { class: "muted", text: s.unavailable || "Nothing to choose." });
+      reset = () => { now = value; if (choices.length) { const fresh = build(); control.replaceWith(fresh); control = fresh; } check(); };
+    } else if (!(s.choices || []).length && s.unavailable) {
+      // Nothing to choose here, and why: no option, not even "Not set".
+      control = el("small", { class: "muted", role: "note", text: s.unavailable });
+      reset = () => { now = value; check(); };
+    } else {
+      // choice, placement and modes: a segmented control for up to four, else a select. A
+      // mode's own line shows under it while chosen.
+      const choices = s.choices || [];
+      const build = () => {
+        if (choices.length <= 4 && (!s.optional || s.kind === "modes")) {
           return segmented({ label: s.label, value: now == null ? null : String(now),
             options: choices.map((c) => ({ id: c.value, title: c.label })), onChange: (id) => set(id, control) });
         }
@@ -99,7 +121,11 @@
       reset = () => { now = value; const fresh = build(); control.replaceWith(fresh); control = fresh; check(); };
     }
     if (disabled) for (const b of control.querySelectorAll?.("button") || []) b.disabled = true;
+    const chosen = () => (s.kind === "modes" ? (s.choices || []).find((c) => c.value === now) : null);
+    const modeHint = el("small", { class: "muted" });
+    const showMode = () => { const c = chosen(); modeHint.textContent = c?.hint || ""; modeHint.hidden = !c?.hint; };
     function error() {
+      if (s.kind === "modes") return chosen()?.why || (now == null ? `Choose ${s.label.toLowerCase()}.` : null);
       if (s.kind === "text" && now && !matches(s.pattern, now)) return s.hint || `Doesn’t match ${s.pattern}.`;
       if (s.kind === "list" && Array.isArray(now)) {
         const bad = now.find((x) => !matches(s.pattern, x) || (s.max && x.length > s.max));
@@ -110,14 +136,17 @@
       return null;
     }
     function check() {
+      if (s.kind === "modes") showMode();
       const e = changed() ? error() : problem;
       say.textContent = e || "";
       say.hidden = !e;
       if (control.tagName === "INPUT") control.setAttribute("aria-invalid", String(Boolean(e)));
     }
     const node = el("div", { class: "field" }, el("span", { text: s.label }), control,
-      s.hint ? el("small", { text: s.hint }) : null, say);
-    return { node, value: () => now, error, changed, reset: () => reset() };
+      s.kind === "modes" ? modeHint : null, s.hint ? el("small", { text: s.hint }) : null, say);
+    check();
+    if (changed()) control.classList.add("changed");
+    return { node, value: () => now, chosen, error, changed, reset: () => reset() };
   }
 
   // ---- 4. rowsField: a `rows` setting. Each row keeps `from`, the index of the record row it
@@ -168,6 +197,10 @@
   // as the record stores it (null: absent); otherwise blank is absent (false, like the record,
   // is absent too), and a value keeps the JSON type the record already uses there.
   function recordValue(s, v, like) {
+    if (s?.kind === "multi") {
+      if (!Array.isArray(v) || !v.length) return undefined;
+      return v.map((x) => { const c = (s.choices || []).find((o) => o.value === String(x)); return c && Object.hasOwn(c, "json") && c.json != null ? c.json : x; });
+    }
     const choice = v == null ? null : (s?.choices || []).find((c) => c.value === String(v));
     if (choice && Object.hasOwn(choice, "json")) return choice.json == null ? undefined : choice.json;
     if (blank(v)) return undefined;
@@ -336,7 +369,11 @@
     if (v == null) return el("small", { class: "muted", text: "No answer." });
     if (Array.isArray(v)) return el("small", { text: plural(v.length, "item") });
     if (typeof v !== "object") return code(String(v));
-    const show = (x) => (Array.isArray(x) ? plural(x.length, "item") : x && typeof x === "object" ? plural(Object.keys(x).length, "field") : String(x));
+    // A list whose items are named (visitors) shows the names.
+    const named = (x) => Array.isArray(x) && x.length && x.every((i) => i && typeof i === "object" && typeof i.name === "string");
+    const show = (x) => (named(x) ? x.map((i) => i.name).join(", ")
+      : Array.isArray(x) ? (x.length ? plural(x.length, "item") : "none")
+        : x && typeof x === "object" ? plural(Object.keys(x).length, "field") : String(x));
     return facts(Object.entries(v).filter(([k]) => !k.startsWith("_")).slice(0, 8).map(([k, x]) => [k.replaceAll("_", " "), show(x)]));
   }
   const CHECK_STATES = { unavailable: "plain", ready: "info", running: "warn", done: "ok", failed: "bad" };
@@ -354,8 +391,10 @@
       }
     };
     if (check.kind === "read") {
-      const now = button("Check now", null, { size: "sm" });
+      const now = button(check.auto ? "Refresh" : "Check now", null, { size: "sm" });
       now.addEventListener("click", run(check.read, now));
+      // Loaded as the drawer opens (each gated site's visitors).
+      if (check.auto) setTimeout(() => run(check.read, now)(), 0);
       return el("div", { class: "item" },
         el("div", { class: "item-main" }, el("strong", { text: check.label }), el("small", { text: "Read-only · no passkey" }), out),
         el("div", { class: "item-acts" }, now));
@@ -433,6 +472,9 @@
       if (last?.isConnected) last.focus();
     }
 
+    // Modes chosen in this drawer, by setting path, kept across a reload: a mode whose key is
+    // saved first ("I provide a key") stays chosen when the drawer reloads with its fingerprint.
+    const staged = new Map();
     let seq = 0;
     async function load() {
       const mine = ++seq;
@@ -466,13 +508,18 @@
         record && record.version !== answer.version ? shell.strip("bad", el("span", { class: "grow", text: `The record is at version ${record.version}; these options were read at ${answer.version}.` }),
           button("Reload", () => load(), { size: "sm" })) : null);
 
-      // Settings.
+      // Settings. A modes setting answers for every path its modes write.
       const fieldProblems = new Map(answer.problems.map((p) => [p.path, p.message]));
+      const problemOf = (s) => [s.path, ...(s.fields || [])].map((p) => fieldProblems.get(p)).find(Boolean) || null;
       const controls = answer.settings.map((s) => {
-        const props = { disabled: ro, problem: fieldProblems.get(s.path) || null, onChange: () => update() };
+        const props = { disabled: ro, problem: problemOf(s), start: staged.get(s.path),
+          onChange: (v) => { if (s.kind === "modes") staged.set(s.path, v); update(); } };
         const f = s.kind === "rows" ? rowsField(s, props) : settingField(s, props);
         return { s, f, wrap: el("div", { hidden: !s.shown }, f.node) };
       });
+      const modes = controls.filter(({ s }) => s.kind === "modes");
+      // Whether a control's value goes into the record: changed, or a mode chosen here.
+      const pending = ({ s, f }) => f.changed() || (s.kind === "modes" && staged.has(s.path));
       // Collection edits, by collection and item key: { conn, key, values, was, add } or
       // { conn, key, remove }.
       const itemEdits = new Map();
@@ -485,8 +532,17 @@
       const shownNow = (s) => (s.shown_if == null ? true : !blank(valueOf(s.shown_if)));
       function next() {
         const out = clone(record);
-        for (const { s, f } of controls) {
-          if (!f.changed() || !shownNow(s)) continue;
+        for (const c of controls) {
+          const { s, f } = c;
+          if (!pending(c) || !shownNow(s)) continue;
+          if (s.kind === "modes") {
+            // A mode writes every path it names, absent where its value is null.
+            for (const w of f.chosen()?.writes || []) {
+              if (w.json == null) edits.delAt(out, w.record_path);
+              else edits.setAt(out, w.record_path, w.json);
+            }
+            continue;
+          }
           const was = edits.getAt(record, s.record_path);
           const v = s.kind === "rows" ? rowsValue(s, f.rows(), was) : recordValue(s, f.value(), was);
           if (v === undefined) edits.delAt(out, s.record_path);
@@ -517,36 +573,58 @@
       }
       function update() {
         for (const c of controls) c.wrap.hidden = !shownNow(c.s);
+        showModeCredentials();
         const list = edits.changes(record, next());
-        const error = controls.filter(({ s, f }) => shownNow(s) && f.changed()).map(({ f }) => f.error()).find(Boolean) || null;
+        const error = controls.filter((c) => shownNow(c.s) && pending(c)).map(({ f }) => f.error()).find(Boolean) || null;
         bar.update(edits.diffLines(record, list), { error, version: record.version });
       }
       bar = diffBar({
         readOnly: ro,
-        onDiscard: () => { for (const { f } of controls) f.reset(); itemEdits.clear(); drawConnections(); update(); },
+        onDiscard: () => { staged.clear(); for (const { f } of controls) f.reset(); itemEdits.clear(); drawConnections(); update(); },
         onReview: () => {
           const target = next();
           edits.put({
             record, next: target, title: `Configure ${answer.title || answer.capability} on ${answer.instance}`,
             target: [["Capability", code(answer.capability)]], write: answer.save, extra: extras(),
-            confirmLabel: "Approve with passkey", onDone: after,
+            confirmLabel: "Approve with passkey", onDone: () => { staged.clear(); after(); },
             effect: answer.on ? "Changes how this capability is set up for the instance." : "Turns this capability on for the instance with these settings.",
           });
         },
       });
       fill(barSlot, bar.node);
-      const unmatched = answer.problems.filter((p) => !answer.settings.some((s) => s.path === p.path));
+      const unmatched = answer.problems.filter((p) => !answer.settings.some((s) => s.path === p.path || (s.fields || []).includes(p.path)));
       fill(sects.settings.head, el("h3", { text: "Settings" }),
         answer.settings.length ? el("span", { class: "hint", text: `Writes ${answer.field} · one record diff` }) : null);
       fill(sects.settings.body,
         unmatched.length ? shell.strip("bad", el("span", { class: "grow", text: unmatched.map((p) => p.message).join(" ") })) : null,
         controls.length ? controls.map((c) => c.wrap) : el("p", { class: "sect-empty", text: answer.declared ? "Nothing to set." : "This capability declares no settings yet." }));
 
-      // Connections and credentials.
+      // Connections and credentials. A credential a mode needs shows while that mode is chosen;
+      // once it is saved, that mode stays chosen through the reload, so approving the drawer's
+      // diff writes the fingerprint saving it answered.
+      const credRows = new Map();
+      const modeCreds = new Set(modes.flatMap(({ s }) => s.choices.flatMap((c) => c.credentials || [])));
+      function showModeCredentials() {
+        for (const [c, node] of credRows) {
+          if (!modeCreds.has(c.id)) continue;
+          const moved = modes.filter(({ s, f }) => f.value() !== s.value);
+          node.hidden = moved.length ? !moved.some(({ f }) => (f.chosen()?.credentials || []).includes(c.id)) : !c.shown;
+        }
+      }
+      const savedKey = (id) => () => {
+        for (const { s, f } of modes) if ((f.chosen()?.credentials || []).includes(id)) staged.set(s.path, f.value());
+        after();
+      };
       function drawConnections() {
-        const conns = answer.connections.map((c) => (c.kind === "collection"
-          ? collection(c, { instance: answer.instance, onDone: after, disabled: ro, edit: (e) => { itemEdits.set(`${c.id}/${e.key}`, { ...e, conn: c.id }); update(); } })
-          : credentialRow(c, { instance: answer.instance, onDone: after })));
+        credRows.clear();
+        const conns = answer.connections.map((c) => {
+          if (c.kind === "collection") {
+            return collection(c, { instance: answer.instance, onDone: after, disabled: ro, edit: (e) => { itemEdits.set(`${c.id}/${e.key}`, { ...e, conn: c.id }); update(); } });
+          }
+          const node = credentialRow(c, { instance: answer.instance, onDone: modeCreds.has(c.id) ? savedKey(c.id) : after });
+          credRows.set(c, node);
+          return node;
+        });
         fill(sects.connections.head, el("h3", { text: "Connections and credentials" }),
           conns.length ? el("span", { class: "hint", text: "Each is its own passkey write · values are never shown" }) : null);
         fill(sects.connections.body, ...(conns.length ? conns : [el("p", { class: "sect-empty", text: "None." })]));

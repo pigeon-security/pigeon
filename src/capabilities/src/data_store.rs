@@ -228,32 +228,75 @@ pub fn placement_problems(record: &Instance) -> Vec<(&'static str, String)> {
 // ---- Capability options (docs/plans/capability-options.md, phase 5): large-file uploads. ----
 // The large-file part of `data`'s declaration ([`OPTIONS`]), beside its placement.
 
-fn fingerprint(s: &str) -> bool {
-    pigeon_ingest::managed_destination::digest(s)
-}
-
-/// Large-file uploads (docs/plans/multipart-enable.md): pigeon mints the publisher key, or the
-/// person provides one (the credential below) and binds its fingerprint. Neither: off.
-pub const MULTIPART_SETTINGS: &[crate::console::options::Setting] = &[
-    crate::console::options::hint(
-        crate::console::options::toggle("multipart_mint", "Let pigeon mint the large-file key"),
-        "Large-file uploads (objects over 16 MiB). Pigeon mints one R2 token on the Data bucket \
-         only, as a step of a plan you approve; this needs the link's Account API Tokens Write \
-         scope. Or provide your own key below instead.",
-    ),
-    crate::console::options::hint(
-        crate::console::options::optional_mono(
-            "multipart_publisher",
-            "Your large-file key's fingerprint",
-            crate::console::options::Pattern {
-                regex: "^[0-9a-f]{64}$",
-                check: fingerprint,
-            },
+/// Large-file uploads (docs/plans/multipart-enable.md), one choice of three: off; pigeon mints
+/// the publisher key (`multipart_mint`); or the person provides one (the credential below),
+/// whose fingerprint the drawer writes at `multipart_publisher` from what saving it answered,
+/// never typed. No mode writes both, and `data`'s rule refuses a record that holds both.
+pub const MULTIPART_SETTINGS: &[crate::console::options::Setting] = {
+    use crate::console::options::{Mode, Put, PutValue, hint, modes};
+    &[hint(
+        modes(
+            "multipart",
+            "Large-file uploads",
+            &[
+                Mode {
+                    value: "off",
+                    label: "Off",
+                    hint: "Ingest skips objects over 16 MiB.",
+                    writes: &[
+                        Put {
+                            path: "multipart_mint",
+                            value: PutValue::Absent,
+                        },
+                        Put {
+                            path: "multipart_publisher",
+                            value: PutValue::Absent,
+                        },
+                    ],
+                    credentials: &[],
+                },
+                Mode {
+                    value: "mint",
+                    label: "Pigeon mints the key",
+                    hint: "Pigeon mints one R2 token on the Data bucket only, as a step of a plan \
+                           you approve; this needs the link's Account API Tokens Write scope.",
+                    writes: &[
+                        Put {
+                            path: "multipart_mint",
+                            value: PutValue::True,
+                        },
+                        Put {
+                            path: "multipart_publisher",
+                            value: PutValue::Absent,
+                        },
+                    ],
+                    credentials: &[],
+                },
+                Mode {
+                    value: "own",
+                    label: "I provide a key",
+                    hint: "Save your key below with your passkey; approving this change then binds \
+                           its fingerprint, and the Data plan uses it.",
+                    writes: &[
+                        Put {
+                            path: "multipart_mint",
+                            value: PutValue::Absent,
+                        },
+                        Put {
+                            path: "multipart_publisher",
+                            value: PutValue::Answer {
+                                tool: crate::ingest::multipart::CHECK,
+                                at: "saved_fingerprint",
+                            },
+                        },
+                    ],
+                    credentials: &["multipart"],
+                },
+            ],
         ),
-        "Saving your large-file key answers its fingerprint: set it here and approve, then the \
-         Data plan binds it.",
-    ),
-];
+        "Objects over 16 MiB, written in parts with a key scoped to the Data bucket.",
+    )]
+};
 
 /// The manual large-file key: checked against the Data bucket only and stored in the linked
 /// Secrets Store; the canary verifies it once the Data plan binds it.
@@ -271,11 +314,12 @@ pub const MULTIPART_CONNECTIONS: &[crate::console::options::Connection] =
             shown_if: None,
             status: crate::console::options::Probe {
                 tool: crate::ingest::multipart::CHECK,
-                at: "passed",
+                at: "state",
                 states: &[
-                    ("true", crate::console::options::State::Verified),
+                    ("verified", crate::console::options::State::Verified),
+                    ("saved", crate::console::options::State::Saved),
                     (
-                        "false",
+                        "failed",
                         crate::console::options::State::NeedsAction(
                             "The large-file canary failed. Replace the key.",
                         ),
@@ -444,8 +488,7 @@ const SETTINGS: &[crate::console::options::Setting] = &[crate::console::options:
 )];
 
 /// Where it runs, then large-file uploads.
-const ALL_SETTINGS: &[crate::console::options::Setting] =
-    &[SETTINGS[0], MULTIPART_SETTINGS[0], MULTIPART_SETTINGS[1]];
+const ALL_SETTINGS: &[crate::console::options::Setting] = &[SETTINGS[0], MULTIPART_SETTINGS[0]];
 
 /// The data store's options (docs/plans/capability-options.md).
 pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
@@ -456,4 +499,5 @@ pub const OPTIONS: crate::console::options::Options = crate::console::options::O
     connections: MULTIPART_CONNECTIONS,
     checks: &[],
     rules: RULES,
+    attention: None,
 };

@@ -236,7 +236,7 @@ fn allow_entry(s: &str) -> bool {
 /// is the instance's one site.
 pub const OPTIONS: crate::console::options::Options = {
     use crate::console::options::{
-        Kind, On, Options, Pattern, Setting, Source, Summary, choice_from, hint, list,
+        Check, Kind, On, Options, Pattern, Setting, Source, Summary, choice_from, hint, list,
     };
     Options {
         on: On::NonEmpty,
@@ -273,7 +273,17 @@ pub const OPTIONS: crate::console::options::Options = {
             shown_if: None,
         }],
         connections: &[],
-        checks: &[],
+        // Each gated site's hostname and its visitors, as Site › Visitors shows them.
+        checks: &[Check::Each {
+            id: "visitors",
+            label: "Visitors of {host}",
+            shown_if: None,
+            list: "app_site_hosts",
+            items: "hosts",
+            tool: "app_site_visitors",
+            keys: &["site", "host"],
+        }],
         rules: &[],
+        attention: None,
     }
 };

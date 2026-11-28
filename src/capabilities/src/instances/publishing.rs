@@ -66,5 +66,6 @@ pub const OPTIONS: crate::console::options::Options = {
         connections: &[],
         checks: &[],
         rules: &[],
+        attention: None,
     }
 };

@@ -72,9 +72,24 @@ fn instance_read(tool: &str) -> bool {
 /// where the setting sits (a row inside a list, an item inside a map).
 fn walk_setting(name: &str, field: &str, s: &Setting, out: &mut Vec<String>) {
     let at = join(field, s.path);
+    // A modes setting's path names the choice: each mode's writes are the record's paths.
+    if let Kind::Modes { modes } = s.kind {
+        for m in modes {
+            for w in m.writes {
+                let path = join(field, w.path);
+                if !resolves(&path, json!(true)) && !resolves(&path, json!("x")) {
+                    out.push(format!(
+                        "{name}: mode {} writes {path}, not in the record",
+                        m.value
+                    ));
+                }
+            }
+        }
+        return;
+    }
     let probe = match s.kind {
         Kind::Toggle => json!(true),
-        Kind::List { .. } => json!(["x"]),
+        Kind::List { .. } | Kind::Multi { .. } => json!(["x"]),
         Kind::Rows { .. } => json!([]),
         _ => json!("x"),
     };
@@ -170,6 +185,15 @@ fn walk(name: &str, o: &Options) -> Vec<String> {
                     ));
                 }
             }
+            Check::Each { id, list, tool, .. } => {
+                for read in [list, tool] {
+                    if !instance_read(read) {
+                        out.push(format!(
+                            "{name}: check {id} read {read} is not a console read"
+                        ));
+                    }
+                }
+            }
             Check::Planned {
                 id,
                 status,
@@ -257,6 +281,7 @@ const REDIRECTS: Options = Options {
     connections: &[],
     checks: &[],
     rules: &[],
+    attention: None,
 };
 
 /// A declaration naming what does not exist.
@@ -304,6 +329,7 @@ const BROKEN: Options = Options {
         facts: &[],
     }],
     rules: &[],
+    attention: None,
 };
 
 #[test]
@@ -527,7 +553,9 @@ fn data_probes(f: &mut Facts<'_>) {
     );
     f.probes.insert(
         "data_ingest_multipart_check".into(),
-        json!({ "instance": "docs", "available": true, "passed": true }),
+        // A key saved and not yet bound, as the console's `data` fixture was recorded.
+        json!({ "instance": "docs", "available": true, "state": "saved",
+                "saved_fingerprint": "4be1d0c9a3f27e6b58d1c0a9e7f3b2d4c6a8e0f1b3d5c7a9e1f3b5d7c9a1e3f5" }),
     );
 }
 
@@ -574,12 +602,11 @@ fn facts(r: &Instance) -> Facts<'_> {
     );
     f.sources.insert(
         "members".into(),
-        vec![options::ChoiceAnswer {
-            value: "p-7f3a2c".into(),
-            label: "Ada".into(),
-            json: json!("p-7f3a2c"),
-            change: None,
-        }],
+        vec![options::ChoiceAnswer::plain(
+            "p-7f3a2c",
+            "Ada",
+            json!("p-7f3a2c"),
+        )],
     );
     f.sources.insert(
         "jobs_audit_buckets".into(),
@@ -904,19 +931,117 @@ fn data_ingest_data_and_email_declare_what_the_console_drew() {
     assert_eq!(d["checks"][0]["read"]["op"], "jobs_list");
     assert_eq!(d["attention"]["text"], "2 keys need attention");
 
-    // data: the large-file part.
+    // data: the large-file part, one choice of three. The stored shape (a minted key on a
+    // store in its own Worker) is "Pigeon mints the key", and the manual key is not shown.
+    let mut f = facts(&r);
+    f.probes.insert(
+        "data_ingest_multipart_check".into(),
+        json!({ "instance": "docs", "available": true, "passed": true, "state": "verified" }),
+    );
     let d = serde_json::to_value(drawer(&f, "data").unwrap()).unwrap();
-    let paths: Vec<&str> = d["settings"]
+    let multipart = d["settings"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| s["path"].as_str().unwrap())
-        .collect();
-    assert!(paths.contains(&"multipart_mint") && paths.contains(&"multipart_publisher"));
-    assert_eq!(d["connections"][0]["state"], "verified");
+        .find(|s| s["path"] == "multipart")
+        .unwrap()
+        .clone();
+    assert_eq!(multipart["kind"], "modes");
+    assert_eq!(multipart["value"], "mint");
+    assert_eq!(
+        multipart["fields"],
+        json!(["multipart_mint", "multipart_publisher"])
+    );
+    let mode = |m: &Value, v: &str| {
+        m["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["value"] == v)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        mode(&multipart, "mint")["writes"],
+        json!([
+            { "path": "multipart_mint", "record_path": "data.multipart_mint", "json": true },
+            { "path": "multipart_publisher", "record_path": "data.multipart_publisher", "json": null },
+        ])
+    );
+    assert_eq!(mode(&multipart, "own")["credentials"], json!(["multipart"]));
+    // With no key saved, "I provide a key" says to save it first and writes no fingerprint.
+    assert_eq!(
+        mode(&multipart, "own")["why"],
+        "Save the large-file key first."
+    );
+    assert_eq!(d["connections"][0]["shown"], false);
     assert_eq!(
         d["connections"][0]["set"]["action"],
         "data-multipart-key-set"
+    );
+    assert!(d["problems"].as_array().unwrap().is_empty());
+    // A key saved: its fingerprint, as the check answers it, is what "I provide a key" writes,
+    // with the mint switched off: no mode writes both.
+    let mut f2 = facts(&r);
+    let fp = "b".repeat(64);
+    f2.probes.insert(
+        "data_ingest_multipart_check".into(),
+        json!({ "instance": "docs", "available": true, "state": "saved", "saved_fingerprint": fp }),
+    );
+    let d = serde_json::to_value(drawer(&f2, "data").unwrap()).unwrap();
+    let own = mode(&d["settings"][1], "own");
+    assert_eq!(own["why"], Value::Null);
+    assert_eq!(
+        own["writes"],
+        json!([
+            { "path": "multipart_mint", "record_path": "data.multipart_mint", "json": null },
+            { "path": "multipart_publisher", "record_path": "data.multipart_publisher", "json": fp },
+        ])
+    );
+    for m in d["settings"][1]["choices"].as_array().unwrap() {
+        let w = &m["writes"];
+        assert!(w[0]["json"] != json!(true) || w[1]["json"].is_null(), "{m}");
+    }
+    // A record with its own key bound: "I provide a key", the key shown and verified.
+    let mut v = serde_json::to_value(recorded()).unwrap();
+    v["data"].as_object_mut().unwrap().remove("multipart_mint");
+    v["data"]["multipart_publisher"] = json!("c".repeat(64));
+    let own_record = record(v);
+    let mut f3 = facts(&own_record);
+    f3.probes.insert(
+        "data_ingest_multipart_check".into(),
+        json!({ "instance": "docs", "available": true, "passed": true, "state": "verified",
+                "saved_fingerprint": "c".repeat(64) }),
+    );
+    let d = serde_json::to_value(drawer(&f3, "data").unwrap()).unwrap();
+    assert_eq!(d["settings"][1]["value"], "own");
+    assert_eq!(
+        mode(&d["settings"][1], "own")["writes"][1]["json"],
+        json!("c".repeat(64))
+    );
+    assert_eq!(
+        (&d["connections"][0]["shown"], &d["connections"][0]["state"]),
+        (&json!(true), &json!("verified"))
+    );
+    assert!(
+        d["problems"].as_array().unwrap().is_empty(),
+        "{}",
+        d["problems"]
+    );
+    // Both at once matches no mode; the server refuses it.
+    let mut v = serde_json::to_value(recorded()).unwrap();
+    v["data"]["multipart_publisher"] = json!("c".repeat(64));
+    let both = record(v);
+    let d = serde_json::to_value(drawer(&facts(&both), "data").unwrap()).unwrap();
+    assert_eq!(d["settings"][1]["value"], Value::Null);
+    assert!(
+        d["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == "multipart_mint"),
+        "{}",
+        d["problems"]
     );
     // Where large-file uploads are not offered, the key is not shown.
     let mut f = facts(&r);
@@ -1239,4 +1364,118 @@ fn phase_three_settings_resolve_and_validate() {
             .unwrap()
             .contains(&json!("secret-set"))
     );
+}
+
+#[test]
+fn follow_up_kinds_attention_and_visitors() {
+    let r = recorded();
+    let f = facts(&r);
+
+    // Federation's read tools: several of `federation::READS`, a multi-choice; the record's
+    // array shows as the choices' values.
+    let d = drawer(&f, "mcp-federation").unwrap();
+    let tools = d.settings[0]
+        .columns
+        .iter()
+        .find(|c| c.path == "tools")
+        .unwrap();
+    assert_eq!(tools.kind, "multi");
+    let offered: Vec<&str> = tools.choices.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(offered, pigeon_capabilities::federation::READS);
+    assert_eq!(
+        d.settings[0].value[0]["tools"],
+        json!(["digitalocean_droplet_status"])
+    );
+    assert!(d.problems.is_empty(), "{:?}", d.problems);
+    // A tool that is no read: refused by federation's rule; none at all: required.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v["instance"]["mcp-federation"]["federation"][0]["tools"] = json!(["site_rollback"]);
+    assert!(
+        options::problems(&record(v))
+            .iter()
+            .any(|p| p.capability == "mcp-federation")
+    );
+
+    // Jobs on a linked instance with no audit bucket: an attention, not a problem.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v["jobs"] = json!({});
+    let unset = record(v);
+    assert!(options::problems(&unset).is_empty());
+    let f2 = facts(&unset);
+    let d = drawer(&f2, "jobs").unwrap();
+    assert!(d.problems.is_empty());
+    assert_eq!(
+        d.attention.as_ref().map(|a| a.text.as_str()),
+        Some("Audit setup required")
+    );
+    let row = list(&f2)
+        .capabilities
+        .into_iter()
+        .find(|c| c.name == "jobs")
+        .unwrap();
+    assert_eq!(
+        row.attention.map(|a| a.text),
+        Some("Audit setup required".to_string())
+    );
+    // With its bucket, none.
+    assert_eq!(drawer(&f, "jobs").unwrap().attention, None);
+
+    // On home, the audit bucket does not apply: not shown, nothing offered, and why.
+    let home = record(
+        json!({ "id": "pigeon.dev", "title": "pigeon", "account": { "kind": "home" },
+                              "jobs": {} }),
+    );
+    let mut f3 = Facts::new(&home);
+    f3.inapplicable.push("jobs_audit_buckets".into());
+    f3.unavailable.insert(
+        "jobs_audit_buckets".into(),
+        "Only a linked instance has a Jobs audit bucket.".into(),
+    );
+    let d = drawer(&f3, "jobs").unwrap();
+    assert!(!d.settings[0].shown);
+    assert!(d.settings[0].choices.is_empty());
+    assert_eq!(
+        d.settings[0].unavailable.as_deref(),
+        Some("Only a linked instance has a Jobs audit bucket.")
+    );
+    assert_eq!(d.attention, None);
+    // Where the plan answered nothing on a linked instance, the setting says why instead.
+    let mut f4 = facts(&unset);
+    f4.sources.insert("jobs_audit_buckets".into(), Vec::new());
+    f4.unavailable.insert(
+        "jobs_audit_buckets".into(),
+        "Nothing to choose: the link lacks R2.".into(),
+    );
+    let d = drawer(&f4, "jobs").unwrap();
+    assert!(d.settings[0].shown && d.settings[0].choices.is_empty());
+    assert!(d.settings[0].unavailable.is_some());
+
+    // site_passkeys: one Visitors check for each gated site's hostname, loaded as it opens.
+    let mut f5 = facts(&r);
+    f5.probes.insert(
+        "app_site_hosts".into(),
+        json!({ "hosts": [ { "host": "docs.example.dev", "site": "docs" },
+                           { "host": "beta.example.dev", "site": "docs" } ] }),
+    );
+    let d = serde_json::to_value(drawer(&f5, "site_passkeys").unwrap()).unwrap();
+    let checks = d["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["kind"], "read");
+    assert_eq!(checks[0]["label"], "Visitors of docs.example.dev");
+    assert_eq!(checks[0]["auto"], true);
+    assert_eq!(
+        checks[1]["read"],
+        json!({ "op": "app_site_visitors",
+                "args": { "instance": "docs", "site": "docs", "host": "beta.example.dev" } })
+    );
+    for op in ["app_site_hosts", "app_site_visitors"] {
+        assert!(d["reads"].as_array().unwrap().contains(&json!(op)), "{op}");
+    }
+    // A remote declaration with an each check naming an unknown read loses it.
+    let sent = json!({ "on": "entry", "checks": [
+        { "kind": "each", "id": "v", "label": "V", "list": "app_site_hosts", "items": "hosts",
+          "tool": "no_such_read", "keys": ["host"] } ] });
+    let (kept, why) = validate_remote("x", &sent);
+    assert_eq!(kept.unwrap()["checks"], json!([]));
+    assert!(why.iter().any(|w| w.contains("no_such_read")), "{why:?}");
 }

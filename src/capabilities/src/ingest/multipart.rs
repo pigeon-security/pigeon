@@ -25,6 +25,26 @@ pub const SET_KEY: &str = "data-multipart-key-set";
 const UNAVAILABLE: &str =
     "Large-file uploads need a linked instance whose Data store runs in its own Worker.";
 
+/// The Directory key holding the fingerprint of the large-file key last saved for instance
+/// `id`: not a secret (the record holds it once bound), kept so `data`'s drawer writes it when
+/// the person chooses "I provide a key", with no fingerprint to type.
+fn saved_key(id: &str) -> String {
+    format!("data_multipart_key:{id}")
+}
+
+/// How long a saved fingerprint is kept for the record change that binds it.
+const SAVED_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The fingerprint of the large-file key last saved for `id`, if it is still kept.
+async fn saved_fingerprint(env: &Env, id: &str) -> Option<String> {
+    crate::users::directory(env, "setting.get", json!({ "key": saved_key(id) }))
+        .await
+        .ok()?
+        .as_str()
+        .filter(|f| pigeon_ingest::managed_destination::digest(f))
+        .map(str::to_string)
+}
+
 fn available(record: &Instance) -> bool {
     data_store::enabled(record)
         && !data_store::inline(record)
@@ -43,9 +63,12 @@ async fn target(env: &Env, id: &str) -> Result<Instance> {
     Ok(record)
 }
 
-/// `data_ingest_multipart_check {instance}`: the Data Worker's canary, answered as it ran. An
-/// instance large-file uploads are not offered for answers `available: false` and no
-/// `passed`, so `data`'s drawer does not show the large-file key there.
+/// `data_ingest_multipart_check {instance}`: the Data Worker's canary, answered as it ran, with
+/// `state` (`verified`, `failed`) and `saved_fingerprint`, the fingerprint of the key last
+/// saved, which `data`'s drawer writes as `multipart_publisher`. A key saved but not yet bound
+/// (the canary cannot run) answers `state: saved` with no `passed`. An instance large-file
+/// uploads are not offered for answers `available: false` and no `state`, so `data`'s drawer
+/// does not show the large-file key there.
 pub(super) async fn check(env: &Env, instance: &str) -> Result<Value> {
     let record = instances::one(env, instance)
         .await?
@@ -53,24 +76,50 @@ pub(super) async fn check(env: &Env, instance: &str) -> Result<Value> {
     if !available(&record) {
         return Ok(json!({ "instance": record.id, "available": false, "note": UNAVAILABLE }));
     }
-    let (origin, key) = data_store::reach(env, &record).await?;
+    let saved = saved_fingerprint(env, &record.id).await;
+    let bound = data_publisher::fingerprint(&record).map(str::to_string);
+    let pending = |why: &str| -> Result<Value> {
+        match &saved {
+            // Saved, not yet bound: the record change that binds it comes next.
+            Some(fingerprint) if bound.as_ref() != Some(fingerprint) => Ok(json!({
+                "instance": record.id,
+                "available": true,
+                "state": "saved",
+                "saved_fingerprint": fingerprint,
+                "note": "Saved. Approve the record change that binds its fingerprint; the Data \
+                         plan then binds it, and this check runs the canary.",
+            })),
+            _ => Err(bad(why)),
+        }
+    };
+    let (origin, key) = match data_store::reach(env, &record).await {
+        Ok(reached) => reached,
+        Err(e) => return pending(&e.to_string()),
+    };
     if !wire::valid_origin(&origin) {
         return Err(bad("The Data Worker has no approved HTTPS origin."));
     }
-    let reply = net::data_post(&origin, wire::CANARY_PATH, &key, now_ms(), &json!({}))
-        .await
-        .map_err(|_| {
-            bad(
-                "The Data Worker could not run the canary: bind the multipart publisher with \
-                 an approved Data plan first (the Data Worker must be the current build).",
-            )
-        })?;
+    let Ok(reply) = net::data_post(&origin, wire::CANARY_PATH, &key, now_ms(), &json!({})).await
+    else {
+        return pending(
+            "The Data Worker could not run the canary: bind the multipart publisher with an \
+             approved Data plan first (the Data Worker must be the current build).",
+        );
+    };
     let canary: Value = serde_json::from_str(&reply)?;
     let passed = canary["passed"].as_bool() == Some(true);
+    // A newer key than the one bound is still to bind: it stands as saved.
+    let state = match (&saved, passed) {
+        (Some(f), _) if bound.as_ref() != Some(f) => "saved",
+        (_, true) => "verified",
+        (_, false) => "failed",
+    };
     Ok(json!({
         "instance": record.id,
         "available": true,
         "passed": passed,
+        "state": state,
+        "saved_fingerprint": saved.or(bound),
         "canary": canary,
         "note": if passed {
             "Large-file uploads are ready: ingest plans now write objects over 16 MiB."
@@ -122,9 +171,17 @@ pub(super) async fn save(cx: &Context<'_>, host: &str, w: &Write<'_>) -> Result<
     let (text, fingerprint) = data_publisher::credential(&account.id, &bucket, &keys);
     let slot = data_publisher::slot_for(&record.id, &fingerprint);
     data_publisher::write_slot(&account, &store, &slot, &text).await?;
+    // Kept for the record change that binds it: `data`'s drawer writes it for "I provide a key".
+    crate::users::directory(
+        cx.env,
+        "setting.put",
+        json!({ "key": saved_key(&record.id), "value": fingerprint, "ttl_ms": SAVED_TTL_MS }),
+    )
+    .await?;
     let next = format!(
-        "Saved. Set data.multipart_publisher to {fingerprint} and approve; the Data plan then \
-         binds it, and data_ingest_multipart_check verifies it."
+        "Saved. Approve the record change that binds it: Data's options write \
+         data.multipart_publisher = {fingerprint} for \u{201c}I provide a key\u{201d}. The Data \
+         plan then binds it, and data_ingest_multipart_check verifies it."
     );
     Ok(json!({
         "instance": record.id,

@@ -308,10 +308,6 @@ fn opaque_id(value: &str) -> bool {
     opaque(value)
 }
 
-fn read_tool(tool: &str) -> bool {
-    READS.contains(&tool)
-}
-
 /// The grants on `record` that are not distinct or not valid ([`valid_grants`]).
 fn grant_problems(record: &Instance) -> Vec<crate::console::options::Problem> {
     if valid_grants(record, NAME, grants(record)) {
@@ -329,7 +325,7 @@ fn grant_problems(record: &Instance) -> Vec<crate::console::options::Problem> {
 /// instance, a person, an OAuth app (or all of the person's) and the read tools shared.
 pub const OPTIONS: crate::console::options::Options = {
     use crate::console::options::{
-        Kind, On, Options, Pattern, Setting, Source, Summary, choice_from, hint, list,
+        Kind, On, Options, Pattern, Setting, Source, Summary, choice_from, hint, multi_from,
         optional_mono, toggle,
     };
     Options {
@@ -367,17 +363,8 @@ pub const OPTIONS: crate::console::options::Options = {
                         "All current and future OAuth apps connected to this person.",
                     ),
                     hint(
-                        list(
-                            "tools",
-                            "Read tools",
-                            Pattern {
-                                regex: "^(digitalocean_droplet_status|digitalocean_droplet_jobs|digitalocean_droplet_job)$",
-                                check: read_tool,
-                            },
-                            0,
-                        ),
-                        "Comma-separated: digitalocean_droplet_jobs, digitalocean_droplet_job, \
-                         digitalocean_droplet_status.",
+                        multi_from("tools", "Read tools", Source::FederationTools),
+                        "The read tools this grant shares; the peer's owner approves each.",
                     ),
                 ],
             },
@@ -387,5 +374,6 @@ pub const OPTIONS: crate::console::options::Options = {
         connections: &[],
         checks: &[],
         rules: &[grant_problems],
+        attention: None,
     }
 };

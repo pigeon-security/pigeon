@@ -475,5 +475,16 @@ pub const OPTIONS: crate::console::options::Options = {
         connections: &[],
         checks: &[],
         rules: &[audit_bucket_problems],
+        attention: Some(audit_attention),
     }
 };
+
+/// Jobs on a linked instance with no audit bucket: its runs have nowhere private to keep
+/// their diagnostics until one is set up. An attention, not a problem: such a record is valid.
+fn audit_attention(record: &Instance) -> Option<crate::console::options::Attention> {
+    let linked = matches!(record.account, AccountRef::Linked { .. });
+    (linked && configured_bucket(record).is_none()).then(|| crate::console::options::Attention {
+        tone: "warn".into(),
+        text: "Audit setup required".into(),
+    })
+}

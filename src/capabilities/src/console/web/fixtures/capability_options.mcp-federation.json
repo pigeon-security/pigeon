@@ -136,16 +136,32 @@
           "path": "tools",
           "record_path": "tools",
           "label": "Read tools",
-          "hint": "Comma-separated: digitalocean_droplet_jobs, digitalocean_droplet_job, digitalocean_droplet_status.",
-          "kind": "list",
-          "mono": true,
-          "pattern": "^(digitalocean_droplet_status|digitalocean_droplet_jobs|digitalocean_droplet_job)$",
+          "hint": "The read tools this grant shares; the peer's owner approves each.",
+          "kind": "multi",
+          "mono": false,
+          "pattern": null,
           "max": 0,
           "optional": false,
           "shown_if": null,
           "shown": true,
           "value": null,
-          "choices": [],
+          "choices": [
+            {
+              "value": "digitalocean_droplet_status",
+              "label": "digitalocean_droplet_status",
+              "json": "digitalocean_droplet_status"
+            },
+            {
+              "value": "digitalocean_droplet_jobs",
+              "label": "digitalocean_droplet_jobs",
+              "json": "digitalocean_droplet_jobs"
+            },
+            {
+              "value": "digitalocean_droplet_job",
+              "label": "digitalocean_droplet_job",
+              "json": "digitalocean_droplet_job"
+            }
+          ],
           "key": null,
           "map": false,
           "columns": []

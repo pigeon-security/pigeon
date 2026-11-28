@@ -187,6 +187,7 @@ pub const OPTIONS: Options = Options {
         shown_if: None,
     }],
     rules: RULES,
+    attention: None,
 };
 
 const RULES: &[Rule] = &[connection_rule, source_rule, runtime_rule];

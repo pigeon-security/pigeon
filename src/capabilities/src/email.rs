@@ -751,4 +751,5 @@ pub const OPTIONS: crate::console::options::Options = crate::console::options::O
     connections: &[],
     checks: &[],
     rules: RULES,
+    attention: None,
 };

@@ -111,6 +111,55 @@ pub enum KindD {
         columns: Vec<SettingD>,
     },
     Placement,
+    Modes {
+        modes: Vec<ModeD>,
+    },
+    Multi {
+        choices: ChoicesD,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ModeD {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub writes: Vec<PutD>,
+    #[serde(default)]
+    pub credentials: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PutD {
+    pub path: String,
+    #[serde(flatten)]
+    pub value: PutValueD,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "put", rename_all = "snake_case")]
+pub enum PutValueD {
+    Absent,
+    True,
+    Text { text: String },
+    Answer { tool: String, at: String },
+}
+
+impl ModeD {
+    /// Whether `base` holds every write of the mode ([`options::mode_matches`]).
+    fn matches(&self, base: &Value) -> bool {
+        self.writes.iter().all(|w| {
+            let v = at(base, &w.path);
+            match &w.value {
+                PutValueD::Absent => !is_set(v),
+                PutValueD::True => *v == Value::Bool(true),
+                PutValueD::Text { text } => v.as_str() == Some(text.as_str()),
+                PutValueD::Answer { .. } => is_set(v),
+            }
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -205,13 +254,26 @@ pub enum CheckD {
         #[serde(default)]
         facts: Vec<(String, String)>,
     },
+    Each {
+        id: String,
+        label: String,
+        #[serde(default)]
+        shown_if: Option<String>,
+        list: String,
+        items: String,
+        tool: String,
+        #[serde(default)]
+        keys: Vec<String>,
+    },
 }
 
 impl CheckD {
     /// Whether the check is offered for capability `name` now: its `shown_if` setting has a
     /// value (always, without one).
     fn shown(&self, f: &Facts, name: &str) -> bool {
-        let (CheckD::Read { shown_if, .. } | CheckD::Planned { shown_if, .. }) = self;
+        let (CheckD::Read { shown_if, .. }
+        | CheckD::Planned { shown_if, .. }
+        | CheckD::Each { shown_if, .. }) = self;
         shown_if
             .as_ref()
             .is_none_or(|p| is_set(at(f.base(name), p)))
@@ -238,11 +300,49 @@ impl Decl {
     pub fn probes(&self) -> Vec<String> {
         let mut out: Vec<String> = self.credentials().map(|c| c.status.tool.clone()).collect();
         for check in &self.checks {
-            if let CheckD::Planned { status, .. } = check {
-                out.push(status.clone());
+            match check {
+                CheckD::Planned { status, .. } => out.push(status.clone()),
+                CheckD::Each { list, .. } => out.push(list.clone()),
+                CheckD::Read { .. } => {}
             }
         }
+        out.extend(self.answer_reads());
         dedup(out)
+    }
+
+    /// The reads whose answers a mode writes from ([`PutValueD::Answer`]).
+    fn answer_reads(&self) -> Vec<String> {
+        self.settings
+            .iter()
+            .flat_map(|s| match &s.kind {
+                KindD::Modes { modes } => modes.as_slice(),
+                _ => &[],
+            })
+            .flat_map(|m| &m.writes)
+            .filter_map(|w| match &w.value {
+                PutValueD::Answer { tool, .. } => Some(tool.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The modes settings' credentials: for each credential id a mode lists, whether the mode
+    /// the record matches now lists it (`base`: the capability's field).
+    fn mode_credentials(&self, base: &Value) -> BTreeMap<String, bool> {
+        let mut out = BTreeMap::new();
+        for s in &self.settings {
+            let KindD::Modes { modes } = &s.kind else {
+                continue;
+            };
+            let current = modes.iter().find(|m| m.matches(base));
+            for m in modes {
+                for c in &m.credentials {
+                    let on = current.is_some_and(|cur| cur.credentials.contains(c));
+                    *out.entry(c.clone()).or_insert(false) |= on;
+                }
+            }
+        }
+        out
     }
 
     /// Every choice source its settings name.
@@ -253,6 +353,9 @@ impl Decl {
                     KindD::Choice {
                         choices: ChoicesD::From(src),
                         ..
+                    }
+                    | KindD::Multi {
+                        choices: ChoicesD::From(src),
                     } => out.push(src.clone()),
                     KindD::Rows { columns, .. } => walk(columns, out),
                     _ => {}
@@ -364,6 +467,7 @@ pub fn validate_remote(capability: &str, sent: &Value) -> (Option<Value>, Vec<St
                 vec![status],
                 std::iter::once(start).chain(cancel).collect(),
             ),
+            CheckD::Each { id, list, tool, .. } => (id, vec![list, tool], vec![]),
         };
         let bad: Vec<String> = reads
             .into_iter()
@@ -409,6 +513,12 @@ pub struct Facts<'a> {
     /// on home, where `secret-set` writes them, each is a credential in that capability's
     /// drawer, its state from `secrets_list`.
     pub slots: BTreeMap<String, Vec<SlotD>>,
+    /// Why a choice source has nothing to choose, by source name (the Jobs audit plan's
+    /// refusal; only an operator may choose).
+    pub unavailable: BTreeMap<String, String>,
+    /// The choice sources that do not apply to this instance at all (Jobs' audit bucket on
+    /// home): a setting choosing from one is not shown.
+    pub inapplicable: Vec<String>,
 }
 
 /// A secret slot a capability declares: its name and the services that may read it.
@@ -427,12 +537,7 @@ impl<'a> Facts<'a> {
         let plain = |items: Vec<String>| -> Vec<ChoiceAnswer> {
             items
                 .into_iter()
-                .map(|v| ChoiceAnswer {
-                    label: v.clone(),
-                    json: Value::String(v.clone()),
-                    value: v,
-                    change: None,
-                })
+                .map(|v| ChoiceAnswer::plain(v.clone(), v.clone(), Value::String(v)))
                 .collect()
         };
         let mut sources = BTreeMap::new();
@@ -460,6 +565,8 @@ impl<'a> Facts<'a> {
             remote: BTreeMap::new(),
             sections: BTreeMap::new(),
             slots: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
+            inapplicable: Vec::new(),
         }
     }
 
@@ -692,6 +799,8 @@ fn kind_name(k: &KindD) -> &'static str {
         KindD::List { .. } => "list",
         KindD::Rows { .. } => "rows",
         KindD::Placement => "placement",
+        KindD::Modes { .. } => "modes",
+        KindD::Multi { .. } => "multi",
     }
 }
 
@@ -721,19 +830,19 @@ fn placement_choices(record: &Instance, name: &str) -> Vec<ChoiceAnswer> {
     };
     offered
         .iter()
-        .map(|p| ChoiceAnswer {
-            value: p.as_str().to_string(),
-            json: if *p == default {
-                Value::Null
-            } else {
-                json!(p.as_str())
-            },
-            label: match p {
-                Placement::Inline => "Inline",
-                Placement::OwnWorker => "Separate Worker",
-            }
-            .to_string(),
-            change: None,
+        .map(|p| {
+            ChoiceAnswer::plain(
+                p.as_str(),
+                match p {
+                    Placement::Inline => "Inline",
+                    Placement::OwnWorker => "Separate Worker",
+                },
+                if *p == default {
+                    Value::Null
+                } else {
+                    json!(p.as_str())
+                },
+            )
         })
         .collect()
 }
@@ -743,6 +852,15 @@ fn placement_choices(record: &Instance, name: &str) -> Vec<ChoiceAnswer> {
 /// absent (`json` null); else as stored.
 fn display(kind: &KindD, raw: &Value, choices: &[ChoiceAnswer]) -> Value {
     match kind {
+        KindD::Multi { .. } => match raw {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| display(&KindD::Placement, item, choices))
+                    .collect(),
+            ),
+            _ => raw.clone(),
+        },
         KindD::Choice { .. } | KindD::Placement => choices
             .iter()
             .find(|c| c.json == *raw)
@@ -787,24 +905,72 @@ fn setting(f: &Facts, name: &str, s: &SettingD, base: &Value, field: &str) -> Se
             default,
         } => c
             .iter()
-            .map(|(v, l)| ChoiceAnswer {
-                value: v.clone(),
-                label: l.clone(),
-                json: if default.as_ref() == Some(v) {
-                    Value::Null
-                } else {
-                    stored(v)
-                },
-                change: None,
+            .map(|(v, l)| {
+                ChoiceAnswer::plain(
+                    v.clone(),
+                    l.clone(),
+                    if default.as_ref() == Some(v) {
+                        Value::Null
+                    } else {
+                        stored(v)
+                    },
+                )
             })
             .collect(),
         KindD::Choice {
             choices: ChoicesD::From(src),
             ..
-        } => f.sources.get(src).cloned().unwrap_or_default(),
+        }
+        | KindD::Multi {
+            choices: ChoicesD::From(src),
+        } => {
+            let mut found = f.sources.get(src).cloned().unwrap_or_default();
+            // A value the record holds that the source does not answer is kept as a choice,
+            // so the control shows it and leaving it alone keeps it.
+            let held: Vec<&Value> = match raw {
+                Value::Array(items) => items.iter().collect(),
+                v if is_set(v) => vec![v],
+                _ => Vec::new(),
+            };
+            for v in held {
+                if let Some(t) = text(v)
+                    && !found.iter().any(|c| c.json == *v || c.value == t)
+                {
+                    found.push(ChoiceAnswer::plain(t.clone(), t, v.clone()));
+                }
+            }
+            found
+        }
+        KindD::Multi {
+            choices: ChoicesD::Fixed(c),
+        } => c
+            .iter()
+            .map(|(v, l)| ChoiceAnswer::plain(v.clone(), l.clone(), stored(v)))
+            .collect(),
         KindD::Placement => placement_choices(f.record, name),
+        KindD::Modes { modes } => modes
+            .iter()
+            .map(|m| mode_choice(f, name, m, base, field))
+            .collect(),
         _ => Vec::new(),
     };
+    let source = match &s.kind {
+        KindD::Choice {
+            choices: ChoicesD::From(src),
+            ..
+        }
+        | KindD::Multi {
+            choices: ChoicesD::From(src),
+        } => Some(src.as_str()),
+        _ => None,
+    };
+    let unavailable = source.filter(|_| choices.is_empty()).map(|src| {
+        f.unavailable
+            .get(src)
+            .cloned()
+            .unwrap_or_else(|| "There is nothing to choose here yet.".to_string())
+    });
+    let applies = source.is_none_or(|src| !f.inapplicable.iter().any(|i| i == src));
     let (key, map, columns, value) = match &s.kind {
         KindD::Rows {
             key, map, columns, ..
@@ -829,7 +995,25 @@ fn setting(f: &Facts, name: &str, s: &SettingD, base: &Value, field: &str) -> Se
                 Value::Null
             },
         ),
+        KindD::Modes { modes } => (
+            None,
+            false,
+            Vec::new(),
+            modes
+                .iter()
+                .find(|m| m.matches(base))
+                .map_or(Value::Null, |m| Value::String(m.value.clone())),
+        ),
         _ => (None, false, Vec::new(), display(&s.kind, raw, &choices)),
+    };
+    let fields = match &s.kind {
+        KindD::Modes { modes } => dedup(
+            modes
+                .iter()
+                .flat_map(|m| m.writes.iter().map(|w| w.path.clone()))
+                .collect(),
+        ),
+        _ => Vec::new(),
     };
     SettingAnswer {
         path: s.path.clone(),
@@ -842,13 +1026,82 @@ fn setting(f: &Facts, name: &str, s: &SettingD, base: &Value, field: &str) -> Se
         max,
         optional: s.optional,
         shown_if: s.shown_if.clone(),
-        shown: s.shown_if.as_ref().is_none_or(|p| is_set(at(base, p))),
+        shown: applies && s.shown_if.as_ref().is_none_or(|p| is_set(at(base, p))),
         value,
         choices,
         key,
         map,
         columns,
+        fields,
+        unavailable,
     }
+}
+
+/// One mode of a modes setting resolved: what it writes, each path's value; a write from a
+/// read's answer takes that answer, else the record's own value; with neither, the mode
+/// cannot be chosen yet, and `why` says which credential to set first.
+fn mode_choice(f: &Facts, name: &str, m: &ModeD, base: &Value, field: &str) -> ChoiceAnswer {
+    let mut why = None;
+    let writes = m
+        .writes
+        .iter()
+        .map(|w| {
+            let json = match &w.value {
+                PutValueD::Absent => Value::Null,
+                PutValueD::True => Value::Bool(true),
+                PutValueD::Text { text } => Value::String(text.clone()),
+                PutValueD::Answer { tool, at: path } => {
+                    let answered = f
+                        .probes
+                        .get(tool)
+                        .map(|a| at(a, path))
+                        .filter(|v| is_set(v));
+                    let held = Some(at(base, &w.path)).filter(|v| is_set(v));
+                    match answered.or(held) {
+                        Some(v) => v.clone(),
+                        None => {
+                            why = Some(match m.credentials.first() {
+                                Some(c) => {
+                                    format!("Save the {} first.", credential_label(f, name, c))
+                                }
+                                None => "It cannot be chosen yet.".to_string(),
+                            });
+                            Value::Null
+                        }
+                    }
+                }
+            };
+            options::PutAnswer {
+                path: w.path.clone(),
+                record_path: join(field, &w.path),
+                json,
+            }
+        })
+        .collect();
+    ChoiceAnswer {
+        hint: m.hint.clone(),
+        writes,
+        credentials: m.credentials.clone(),
+        why,
+        ..ChoiceAnswer::plain(m.value.clone(), m.label.clone(), Value::Null)
+    }
+}
+
+/// Credential `id`'s label in `name`'s declaration, lowercased at its first letter
+/// ("large-file key"); else the id.
+fn credential_label(f: &Facts, name: &str, id: &str) -> String {
+    let label = f
+        .decl(name)
+        .and_then(|d| {
+            d.credentials()
+                .find(|c| c.id == id)
+                .map(|c| c.label.clone())
+        })
+        .unwrap_or_else(|| id.to_string());
+    let mut l = label.chars();
+    l.next()
+        .map(|c| c.to_lowercase().chain(l).collect())
+        .unwrap_or_default()
 }
 
 /// The entry for `key` in a probe's answer: the answer's own field `key`, or the item named
@@ -1094,11 +1347,17 @@ fn standing(f: &Facts, name: &str) -> Vec<CredentialAnswer> {
 fn connections(f: &Facts, name: &str, decl: &Decl) -> Vec<ConnectionAnswer> {
     let base = f.base(name);
     let field = catalogue::field_of(name);
+    // A credential a mode needs is shown only while the record matches a mode that lists it.
+    let gated = decl.mode_credentials(base);
     decl.connections
         .iter()
         .map(|c| match c {
             ConnectionD::Credential(c) => {
-                ConnectionAnswer::Credential(Box::new(credential(f, name, c, base, None)))
+                let mut answer = credential(f, name, c, base, None);
+                if let Some(on) = gated.get(&c.id) {
+                    answer.shown &= *on;
+                }
+                ConnectionAnswer::Credential(Box::new(answer))
             }
             ConnectionD::Collection {
                 id,
@@ -1155,99 +1414,149 @@ fn checks(f: &Facts, name: &str, decl: &Decl, creds: &[CredentialAnswer]) -> Vec
     decl.checks
         .iter()
         .filter(|check| check.shown(f, name))
-        .map(|check| match check {
-            CheckD::Read {
-                id, label, tool, ..
-            } => CheckAnswer::Read {
-                id: id.clone(),
-                label: label.clone(),
-                read: Read {
-                    op: tool.clone(),
-                    args: instance.clone(),
-                },
-            },
-            CheckD::Planned {
+        .flat_map(|check| match check {
+            CheckD::Each {
                 id,
                 label,
-                status,
-                start,
-                cancel,
-                facts,
+                list,
+                items,
+                tool,
+                keys,
                 ..
-            } => {
-                let answer = f.probes.get(status);
-                let run = answer.map(|a| &a["run"]).filter(|r| r.is_object());
-                let running = run.is_some_and(|r| r["finished_ms"].is_null());
-                let can_start = answer.is_some_and(|a| a["can_start"] == true);
-                // A credential this check reads its state from, missing: set that first.
-                let missing = decl
-                    .credentials()
-                    .zip(creds)
-                    .find(|(d, a)| d.status.tool == *status && a.shown && a.state == "missing")
-                    .map(|(d, _)| d.label.clone());
-                let last = run.filter(|_| !running).map(|r| match text(&r["error"]) {
-                    Some(e) => (false, format!("The last run failed: {e}")),
-                    None => (true, "The last run finished.".to_string()),
-                });
-                let (state, note) = if answer.is_none() {
-                    ("unavailable", Some(format!("Could not read {status}.")))
-                } else if running {
-                    ("running", None)
-                } else if can_start {
-                    ("ready", last.map(|(_, n)| n))
-                } else if let Some(label) = missing {
-                    let mut l = label.chars();
-                    let label: String = l
-                        .next()
-                        .map(|c| c.to_lowercase().chain(l).collect())
-                        .unwrap_or_default();
-                    ("unavailable", Some(format!("Set the {label} first.")))
-                } else if let Some((ok, n)) = last {
-                    (if ok { "done" } else { "failed" }, Some(n))
-                } else {
-                    ("unavailable", Some("It cannot start yet.".to_string()))
-                };
-                let change_for = |id: &str| -> Value {
-                    match action(id).map(|a| a.change) {
-                        Some(Change::DropletHealthPlan) => answer
-                            .map(|a| json!({ "plan": a["plan"]["fingerprint"] }))
-                            .unwrap_or(Value::Null),
-                        Some(Change::DropletHealthJob) => run
-                            .map(|r| json!({ "run": r["id"] }))
-                            .unwrap_or(Value::Null),
-                        _ => Value::Null,
+            } => at(f.probes.get(list).unwrap_or(&Value::Null), items)
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let mut args = instance.clone();
+                    let mut shown = label.clone();
+                    let mut key = id.clone();
+                    for k in keys {
+                        let v = text(&item[k.as_str()])?;
+                        shown = shown.replace(&format!("{{{k}}}"), &v);
+                        key = format!("{key}:{v}");
+                        args[k.as_str()] = json!(v);
                     }
-                };
-                let start = (state == "ready")
-                    .then(|| write(f, start, name, None, None, change_for(start)).ok())
-                    .flatten();
-                let cancel = cancel
-                    .as_ref()
-                    .filter(|_| running)
-                    .and_then(|c| write(f, c, name, None, None, change_for(c)).ok());
-                CheckAnswer::Planned(Box::new(PlannedAnswer {
-                    id: id.clone(),
-                    label: label.clone(),
-                    state: state.to_string(),
-                    note,
-                    facts: facts
-                        .iter()
-                        .filter_map(|(l, p)| Some((l.clone(), text(at(answer?, p))?)))
-                        .collect(),
-                    status: Read {
-                        op: status.clone(),
-                        args: instance.clone(),
-                    },
-                    start,
-                    cancel,
-                }))
-            }
+                    Some(CheckAnswer::Read {
+                        id: key,
+                        label: shown,
+                        read: Read {
+                            op: tool.clone(),
+                            args,
+                        },
+                        auto: true,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            other => vec![one_check(f, name, decl, creds, other)],
         })
         .collect()
 }
 
-/// The pill: a problem first, then a link that lacks the capability's scope, then the first
-/// credential that is missing or needs something done.
+/// One read or planned check resolved.
+fn one_check(
+    f: &Facts,
+    name: &str,
+    decl: &Decl,
+    creds: &[CredentialAnswer],
+    check: &CheckD,
+) -> CheckAnswer {
+    let instance = json!({ "instance": f.record.id });
+    match check {
+        CheckD::Each { .. } => unreachable!("an each check is expanded by `checks`"),
+        CheckD::Read {
+            id, label, tool, ..
+        } => CheckAnswer::Read {
+            id: id.clone(),
+            label: label.clone(),
+            read: Read {
+                op: tool.clone(),
+                args: instance.clone(),
+            },
+            auto: false,
+        },
+        CheckD::Planned {
+            id,
+            label,
+            status,
+            start,
+            cancel,
+            facts,
+            ..
+        } => {
+            let answer = f.probes.get(status);
+            let run = answer.map(|a| &a["run"]).filter(|r| r.is_object());
+            let running = run.is_some_and(|r| r["finished_ms"].is_null());
+            let can_start = answer.is_some_and(|a| a["can_start"] == true);
+            // A credential this check reads its state from, missing: set that first.
+            let missing = decl
+                .credentials()
+                .zip(creds)
+                .find(|(d, a)| d.status.tool == *status && a.shown && a.state == "missing")
+                .map(|(d, _)| d.label.clone());
+            let last = run.filter(|_| !running).map(|r| match text(&r["error"]) {
+                Some(e) => (false, format!("The last run failed: {e}")),
+                None => (true, "The last run finished.".to_string()),
+            });
+            let (state, note) = if answer.is_none() {
+                ("unavailable", Some(format!("Could not read {status}.")))
+            } else if running {
+                ("running", None)
+            } else if can_start {
+                ("ready", last.map(|(_, n)| n))
+            } else if let Some(label) = missing {
+                let mut l = label.chars();
+                let label: String = l
+                    .next()
+                    .map(|c| c.to_lowercase().chain(l).collect())
+                    .unwrap_or_default();
+                ("unavailable", Some(format!("Set the {label} first.")))
+            } else if let Some((ok, n)) = last {
+                (if ok { "done" } else { "failed" }, Some(n))
+            } else {
+                ("unavailable", Some("It cannot start yet.".to_string()))
+            };
+            let change_for = |id: &str| -> Value {
+                match action(id).map(|a| a.change) {
+                    Some(Change::DropletHealthPlan) => answer
+                        .map(|a| json!({ "plan": a["plan"]["fingerprint"] }))
+                        .unwrap_or(Value::Null),
+                    Some(Change::DropletHealthJob) => run
+                        .map(|r| json!({ "run": r["id"] }))
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                }
+            };
+            let start = (state == "ready")
+                .then(|| write(f, start, name, None, None, change_for(start)).ok())
+                .flatten();
+            let cancel = cancel
+                .as_ref()
+                .filter(|_| running)
+                .and_then(|c| write(f, c, name, None, None, change_for(c)).ok());
+            CheckAnswer::Planned(Box::new(PlannedAnswer {
+                id: id.clone(),
+                label: label.clone(),
+                state: state.to_string(),
+                note,
+                facts: facts
+                    .iter()
+                    .filter_map(|(l, p)| Some((l.clone(), text(at(answer?, p))?)))
+                    .collect(),
+                status: Read {
+                    op: status.clone(),
+                    args: instance.clone(),
+                },
+                start,
+                cancel,
+            }))
+        }
+    }
+}
+
+/// The pill: a problem first, then a link that lacks the capability's scope, then what the
+/// declaration says needs doing ([`options::Options::attention`]), then the first credential
+/// that is missing or needs something done.
 fn attention(
     f: &Facts,
     name: &str,
@@ -1272,6 +1581,12 @@ fn attention(
             "warn",
             "Re-link the instance to allow this capability.".into(),
         );
+    }
+    if let Some(notice) = options::declared(name)
+        .and_then(|o| o.attention)
+        .and_then(|n| n(f.record))
+    {
+        return Some(notice);
     }
     let needing: Vec<&CredentialAnswer> = creds
         .iter()
@@ -1412,9 +1727,14 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
             reads.extend(c.verify.clone());
             writes.push(c.set.clone());
         }
+        reads.extend(d.answer_reads());
         for check in d.checks.iter().filter(|c| c.shown(f, name)) {
             match check {
                 CheckD::Read { tool, .. } => reads.push(tool.clone()),
+                CheckD::Each { list, tool, .. } => {
+                    reads.push(list.clone());
+                    reads.push(tool.clone());
+                }
                 CheckD::Planned {
                     status,
                     start,
@@ -1530,12 +1850,7 @@ pub fn peers(record: &Instance, listed: &Value) -> Vec<ChoiceAnswer> {
                 Some(t) if !t.is_empty() && t != id => format!("{t} ({id})"),
                 _ => id.to_string(),
             };
-            Some(ChoiceAnswer {
-                value: id.to_string(),
-                label,
-                json: json!(id),
-                change: None,
-            })
+            Some(ChoiceAnswer::plain(id, label, json!(id)))
         })
         .collect()
 }
@@ -1553,10 +1868,8 @@ pub fn audit_choices(plan: &Value) -> Vec<ChoiceAnswer> {
         _ => return Vec::new(),
     };
     vec![ChoiceAnswer {
-        value: bucket.to_string(),
-        label,
-        json: json!(bucket),
         change: Some(json!({ "jobs_audit": action })),
+        ..ChoiceAnswer::plain(bucket, label, json!(bucket))
     }]
 }
 
@@ -1681,25 +1994,45 @@ mod io {
                     .ok()
                     .map(|v| peers(record, &v)),
                 "members" => members(cx, record).await,
+                // Only a linked instance has a Jobs audit bucket (`jobs_audit`'s rule).
+                "jobs_audit_buckets" if catalogue::is_home(record) => {
+                    f.inapplicable.push(src.clone());
+                    f.unavailable.insert(
+                        src.clone(),
+                        "Only a linked instance has a Jobs audit bucket.".into(),
+                    );
+                    None
+                }
                 // As `app_jobs_audit_plan`: an operator of the instance, for one drawer.
-                "jobs_audit_buckets" if names.len() == 1 => match cx.caller {
-                    Some(caller)
-                        if crate::membership::require(
+                "jobs_audit_buckets" if names.len() == 1 => {
+                    let operator = match cx.caller {
+                        Some(caller) => crate::membership::require(
                             cx.env,
                             &caller.user,
                             Some(&record.id),
                             crate::membership::Role::Operator,
                         )
                         .await
-                        .is_ok() =>
-                    {
-                        crate::jobs_audit::setup_plan(cx.env, host, record)
-                            .await
-                            .ok()
-                            .map(|plan| audit_choices(&plan))
+                        .is_ok(),
+                        None => false,
+                    };
+                    if !operator {
+                        f.unavailable.insert(
+                            src.clone(),
+                            "Only an operator of the instance can choose its audit bucket.".into(),
+                        );
+                        None
+                    } else {
+                        match crate::jobs_audit::setup_plan(cx.env, host, record).await {
+                            Ok(plan) => Some(audit_choices(&plan)),
+                            Err(e) => {
+                                f.unavailable
+                                    .insert(src.clone(), format!("Nothing to choose: {e}"));
+                                None
+                            }
+                        }
                     }
-                    _ => None,
-                },
+                }
                 _ => None,
             };
             f.sources.insert(src, found.unwrap_or_default());
@@ -1733,12 +2066,11 @@ mod io {
                 .flatten()
                 .filter_map(|m| {
                     let id = m["id"].as_str()?;
-                    Some(ChoiceAnswer {
-                        value: id.to_string(),
-                        label: m["name"].as_str().unwrap_or(id).to_string(),
-                        json: json!(id),
-                        change: None,
-                    })
+                    Some(ChoiceAnswer::plain(
+                        id,
+                        m["name"].as_str().unwrap_or(id),
+                        json!(id),
+                    ))
                 })
                 .collect(),
         )

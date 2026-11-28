@@ -79,10 +79,18 @@ pub struct Options {
     /// that has this capability on. Not serialized.
     #[serde(skip)]
     pub rules: &'static [Rule],
+    /// What the list row and the drawer header say needs doing, when no problem does: Jobs'
+    /// "Audit setup required" on a linked instance with no audit bucket. Not a [`Problem`], so a
+    /// record it speaks of stays valid. Not serialized.
+    #[serde(skip)]
+    pub attention: Option<Notice>,
 }
 
 /// A cross-field rule.
 pub type Rule = fn(&Instance) -> Vec<Problem>;
+
+/// Something to do about a record that has the capability on, if anything.
+pub type Notice = fn(&Instance) -> Option<Attention>;
 
 impl Options {
     /// Nothing declared yet: on by its catalogue entry, nothing to set.
@@ -94,6 +102,7 @@ impl Options {
         connections: &[],
         checks: &[],
         rules: &[],
+        attention: None,
     };
 }
 
@@ -179,6 +188,71 @@ pub enum Kind {
     },
     /// The capability's placement: choices from `catalogue::linked_placements`.
     Placement,
+    /// One choice whose options each write several record fields (`data`'s large-file uploads:
+    /// Off, Pigeon mints the key, I provide a key). The setting's `path` names the choice, not
+    /// a record field; each [`Mode`] says what it writes at each of its paths. The record
+    /// matches the first mode whose every write it already holds ([`mode_matches`]); one
+    /// matching none (two fields that contradict each other) shows no mode, and the
+    /// declaration's rules say why.
+    Modes { modes: &'static [Mode] },
+    /// Several of a set of choices (federation's read tools): an array in the record, each
+    /// element a choice's value; none is absent.
+    Multi { choices: Choices },
+}
+
+/// One option of a [`Kind::Modes`] setting.
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Mode {
+    pub value: &'static str,
+    pub label: &'static str,
+    /// One line under the control while this mode is chosen.
+    pub hint: &'static str,
+    /// What choosing it writes, each path under the capability's field.
+    pub writes: &'static [Put],
+    /// The credentials (connection ids) this mode needs: shown while it is chosen, hidden
+    /// while another mode is, and set first when a write takes its value from one's answer.
+    pub credentials: &'static [&'static str],
+}
+
+/// What a mode writes at one path.
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Put {
+    pub path: &'static str,
+    #[serde(flatten)]
+    pub value: PutValue,
+}
+
+/// A mode's value at one path. Serialized flat into the [`Put`] with `"put": "<name>"`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "put", rename_all = "snake_case")]
+pub enum PutValue {
+    /// Removed from the record (a toggle's `false` too).
+    Absent,
+    /// `true`.
+    True,
+    /// This text.
+    Text { text: &'static str },
+    /// The value at dotted `at` in read `tool`'s answer (taking `instance`), resolved by the
+    /// server: the fingerprint of the large-file key just saved. Until it answers one, the
+    /// record's own value there; with neither, the mode cannot be chosen yet. Matches any
+    /// value that is set.
+    Answer {
+        tool: &'static str,
+        at: &'static str,
+    },
+}
+
+/// Whether `base` (the capability's field) holds every write of `mode`.
+pub fn mode_matches(base: &Value, mode: &Mode) -> bool {
+    mode.writes.iter().all(|w| {
+        let v = at(base, w.path);
+        match w.value {
+            PutValue::Absent => !is_set(v),
+            PutValue::True => *v == Value::Bool(true),
+            PutValue::Text { text } => v.as_str() == Some(text),
+            PutValue::Answer { .. } => is_set(v),
+        }
+    })
 }
 
 /// A value's shape: `regex` for the clients to hint as one types (JavaScript syntax, anchored),
@@ -324,6 +398,20 @@ pub enum Check {
         /// `(label, dotted path in the status answer)`.
         facts: &'static [(&'static str, &'static str)],
     },
+    /// A read check for each item another read lists (Visitors, for each gated site's
+    /// hostname): the resolver runs `list {instance}`, takes the array at `items` in its answer,
+    /// and answers one read check per item, `tool` called with `instance` and each of `keys`
+    /// from the item. `label` names the item's values as `{key}`: "Visitors of {host}". Its
+    /// answers are loaded as the drawer opens.
+    Each {
+        id: &'static str,
+        label: &'static str,
+        shown_if: Option<&'static str>,
+        list: &'static str,
+        items: &'static str,
+        tool: &'static str,
+        keys: &'static [&'static str],
+    },
 }
 
 /// A problem with a record, naming the setting it is about.
@@ -430,6 +518,32 @@ pub const fn choice_from(path: &'static str, label: &'static str, source: Source
             choices: Choices::From(source),
             default: None,
         },
+        optional: false,
+        shown_if: None,
+    }
+}
+
+/// Several choices resolved on the server for the instance, at least one (none is absent).
+pub const fn multi_from(path: &'static str, label: &'static str, source: Source) -> Setting {
+    Setting {
+        path,
+        label,
+        hint: "",
+        kind: Kind::Multi {
+            choices: Choices::From(source),
+        },
+        optional: false,
+        shown_if: None,
+    }
+}
+
+/// One choice whose options each write several fields.
+pub const fn modes(path: &'static str, label: &'static str, modes: &'static [Mode]) -> Setting {
+    Setting {
+        path,
+        label,
+        hint: "",
+        kind: Kind::Modes { modes },
         optional: false,
         shown_if: None,
     }
@@ -600,6 +714,14 @@ pub struct SettingAnswer {
     pub key: Option<String>,
     pub map: bool,
     pub columns: Vec<SettingAnswer>,
+    /// For `modes`: every path (under the capability's field) a mode writes, so a problem on
+    /// any of them lands on this setting.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    /// For a choice with nothing to choose: why (the Jobs audit plan could not be read; only an
+    /// operator may choose). The clients show it in place of the control, with no option.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -613,6 +735,45 @@ pub struct ChoiceAnswer {
     /// Merged into the `instance-put` change when this is chosen: `{"jobs_audit": "create"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<Value>,
+    /// For a `modes` option: one line about it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+    /// For a `modes` option: what choosing it writes, each path's `json` null to write it
+    /// absent. The client writes them all.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<PutAnswer>,
+    /// For a `modes` option: the credential ids it needs, shown while it is chosen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<String>,
+    /// Why it cannot be chosen yet ("Save the large-file key first."); null when it can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl ChoiceAnswer {
+    /// A plain choice: its value, label and record value.
+    pub fn plain(value: impl Into<String>, label: impl Into<String>, json: Value) -> Self {
+        ChoiceAnswer {
+            value: value.into(),
+            label: label.into(),
+            json,
+            change: None,
+            hint: String::new(),
+            writes: Vec::new(),
+            credentials: Vec::new(),
+            why: None,
+        }
+    }
+}
+
+/// One record write of a `modes` option, resolved.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PutAnswer {
+    pub path: String,
+    /// `<field>.<path>`, dotted.
+    pub record_path: String,
+    /// The value to write; null to write it absent.
+    pub json: Value,
 }
 
 /// A credential or a collection, resolved.
@@ -671,6 +832,9 @@ pub enum CheckAnswer {
         id: String,
         label: String,
         read: Read,
+        /// Run as the drawer opens (a [`Check::Each`]'s), not only on "Check now".
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        auto: bool,
     },
     Planned(Box<PlannedAnswer>),
 }
@@ -866,6 +1030,11 @@ fn check_setting(
         })
     };
     let label = setting.label;
+    // A modes setting names no record field: each mode's writes are the declaration's rules'
+    // to check (a record matching no mode contradicts itself, which those rules say).
+    if matches!(setting.kind, Kind::Modes { .. }) {
+        return;
+    }
     let value = at(base, setting.path);
     // A toggle's `false` is written as absent, and a choice with a default (a placement's is
     // the catalogue's) means it when absent: none is ever missing.
@@ -937,6 +1106,29 @@ fn check_setting(
                 problem(out, &path, format!("{label} must be text."));
             }
         }
+        Kind::Modes { .. } => {}
+        Kind::Multi { choices } => match value.as_array() {
+            Some(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let text = text_of(item);
+                    let ok = match (&text, choices) {
+                        (None, _) => false,
+                        (Some(t), Choices::Fixed(fixed)) => fixed.iter().any(|(v, _)| v == t),
+                        // A resolved source is the server's: the declaration's rules check it.
+                        (Some(_), Choices::From(_)) => true,
+                    };
+                    if !ok {
+                        let shown = text.unwrap_or_default();
+                        problem(
+                            out,
+                            &join(&path, &i.to_string()),
+                            format!("{label} cannot include {shown}."),
+                        );
+                    }
+                }
+            }
+            None => problem(out, &path, format!("{label} must be a list.")),
+        },
         Kind::Toggle => {
             if !value.is_boolean() {
                 problem(out, &path, format!("{label} must be true or false."));

@@ -34,12 +34,54 @@ build began, and how the build is split.
     instances, a linked one with home), `Source::Members` only to a person who may manage the
     instance, and `Source::JobsAuditBuckets` the one bucket `app_jobs_audit_plan` reviews (to an
     operator, in one drawer), whose choice carries `{"jobs_audit": "create"|"reuse"}`.
-  - Phase 3: federation's read tools are a `list` with a pattern, not a choice of
-    `Source::FederationTools`: a choice holds one value, and a grant's `tools` are several.
+  - Phase 3: federation's read tools were a `list` with a pattern (a choice holds one value);
+    the follow-up makes them a `multi` of `Source::FederationTools`.
   - Phase 3: a drawer whose capability is off writes the answer's `enable` at its field with the
     settings it sets, so setting publishing's site and approving turns publishing on.
   - `Check` (both kinds) has `shown_if`, as a setting does: the resolver leaves a check whose
     setting is unset out of the drawer (DigitalOcean's runner check, with runner checks off).
+- Follow-up (landing 4), all additive; a client that does not know a kind draws nothing for
+  it:
+  - `Kind::Modes { modes }` (`"kind": "modes"`): ONE choice whose options each write several
+    record fields. The setting's `path` names the choice, not a field. Each `Mode {value, label,
+    hint, writes, credentials}`; each write `{path, put}` with `put` one of `absent`, `true`,
+    `text` (`{"put": "text", "text": "…"}`) or `answer` (`{"put": "answer", "tool", "at"}`: the
+    value at `at` in read `tool`'s answer, else the record's own value there). The record matches
+    the first mode whose every write it holds (`options::mode_matches`; `answer` matches any set
+    value); one matching none shows `value: null` and the declaration's rules say why. A mode's
+    `credentials` are shown while it is chosen and hidden while another is.
+    Answer: the `SettingAnswer` has `kind: "modes"`, `value` the matching mode's `value` (or
+    null), `fields` every path the modes write (a problem on any of them is this setting's), and
+    one `ChoiceAnswer` per mode with `json: null` and, new and omitted when empty, `hint`,
+    `writes: [{path, record_path, json}]` (`json` null: write it absent), `credentials` (ids) and
+    `why` (it cannot be chosen yet: "Save the large-file key first."). Clients write every
+    `writes` entry of the chosen mode.
+    `data`'s large-file uploads are one: Off / Pigeon mints the key / I provide a key. "I provide
+    a key" writes `multipart_mint` absent and `multipart_publisher` from
+    `data_ingest_multipart_check`'s `saved_fingerprint`: `data-multipart-key-set` keeps the
+    fingerprint of the key it saved (Directory, 30 days), the check answers it with `state`
+    `saved` until the record binds it, and the drawer keeps "I provide a key" chosen through the
+    reload after the key is saved, so the next record change binds it. No mode writes both, and
+    `data`'s rule still refuses a record that holds both (`catalogue::problems` keeps refusing
+    the fields on any other capability). The large-file key's probe reads `state`
+    (`verified`, `saved`, `failed`).
+  - `Kind::Multi { choices }` (`"kind": "multi"`): several of a set of choices, an array in the
+    record (none: absent). Its `value` is the array of choice values, its `choices` as a
+    choice's. Federation's grant `tools` are one, from `Source::FederationTools`.
+  - `Check::Each { id, label, shown_if, list, items, tool, keys }`: one read check per item at
+    `items` in `list {instance}`'s answer, `tool` called with `instance` and each of `keys` from
+    the item, `label` with `{key}` replaced. It answers ordinary read checks (`id`
+    `<id>:<key values>`), each with `auto: true` (new, omitted when false): run as the drawer
+    opens. `site_passkeys` declares Visitors, one per gated site's hostname (`app_site_hosts`
+    → `app_site_visitors {instance, site, host}`).
+  - `Options::attention` (server-only): an `Attention` a capability says needs doing when no
+    problem does, so a record it speaks of stays valid. Jobs on a linked instance with no audit
+    bucket: "Audit setup required", on the row and the drawer.
+  - `SettingAnswer.unavailable` (new, omitted when null): why a choice from a source has nothing
+    to choose (only an operator may choose; the Jobs audit plan's refusal). Clients show it in
+    place of the control, with no "Not set" option. A source that does not apply to the
+    instance (the Jobs audit bucket on home) also answers `shown: false`. A value the record
+    holds that the source does not answer is kept as a choice.
 - Recorded answers: `src/capabilities/src/console/web/fixtures/capability_options.<capability>.json`
   for `redirects`, `digitalocean`, `data-ingest` and `source` (nothing declared), and
   `capabilities_options.json` for the list. The fixture loader picks the file by the `capability`
@@ -59,5 +101,6 @@ build began, and how the build is split.
 | 1 | 1, 2, Workers field | server (resolver, validation, ops, MCP tools, smoke test), web (`views/options.js`, drawer, shell), workers (`wire.rs`, `remote.rs`) |
 | 2 | 3, 4, 5 | simple settings, digitalocean, data-ingest and data |
 | 3 | iOS | SwiftUI primitives and screens |
+| 4 | follow-up | `modes`, `multi`, each-checks, attention; data's large-file choice; Jobs audit on home |
 
 Phase 7 (platform settings: models, ai-agents, land) is not in this build.

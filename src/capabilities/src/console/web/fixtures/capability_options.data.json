@@ -1,54 +1,15 @@
 {
-  "about": "The instance's data store, and reading external storage",
-  "attention": null,
+  "instance": "docs",
   "capability": "data",
-  "checks": [],
-  "connections": [
-    {
-      "action": null,
-      "expires_ms": null,
-      "id": "multipart",
-      "input": {
-        "first": "Access key ID",
-        "kind": "pair",
-        "second": "Secret access key",
-        "sep": ":"
-      },
-      "kind": "credential",
-      "label": "Large-file key",
-      "scope": "R2 Object Read & Write, the Data bucket only",
-      "set": {
-        "action": "data-multipart-key-set",
-        "change": null,
-        "destructive": false,
-        "target": "docs",
-        "title": "Check and store an R2 key for large-file uploads"
-      },
-      "shown": true,
-      "state": "verified",
-      "verify": {
-        "args": {
-          "instance": "docs"
-        },
-        "op": "data_ingest_multipart_check"
-      },
-      "why": null
-    }
-  ],
-  "danger": {
-    "also_remove_fields": [
-      "data.ingest",
-      "data.email"
-    ],
-    "also_removes": [
-      "data-ingest",
-      "data-email"
-    ],
-    "can_disable": true,
-    "effect": "Removes the data store from the record; its bucket and database stay in the account."
-  },
+  "title": "Data",
+  "about": "The instance's data store, and reading external storage",
   "declared": true,
+  "on": true,
+  "on_kind": "entry",
   "enable": {},
+  "read_only": false,
+  "version": 4,
+  "field": "data",
   "facts": [
     [
       "Placement",
@@ -59,92 +20,175 @@
       "docs-data"
     ]
   ],
-  "field": "data",
-  "instance": "docs",
-  "on": true,
-  "on_kind": "entry",
+  "attention": null,
+  "settings": [
+    {
+      "path": "placement",
+      "record_path": "data.placement",
+      "label": "Worker placement",
+      "hint": "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
+      "kind": "placement",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "own_worker",
+      "choices": [
+        {
+          "value": "inline",
+          "label": "Inline",
+          "json": "inline"
+        },
+        {
+          "value": "own_worker",
+          "label": "Separate Worker",
+          "json": null
+        }
+      ],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "multipart",
+      "record_path": "data.multipart",
+      "label": "Large-file uploads",
+      "hint": "Objects over 16 MiB, written in parts with a key scoped to the Data bucket.",
+      "kind": "modes",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "mint",
+      "choices": [
+        {
+          "value": "off",
+          "label": "Off",
+          "json": null,
+          "hint": "Ingest skips objects over 16 MiB.",
+          "writes": [
+            {
+              "path": "multipart_mint",
+              "record_path": "data.multipart_mint",
+              "json": null
+            },
+            {
+              "path": "multipart_publisher",
+              "record_path": "data.multipart_publisher",
+              "json": null
+            }
+          ]
+        },
+        {
+          "value": "mint",
+          "label": "Pigeon mints the key",
+          "json": null,
+          "hint": "Pigeon mints one R2 token on the Data bucket only, as a step of a plan you approve; this needs the link's Account API Tokens Write scope.",
+          "writes": [
+            {
+              "path": "multipart_mint",
+              "record_path": "data.multipart_mint",
+              "json": true
+            },
+            {
+              "path": "multipart_publisher",
+              "record_path": "data.multipart_publisher",
+              "json": null
+            }
+          ]
+        },
+        {
+          "value": "own",
+          "label": "I provide a key",
+          "json": null,
+          "hint": "Save your key below with your passkey; approving this change then binds its fingerprint, and the Data plan uses it.",
+          "writes": [
+            {
+              "path": "multipart_mint",
+              "record_path": "data.multipart_mint",
+              "json": null
+            },
+            {
+              "path": "multipart_publisher",
+              "record_path": "data.multipart_publisher",
+              "json": "4be1d0c9a3f27e6b58d1c0a9e7f3b2d4c6a8e0f1b3d5c7a9e1f3b5d7c9a1e3f5"
+            }
+          ],
+          "credentials": [
+            "multipart"
+          ]
+        }
+      ],
+      "key": null,
+      "map": false,
+      "columns": [],
+      "fields": [
+        "multipart_mint",
+        "multipart_publisher"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "kind": "credential",
+      "id": "multipart",
+      "label": "Large-file key",
+      "scope": "R2 Object Read & Write, the Data bucket only",
+      "input": {
+        "kind": "pair",
+        "sep": ":",
+        "first": "Access key ID",
+        "second": "Secret access key"
+      },
+      "shown": false,
+      "state": "saved",
+      "action": null,
+      "expires_ms": null,
+      "set": {
+        "action": "data-multipart-key-set",
+        "title": "Check and store an R2 key for large-file uploads",
+        "destructive": false,
+        "target": "docs",
+        "change": null
+      },
+      "verify": {
+        "op": "data_ingest_multipart_check",
+        "args": {
+          "instance": "docs"
+        }
+      },
+      "why": null
+    }
+  ],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Removes the data store from the record; its bucket and database stay in the account.",
+    "also_removes": [
+      "data-ingest",
+      "data-email"
+    ],
+    "also_remove_fields": [
+      "data.ingest",
+      "data.email"
+    ]
+  },
   "problems": [],
-  "read_only": false,
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
   "reads": [
     "capability_options",
     "data_ingest_multipart_check"
   ],
-  "save": {
-    "action": "instance-put",
-    "change": null,
-    "destructive": false,
-    "target": "docs",
-    "title": "Save an instance record"
-  },
-  "settings": [
-    {
-      "choices": [
-        {
-          "json": "inline",
-          "label": "Inline",
-          "value": "inline"
-        },
-        {
-          "json": null,
-          "label": "Separate Worker",
-          "value": "own_worker"
-        }
-      ],
-      "columns": [],
-      "hint": "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
-      "key": null,
-      "kind": "placement",
-      "label": "Worker placement",
-      "map": false,
-      "max": 0,
-      "mono": false,
-      "optional": false,
-      "path": "placement",
-      "pattern": null,
-      "record_path": "data.placement",
-      "shown": true,
-      "shown_if": null,
-      "value": "own_worker"
-    },
-    {
-      "choices": [],
-      "columns": [],
-      "hint": "Large-file uploads (objects over 16 MiB). Pigeon mints one R2 token on the Data bucket only, as a step of a plan you approve; this needs the link's Account API Tokens Write scope. Or provide your own key below instead.",
-      "key": null,
-      "kind": "toggle",
-      "label": "Let pigeon mint the large-file key",
-      "map": false,
-      "max": 0,
-      "mono": false,
-      "optional": true,
-      "path": "multipart_mint",
-      "pattern": null,
-      "record_path": "data.multipart_mint",
-      "shown": true,
-      "shown_if": null,
-      "value": true
-    },
-    {
-      "choices": [],
-      "columns": [],
-      "hint": "Saving your large-file key answers its fingerprint: set it here and approve, then the Data plan binds it.",
-      "key": null,
-      "kind": "text",
-      "label": "Your large-file key's fingerprint",
-      "map": false,
-      "max": 0,
-      "mono": true,
-      "optional": true,
-      "path": "multipart_publisher",
-      "pattern": "^[0-9a-f]{64}$",
-      "record_path": "data.multipart_publisher",
-      "shown": true,
-      "shown_if": null,
-      "value": null
-    }
-  ],
-  "title": "Data",
-  "version": 4,
   "writes": [
     "instance-put",
     "data-multipart-key-set"

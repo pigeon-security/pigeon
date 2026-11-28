@@ -140,6 +140,7 @@ pub const OPTIONS: Options = Options {
     ],
     checks: &[RUNNER],
     rules: &[spaces::rule],
+    attention: None,
 };
 
 const TOOLS: [Registration; 2] = [
