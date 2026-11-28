@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use worker::{Env, Error, Result};
 
+use crate::console::options::{
+    self, Check, Connection, Credential as Cred, Input, Kind, On, Options, Pattern, Probe, Setting,
+    State, Summary, mono, toggle,
+};
 use crate::console::write::Write;
 use crate::instances::{
     self,
@@ -23,6 +27,119 @@ pub const STATUS: &str = "digitalocean_status";
 pub const VERIFY: &str = "digitalocean_verify";
 pub const SET_TOKEN: &str = "digitalocean-token-set";
 pub(crate) const TOKEN_KEPT_MS: i64 = 100 * 365 * 24 * 3_600_000;
+
+// ---- its options (console::options; docs/plans/capability-options.md) ----
+
+const TEAM_ID: Pattern = Pattern {
+    regex: "^[A-Za-z0-9_-]{1,128}$",
+    check: is_digitalocean_team_id,
+};
+
+/// The compute token: a separate token that may create, read and delete Droplets, shown
+/// while runner checks are on. Saving it verifies it against the approved team.
+const COMPUTE: Cred = Cred {
+    id: "compute",
+    label: "Compute token",
+    scope: "account:read, droplet:create, droplet:read, droplet:delete, tag:create",
+    input: Input::Single,
+    shown_if: Some("droplet_health"),
+    status: Probe {
+        tool: health::STATUS,
+        at: "credential",
+        states: &[
+            ("configured", State::Verified),
+            (
+                "unverified",
+                State::NeedsAction("The compute token was saved for another team. Replace it."),
+            ),
+            ("missing", State::Missing),
+        ],
+    },
+    set: health::SET_TOKEN,
+    verify: None,
+};
+
+/// The runner check: [`health::plan`] reviewed, started with its fingerprint and a passkey,
+/// followed, cancelled with the run's id.
+const RUNNER: Check = Check::Planned {
+    id: "runner",
+    label: "Runner check",
+    status: health::STATUS,
+    start: health::START,
+    cancel: Some(health::CANCEL),
+    facts: &[
+        ("Region", "plan.region"),
+        ("Size", "plan.size"),
+        ("Droplet image", "plan.image"),
+        ("Runner commit", "plan.commit"),
+        ("Runtime limit (minutes)", "plan.max_minutes"),
+        ("Estimated compute cost (USD)", "plan.estimated_usd"),
+        ("Last run", "run.state"),
+        ("Health", "run.health"),
+    ],
+};
+
+/// What DigitalOcean lets a person set: the approved team, the optional Spaces binding and
+/// runner checks; the API token, Spaces key and compute token; the runner check.
+pub const OPTIONS: Options = Options {
+    on: On::Entry,
+    effect: "Removes the DigitalOcean settings from the record and its tools from the \
+             instance; saved tokens and keys stay until replaced.",
+    summary: &[
+        Summary::Value { path: "team_id" },
+        Summary::Value {
+            path: "spaces.region",
+        },
+    ],
+    settings: &[
+        Setting {
+            hint: "Letters, digits, - and _, up to 128. Verification checks that the token \
+                   belongs to this team.",
+            kind: Kind::Text {
+                mono: true,
+                pattern: Some(TEAM_ID),
+                max: 128,
+            },
+            ..mono("team_id", "DigitalOcean team ID", TEAM_ID)
+        },
+        spaces::SETTINGS[0],
+        spaces::SETTINGS[1],
+        spaces::SETTINGS[2],
+        options::hint(
+            toggle("droplet_health", "Droplet runner checks"),
+            "Each runner check needs a separate passkey approval before compute starts.",
+        ),
+    ],
+    connections: &[
+        Connection::Credential(Cred {
+            id: "token",
+            label: "API token",
+            scope: "account:read (add spaces_key:read to verify a Spaces key)",
+            input: Input::Single,
+            shown_if: None,
+            status: Probe {
+                tool: STATUS,
+                at: "state",
+                states: &[
+                    ("connected", State::Verified),
+                    (
+                        "unverified",
+                        State::NeedsAction(
+                            "The token was saved for another team. Replace the token.",
+                        ),
+                    ),
+                    ("missing", State::Missing),
+                ],
+            },
+            set: SET_TOKEN,
+            verify: Some(VERIFY),
+        }),
+        Connection::Credential(spaces::CREDENTIAL),
+        Connection::Credential(COMPUTE),
+    ],
+    checks: &[RUNNER],
+    rules: &[spaces::rule],
+};
 
 const TOOLS: [Registration; 2] = [
     Registration {

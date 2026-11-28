@@ -39,7 +39,8 @@ use crate::instances::record::Instance;
 
 /// Every declaration, by capability name. Phase 1 lands it empty; each capability's phase adds
 /// its line here and its `OPTIONS` in its own module.
-pub const DECLARED: &[(&str, &Options)] = &[];
+pub const DECLARED: &[(&str, &Options)] =
+    &[(crate::digitalocean::NAME, &crate::digitalocean::OPTIONS)];
 
 /// The declaration for `capability`, if it has one.
 pub fn declared(capability: &str) -> Option<&'static Options> {

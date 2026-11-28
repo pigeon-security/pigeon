@@ -94,7 +94,9 @@
       "name": "digitalocean",
       "title": "DigitalOcean",
       "about": "Connect a DigitalOcean team: Droplets and Spaces",
-      "adds": [],
+      "adds": [
+        "Jobs › Runs"
+      ],
       "enablement": "opt_in",
       "on": true,
       "declared": true,
@@ -102,7 +104,7 @@
       "summary": "team-7f3a2c · ams3",
       "attention": {
         "tone": "warn",
-        "text": "Compute token missing"
+        "text": "The Spaces source changed. Replace the Spaces key."
       },
       "needs": [],
       "can_enable": false,

@@ -26,14 +26,14 @@
   ],
   "attention": {
     "tone": "warn",
-    "text": "Compute token missing"
+    "text": "The Spaces source changed. Replace the Spaces key."
   },
   "settings": [
     {
       "path": "team_id",
       "record_path": "cloud.digitalocean.team_id",
       "label": "DigitalOcean team ID",
-      "hint": "",
+      "hint": "Letters, digits, - and _, up to 128. Verification checks that the token belongs to this team.",
       "kind": "text",
       "mono": true,
       "pattern": "^[A-Za-z0-9_-]{1,128}$",
@@ -51,16 +51,82 @@
       "path": "spaces.region",
       "record_path": "cloud.digitalocean.spaces.region",
       "label": "Spaces region",
-      "hint": "",
-      "kind": "text",
-      "mono": true,
-      "pattern": "^[a-z]{3}[0-9]$",
+      "hint": "Leave region and bucket blank to keep Spaces off.",
+      "kind": "choice",
+      "mono": false,
+      "pattern": null,
       "max": 0,
       "optional": true,
       "shown_if": null,
       "shown": true,
       "value": "ams3",
-      "choices": [],
+      "choices": [
+        {
+          "value": "ams3",
+          "label": "Amsterdam (ams3)",
+          "json": "ams3"
+        },
+        {
+          "value": "atl1",
+          "label": "Atlanta (atl1)",
+          "json": "atl1"
+        },
+        {
+          "value": "blr1",
+          "label": "Bangalore (blr1)",
+          "json": "blr1"
+        },
+        {
+          "value": "fra1",
+          "label": "Frankfurt (fra1)",
+          "json": "fra1"
+        },
+        {
+          "value": "lon1",
+          "label": "London (lon1)",
+          "json": "lon1"
+        },
+        {
+          "value": "mkc1",
+          "label": "Kansas City (mkc1)",
+          "json": "mkc1"
+        },
+        {
+          "value": "nyc3",
+          "label": "New York (nyc3)",
+          "json": "nyc3"
+        },
+        {
+          "value": "ric1",
+          "label": "Richmond (ric1)",
+          "json": "ric1"
+        },
+        {
+          "value": "sfo2",
+          "label": "San Francisco (sfo2)",
+          "json": "sfo2"
+        },
+        {
+          "value": "sfo3",
+          "label": "San Francisco (sfo3)",
+          "json": "sfo3"
+        },
+        {
+          "value": "sgp1",
+          "label": "Singapore (sgp1)",
+          "json": "sgp1"
+        },
+        {
+          "value": "syd1",
+          "label": "Sydney (syd1)",
+          "json": "syd1"
+        },
+        {
+          "value": "tor1",
+          "label": "Toronto (tor1)",
+          "json": "tor1"
+        }
+      ],
       "key": null,
       "map": false,
       "columns": []
@@ -69,7 +135,7 @@
       "path": "spaces.bucket",
       "record_path": "cloud.digitalocean.spaces.bucket",
       "label": "Spaces bucket",
-      "hint": "",
+      "hint": "Lowercase letters, digits and -, 3 to 63 characters.",
       "kind": "text",
       "mono": true,
       "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
@@ -87,10 +153,10 @@
       "path": "spaces.prefix",
       "record_path": "cloud.digitalocean.spaces.prefix",
       "label": "Spaces prefix",
-      "hint": "",
+      "hint": "At most 1024 bytes, no control characters. Leave blank to check the bucket root.",
       "kind": "text",
       "mono": true,
-      "pattern": "^[^\\s]*$",
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]{0,1024}$",
       "max": 0,
       "optional": true,
       "shown_if": null,
@@ -105,7 +171,7 @@
       "path": "droplet_health",
       "record_path": "cloud.digitalocean.droplet_health",
       "label": "Droplet runner checks",
-      "hint": "",
+      "hint": "Each runner check needs a separate passkey approval before compute starts.",
       "kind": "toggle",
       "mono": false,
       "pattern": null,
@@ -125,14 +191,14 @@
       "kind": "credential",
       "id": "token",
       "label": "API token",
-      "scope": "account:read",
+      "scope": "account:read (add spaces_key:read to verify a Spaces key)",
       "input": {
         "kind": "single"
       },
       "shown": true,
       "state": "verified",
       "action": null,
-      "expires_ms": 1803513600000,
+      "expires_ms": null,
       "set": {
         "action": "digitalocean-token-set",
         "title": "Set a DigitalOcean token",
@@ -160,12 +226,12 @@
       "input": {
         "kind": "pair",
         "sep": ":",
-        "first": "Access key",
-        "second": "Secret key"
+        "first": "Access key ID",
+        "second": "Secret access key"
       },
       "shown": true,
-      "state": "saved",
-      "action": null,
+      "state": "needs_action",
+      "action": "The Spaces source changed. Replace the Spaces key.",
       "expires_ms": null,
       "set": {
         "action": "digitalocean-spaces-key-set",
@@ -190,7 +256,7 @@
       "kind": "credential",
       "id": "compute",
       "label": "Compute token",
-      "scope": "droplet create, read, delete; tag create",
+      "scope": "account:read, droplet:create, droplet:read, droplet:delete, tag:create",
       "input": {
         "kind": "single"
       },
@@ -227,15 +293,23 @@
         ],
         [
           "Size",
-          "s-1vcpu-512mb-10gb"
+          "s-2vcpu-4gb"
         ],
         [
-          "Runtime limit",
-          "15"
+          "Droplet image",
+          "ubuntu-24-04-x64"
         ],
         [
-          "Estimated cost",
-          "$0.01"
+          "Runner commit",
+          "088a2dc05c1782fd8ba9a7678a5e4edd67952cb7"
+        ],
+        [
+          "Runtime limit (minutes)",
+          "30"
+        ],
+        [
+          "Estimated compute cost (USD)",
+          "0.02"
         ]
       ],
       "status": {
@@ -250,7 +324,7 @@
   ],
   "danger": {
     "can_disable": true,
-    "effect": "Removes the DigitalOcean settings; stored tokens and keys stay until removed in Access › Secrets.",
+    "effect": "Removes the DigitalOcean settings from the record and its tools from the instance; saved tokens and keys stay until replaced.",
     "also_removes": [],
     "also_remove_fields": []
   },

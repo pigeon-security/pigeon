@@ -15,6 +15,8 @@ use pigeon_capabilities::console::options_read::{
     self, Decl, Facts, drawer, list, names, validate_remote,
 };
 use pigeon_capabilities::console::write::action;
+/// `digitalocean`, declared: the plan's worked example.
+use pigeon_capabilities::digitalocean::OPTIONS as DIGITALOCEAN;
 use pigeon_capabilities::instances::record::{self, Instance, Rules};
 use serde_json::{Value, json};
 
@@ -192,11 +194,6 @@ fn walk(name: &str, o: &Options) -> Vec<String> {
 
 // ---- test-only declarations, modelled on the plan's worked examples ----
 
-fn team_id(s: &str) -> bool {
-    (1..=128).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
 fn region(s: &str) -> bool {
     s.len() == 4
         && s[..3].bytes().all(|b| b.is_ascii_lowercase())
@@ -220,10 +217,6 @@ fn https(s: &str) -> bool {
     s.starts_with("https://") && !s.contains(['?', '#'])
 }
 
-const TEAM_ID: Pattern = Pattern {
-    regex: "^[A-Za-z0-9_-]{1,128}$",
-    check: team_id,
-};
 const REGION: Pattern = Pattern {
     regex: "^[a-z]{3}[0-9]$",
     check: region,
@@ -236,106 +229,6 @@ const PREFIX: Pattern = Pattern {
     regex: "^[^\\s]*$",
     check: no_space,
 };
-const CONNECTED: &[(&str, State)] = &[
-    ("connected", State::Verified),
-    ("unverified", State::Saved),
-    ("missing", State::Missing),
-];
-const CONFIGURED: &[(&str, State)] = &[
-    ("configured", State::Saved),
-    ("unverified", State::NeedsAction("Verify the token again.")),
-    ("missing", State::Missing),
-];
-
-/// `digitalocean`, as the plan declares it.
-const DIGITALOCEAN: Options = Options {
-    on: On::Entry,
-    effect: "Removes the DigitalOcean settings; stored tokens and keys stay until removed in \
-             Access › Secrets.",
-    summary: &[
-        Summary::Value { path: "team_id" },
-        Summary::Value {
-            path: "spaces.region",
-        },
-    ],
-    settings: &[
-        Setting {
-            kind: Kind::Text {
-                mono: true,
-                pattern: Some(TEAM_ID),
-                max: 128,
-            },
-            ..mono("team_id", "DigitalOcean team ID", TEAM_ID)
-        },
-        optional_mono("spaces.region", "Spaces region", REGION),
-        optional_mono("spaces.bucket", "Spaces bucket", BUCKET),
-        optional_mono("spaces.prefix", "Spaces prefix", PREFIX),
-        toggle("droplet_health", "Droplet runner checks"),
-    ],
-    connections: &[
-        Connection::Credential(Credential {
-            id: "token",
-            label: "API token",
-            scope: "account:read",
-            input: Input::Single,
-            shown_if: None,
-            status: Probe {
-                tool: "digitalocean_status",
-                at: "state",
-                states: CONNECTED,
-            },
-            set: "digitalocean-token-set",
-            verify: Some("digitalocean_verify"),
-        }),
-        Connection::Credential(Credential {
-            id: "spaces",
-            label: "Spaces key",
-            scope: "read-only, this bucket",
-            input: Input::Pair {
-                sep: ":",
-                first: "Access key",
-                second: "Secret key",
-            },
-            shown_if: Some("spaces.bucket"),
-            status: Probe {
-                tool: "digitalocean_spaces_status",
-                at: "state",
-                states: CONNECTED,
-            },
-            set: "digitalocean-spaces-key-set",
-            verify: Some("digitalocean_spaces_verify"),
-        }),
-        Connection::Credential(Credential {
-            id: "compute",
-            label: "Compute token",
-            scope: "droplet create, read, delete; tag create",
-            input: Input::Single,
-            shown_if: Some("droplet_health"),
-            status: Probe {
-                tool: "digitalocean_droplet_status",
-                at: "credential",
-                states: CONFIGURED,
-            },
-            set: "digitalocean-droplet-token-set",
-            verify: None,
-        }),
-    ],
-    checks: &[Check::Planned {
-        id: "runner",
-        label: "Runner check",
-        status: "digitalocean_droplet_status",
-        start: "digitalocean-droplet-start",
-        cancel: Some("digitalocean-droplet-cancel"),
-        facts: &[
-            ("Region", "plan.region"),
-            ("Size", "plan.size"),
-            ("Runtime limit", "plan.max_minutes"),
-            ("Estimated cost", "plan.estimated_usd"),
-        ],
-    }],
-    rules: &[],
-};
-
 /// `redirects`: one rows setting, the field itself.
 const REDIRECTS: Options = Options {
     on: On::NonEmpty,
@@ -536,26 +429,71 @@ fn docs() -> Instance {
 
 #[test]
 fn validation_finds_what_declarations_say() {
-    // With DECLARED empty (phase 1), no record gains a problem.
-    if DECLARED.is_empty() {
-        for r in [
-            docs(),
-            record(json!({ "id": "x", "title": "X", "account": { "kind": "linked" } })),
-        ] {
-            assert_eq!(options::problems(&r), Vec::new());
-            let rules = Rules {
-                platform_zone: "pigeon.dev",
-                reserved_labels: &[],
-                reserved_workers: &[],
-                platform_worker: "pigeon-platform",
-            };
-            // Validation adds nothing of its own: what it finds is what it found before.
-            assert!(
-                !record::validate(&r, &[], &rules)
-                    .iter()
-                    .any(|p| p.contains("is required") || p.contains("is not valid"))
-            );
+    let rules = Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    // A record shaped as the stored ones are (a linked instance with DigitalOcean on: its team,
+    // a Spaces bucket and region, runner checks) gains no problem from the declarations.
+    let mut stored = serde_json::to_value(docs()).unwrap();
+    stored["worker"] = json!("docs-example");
+    stored["capabilities"] = json!({ "secrets": {} });
+    stored["cloud"] = json!({
+        "gateway": { "placement": "inline" },
+        "digitalocean": {
+            "team_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+            "spaces": { "region": "tor1", "bucket": "example-vault-a1b2c3-import" },
+            "droplet_health": true
         }
+    });
+    for r in [
+        record(stored.clone()),
+        record(json!({ "id": "x", "title": "X", "account": { "kind": "linked" } })),
+    ] {
+        assert_eq!(options::problems(&r), Vec::new(), "{}", r.id);
+        assert_eq!(
+            record::validate(&r, &[], &rules),
+            Vec::<String>::new(),
+            "{}",
+            r.id
+        );
+    }
+    // DigitalOcean's settings, checked by its declaration at their paths: the team is required,
+    // the region is one Spaces offers, the bucket a bucket name.
+    let mut bad = stored.clone();
+    bad["cloud"]["digitalocean"]["team_id"] = Value::Null;
+    bad["cloud"]["digitalocean"]["spaces"] = json!({ "region": "xyz9", "bucket": "No_Such" });
+    let found = options::problems(&record(bad));
+    let paths: Vec<&str> = found.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["team_id", "spaces.region", "spaces.bucket"],
+        "{found:?}"
+    );
+    assert_eq!(found[0].message, "DigitalOcean team ID is required.");
+    // The Spaces regions it offers are the ones the platform accepts.
+    assert_eq!(
+        pigeon_capabilities::digitalocean::spaces::REGION_CHOICES
+            .iter()
+            .map(|(r, _)| *r)
+            .collect::<Vec<_>>(),
+        pigeon_cloud::digitalocean_spaces::REGIONS
+    );
+    // No other capability takes them: the catalogue still refuses each there.
+    let mut other = serde_json::to_value(docs()).unwrap();
+    other["capabilities"] = json!({ "secrets": {
+        "team_id": "t", "spaces": { "region": "tor1", "bucket": "abc" }, "droplet_health": true
+    } });
+    let found = record::validate(&record(other), &[], &rules);
+    for what in ["a team_id", "a Spaces binding", "Droplet health checks"] {
+        assert!(
+            found
+                .iter()
+                .any(|p| p == &format!("The capability \"secrets\" does not accept {what}.")),
+            "{what}: {found:?}"
+        );
     }
 
     // A declared pattern, maximum and required setting, each named by its path.
@@ -616,11 +554,7 @@ fn recorded() -> Instance {
 
 fn facts(r: &Instance) -> Facts<'_> {
     let mut f = Facts::new(r);
-    for (name, o) in [
-        ("digitalocean", &DIGITALOCEAN),
-        ("redirects", &REDIRECTS),
-        ("data-ingest", &DATA_INGEST),
-    ] {
+    for (name, o) in [("redirects", &REDIRECTS), ("data-ingest", &DATA_INGEST)] {
         f.remote.insert(name.to_string(), Decl::of(o));
     }
     f.probes = BTreeMap::from([
@@ -731,11 +665,16 @@ fn resolved_answers_have_the_fixtures_fields() {
         json!({ "instance": "docs", "team_id": "team-7f3a2c", "version": 4 })
     );
     assert_eq!(conns[0]["set"]["change"], Value::Null);
-    assert_eq!(conns[1]["state"], "saved");
+    // The Spaces key was saved for another binding: replace it, said on the row and the pill.
+    assert_eq!(conns[1]["state"], "needs_action");
+    assert_eq!(
+        conns[1]["action"],
+        "The Spaces source changed. Replace the Spaces key."
+    );
     assert_eq!(conns[2]["state"], "missing");
     assert_eq!(
         d.attention.as_ref().map(|a| a.text.as_str()),
-        Some("Compute token missing")
+        Some("The Spaces source changed. Replace the Spaces key.")
     );
     assert_eq!(d_json["checks"][0]["state"], "unavailable");
     assert_eq!(d_json["checks"][0]["note"], "Set the compute token first.");
