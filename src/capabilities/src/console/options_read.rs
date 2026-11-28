@@ -187,10 +187,14 @@ pub enum CheckD {
         id: String,
         label: String,
         tool: String,
+        #[serde(default)]
+        shown_if: Option<String>,
     },
     Planned {
         id: String,
         label: String,
+        #[serde(default)]
+        shown_if: Option<String>,
         status: String,
         start: String,
         #[serde(default)]
@@ -198,6 +202,17 @@ pub enum CheckD {
         #[serde(default)]
         facts: Vec<(String, String)>,
     },
+}
+
+impl CheckD {
+    /// Whether the check is offered for capability `name` now: its `shown_if` setting has a
+    /// value (always, without one).
+    fn shown(&self, f: &Facts, name: &str) -> bool {
+        let (CheckD::Read { shown_if, .. } | CheckD::Planned { shown_if, .. }) = self;
+        shown_if
+            .as_ref()
+            .is_none_or(|p| is_set(at(f.base(name), p)))
+    }
 }
 
 impl Decl {
@@ -997,10 +1012,14 @@ fn connections(f: &Facts, name: &str, decl: &Decl) -> Vec<ConnectionAnswer> {
 
 fn checks(f: &Facts, name: &str, decl: &Decl, creds: &[CredentialAnswer]) -> Vec<CheckAnswer> {
     let instance = json!({ "instance": f.record.id });
+    // A check whose `shown_if` does not hold is left out, as the old console had no button.
     decl.checks
         .iter()
+        .filter(|check| check.shown(f, name))
         .map(|check| match check {
-            CheckD::Read { id, label, tool } => CheckAnswer::Read {
+            CheckD::Read {
+                id, label, tool, ..
+            } => CheckAnswer::Read {
                 id: id.clone(),
                 label: label.clone(),
                 read: Read {
@@ -1015,6 +1034,7 @@ fn checks(f: &Facts, name: &str, decl: &Decl, creds: &[CredentialAnswer]) -> Vec
                 start,
                 cancel,
                 facts,
+                ..
             } => {
                 let answer = f.probes.get(status);
                 let run = answer.map(|a| &a["run"]).filter(|r| r.is_object());
@@ -1242,7 +1262,7 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
             reads.extend(c.verify.clone());
             writes.push(c.set.clone());
         }
-        for check in &d.checks {
+        for check in d.checks.iter().filter(|c| c.shown(f, name)) {
             match check {
                 CheckD::Read { tool, .. } => reads.push(tool.clone()),
                 CheckD::Planned {

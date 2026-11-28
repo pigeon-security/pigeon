@@ -333,6 +333,7 @@ const DATA_INGEST: Options = Options {
         id: "runs",
         label: "Last ingest run",
         tool: "jobs_list",
+        shown_if: None,
     }],
     rules: &[],
 };
@@ -375,6 +376,7 @@ const BROKEN: Options = Options {
     checks: &[Check::Planned {
         id: "c",
         label: "C",
+        shown_if: None,
         status: "digitalocean_droplet_status",
         start: "no-such-start",
         cancel: None,
@@ -729,6 +731,20 @@ fn resolved_answers_have_the_fixtures_fields() {
         d["checks"][0]["cancel"]["change"],
         json!({ "run": "a".repeat(32) })
     );
+
+    // With runner checks off, the runner check is left out (as the compute token is hidden),
+    // and the answer names neither its reads nor its writes.
+    let mut off = serde_json::to_value(&r).unwrap();
+    off["cloud"]["digitalocean"]
+        .as_object_mut()
+        .unwrap()
+        .remove("droplet_health");
+    let off = record(off);
+    let d = drawer(&facts(&off), "digitalocean").unwrap();
+    assert!(d.checks.is_empty(), "{:?}", d.checks);
+    assert!(!d.writes.iter().any(|w| w == "digitalocean-droplet-start"));
+    let d_json = serde_json::to_value(&d).unwrap();
+    assert_eq!(d_json["connections"][2]["shown"], false);
 
     // Rows: the record's redirects as rows; the summary at most three, then "+N more".
     let d = drawer(&facts(&r), "redirects").unwrap();

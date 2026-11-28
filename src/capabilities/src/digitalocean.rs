@@ -64,6 +64,7 @@ const COMPUTE: Cred = Cred {
 const RUNNER: Check = Check::Planned {
     id: "runner",
     label: "Runner check",
+    shown_if: Some("droplet_health"),
     status: health::STATUS,
     start: health::START,
     cancel: Some(health::CANCEL),

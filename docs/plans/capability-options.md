@@ -17,6 +17,8 @@ build began, and how the build is split.
     There is no regex crate in the Worker.
   - `Connection::Collection` has an `id`; `Input::Pair` names its two parts.
   - `Options` gains `on: On`, `effect` (Disable's sentence) and `rules: &[Rule]` (not serialized).
+  - `Check` (both kinds) has `shown_if`, as a setting does: the resolver leaves a check whose
+    setting is unset out of the drawer (DigitalOcean's runner check, with runner checks off).
 - Recorded answers: `src/capabilities/src/console/web/fixtures/capability_options.<capability>.json`
   for `redirects`, `digitalocean`, `data-ingest` and `source` (nothing declared), and
   `capabilities_options.json` for the list. The fixture loader picks the file by the `capability`
