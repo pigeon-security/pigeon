@@ -3609,6 +3609,47 @@ fn immutable_multipart_requires_verified_bytes_and_reconciles_only_its_write() {
     );
 }
 
+/// A checkpoint with parts pinned ahead of the verified prefix reads back inside an internally
+/// tagged enum, as the Data Worker saves it (`Saved`, tagged by `state`): the part-number keys
+/// of `ahead` are JSON strings, which serde refuses for integer keys behind such a tag.
+#[test]
+fn immutable_multipart_checkpoint_with_parts_ahead_reads_back_behind_a_state_tag() {
+    use pigeon_ingest::datastore::sha256_hex;
+    use pigeon_ingest::immutable_multipart::{Checkpoint, PART_BYTES, PartAction, Write};
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    enum Saved {
+        Open { id: String, checkpoint: Checkpoint },
+    }
+
+    let first = vec![7; PART_BYTES as usize];
+    let last = [1, 2, 3];
+    let mut all = first.clone();
+    all.extend(last);
+    let digest = sha256_hex(&all);
+    let key = pigeon_ingest::blob_key(&digest);
+    let mut checkpoint =
+        Checkpoint::new(Write::new(&key, all.len() as u64, "c".repeat(64)).unwrap());
+    // Pinned, not yet confirmed: the part waits in `ahead`.
+    assert_eq!(checkpoint.pin(1, &first), Some(PartAction::Upload));
+    let saved = Saved::Open {
+        id: "upload".into(),
+        checkpoint,
+    };
+    let raw = serde_json::to_string(&saved).unwrap();
+    assert!(raw.contains(r#""ahead":{"1":"#), "{raw}");
+    let Saved::Open { mut checkpoint, .. } = serde_json::from_str(&raw).unwrap();
+    // The pin survived the round trip: the same bytes replay to an upload, others are refused.
+    assert_eq!(checkpoint.pin(1, &first), Some(PartAction::Upload));
+    let mut changed = first.clone();
+    changed[0] = 0;
+    assert_eq!(checkpoint.pin(1, &changed), None);
+    assert_eq!(checkpoint.confirm(1, &first, &"a".repeat(32)), Some(()));
+    assert_eq!(checkpoint.confirm(2, &last, &"b".repeat(32)), Some(()));
+    assert!(checkpoint.completion_xml().is_some());
+}
+
 /// The Data Worker signs the create-only completion with its bucket-scoped parent key directly
 /// (no session token), and maps R2's answers to a definitive close, a refusal or a retry.
 #[test]

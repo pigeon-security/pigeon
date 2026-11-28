@@ -197,8 +197,49 @@ pub struct Checkpoint {
     parts: Vec<Part>,
     /// A pin of the next part from an older Worker (one part at a time).
     pending: Option<String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        with = "ahead_keys"
+    )]
     ahead: std::collections::BTreeMap<u32, Ahead>,
+}
+
+/// `ahead` is a JSON object keyed by part number. JSON keys are strings, and serde cannot turn
+/// them back into numbers when the checkpoint is read inside an internally tagged enum (the
+/// Data Worker's `Saved`, tagged by `state`): it buffers the object first and then refuses the
+/// string keys. So the keys are written and read as strings here, the same JSON as before.
+mod ahead_keys {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::Ahead;
+
+    pub fn serialize<S: Serializer>(
+        ahead: &BTreeMap<u32, Ahead>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        ahead
+            .iter()
+            .map(|(number, part)| (number.to_string(), part))
+            .collect::<BTreeMap<String, &Ahead>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u32, Ahead>, D::Error> {
+        BTreeMap::<String, Ahead>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(number, part)| {
+                number
+                    .parse::<u32>()
+                    .map(|n| (n, part))
+                    .map_err(serde::de::Error::custom)
+            })
+            .collect()
+    }
 }
 
 impl Checkpoint {
