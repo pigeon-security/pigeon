@@ -3608,3 +3608,79 @@ fn immutable_multipart_requires_verified_bytes_and_reconciles_only_its_write() {
         Reconciliation::Unresolved
     );
 }
+
+/// The Data Worker signs the create-only completion with its bucket-scoped parent key directly
+/// (no session token), and maps R2's answers to a definitive close, a refusal or a retry.
+#[test]
+fn immutable_multipart_completion_is_signed_by_the_parent_key_and_maps_r2_answers() {
+    use pigeon_core::s3;
+    use pigeon_ingest::immutable_multipart::{Completion, completion_headers};
+
+    let account = "0".repeat(32);
+    let endpoint = s3::Endpoint {
+        base: format!("https://{account}.r2.cloudflarestorage.com"),
+        region: "auto".into(),
+    };
+    let keys = s3::parse_keys("parentkeyid:parentsecret").unwrap();
+    let key = pigeon_ingest::blob_key(&"c".repeat(64));
+    let xml = "<CompleteMultipartUpload></CompleteMultipartUpload>";
+    let signed = s3::sign(
+        "POST",
+        &endpoint,
+        &s3::object_path("willow-data", &key),
+        &[("uploadId".into(), "upload-1".into())],
+        &completion_headers(),
+        &pigeon_ingest::datastore::sha256_hex(xml.as_bytes()),
+        &keys,
+        "20261128T000000Z",
+    );
+    let header = |name: &str| {
+        signed
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("if-none-match"), Some("*"));
+    assert_eq!(header("content-type"), Some("application/xml"));
+    assert_eq!(header("x-amz-security-token"), None);
+    let authorization = header("authorization").unwrap();
+    assert!(
+        authorization
+            .starts_with("AWS4-HMAC-SHA256 Credential=parentkeyid/20261128/auto/s3/aws4_request,")
+    );
+    assert!(authorization.contains(
+        "SignedHeaders=content-type;host;if-none-match;x-amz-content-sha256;x-amz-date,"
+    ));
+
+    let error = |code: &str| {
+        format!("<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>m</Message></Error>")
+    };
+    let ok = "<CompleteMultipartUploadResult><ETag>\"x-3\"</ETag></CompleteMultipartUploadResult>";
+    assert_eq!(Completion::of(200, ok), Completion::Completed);
+    let gone = Completion::of(404, &error("NoSuchUpload"));
+    assert!(gone.definitive() && !gone.refused());
+    let exists = Completion::of(412, &error("PreconditionFailed"));
+    assert_eq!(exists, Completion::PreconditionFailed);
+    assert!(exists.definitive());
+    // A 404 without NoSuchUpload (say, NoSuchBucket) does not close the upload.
+    let bucket = Completion::of(404, &error("NoSuchBucket"));
+    assert!(!bucket.definitive() && bucket.refused());
+    assert_eq!(bucket.detail(), "404 NoSuchBucket");
+    let denied = Completion::of(403, &error("AccessDenied"));
+    assert!(denied.refused() && !denied.definitive());
+    assert_eq!(denied.detail(), "403 AccessDenied");
+    // An error inside a 200 is not a completion; a 5xx, a conflict or a throttle is retried.
+    let inside = Completion::of(200, &error("InternalError"));
+    assert!(!inside.refused() && !inside.definitive());
+    assert_eq!(inside.detail(), "200 InternalError");
+    for status in [409, 429, 500, 503] {
+        let answer = Completion::of(status, &error("SlowDown"));
+        assert!(!answer.refused() && !answer.definitive());
+    }
+    // The detail is bounded to the code; anything else in the body never reaches it.
+    assert_eq!(
+        Completion::of(400, "<Error><Code>Bad code!</Code></Error>").detail(),
+        "400"
+    );
+    assert_eq!(Completion::of(502, "").detail(), "502");
+}

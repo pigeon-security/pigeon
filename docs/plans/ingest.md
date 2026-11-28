@@ -1088,8 +1088,8 @@ The ceiling is 10,000 parts. Larger objects and large quarantine objects fail
 closed.
 
 The Data Worker alone signs R2 `CompleteMultipartUpload` with
-`If-None-Match: *`, using an R2 temporary credential scoped to exactly that
-object and the completion action. The Worker confirms an ambiguously completed upload only
+`If-None-Match: *`, with the bucket-scoped parent S3 key itself
+(multipart-enable.md, "Completion signing"). The Worker confirms an ambiguously completed upload only
 when the canonical object has the matching server-generated write ID, SHA-256,
 and size. The runner receives neither an upload ID nor an S3 credential.
 The provider's [conditional operation semantics](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)

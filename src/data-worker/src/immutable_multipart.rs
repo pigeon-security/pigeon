@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 
-use pigeon_core::{git::base64, s3, sign::hmac_sha256, webauthn};
+use pigeon_core::{s3, webauthn};
 use pigeon_ingest::datastore;
 use pigeon_ingest::immutable_multipart::{
-    CANARY_BYTES, CANARY_RESULT, CREATE_ONLY, Checkpoint, PartAction, Reconciliation, Write,
-    canary_part, canary_sha256, is_canary_key, reconcile,
+    CANARY_BYTES, CANARY_RESULT, Checkpoint, Completion, PartAction, Reconciliation, Write,
+    canary_part, canary_sha256, completion_headers, is_canary_key, reconcile,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -47,7 +47,6 @@ struct Credential {
 }
 
 struct Publisher {
-    account: String,
     endpoint: s3::Endpoint,
     bucket: String,
     keys: s3::Keys,
@@ -86,7 +85,6 @@ impl Publisher {
             ));
         }
         Ok(Self {
-            account: account.clone(),
             endpoint: s3::Endpoint {
                 base: format!("https://{account}.r2.cloudflarestorage.com"),
                 region: "auto".into(),
@@ -96,53 +94,23 @@ impl Publisher {
         })
     }
 
-    /// The parent secret stays in the Worker. Cloudflare validates this temporary credential's
-    /// exact object key and S3 action in addition to the atomic condition on the request.
-    fn completion_credential(&self, key: &str, now_seconds: i64) -> (s3::Keys, String) {
-        let claims = json!({
-            "sub": self.account,
-            "iss": self.keys.access_key_id,
-            "aud": self.endpoint.host(),
-            "iat": now_seconds,
-            "exp": now_seconds + 300,
-            "bucket": self.bucket,
-            "actions": ["CompleteMultipartUpload"],
-            "paths": {"prefixPaths": [], "objectPaths": [key]},
-        });
-        let body = format!(
-            "{}.{}",
-            webauthn::b64url(br#"{"typ":"JWT","alg":"HS256"}"#),
-            webauthn::b64url(claims.to_string().as_bytes()),
-        );
-        let signature = hmac_sha256(self.keys.secret_access_key.as_bytes(), body.as_bytes());
-        let jwt = format!("{body}.{}", webauthn::b64url(&signature));
-        (
-            s3::Keys {
-                access_key_id: self.keys.access_key_id.clone(),
-                secret_access_key: datastore::sha256_hex(jwt.as_bytes()),
-            },
-            base64(format!("jwt/{jwt}").as_bytes()),
-        )
-    }
-
-    async fn complete(&self, key: &str, id: &str, xml: &str) -> Result<Response> {
+    /// Signs the create-only completion with the bound parent key itself (multipart-enable.md,
+    /// "Completion signing"). That key is limited to object read/write on this one bucket and
+    /// exists only in this Worker, which already held its secret; a locally derived temporary
+    /// credential narrowed nothing a compromised Worker could not undo, and R2 refused it.
+    /// Answers R2's status and error code, never the body's text.
+    async fn complete(&self, key: &str, id: &str, xml: &str) -> Result<Completion> {
         let path = s3::object_path(&self.bucket, key);
         let query = [("uploadId".into(), id.to_string())];
         let now = worker::js_sys::Date::now();
-        let (keys, token) = self.completion_credential(key, (now / 1_000.0) as i64);
-        let extra = [
-            (CREATE_ONLY.0.into(), CREATE_ONLY.1.into()),
-            ("x-amz-security-token".into(), token),
-            ("content-type".into(), "application/xml".into()),
-        ];
         let signed = s3::sign(
             "POST",
             &self.endpoint,
             &path,
             &query,
-            &extra,
+            &completion_headers(),
             &datastore::sha256_hex(xml.as_bytes()),
-            &keys,
+            &self.keys,
             &s3::amz_date(now),
         );
         let headers = Headers::new();
@@ -161,9 +129,12 @@ impl Publisher {
             self.endpoint.base,
             s3::uri_encode(id, true),
         );
-        Fetch::Request(Request::new_with_init(&url, &init)?)
+        let mut response = Fetch::Request(Request::new_with_init(&url, &init)?)
             .send()
-            .await
+            .await?;
+        let status = response.status_code();
+        let body = response.text().await.unwrap_or_default();
+        Ok(Completion::of(status, &body))
     }
 }
 
@@ -405,22 +376,12 @@ async fn complete(
     let Some(xml) = checkpoint.completion_xml() else {
         return reply(409, "upload is not ready");
     };
-    let mut receipt = publisher.complete(&checkpoint.write.key(), &id, &xml).await;
-    let definitive = match receipt.as_mut() {
-        Ok(response) if matches!(response.status_code(), 404 | 412) => {
-            let status = response.status_code();
-            let code = if status == 404 {
-                "NoSuchUpload"
-            } else {
-                "PreconditionFailed"
-            };
-            response
-                .text()
-                .await
-                .is_ok_and(|body| body.contains(&format!("<Code>{code}</Code>")))
-        }
-        _ => false,
-    };
+    // A transport failure is as ambiguous as a 5xx: only the object's metadata can tell.
+    let receipt = publisher
+        .complete(&checkpoint.write.key(), &id, &xml)
+        .await
+        .ok();
+    let definitive = receipt.as_ref().is_some_and(Completion::definitive);
     match head(bucket, &checkpoint.write).await? {
         Reconciliation::Ours => {
             replace(
@@ -466,7 +427,23 @@ async fn complete(
             .await?;
             reply(409, "upload no longer exists")
         }
-        Reconciliation::Unresolved => reply(503, "completion unresolved, retry the same upload"),
+        // The upload stays open: a retry once the cause is fixed can still publish it.
+        Reconciliation::Unresolved => match receipt {
+            Some(answer) if answer.refused() => {
+                reply(502, &format!("completion refused: {}", answer.detail()))
+            }
+            Some(answer) => reply(
+                503,
+                &format!(
+                    "completion unresolved ({}), retry the same upload",
+                    answer.detail()
+                ),
+            ),
+            None => reply(
+                503,
+                "completion unresolved (no answer from R2), retry the same upload",
+            ),
+        },
     }
 }
 
@@ -713,17 +690,17 @@ async fn canary_create_only(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"{}\"</ETag></Part></CompleteMultipartUpload>",
         etag.trim_matches('"')
     );
-    let status = publisher
-        .complete(key, &id, &xml)
-        .await
-        .map(|r| r.status_code())
-        .unwrap_or_default();
+    let answer = publisher.complete(key, &id, &xml).await;
     let _ = upload.abort().await;
+    let (ok, detail) = match answer {
+        Ok(answer) => (answer == Completion::PreconditionFailed, answer.detail()),
+        Err(_) => (false, "no answer from R2".to_string()),
+    };
     check(
         checks,
         "create-only",
-        status == 412,
-        &format!("a second completion answered {status}"),
+        ok,
+        &format!("a second completion answered {detail}"),
     )
 }
 

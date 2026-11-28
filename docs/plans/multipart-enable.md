@@ -92,6 +92,47 @@ at `ingest/canary/multipart-result.json`. Readiness reports `multipart_configure
 publisher opens **and** the stored canary passed for the current fingerprint. The backup never
 copies `ingest/canary/` objects.
 
+### Completion signing
+
+**Fault (2026-11-28).** On willowgraysen the canary failed the same way twice: start and parts
+200, then `complete` 503 "completion unresolved". The Worker signed the completion with a
+temporary credential it derived locally (an HS256 JWT over the parent secret, session token
+`base64("jwt/" + jwt)`, secret `sha256(jwt)`, actions `[CompleteMultipartUpload]`, the one
+object path). Its shape follows Cloudflare's local-signing example for R2 temporary
+credentials, but R2 did not accept the request, and the Worker looked only for 404 and 412: any
+other answer fell through to `head`, found no object, and became the generic 503. R2's exact
+answer was never recorded. The parent here was an account-owned token minted by pigeon; whether
+R2 honours locally signed sessions for such a parent was never verified.
+
+**Fix.** The completion is signed with the bound parent S3 key itself (no
+`x-amz-security-token`), still with `If-None-Match: *` (create-only, evaluated atomically by R2
+at commit) and the same reconciliation: publication is confirmed only by the object's size,
+SHA-256 and write ID. Signed headers: `content-type`, `host`, `if-none-match`,
+`x-amz-content-sha256`, `x-amz-date` (`immutable_multipart::completion_headers`).
+
+Why this loses nothing: the parent key is limited to object read/write on the instance's one
+Data bucket, it is bound only to that instance's Data Worker, and that Worker already held its
+secret to sign the JWT, so anyone able to misuse the Worker could mint any temporary credential
+the parent allows. The narrowed credential only constrained a request the Worker's own code
+builds. The documented alternative (`POST /accounts/{id}/r2/temp-access-credentials`) needs a
+Cloudflare API token with R2 write in the Worker, a stronger secret than the bucket key; that
+is worse, so it is not used. The runner still never sees an S3 credential or an upload ID.
+
+**Diagnosis.** R2's answer is classified (`immutable_multipart::Completion`): a 2xx without an
+`<Error>` body; 404 `NoSuchUpload` and 412 `PreconditionFailed` (definitive: the upload is
+closed); and any other answer with its status and `<Code>`. When the object is not confirmed, a
+refusal (a 4xx other than those, 409 or 429) answers **502 "completion refused: `<status>
+<Code>`"**, and anything else 503 "completion unresolved (`<status> <Code>`), retry the same
+upload". The upload stays open either way. The canary's `complete` and `create-only` details
+carry the same text (the latter now requires 412 `PreconditionFailed`). Only the status and a
+bounded alphanumeric code are kept, never the body's message, a credential or an upload ID.
+
+**Rollout.** The Data Worker build reaches an instance through an instance plan the person
+approves; then rerun `data_ingest_multipart_check {instance}`. A passing canary makes
+`multipart_configured` true for the current fingerprint. If it still fails, the `complete`
+detail now names R2's code (for example `403 AccessDenied` would point at the minted token's
+permissions or propagation, `404 NoSuchBucket` at the endpoint).
+
 ### Picking up skipped files
 
 `data_ingest_plan {instance, connection, continue: <run>, only: "too_large"}` (Backblaze
@@ -120,6 +161,7 @@ this change for the pick-up to do any work (the plan says so).
 | a | Credential builder, manual verify-and-write, console flow, lifecycle step, stale-slot removal, Data Worker canary, readiness gated on it, `data_ingest_multipart_check` | landed (pUsOJDxbNd039cfH) |
 | b | `multipart_mint`, optional scope, mint step, ledger and audit, revoke on rotation, console opt-in | landed (seufPX_YNwWMNIdk) |
 | c | `continue` + `only: "too_large"` (`only_over` behind a fenced resume) | building |
+| d | Completion signed with the parent key; R2's status and code in replies and the canary | building |
 
 ## Log
 

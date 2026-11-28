@@ -254,3 +254,80 @@ fn valid_etag(etag: &str) -> bool {
 /// CompleteMultipartUpload evaluates this condition atomically at commit. A conditional
 /// initiation alone never provides create-only publication.
 pub const CREATE_ONLY: (&str, &str) = ("if-none-match", "*");
+
+/// The headers of the create-only completion besides those SigV4 adds (`host`, `x-amz-date`,
+/// `x-amz-content-sha256`, `authorization`). It is signed with the bucket-scoped parent key
+/// itself, so it carries no `x-amz-security-token` (multipart-enable.md, "Completion signing").
+pub fn completion_headers() -> Vec<(String, String)> {
+    vec![
+        (CREATE_ONLY.0.into(), CREATE_ONLY.1.into()),
+        ("content-type".into(), "application/xml".into()),
+    ]
+}
+
+/// R2's answer to a create-only `CompleteMultipartUpload`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Completion {
+    /// A 2xx with no `<Error>` body. Publication is still confirmed only by the object's metadata.
+    Completed,
+    /// 404 `NoSuchUpload`: this upload ID can never publish.
+    NoSuchUpload,
+    /// 412 `PreconditionFailed`: the key exists, and R2 aborted this upload.
+    PreconditionFailed,
+    /// Any other answer, with R2's error `<Code>` (empty when there is none). The upload may
+    /// still be open.
+    Failed { status: u16, code: String },
+}
+
+impl Completion {
+    /// R2's answer to a completion with HTTP `status` and `body`. S3 may answer an error inside
+    /// a 200, so a body's `<Error>` counts whatever the status.
+    pub fn of(status: u16, body: &str) -> Self {
+        let code = error_code(body);
+        if !body.contains("<Error>") && (200..300).contains(&status) {
+            return Self::Completed;
+        }
+        match (status, code.as_str()) {
+            (404, "NoSuchUpload") => Self::NoSuchUpload,
+            (412, "PreconditionFailed") => Self::PreconditionFailed,
+            _ => Self::Failed { status, code },
+        }
+    }
+
+    /// The upload ID can no longer publish (and so may be closed).
+    pub fn definitive(&self) -> bool {
+        matches!(self, Self::NoSuchUpload | Self::PreconditionFailed)
+    }
+
+    /// R2 refused the request itself: a 4xx other than the definitive answers, a conflict
+    /// (409, which leaves the upload open) or a throttle (429). Retrying the same request
+    /// cannot help until the cause is fixed.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Failed { status, .. }
+            if (400..500).contains(status) && !matches!(status, 409 | 429))
+    }
+
+    /// `"<status> <Code>"`, for a reply or a canary detail. Only the status and R2's bounded
+    /// error code, never a credential, upload ID or message text.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Completed => "2xx".into(),
+            Self::NoSuchUpload => "404 NoSuchUpload".into(),
+            Self::PreconditionFailed => "412 PreconditionFailed".into(),
+            Self::Failed { status, code } if code.is_empty() => status.to_string(),
+            Self::Failed { status, code } => format!("{status} {code}"),
+        }
+    }
+}
+
+/// The first `<Code>` of an S3 error body: ASCII letters and digits only, at most 64.
+fn error_code(body: &str) -> String {
+    let Some((_, rest)) = body.split_once("<Code>") else {
+        return String::new();
+    };
+    let code = rest.split_once("</Code>").map_or("", |(code, _)| code);
+    if code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return String::new();
+    }
+    code.to_string()
+}
