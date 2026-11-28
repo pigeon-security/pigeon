@@ -303,3 +303,89 @@ impl Available {
         result
     }
 }
+
+fn opaque_id(value: &str) -> bool {
+    opaque(value)
+}
+
+fn read_tool(tool: &str) -> bool {
+    READS.contains(&tool)
+}
+
+/// The grants on `record` that are not distinct or not valid ([`valid_grants`]).
+fn grant_problems(record: &Instance) -> Vec<crate::console::options::Problem> {
+    if valid_grants(record, NAME, grants(record)) {
+        return Vec::new();
+    }
+    vec![crate::console::options::Problem {
+        capability: NAME.into(),
+        path: "federation".into(),
+        message: "MCP Federation requires distinct peers, people, apps and approved read tools."
+            .into(),
+    }]
+}
+
+/// MCP Federation's options (docs/plans/capability-options.md): its grants, each a peer
+/// instance, a person, an OAuth app (or all of the person's) and the read tools shared.
+pub const OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{
+        Kind, On, Options, Pattern, Setting, Source, Summary, choice_from, hint, list,
+        optional_mono, toggle,
+    };
+    Options {
+        on: On::Entry,
+        effect: "",
+        summary: &[Summary::Count {
+            path: "federation",
+            noun: "grant",
+        }],
+        settings: &[Setting {
+            path: "federation",
+            label: "Grants",
+            hint: "The peer instance's owner must also approve each person, app and tool.",
+            kind: Kind::Rows {
+                key: "",
+                map: false,
+                max: 16,
+                columns: &[
+                    choice_from("peer", "Peer instance", Source::Instances),
+                    choice_from("person", "Person", Source::Members),
+                    hint(
+                        optional_mono(
+                            "app",
+                            "OAuth app service user ID",
+                            Pattern {
+                                regex: "^[A-Za-z0-9_-]{1,128}$",
+                                check: opaque_id,
+                            },
+                        ),
+                        "Expand the person's connected app under Access › People to see it. \
+                         Leave blank with All OAuth apps on.",
+                    ),
+                    hint(
+                        toggle("all_apps", "All OAuth apps"),
+                        "All current and future OAuth apps connected to this person.",
+                    ),
+                    hint(
+                        list(
+                            "tools",
+                            "Read tools",
+                            Pattern {
+                                regex: "^(digitalocean_droplet_status|digitalocean_droplet_jobs|digitalocean_droplet_job)$",
+                                check: read_tool,
+                            },
+                            0,
+                        ),
+                        "Comma-separated: digitalocean_droplet_jobs, digitalocean_droplet_job, \
+                         digitalocean_droplet_status.",
+                    ),
+                ],
+            },
+            optional: true,
+            shown_if: None,
+        }],
+        connections: &[],
+        checks: &[],
+        rules: &[grant_problems],
+    }
+};

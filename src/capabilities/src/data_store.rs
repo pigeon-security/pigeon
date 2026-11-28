@@ -150,67 +150,156 @@ pub fn worker(record: &Instance) -> Option<String> {
     }
 }
 
-/// What is wrong with where `record` places the store and its mail: inline without an instance
-/// Worker; `email` placed anywhere but where `data` runs; linked backups without Jobs audit.
-pub fn placement_problems(record: &Instance) -> Vec<String> {
+/// What is wrong with where `record` places the store and its mail, each as `(path, message)`
+/// with its path under `data`: inline without an instance Worker; a large-file publisher where
+/// none can run, or both kinds; `email` or mail import placed anywhere but where `data` runs;
+/// linked backups without Jobs audit. `data`'s rules ([`OPTIONS`]) answer them.
+pub fn placement_problems(record: &Instance) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let Some(s) = settings(record) else {
         return out;
     };
     if inline(record) && record.worker.is_none() {
-        out.push(
+        out.push((
+            "placement",
             "The data store runs inline in the instance's own Worker, and the record names \
              none: choose own_worker, or give the instance a worker."
                 .into(),
-        );
+        ));
     }
+    let nowhere = record.account == AccountRef::Home || inline(record);
     if let Some(fingerprint) = s.multipart_publisher.as_deref() {
         if !pigeon_ingest::managed_destination::digest(fingerprint) {
-            out.push("Data multipart publishing requires the credential's lowercase SHA-256 fingerprint.".into());
+            out.push(("multipart_publisher", "Data multipart publishing requires the credential's lowercase SHA-256 fingerprint.".into()));
         }
-        if record.account == AccountRef::Home || inline(record) {
-            out.push(
+        if nowhere {
+            out.push((
+                "multipart_publisher",
                 "Multipart publishing requires a linked Data Worker on its own Worker.".into(),
-            );
+            ));
         }
     }
     if s.multipart_mint {
         if s.multipart_publisher.is_some() {
-            out.push("Choose one multipart publisher: a minted one (data.multipart_mint) or your own key (data.multipart_publisher).".into());
+            out.push(("multipart_mint", "Choose one multipart publisher: a minted one (data.multipart_mint) or your own key (data.multipart_publisher).".into()));
         }
-        if record.account == AccountRef::Home || inline(record) {
-            out.push(
+        if nowhere {
+            out.push((
+                "multipart_mint",
                 "Multipart publishing requires a linked Data Worker on its own Worker.".into(),
-            );
+            ));
         }
     }
     if let Some(e) = crate::email::settings(record)
         && let Some(p) = e.placement
         && p != placement(record)
     {
-        out.push(format!(
-            "Email runs where the data store runs ({}): leave its placement out, or make it \
-             the same.",
-            placement(record).as_str()
+        out.push((
+            "placement",
+            format!(
+                "Email runs where the data store runs ({}): leave its placement out, or make it \
+                 the same.",
+                placement(record).as_str()
+            ),
         ));
     }
     if let Some(import) = record.capabilities.get(MAIL_IMPORT)
         && let Some(p) = import.placement
         && p != placement(record)
     {
-        out.push(
+        out.push((
+            "placement",
             "Historical mail import runs where Data runs. Leave its placement unset or match Data."
                 .into(),
-        );
+        ));
     }
     if record.account != AccountRef::Home
         && s.backup.is_some()
         && backup_audit_bucket(record).is_none()
     {
-        out.push("A linked Data backup requires a separate approved Jobs audit bucket.".into());
+        out.push((
+            "backup",
+            "A linked Data backup requires a separate approved Jobs audit bucket.".into(),
+        ));
     }
     out
 }
+
+// ---- Capability options (docs/plans/capability-options.md, phase 5): large-file uploads. ----
+// The large-file part of `data`'s declaration ([`OPTIONS`]), beside its placement.
+
+fn fingerprint(s: &str) -> bool {
+    pigeon_ingest::managed_destination::digest(s)
+}
+
+/// Large-file uploads (docs/plans/multipart-enable.md): pigeon mints the publisher key, or the
+/// person provides one (the credential below) and binds its fingerprint. Neither: off.
+pub const MULTIPART_SETTINGS: &[crate::console::options::Setting] = &[
+    crate::console::options::hint(
+        crate::console::options::toggle("multipart_mint", "Let pigeon mint the large-file key"),
+        "Large-file uploads (objects over 16 MiB). Pigeon mints one R2 token on the Data bucket \
+         only, as a step of a plan you approve; this needs the link's Account API Tokens Write \
+         scope. Or provide your own key below instead.",
+    ),
+    crate::console::options::hint(
+        crate::console::options::optional_mono(
+            "multipart_publisher",
+            "Your large-file key's fingerprint",
+            crate::console::options::Pattern {
+                regex: "^[0-9a-f]{64}$",
+                check: fingerprint,
+            },
+        ),
+        "Saving your large-file key answers its fingerprint: set it here and approve, then the \
+         Data plan binds it.",
+    ),
+];
+
+/// The manual large-file key: checked against the Data bucket only and stored in the linked
+/// Secrets Store; the canary verifies it once the Data plan binds it.
+pub const MULTIPART_CONNECTIONS: &[crate::console::options::Connection] =
+    &[crate::console::options::Connection::Credential(
+        crate::console::options::Credential {
+            id: "multipart",
+            label: "Large-file key",
+            scope: "R2 Object Read & Write, the Data bucket only",
+            input: crate::console::options::Input::Pair {
+                sep: ":",
+                first: "Access key ID",
+                second: "Secret access key",
+            },
+            shown_if: None,
+            status: crate::console::options::Probe {
+                tool: crate::ingest::multipart::CHECK,
+                at: "passed",
+                states: &[
+                    ("true", crate::console::options::State::Verified),
+                    (
+                        "false",
+                        crate::console::options::State::NeedsAction(
+                            "The large-file canary failed. Replace the key.",
+                        ),
+                    ),
+                ],
+            },
+            set: crate::ingest::multipart::SET_KEY,
+            verify: Some(crate::ingest::multipart::CHECK),
+        },
+    )];
+
+fn placement_rule(record: &Instance) -> Vec<crate::console::options::Problem> {
+    placement_problems(record)
+        .into_iter()
+        .map(|(path, message)| crate::console::options::Problem {
+            capability: NAME.into(),
+            path: path.into(),
+            message,
+        })
+        .collect()
+}
+
+/// `data`'s cross-field rules.
+pub const RULES: &[crate::console::options::Rule] = &[placement_rule];
 
 /// The tier the record names, `lite` unless set.
 pub fn tier(record: &Instance) -> Option<&str> {
@@ -348,3 +437,23 @@ pub async fn call(env: &Env, record: &Instance, call: DataCall) -> Result<Value>
     let text = crate::ingest::net::data_post(&url, datastore::CALL_PATH, &key, now, &body).await?;
     serde_json::from_str(&text).map_err(|_| bad("the data Worker's answer was not JSON"))
 }
+
+/// The data store's own settings in its options: where it runs.
+const SETTINGS: &[crate::console::options::Setting] = &[crate::console::options::placement(
+    "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
+)];
+
+/// Where it runs, then large-file uploads.
+const ALL_SETTINGS: &[crate::console::options::Setting] =
+    &[SETTINGS[0], MULTIPART_SETTINGS[0], MULTIPART_SETTINGS[1]];
+
+/// The data store's options (docs/plans/capability-options.md).
+pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
+    on: crate::console::options::On::Entry,
+    effect: "Removes the data store from the record; its bucket and database stay in the account.",
+    summary: &[crate::console::options::Summary::Value { path: "placement" }],
+    settings: ALL_SETTINGS,
+    connections: MULTIPART_CONNECTIONS,
+    checks: &[],
+    rules: RULES,
+};

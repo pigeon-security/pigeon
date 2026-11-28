@@ -88,6 +88,8 @@ pub const READS: &[(&str, &[&str])] = &[
     ("data_ingest_report", &["instance", "run"]),
     ("data_ingest_connections", &["instance"]),
     ("data_ingest_connection_verify", &["instance", "connection"]),
+    // Data's large-file key: its state and verify (capability options, phase 5).
+    ("data_ingest_multipart_check", &["instance"]),
     // Ingest › Runs lists an instance's runs here: `data_ingest_status` would also delete the VM of
     // a run that has ended, so the console never calls it.
     ("app_ingest_runs", &["instance"]),

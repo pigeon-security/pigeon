@@ -1133,18 +1133,9 @@ pub fn validate(instance: &Instance, others: &[Instance], rules: &Rules) -> Vec<
             .into_iter()
             .map(|p| p.message),
     );
+    // Jobs' own audit bucket is its declaration's rule (`jobs_audit::OPTIONS`).
     for (capability, settings) in &instance.capabilities {
-        if let Some(bucket) = &settings.audit_bucket
-            && (capability != "jobs"
-                || !matches!(
-                    &instance.account,
-                    AccountRef::Linked {
-                        account_id: Some(_)
-                    }
-                )
-                || !crate::jobs_audit::bucket_ok(bucket)
-                || instance.sites.iter().any(|site| site.bucket == *bucket))
-        {
+        if settings.audit_bucket.is_some() && capability != crate::catalogue::JOBS {
             problems.push("The audit bucket belongs only to Jobs on a linked instance and must be a valid R2 bucket name.".into());
         }
     }

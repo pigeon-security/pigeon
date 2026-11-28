@@ -1,0 +1,178 @@
+{
+  "instance": "docs",
+  "capability": "mcp-federation",
+  "title": "MCP Federation",
+  "about": "Share approved read tools with peer instances",
+  "declared": true,
+  "on": true,
+  "on_kind": "entry",
+  "enable": {},
+  "read_only": false,
+  "version": 4,
+  "field": "instance.mcp-federation",
+  "facts": [
+    [
+      "Placement",
+      "inline"
+    ],
+    [
+      "Worker",
+      "pigeon-platform"
+    ]
+  ],
+  "attention": null,
+  "settings": [
+    {
+      "path": "federation",
+      "record_path": "instance.mcp-federation.federation",
+      "label": "Grants",
+      "hint": "The peer instance's owner must also approve each person, app and tool.",
+      "kind": "rows",
+      "mono": false,
+      "pattern": null,
+      "max": 16,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": [
+        {
+          "all_apps": true,
+          "peer": "pigeon.dev",
+          "person": "p-7f3a2c",
+          "tools": [
+            "digitalocean_droplet_status"
+          ]
+        }
+      ],
+      "choices": [],
+      "key": "",
+      "map": false,
+      "columns": [
+        {
+          "path": "peer",
+          "record_path": "peer",
+          "label": "Peer instance",
+          "hint": "",
+          "kind": "choice",
+          "mono": false,
+          "pattern": null,
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [
+            {
+              "value": "pigeon.dev",
+              "label": "pigeon (pigeon.dev)",
+              "json": "pigeon.dev"
+            }
+          ],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "person",
+          "record_path": "person",
+          "label": "Person",
+          "hint": "",
+          "kind": "choice",
+          "mono": false,
+          "pattern": null,
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [
+            {
+              "value": "p-7f3a2c",
+              "label": "Ada",
+              "json": "p-7f3a2c"
+            }
+          ],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "app",
+          "record_path": "app",
+          "label": "OAuth app service user ID",
+          "hint": "Expand the person's connected app under Access › People to see it. Leave blank with All OAuth apps on.",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "max": 0,
+          "optional": true,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "all_apps",
+          "record_path": "all_apps",
+          "label": "All OAuth apps",
+          "hint": "All current and future OAuth apps connected to this person.",
+          "kind": "toggle",
+          "mono": false,
+          "pattern": null,
+          "max": 0,
+          "optional": true,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "tools",
+          "record_path": "tools",
+          "label": "Read tools",
+          "hint": "Comma-separated: digitalocean_droplet_jobs, digitalocean_droplet_job, digitalocean_droplet_status.",
+          "kind": "list",
+          "mono": true,
+          "pattern": "^(digitalocean_droplet_status|digitalocean_droplet_jobs|digitalocean_droplet_job)$",
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        }
+      ]
+    }
+  ],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Removes mcp-federation from this instance's record and MCP tools. Nothing in the account is deleted.",
+    "also_removes": [],
+    "also_remove_fields": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}

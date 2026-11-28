@@ -111,22 +111,14 @@
   // The record's own capabilities, each a self-contained entry: its field, what it adds, its
   // settings (`fields`, and `current`/`apply`/`remove` where the field is not `{state, ...}`),
   // the capabilities Disable also removes (`dependents`) and Disable's sentence (`disableEffect`).
+  // A declared one (console/options.rs) keeps only its field, how it is on and its row text:
+  // its drawer draws its settings, and capabilities_options says what it needs and removes.
   const CAPS = [
     { cap: "publishing", field: "site.publishing", component: "sites", adds: ["Site › Sites", "Site › Deployments"],
-      what: "Publish one of the instance’s sites from its repository",
-      needs: (r) => ((r.sites || []).length ? null : "a site in the record"),
-      dependents: ["site_passkeys"],
-      fields: (r) => [{ key: "site", label: "Site", options: (r.sites || []).map((s) => s.name), hint: "The site that Publish and Roll back act on." }] },
+      what: "Publish one of the instance’s sites from its repository" },
     { cap: "site_passkeys", field: "site.passkeys", component: "site_passkeys", adds: ["Site › Visitors"],
       what: "Gate a site’s platform subdomains behind visitor passkeys",
       on: (r) => passkeySites(r).length > 0 && on(r, capNamed("publishing")),
-      needs: (r) => (on(r, capNamed("publishing")) ? null : "publishing"),
-      fields: (r) => [
-        { key: "site", label: "Site", options: (r.sites || []).map((s) => s.name), hint: "Only a site on platform subdomains can be gated." },
-        { key: "allow", label: "Who may sign in", list: true, hint: "Comma-separated user ids, or site for every visitor you invite." },
-      ],
-      current: (r) => { const s = passkeySites(r)[0]; return s ? { site: s.name, allow: s.allow } : { site: r.site?.publishing?.site, allow: ["site"] }; },
-      apply: (r, v) => setAt(r, "site.passkeys", { [v.site]: { allow: v.allow } }),
       remove: (r) => delAt(r, "site.passkeys") },
     { cap: "data-read", field: "data.read", component: "data", adds: ["Storage › Buckets"],
       what: "Read the objects of one approved bucket, beside the data store",
@@ -139,36 +131,13 @@
     { cap: "source", field: "repo.source", component: "source", adds: ["Source › Repository"],
       what: "Read the record’s repository", needs: (r) => (r.repo?.kind ? null : "a repository in the record"), fields: () => [] },
     { cap: "ci", field: "ci", component: "ci", adds: ["CI › Jobs"],
-      what: "See CI jobs of the record’s repository",
-      needs: (r) => (r.account?.kind === "home" && r.repo?.kind === "artifacts" ? null : "a home-account Artifacts repository"),
-      fields: () => [{ key: "jobs", label: "Job names", list: true, mono: true, hint: "Comma-separated, 1 to 64." }] },
+      what: "See CI jobs of the record’s repository" },
     { cap: "observability", field: "observability", component: "observability", adds: ["Metrics › Workers"],
       what: "Read metrics of the instance’s Worker", needs: (r) => (r.worker ? null : "a Worker in the record"), fields: () => [] },
-    // A list on the record: Configure adds the redirect for a host, or replaces the one it has.
     { cap: "redirects", field: "network.redirects", component: "instances", adds: [],
       what: "Answer a hostname in the instance’s zones with a redirect to another URL",
-      effect: "Its plan attaches the host to the instance’s Worker, which answers it with the redirect.",
       on: (r) => (r.network?.redirects || []).length > 0,
-      needs: (r) => (!(r.zones || []).length ? "a zone in the record" : r.worker ? null : "a Worker in the record"),
-      fields: (r) => [
-        { key: "host", label: "Host", mono: true, hint: `A hostname in ${(r.zones || []).join(", ") || "the instance’s zones"}. An existing host’s redirect is replaced.` },
-        { key: "to", label: "Redirect to", mono: true, hint: "An https:// URL, with no query or fragment." },
-        { key: "status", label: "Status", options: ["301", "302", "307", "308"], hint: "301 and 308 are permanent; 302 and 307 temporary." },
-        { key: "keep_path", label: "Keep path", options: ["yes", "no"], hint: "Append the request’s path and query to the URL." },
-      ],
-      current: (r) => {
-        const x = (r.network?.redirects || [])[0];
-        return x ? { host: x.host, to: x.to, status: String(x.status ?? 301), keep_path: x.keep_path === false ? "no" : "yes" }
-          : { host: (r.zones || [])[0] || "", to: "", status: "301", keep_path: "yes" };
-      },
-      apply: (r, v) => {
-        const entry = { host: v.host.toLowerCase(), to: v.to };
-        if (v.status !== "301") entry.status = Number(v.status);
-        if (v.keep_path === "no") entry.keep_path = false;
-        setAt(r, "network.redirects", [...(r.network?.redirects || []).filter((x) => x.host !== entry.host), entry]);
-      },
-      remove: (r) => delAt(r, "network.redirects"),
-      disableEffect: "Removes every redirect from the record. Their hosts stay attached to the instance’s Worker: pigeon never detaches them." },
+      remove: (r) => delAt(r, "network.redirects") },
   ];
   // ---- Per-capability pieces (docs/plans/capability-options.md, phase 2). Each catalogue
   // capability's own text, settings, row buttons and dialogs sit in its one entry here (and in
@@ -176,7 +145,6 @@
   // views/options.js, deletes that entry and those functions and never edits the shared
   // rendering. Every key is optional:
   // - adds, what, effect: the row's console areas and text, and Enable's effect.
-  // - placement: false when it runs where `data` runs (no placement choice); placementDefault.
   // - needs(r, home): what it needs before Enable, or undefined for the catalogue's `requires`.
   // - fields(), current(settings), apply(settings, values, home): its own settings in Configure.
   // - configure(ctx, {record, inst, c, editing}): its own dialog instead of Configure's (Enable
@@ -189,37 +157,11 @@
     "data-ingest": {
       adds: ["Ingest › Runs"], what: "Import approved source data into the instance's data store",
       effect: "Review the Spaces scope and estimated cost, then approve the ingest run with a passkey.",
-      acts: (ctx, record) => [
-        button("Bucket connections", () => ingestBucketConnections(ctx, record), { size: "sm" }),
-        record.account?.kind === "linked"
-          ? button(record.data?.multipart_publisher ? "Rotate large-file key" : "Enable large-file uploads", () => largeFileUploads(ctx, record), { size: "sm" }) : null,
-        record.account?.kind === "linked" && !record.data?.multipart_mint && !record.data?.multipart_publisher
-          ? button("Let pigeon mint the large-file key", () => mintLargeFileKey(ctx, record), { size: "sm", variant: "ghost" }) : null,
-      ],
     },
     "data-ingest-email": {
       what: "Enable read-only IMAP backfill",
       effect: "The next Data plan authorizes signed historical imports with a dedicated key.",
-      // Email runs where the data store runs (docs/plans/linked-data.md): only `data` chooses.
-      placement: false,
     },
-    "mcp-federation": {
-      what: "Share approved Jobs reads through the platform MCP connection",
-      configureLabel: "Manage trust",
-      configure: (ctx, { record, editing }) => configureFederation(ctx, record, editing),
-    },
-    jobs: {
-      adds: ["Jobs › Runs"], what: "Inspect this instance’s job history",
-      effect: "Shows instance-owned job history and exports terminal audit records to one private R2 bucket.",
-      needs: (r, home) => (!home && !r.account?.account_id ? "a linked Cloudflare account" : undefined),
-      apply: (settings, v, home) => { if (!home) settings.audit_bucket = v.audit_bucket; },
-      configure: (ctx, { record, inst, c, editing }) => configureJobs(ctx, record, inst, c, editing),
-      status: (record) => (record.jobs.audit_bucket ? null : pill("Audit setup required", "warn")),
-      acts: (ctx, record, { configure }) => [
-        record.jobs.audit_bucket ? null : button("Set up audit storage", () => configure(true), { size: "sm" }),
-      ],
-    },
-    cloud: { what: "Enable Cloud Gateway status for this instance", effect: "Adds cloud_status to the instance’s MCP endpoint." },
     digitalocean: {
       what: "Connect the instance to one DigitalOcean team",
       effect: "Approves the expected team for this instance. Set and verify the token separately with a passkey.",
@@ -256,17 +198,6 @@
         record.cloud.digitalocean.spaces ? button("Spaces", () => digitalOceanConnection(ctx, record, true), { size: "sm" }) : null,
       ],
     },
-    data: {
-      what: "Keep this instance’s data store (an R2 bucket, a D1 database and the Worker that runs it)",
-      effect: "The next instance plan creates them; Separate Worker runs it as {instance}-data, Inline inside the instance’s own Worker.",
-      // The data store's own Worker is its default on a linked instance; every other entry's is inline.
-      placementDefault: "own_worker",
-    },
-    "data-email": {
-      adds: ["Email › Mailboxes"], what: "Receive every address of the instance’s zone into its data store",
-      effect: "The next instance plan shows each DNS record Email Routing adds or removes before your passkey.",
-      placement: false,
-    },
     secrets: { adds: ["Access › Secrets"], what: "List the secrets in this instance’s own Cloudflare account (its Secrets Store)" },
   };
 
@@ -288,9 +219,6 @@
     };
     return (versions?.catalogue || []).filter((e) => (home ? e.opt_in : e.linked) && !e.always && e.name !== "redirects").map((e) => {
       const per = PER_CAPABILITY[e.name] || {};
-      const configurable = !home && per.placement !== false && (e.placements || []).includes("own_worker");
-      const choices = versions.linked_placement_choices?.[e.name] || ["inline"];
-      const placementDefault = per.placementDefault || "inline";
       return {
         ...per,
         cap: e.name, field: fieldOf(e.name), component: e.name,
@@ -304,22 +232,14 @@
         },
         current: (r) => {
           const settings = own(r, e.name);
-          return { placement: placementDefault, ...settings, ...(per.current?.(settings) || {}) };
+          return { ...settings, ...(per.current?.(settings) || {}) };
         },
-        fields: () => [
-          ...(per.fields?.() || []),
-          ...(configurable ? [{
-            key: "placement", label: "Worker placement", options: ["inline", "own_worker"],
-            labels: { inline: "Inline", own_worker: "Separate Worker" },
-            disabled: (option) => !choices.includes(option),
-            hint: choices.includes("own_worker") ? undefined : "Separate Worker requires a linked-account build for this capability.",
-          }] : []),
-        ],
+        // Placement is a declared setting (console/options.rs), drawn by the drawer.
+        fields: () => per.fields?.() || [],
         apply: (r, v) => {
           // The whole entry, its children (`data.email` inside `data`) kept as they are.
           const settings = { ...getAt(r, fieldOf(e.name)) };
           per.apply?.(settings, v, home);
-          if (configurable) settings.placement = v.placement;
           setAt(r, fieldOf(e.name), settings);
         },
         remove: (r) => {
@@ -337,310 +257,15 @@
     else setAt(next, c.field, { state: "enabled", ...Object.fromEntries(Object.entries(values).filter(([, v]) => v !== "" && !(Array.isArray(v) && !v.length))) });
     return next;
   }
-  function withoutCap(r, c) {
+  function withoutCap(r, c, also = dependents(r, c)) {
     const next = clone(r);
-    for (const d of [c, ...dependents(r, c)]) {
+    for (const d of [c, ...also]) {
       if (d.remove) d.remove(next);
       else delAt(next, d.field);
     }
     return next;
   }
   const dependents = (r, c) => (c.dependents || []).map(capNamed).filter((d) => d && on(r, d));
-
-  function ingestBucketConnections(ctx, record, feedback) {
-    const fields = [
-      ["digitalocean", "DigitalOcean Spaces"],
-      ["backblaze", "Backblaze B2"],
-      ["scaleway", "Scaleway Object Storage"],
-    ];
-    const states = {
-      configured: "Credential saved",
-      scope_changed: "Scope changed. Replace the credential.",
-      legacy_spaces_key: "Using the existing Spaces credential",
-      owning_account: "Owning-account key slot",
-      missing: "Credential required",
-    };
-    const args = { instance: record.id };
-    const read = () => ctx.op("data_ingest_connections", args);
-    const content = el("div", { class: "stack", text: "Loading connections…" });
-    const add = button("Add connection", () => editScope(), { variant: "primary" });
-    add.disabled = true;
-    const d = dialog({ title: "Bucket connections", body: [content], actions: [add] });
-    if (feedback) d.say(feedback, true);
-
-    const scopeFacts = (binding) => [
-      ["Provider", fields.find(([value]) => value === binding.provider)?.[1] || binding.provider],
-      ["Region", code(binding.region)], ["Bucket", code(binding.bucket)],
-      ["Prefix", binding.prefix ? code(binding.prefix) : "Entire bucket"],
-    ];
-
-    async function refresh() {
-      add.disabled = true;
-      try {
-        const result = await read();
-        content.replaceChildren(...result.connections.map((connection) => {
-          const { name, binding, state, slot } = connection;
-          const verify = button("Verify", async () => {
-            verify.disabled = true;
-            try {
-              await ctx.op("data_ingest_connection_verify", { ...args, connection: name });
-              d.say(`Verified read access for ${name}.`);
-            } catch (err) {
-              d.say(err.message || String(err), true);
-            } finally {
-              verify.disabled = false;
-            }
-          });
-          const owned = state === "owning_account";
-          verify.disabled = !owned && state !== "configured" && state !== "legacy_spaces_key";
-          return el("div", { class: "section" },
-            el("h3", { text: name }), facts(scopeFacts(binding)),
-            el("p", { class: "muted", text: states[state] || "Credential status unavailable" }),
-            slot ? facts([["Secrets Store slot", code(slot)]]) : null,
-            el("div", { class: "actions" }, [
-              button("Edit source", () => editScope(connection)), verify,
-              !owned ? button(state === "configured" ? "Rotate key" : "Set key", () => editKey(connection, result.version)) : null,
-              !owned && record.account?.kind === "linked" && record.account.account_id && record.data?.placement !== "inline"
-                ? button("Use owning account", () => stageOwner(connection))
-                : null,
-              ...(connection.compute ? [button(connection.compute.generation ? "Rotate compute key" : "Register compute key",
-                () => editCompute(connection, result.version))] : []),
-            ]));
-        }));
-        if (!result.connections.length) {
-          content.append(el("p", { text: "There are no bucket connections on this instance." }));
-        }
-        add.disabled = false;
-      } catch (err) {
-        content.replaceChildren();
-        d.say(err.message || String(err), true);
-      }
-    }
-
-    function editScope(connection) {
-      const old = connection?.binding;
-      const name = input({ name: "name", mono: true, value: connection?.name || "", disabled: !!connection });
-      const provider = el("select", { class: "input", name: "provider" },
-        fields.map(([value, text]) => el("option", { value, text, selected: value === old?.provider })));
-      const region = input({ name: "region", mono: true, value: old?.region || "" });
-      const bucket = input({ name: "bucket", mono: true, value: old?.bucket || "" });
-      const prefix = input({ name: "prefix", mono: true, value: old?.prefix || "" });
-      const project = input({ name: "project", mono: true, value: old?.project || "" });
-      const projectField = field({ label: "Scaleway project ID", control: project });
-      const update = () => { projectField.hidden = provider.value !== "scaleway"; };
-      provider.addEventListener("change", update);
-      update();
-      const title = connection ? `Edit ${connection.name}` : "Add bucket connection";
-      const review = button("Review source", async () => {
-        const alias = name.value.trim();
-        const source = provider.value;
-        if (!/^[a-z](?:[a-z0-9-]{0,46}[a-z0-9])?$/.test(alias)) {
-          return form.say("Enter a lowercase connection name of up to 48 characters using letters, numbers and hyphens.", true);
-        }
-        if (!region.value.trim() || !bucket.value.trim() || (source === "scaleway" && !project.value.trim())) {
-          return form.say("Enter the region, bucket and the provider's required fields.", true);
-        }
-        const b2Name = (old?.provider === "backblaze" && old.name) || alias;
-        if (source === "backblaze" && b2Name.length > 32) {
-          return form.say("Use a name of up to 32 characters for a Backblaze connection.", true);
-        }
-        review.disabled = true;
-        try {
-          const current = await recordOf(ctx);
-          if (!current?.data?.ingest) throw new Error("Enable Data Ingest on this instance first.");
-          const connections = current.data.ingest.connections || {};
-          if (connection ? changes(old, connections[alias]).length : Object.hasOwn(connections, alias)) {
-            throw new Error("This connection changed. Reopen Bucket connections and try again.");
-          }
-          const binding = { provider: source, region: region.value.trim(), bucket: bucket.value.trim() };
-          if (prefix.value) binding.prefix = prefix.value;
-          if (source === "scaleway") binding.project = project.value.trim();
-          if (source === "backblaze") {
-            binding.name = b2Name;
-            if (old?.runtime && old.provider === source) binding.runtime = old.runtime;
-          }
-          const next = clone(current);
-          next.data.ingest.connections = { ...connections, [alias]: binding };
-          if (connection && !changes(old, binding).length) {
-            form.say("The source is unchanged. Use Set key or Rotate key to replace its credential.");
-            return;
-          }
-          form.close();
-          putRecord(ctx, {
-            record: current, next, title, target: [["Connection", code(alias)], ...scopeFacts(binding)],
-            confirmLabel: "Approve source with passkey",
-            effect: "The bucket scope is saved first. You can then verify and save its application key.",
-            onDone: async () => {
-              try {
-                const saved = await read();
-                const updated = saved.connections.find((item) => item.name === alias);
-                if (!updated) throw new Error("The saved connection could not be loaded.");
-                if (updated.state === "owning_account") ingestBucketConnections(ctx, record);
-                else editKey(updated, saved.version);
-              } catch (err) {
-                ingestBucketConnections(ctx, record, err.message || String(err));
-              }
-            },
-          });
-        } catch (err) {
-          form.say(err.message || String(err), true);
-        } finally {
-          review.disabled = false;
-        }
-      }, { variant: "primary" });
-      const form = dialog({
-        title,
-        body: [
-          field({ label: "Connection name", control: name }),
-          field({ label: "Provider", control: provider }),
-          field({ label: "Region", control: region }),
-          field({ label: "Bucket", control: bucket }),
-          field({ label: "Prefix", hint: "Optional. Leave blank to include the entire bucket.", control: prefix }),
-          projectField,
-        ],
-        actions: [button("Back", () => ingestBucketConnections(ctx, record)), review],
-      });
-    }
-
-    async function stageOwner({ name, binding }) {
-      try {
-        const current = await recordOf(ctx);
-        const ingest = current?.data?.ingest;
-        if (!ingest || changes(binding, ingest.connections?.[name]).length
-          || ingest.source_generations?.[name]) {
-          throw new Error("The connection changed. Reopen Bucket connections and try again.");
-        }
-        const bytes = crypto.getRandomValues(new Uint8Array(32));
-        const nextGeneration = btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-        const next = clone(current);
-        next.data.ingest.source_generations = { ...ingest.source_generations, [name]: nextGeneration };
-        putRecord(ctx, {
-          record: current,
-          next,
-          title: `Stage an owning-account key for ${name}`,
-          target: [["Connection", code(name)], ...scopeFacts(binding)],
-          confirmLabel: "Approve key slot with passkey",
-          effect: "Save the new key in your Cloudflare Secrets Store and apply the Data plan. Provider runs require owning-account source support.",
-          onDone: () => ingestBucketConnections(ctx, record),
-        });
-      } catch (err) {
-        d.say(err.message || String(err), true);
-      }
-    }
-
-    function editCompute({ name, binding, compute }, version) {
-      const spaces = binding.provider === "digitalocean";
-      const provider = spaces ? "DigitalOcean" : "Scaleway";
-      const target = [["Instance", code(record.id)], ["Connection", code(name)],
-        spaces ? ["Team", code(compute.team)] : ["Project", code(binding.project)],
-        ["Secrets Store slot", code(compute.slot)]];
-      const review = button("Review registration", async () => {
-        review.disabled = true;
-        try {
-          const result = await ctx.op("data_ingest_connections", { ...args, compute_preview: name });
-          const current = result.connections.find(row => row.name === name)?.compute;
-          if (result.version !== version || current?.slot !== compute.slot || !current.fingerprint) {
-            throw new Error("The approved slot changed. Reopen Bucket connections.");
-          }
-          entry.close();
-          confirm({
-            title: `Register ${provider} compute key`, target,
-            action: `data-ingest-${binding.provider}-compute-register`,
-            id: { instance: record.id, name, version, generation: current.generation, fingerprint: current.fingerprint },
-            confirmLabel: "Register with passkey",
-            onDone: () => setTimeout(() => ingestBucketConnections(ctx, record), 0),
-          });
-        } catch (err) {
-          entry.say(err.message || String(err), true);
-        } finally {
-          review.disabled = false;
-        }
-      }, { variant: "primary" });
-      const entry = dialog({ title: `${provider} compute key`, body: [
-        facts(target),
-        el("p", { text: `In the linked Cloudflare account, create this exact secret in Secrets Store with Workers scope. Its value is ${spaces ? "the team compute token" : "PROJECT_ID:SECRET_KEY"}. Use a new slot for each rotation.` }),
-      ], actions: [button("Back", () => ingestBucketConnections(ctx, record)), review] });
-    }
-
-    function editKey({ name, binding, state, generation }, version) {
-      const access = input({ name: "access-key-id", mono: true, autocomplete: "off", spellcheck: "false" });
-      const secret = input({ name: "secret-access-key", type: "password", mono: true, autocomplete: "off", spellcheck: "false" });
-      confirm({
-        title: `${state === "configured" ? "Rotate" : "Set"} application key for ${name}`,
-        target: [["Instance", code(record.id)], ["Connection", code(name)], ...scopeFacts(binding)],
-        form: el("div", { class: "stack" },
-          field({ label: binding.provider === "backblaze" ? "Application key ID" : "Access key ID", control: access }),
-          field({ label: binding.provider === "backblaze" ? "Application key" : "Secret access key",
-            hint: "Use a read-only key limited to this bucket.", control: secret })),
-        action: "data-ingest-connection-key-set", id: { instance: record.id, name, version, generation },
-        confirmLabel: "Verify and save key with passkey",
-        prepare: async () => {
-          const id = access.value.trim();
-          const key = secret.value.trim();
-          if (!id || !key || id.includes(":")) throw new Error("Enter the key ID and secret.");
-          const value = `${id}:${key}`;
-          return { change: { value }, begin: { digest: await sha256(value) } };
-        },
-        onDone: () => setTimeout(() => ingestBucketConnections(ctx, record), 0),
-      });
-    }
-
-    refresh();
-  }
-
-  // Large-file uploads (docs/plans/multipart-enable.md, manual path): the key is checked against
-  // the Data bucket and stored in the linked Secrets Store (one passkey); then its fingerprint
-  // is proposed as data.multipart_publisher (a second), and the Data plan binds it.
-  function largeFileUploads(ctx, record) {
-    const access = input({ name: "access-key-id", mono: true, autocomplete: "off", spellcheck: "false" });
-    const secret = input({ name: "secret-access-key", type: "password", mono: true, autocomplete: "off", spellcheck: "false" });
-    confirm({
-      title: `${record.data?.multipart_publisher ? "Rotate" : "Enable"} large-file uploads`,
-      target: [["Instance", code(record.id)], ["Data bucket", code(`${record.id}-data`)]],
-      form: el("div", { class: "stack" },
-        field({ label: "Access Key ID", control: access }),
-        field({ label: "Secret Access Key", hint: "An R2 key with Object Read & Write on the Data bucket only.", control: secret })),
-      effect: "Pigeon writes and deletes one scratch object to check the key reaches only the Data bucket, then stores it in the instance's Cloudflare Secrets Store. Next you approve the record change, then the Data plan that binds it.",
-      action: "data-multipart-key-set", id: record.id,
-      confirmLabel: "Verify and save key with passkey",
-      prepare: async () => {
-        const id = access.value.trim();
-        const key = secret.value.trim();
-        if (!id || !key || id.includes(":")) throw new Error("Enter the Access Key ID and Secret.");
-        const value = `${id}:${key}`;
-        return { change: { value }, begin: { digest: await sha256(value) } };
-      },
-      onDone: (done) => setTimeout(async () => {
-        const fingerprint = done?.data?.fingerprint;
-        if (!fingerprint) return ctx.refresh();
-        const current = await recordOf(ctx);
-        const next = clone(current);
-        next.data = { ...(next.data || {}), multipart_publisher: fingerprint };
-        putRecord(ctx, {
-          record: current, next,
-          title: "Bind the large-file key",
-          target: [["Secrets Store slot", code(done.data.slot)]],
-          effect: "Saving this plans the instance; approving that plan binds the key to the Data Worker. Then run data_ingest_multipart_check.",
-          confirmLabel: "Approve record change with passkey",
-        });
-      }, 0),
-    });
-  }
-
-  // The automatic path: the record opts in to data.multipart_mint; the link must also grant
-  // Account API Tokens Write (re-link). Each mint is a step of a plan the person approves.
-  async function mintLargeFileKey(ctx, record) {
-    const current = await recordOf(ctx);
-    const next = clone(current);
-    next.data = { ...(next.data || {}), multipart_mint: true };
-    putRecord(ctx, {
-      record: current, next,
-      title: "Let pigeon mint the large-file key",
-      target: [["Data bucket", code(`${record.id}-data`)]],
-      effect: "Pigeon then mints one Cloudflare API token in this account with R2 object read and write on the Data bucket only, as a step of a plan you approve; a second plan binds it. This needs the link's optional Account API Tokens Write scope, which can create API tokens in the account: re-link and allow it, or use your own key instead.",
-      confirmLabel: "Approve record change with passkey",
-    });
-  }
 
   function digitalOceanConnection(ctx, record, spaces = false) {
     const args = { instance: record.id };
@@ -783,123 +408,6 @@
     refresh();
   }
 
-function configureJobs(ctx, record, inst, c, editing) {
-    const title = editing ? `Set up Jobs audit storage on ${inst.title}` : `Enable Jobs on ${inst.title}`;
-    const review = button("Review bucket", load, { variant: "primary" });
-    const d = dialog({
-      title,
-      body: [el("p", { text: "All jobs on this instance share a private R2 audit bucket in its linked Cloudflare account." })],
-      actions: [button("Cancel", () => d.close()), review],
-    });
-    async function load() {
-      review.disabled = true;
-      d.say("Checking the audit bucket…");
-      try {
-        const plan = await ctx.op("app_jobs_audit_plan", { instance: record.id });
-        if (!d.content.isConnected) return;
-        if (!plan?.bucket || !["create", "reuse"].includes(plan.action)) {
-          throw new Error("Pigeon couldn’t determine which audit bucket action to review.");
-        }
-        const create = plan.action === "create";
-        d.close();
-        putRecord(ctx, {
-          record, next: withCap(record, c, { audit_bucket: plan.bucket }), title, jobsAudit: plan.action,
-          target: [["R2 audit bucket", code(plan.bucket)], ["Cloudflare account", plan.account_name || "This instance’s linked account"],
-            ["Bucket action", create ? "Create a private bucket" : "Reuse the existing private bucket"]],
-          confirmLabel: editing ? "Set up with passkey" : "Enable with passkey",
-          effect: "Pigeon verifies write access before saving Jobs. When a run finishes, Pigeon exports its audit record to this bucket.",
-        });
-      } catch (err) {
-        review.disabled = false;
-        d.say(err.message || String(err), true);
-      }
-    }
-    load();
-  }
-
-function configureFederation(ctx, record, editing) {
-    const name = "mcp-federation";
-    const grants = getAt(record, fieldOf(name))?.federation || [];
-    const tools = [
-      ["digitalocean_droplet_jobs", "List runner checks"],
-      ["digitalocean_droplet_job", "Read a runner check"],
-      ["digitalocean_droplet_status", "Read runner status"],
-    ];
-    const option = (value, text) => el("option", { value, text });
-    const peer = el("select", { class: "input", name: "peer" }, option("", "Loading instances…"));
-    const person = el("select", { class: "input", name: "person" }, option("", "Loading people…"));
-    const app = input({ name: "app", mono: true, spellcheck: "false" });
-    const appField = field({ label: "OAuth app service user ID",
-      hint: "Expand the person’s connected app under Access → People to see its service user ID.", control: app });
-    const appScope = el("select", { class: "input", name: "app_scope",
-      on: { change: () => { appField.hidden = appScope.value === "all"; } } }, [
-      option("specific", "Specific OAuth app"),
-      option("all", "All current and future OAuth apps"),
-    ]);
-    const choices = tools.map(([value, label]) => ({ value, label, control: el("input", { type: "checkbox", checked: true }) }));
-    const title = editing ? "Manage MCP Federation trust" : "Enable MCP Federation";
-    function review(nextGrants, removing) {
-      const next = clone(record);
-      const settings = { ...getAt(next, fieldOf(name)), federation: nextGrants };
-      if (!nextGrants.length) delete settings.federation;
-      setAt(next, fieldOf(name), settings);
-      d.close();
-      putRecord(ctx, {
-        record, next, title: removing ? "Revoke MCP Federation trust" : title,
-        target: [["Capability", code(name)]], danger: removing,
-        confirmLabel: removing ? "Revoke with passkey" : "Approve with passkey",
-        effect: removing ? "Blocks this federation grant on the next call."
-          : nextGrants.at(-1)?.all_apps
-            ? "This grant covers all current and future OAuth apps connected to this person. The peer instance must also approve access."
-            : "The peer instance owner must also approve this person, app and tool access.",
-      });
-    }
-    const add = () => {
-      const scope = appScope.value === "all" ? { all_apps: true } : { app: app.value.trim() };
-      const grant = { peer: peer.value, person: person.value, ...scope,
-        tools: choices.filter(({ control }) => control.checked).map(({ value }) => value) };
-      if (!grant.peer || !grant.person || !(grant.all_apps || grant.app) || !grant.tools.length)
-        return d.say("Select a peer, a person, an app scope, and at least one tool. Enter the app ID for a specific app.", true);
-      if (grants.some((g) => g.peer === grant.peer && g.person === grant.person && g.app === grant.app))
-        return d.say("Revoke the existing grant for this peer, person and app before replacing it.", true);
-      if (grants.length >= 16) return d.say("This instance already has 16 grants.", true);
-      review([...grants, grant], false);
-    };
-    const d = dialog({
-      title,
-      body: [
-        ...grants.map((g, index) => el("div", { class: "section" },
-          facts([["Peer instance", code(g.peer)], ["Person ID", code(g.person)], ["OAuth app scope", g.all_apps ? "All current and future OAuth apps" : code(g.app)],
-            ["Read tools", g.tools.map((tool) => tools.find(([value]) => value === tool)?.[1] || tool).join(", ")]]),
-          button("Revoke grant", () => review(grants.filter((_, i) => i !== index), true), { variant: "danger" }))),
-        field({ label: "Peer instance", control: peer }),
-        field({ label: "Person", control: person }),
-        field({ label: "OAuth app access", control: appScope }),
-        appField,
-        ...choices.map(({ control, label }) => el("label", {}, [control, " ", label])),
-      ],
-      actions: [button("Cancel", () => d.close()), button("Review grant", add, { variant: "primary" })],
-    });
-    const home = record.account?.kind === "home";
-    ctx.op("instances_list").then((instances) => {
-      const peers = instances.filter((instance) => instance.id !== record.id
-        && (home ? instance.account?.kind === "linked" : instance.account?.kind === "home"));
-      peer.replaceChildren(option("", peers.length ? "Select a peer instance" : "No eligible peer instances"),
-        ...peers.map((instance) => option(instance.id, instance.title && instance.title !== instance.id
-          ? `${instance.title} (${instance.id})` : instance.id)));
-    }).catch((error) => {
-      peer.replaceChildren(option("", "Could not load instances"));
-      d.say(error.message, true);
-    });
-    ctx.op("app_federation_people", { instance: record.id }).then((people) => {
-      person.replaceChildren(option("", people.length ? "Select a person" : "No instance members"),
-        ...people.map((member) => option(member.id, member.name || member.id)));
-    }).catch((error) => {
-      person.replaceChildren(option("", "Could not load people"));
-      d.say(error.message, true);
-    });
-  }
-
   // ---- Capabilities (M2).
   function capabilities(ctx) {
     const inst = ctx.instance;
@@ -916,9 +424,12 @@ function configureFederation(ctx, record, editing) {
       label: "Capabilities", noun: "capabilities", signal: ctx.signal,
       empty: "This instance has no record to change.",
       columns: [
-        { label: "Capability", cell: (row) => [el("strong", { class: "mono", text: row.cap }), el("span", { class: "sub", text: row.what })] },
+        { label: "Capability", cell: (row) => [el("strong", { class: "mono", text: row.cap }), el("span", { class: "sub", text: row.what || row.listed?.about || "" })] },
         { label: "Options", cell: (row) => (row.listed && options ? options.optionsRow(row.listed) : el("span", { class: "muted", text: "—" })) },
-        { label: "Adds to the console", cell: (row) => (row.adds?.length ? row.adds.map((t) => tag(t)) : el("span", { class: "muted", text: "—" })) },
+        { label: "Adds to the console", cell: (row) => {
+          const adds = row.adds?.length ? row.adds : row.listed?.adds || [];
+          return adds.length ? adds.map((t) => tag(t)) : el("span", { class: "muted", text: "—" });
+        } },
         { label: "Runs", cell: (row) => row.runs || el("span", { class: "muted", text: "—" }) },
         { label: "Record field", cls: "mono", cell: (row) => row.field || "—" },
         { label: "Pin → selected", cell: (row) => row.pinText },
@@ -962,7 +473,7 @@ function configureFederation(ctx, record, editing) {
       options.drawer({
         instance: inst.id, capability: c.cap, edits,
         onChanged: () => ctx.refresh(),
-        onDisable: async () => { state.record = (await edits.load()) || state.record; disable(c); },
+        onDisable: async (answer) => { state.record = (await edits.load()) || state.record; disable(c, answer); },
         onEnable: async () => { state.record = (await edits.load()) || state.record; configure(c, false); },
       });
     }
@@ -1003,7 +514,7 @@ function configureFederation(ctx, record, editing) {
           acts = [
             step ? button("Upgrade", () => upgrade(c, step), { ...sm, variant: view ? "primary" : undefined }) : null,
             ...(listedRow?.declared ? [] : [
-              c.fields(record).length || c.configureLabel
+              c.fields?.(record)?.length || c.configureLabel
                 ? button(c.configureLabel || "Configure", () => configure(c, true), { ...sm, variant: "ghost" }) : null,
               ...(c.acts?.(ctx, record, { configure: (editing) => configure(c, editing) }) || []),
               button("Disable", () => disable(c), { ...sm, variant: "danger" }),
@@ -1081,7 +592,7 @@ function configureFederation(ctx, record, editing) {
       if (c.configure) return c.configure(ctx, { record: state.record, inst, c, editing });
       const r = state.record;
       const now = profileOf(r, c);
-      const fields = c.fields(r);
+      const fields = c.fields?.(r) || [];
       const controls = fields.map((f) => {
         const value = now[f.key] ?? (f.key === "site" ? r.site?.publishing?.site : "");
         const control = f.options
@@ -1133,13 +644,16 @@ function configureFederation(ctx, record, editing) {
       });
     }
 
-    function disable(c) {
+    // `answer`: the drawer's, whose Danger zone says what Disable also removes and what it does.
+    function disable(c, answer) {
       const r = state.record;
-      const also = dependents(r, c);
+      const also = answer
+        ? answer.danger.also_removes.map((cap, i) => capNamed(cap) || { cap, field: answer.danger.also_remove_fields[i], adds: [] })
+        : dependents(r, c);
       putRecord(ctx, {
-        record: r, next: withoutCap(r, c), title: `Disable ${c.cap} on ${inst.title}`, danger: true, confirmLabel: "Disable with passkey",
+        record: r, next: withoutCap(r, c, also), title: `Disable ${c.cap} on ${inst.title}`, danger: true, confirmLabel: "Disable with passkey",
         target: [["Capability", code(c.cap)], also.length && ["Also disables", also.map((d) => d.cap).join(", ")]].filter(Boolean),
-        effect: c.disableEffect || `Removes ${[c, ...also].flatMap((d) => d.adds).join(", ")} from this instance’s console and ${[c, ...also].map((d) => d.cap).join(" and ")} from its MCP tools. Nothing in the account is deleted.`,
+        effect: answer?.danger.effect || c.disableEffect || `Removes ${[c, ...also].flatMap((d) => d.adds).join(", ")} from this instance’s console and ${[c, ...also].map((d) => d.cap).join(" and ")} from its MCP tools. Nothing in the account is deleted.`,
       });
     }
 

@@ -17,6 +17,27 @@ build began, and how the build is split.
     There is no regex crate in the Worker.
   - `Connection::Collection` has an `id`; `Input::Pair` names its two parts.
   - `Options` gains `on: On`, `effect` (Disable's sentence) and `rules: &[Rule]` (not serialized).
+  - Phase 3: `Kind::Choice` gains `default` (the choice an absent value means: a redirect's
+    `301`). The resolver shows it for an absent field, and that choice's `json` is null, so
+    choosing it writes the setting absent. A placement's default is the catalogue's for the
+    instance (`own_worker` for the data store on a linked instance, else `inline`; home's
+    deployed one). Server-only: `SettingAnswer.value` keeps its meaning. A toggle has no default:
+    the clients write its `false` as absent, so a setting whose absent value means yes (a
+    redirect's `keep_path`) is a choice of Yes and No with default Yes.
+  - Phase 3: a `rows` setting of a list may have an empty `key`: rows with no one distinct
+    column (federation grants, kept distinct by `federation`'s rule).
+  - Phase 3: a capability's secret slots (`Capability::secrets()`) are credentials in its drawer
+    on home (whose Secrets Store `secret-set` writes), after its declared connections: state from
+    `secrets_list`, expiry from `credentials_expiry`. A link that lacks the capability's scope
+    (`relink_for`) adds a `needs_action` credential row, "Re-link to allow …", with no `set`.
+  - Phase 3: `Source::Instances` answers federation's eligible peers (home with the linked
+    instances, a linked one with home), `Source::Members` only to a person who may manage the
+    instance, and `Source::JobsAuditBuckets` the one bucket `app_jobs_audit_plan` reviews (to an
+    operator, in one drawer), whose choice carries `{"jobs_audit": "create"|"reuse"}`.
+  - Phase 3: federation's read tools are a `list` with a pattern, not a choice of
+    `Source::FederationTools`: a choice holds one value, and a grant's `tools` are several.
+  - Phase 3: a drawer whose capability is off writes the answer's `enable` at its field with the
+    settings it sets, so setting publishing's site and approving turns publishing on.
 - Recorded answers: `src/capabilities/src/console/web/fixtures/capability_options.<capability>.json`
   for `redirects`, `digitalocean`, `data-ingest` and `source` (nothing declared), and
   `capabilities_options.json` for the list. The fixture loader picks the file by the `capability`

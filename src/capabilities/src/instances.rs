@@ -1771,10 +1771,16 @@ impl Capability for Instances {
                 "instances_list" => Ok(to_value(listed(cx).await?)),
                 manifest::TOOL => manifest::console_manifest(cx, args).await,
                 crate::console::options_read::DRAWER => {
-                    crate::console::options_read::capability_options(cx, args).await
+                    crate::console::options_read::capability_options(cx, args, &self.passkeys.host)
+                        .await
                 }
                 crate::console::options_read::LIST => {
-                    crate::console::options_read::capabilities_options(cx, args).await
+                    crate::console::options_read::capabilities_options(
+                        cx,
+                        args,
+                        &self.passkeys.host,
+                    )
+                    .await
                 }
                 "instance_propose" => self.propose(cx, args).await,
                 "instance_plan" => self.plan(cx, args).await,

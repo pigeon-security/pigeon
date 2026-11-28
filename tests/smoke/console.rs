@@ -4589,7 +4589,17 @@ mod email {
     /// and the roles the tools need: reads are viewer's, writes operator's.
     #[test]
     fn email_record_rules_and_tool_roles() {
-        use pigeon_capabilities::catalogue::problems;
+        // A record's capability problems: the catalogue's, and its declarations' rules
+        // (console::options), as `record::validate` finds both.
+        let problems = |r: &pigeon_capabilities::instances::record::Instance| -> Vec<String> {
+            let mut out = pigeon_capabilities::catalogue::problems(r);
+            out.extend(
+                pigeon_capabilities::console::options::problems(r)
+                    .into_iter()
+                    .map(|p| p.message),
+            );
+            out
+        };
         use pigeon_capabilities::email::{self, with_address, with_forward};
         use pigeon_capabilities::membership::{Role, tool_need};
 

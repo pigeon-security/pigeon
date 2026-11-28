@@ -11,7 +11,10 @@ use worker::{Env, Method, Result};
 use crate::{
     Context,
     console::write::Write,
-    instances::{self, record::Instance},
+    instances::{
+        self,
+        record::{CapabilitySettings, Instance},
+    },
     users::directory,
 };
 
@@ -75,48 +78,67 @@ pub fn binding<'a>(record: &'a Instance, name: &str) -> Result<&'a Binding> {
     Ok(found)
 }
 
-pub fn field_problems(record: &Instance, capability: &str) -> Vec<String> {
-    let settings = &record.capabilities[capability];
+/// Why capability `capability` other than Data Ingest may not hold bucket connections or source
+/// generations, when it does: a field-placement check for `catalogue::problems`, which runs
+/// for every capability (Data Ingest's own rules run only while it is on).
+pub fn misplaced(capability: &str, settings: &CapabilitySettings) -> Option<String> {
+    (capability != super::NAME
+        && (!settings.connections.is_empty() || !settings.source_generations.is_empty()))
+    .then(|| "Data Ingest supports up to 32 named bucket connections.".into())
+}
+
+/// What is wrong with Data Ingest's bucket connections on `record`, each as `(path, message)`
+/// with its path under `data.ingest`: `connections` (the count), `source_generations`,
+/// `source_generations.<name>` and `connections.<name>`.
+pub fn problems(record: &Instance) -> Vec<(String, String)> {
+    let Some(settings) = record.capabilities.get(super::NAME) else {
+        return Vec::new();
+    };
     let connections = &settings.connections;
     let generations = &settings.source_generations;
-    if connections.is_empty() && generations.is_empty() {
-        return Vec::new();
-    }
-    if capability != super::NAME || connections.len() > 32 || generations.len() > 32 {
-        return vec!["Data Ingest supports up to 32 named bucket connections.".into()];
+    if connections.len() > 32 || generations.len() > 32 {
+        return vec![(
+            "connections".into(),
+            "Data Ingest supports up to 32 named bucket connections.".into(),
+        )];
     }
     let mut problems = Vec::new();
     if !generations.is_empty() && owning_account(record).is_none() {
-        problems.push(
+        problems.push((
+            "source_generations".into(),
             "Owning-account source keys require a linked account with a standalone Data Worker."
                 .into(),
-        );
+        ));
     }
     for (name, generation) in generations {
         if !valid_generation(generation) || !connections.contains_key(name) {
-            problems.push(format!(
-                "Invalid owning-account source generation for {name}."
+            problems.push((
+                format!("source_generations.{name}"),
+                format!("Invalid owning-account source generation for {name}."),
             ));
         }
     }
     problems.extend(connections.iter().filter_map(|(name, binding)| {
+        let path = format!("connections.{name}");
         if !valid_name(name) {
-            return Some(format!("Invalid bucket connection name {name}."));
+            return Some((path, format!("Invalid bucket connection name {name}.")));
         }
         if let Err(error) = binding.validate() {
-            return Some(format!("{name}: {error}"));
+            return Some((path, format!("{name}: {error}")));
         }
         match binding {
-            Binding::DigitalOcean(_) if crate::digitalocean::team(record).is_none() => {
-                Some(format!("{name} requires an approved DigitalOcean team."))
-            }
+            Binding::DigitalOcean(_) if crate::digitalocean::team(record).is_none() => Some((
+                path,
+                format!("{name} requires an approved DigitalOcean team."),
+            )),
             Binding::Backblaze(source)
                 if crate::data_store::settings(record)
                     .and_then(|data| data.backup.as_ref())
                     .is_some_and(|backup| backup.bucket.eq_ignore_ascii_case(&source.bucket)) =>
             {
-                Some(format!(
-                    "{name} must use a bucket separate from the Data backup."
+                Some((
+                    path,
+                    format!("{name} must use a bucket separate from the Data backup."),
                 ))
             }
             _ => None,

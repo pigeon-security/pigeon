@@ -2,18 +2,15 @@
   "instance": "docs",
   "capability": "site_passkeys",
   "title": "Site passkeys",
-  "about": "Gate a site’s platform subdomains behind visitor passkeys",
+  "about": "Gate a site's platform subdomains behind visitor passkeys",
   "declared": true,
   "on": true,
+  "on_kind": "non_empty",
+  "enable": null,
   "read_only": false,
   "version": 4,
   "field": "site.passkeys",
-  "facts": [
-    [
-      "Needs",
-      "publishing"
-    ]
-  ],
+  "facts": [],
   "attention": null,
   "settings": [
     {
@@ -24,16 +21,16 @@
       "kind": "rows",
       "mono": false,
       "pattern": null,
-      "max": 8,
+      "max": 1,
       "optional": false,
       "shown_if": null,
       "shown": true,
       "value": [
         {
-          "site": "staging",
           "allow": [
             "site"
-          ]
+          ],
+          "site": "docs"
         }
       ],
       "choices": [],
@@ -58,11 +55,6 @@
               "value": "docs",
               "label": "docs",
               "json": "docs"
-            },
-            {
-              "value": "staging",
-              "label": "staging",
-              "json": "staging"
             }
           ],
           "key": null,
@@ -76,8 +68,8 @@
           "hint": "Comma-separated user ids, or site for every visitor you invite.",
           "kind": "list",
           "mono": true,
-          "pattern": "^(site|[a-z0-9_-]{1,64})$",
-          "max": 0,
+          "pattern": "^[^\\s,]{1,128}$",
+          "max": 128,
           "optional": false,
           "shown_if": null,
           "shown": true,
@@ -91,23 +83,12 @@
     }
   ],
   "connections": [],
-  "checks": [
-    {
-      "kind": "read",
-      "id": "visitors",
-      "label": "Visitors",
-      "read": {
-        "op": "app_site_visitors",
-        "args": {
-          "instance": "docs"
-        }
-      }
-    }
-  ],
+  "checks": [],
   "danger": {
     "can_disable": true,
-    "effect": "Removes the passkey gate; the sites answer every visitor again.",
-    "also_removes": []
+    "effect": "Removes the passkey gate; the site answers every visitor again.",
+    "also_removes": [],
+    "also_remove_fields": []
   },
   "problems": [],
   "save": {
@@ -118,8 +99,7 @@
     "change": null
   },
   "reads": [
-    "capability_options",
-    "app_site_visitors"
+    "capability_options"
   ],
   "writes": [
     "instance-put"

@@ -39,7 +39,18 @@ use crate::instances::record::Instance;
 
 /// Every declaration, by capability name. Phase 1 lands it empty; each capability's phase adds
 /// its line here and its `OPTIONS` in its own module.
-pub const DECLARED: &[(&str, &Options)] = &[];
+pub const DECLARED: &[(&str, &Options)] = &[
+    ("publishing", &crate::instances::publishing::OPTIONS),
+    ("site_passkeys", &crate::site_passkeys::OPTIONS),
+    ("redirects", &crate::instances::redirects::OPTIONS),
+    ("ci", &crate::ci::OPTIONS),
+    (crate::cloud_scope::NAME, &crate::cloud_scope::OPTIONS),
+    (crate::data_store::NAME, &crate::data_store::OPTIONS),
+    (crate::catalogue::JOBS, &crate::jobs_audit::OPTIONS),
+    (crate::federation::NAME, &crate::federation::OPTIONS),
+    (crate::email::NAME, &crate::email::OPTIONS),
+    (crate::ingest::NAME, &crate::ingest::OPTIONS),
+];
 
 /// The declaration for `capability`, if it has one.
 pub fn declared(capability: &str) -> Option<&'static Options> {
@@ -142,8 +153,13 @@ pub enum Kind {
         /// The longest value, in characters; 0 for no limit.
         max: u16,
     },
-    /// A select (more than four choices) or a segmented control.
-    Choice { choices: Choices },
+    /// A select (more than four choices) or a segmented control. `default`: the choice an absent
+    /// value means (a redirect's `301`): the resolver shows it for an absent field, and choosing
+    /// it writes the setting as absent.
+    Choice {
+        choices: Choices,
+        default: Option<&'static str>,
+    },
     /// `false` is written as absent, as the record does.
     Toggle,
     /// Comma-separated in the field; an array in the record.
@@ -152,7 +168,8 @@ pub enum Kind {
         pattern: Option<Pattern>,
         max: u16,
     },
-    /// A list of rows (redirects), or a map keyed by the `key` column (site.passkeys).
+    /// A list of rows (redirects), or a map keyed by the `key` column (site.passkeys). A list
+    /// whose rows have no one distinct column (federation grants) has `key` empty.
     Rows {
         key: &'static str,
         map: bool,
@@ -201,7 +218,8 @@ pub enum Source {
     Zones,
     /// The instance's members (`app_federation_people`).
     Members,
-    /// Peer instances (`instances_list`, without this one).
+    /// The peer instances federation may name (`instances_list`): home's are the linked ones,
+    /// a linked instance's home.
     Instances,
     /// The read tools federation may share (`federation::READS`).
     FederationTools,
@@ -373,9 +391,92 @@ pub const fn choice(
         hint: "",
         kind: Kind::Choice {
             choices: Choices::Fixed(choices),
+            default: None,
         },
         optional: false,
         shown_if: None,
+    }
+}
+
+/// A fixed choice whose absent value means `default`.
+pub const fn choice_default(
+    path: &'static str,
+    label: &'static str,
+    choices: &'static [(&'static str, &'static str)],
+    default: &'static str,
+) -> Setting {
+    Setting {
+        kind: Kind::Choice {
+            choices: Choices::Fixed(choices),
+            default: Some(default),
+        },
+        ..choice(path, label, choices)
+    }
+}
+
+/// A choice resolved on the server for the instance.
+pub const fn choice_from(path: &'static str, label: &'static str, source: Source) -> Setting {
+    Setting {
+        path,
+        label,
+        hint: "",
+        kind: Kind::Choice {
+            choices: Choices::From(source),
+            default: None,
+        },
+        optional: false,
+        shown_if: None,
+    }
+}
+
+pub const fn optional(s: Setting) -> Setting {
+    Setting {
+        optional: true,
+        ..s
+    }
+}
+
+/// The capability's placement: absent is the catalogue's default, so it is never missing.
+pub const fn placement(hint: &'static str) -> Setting {
+    Setting {
+        path: "placement",
+        label: "Worker placement",
+        hint,
+        kind: Kind::Placement,
+        optional: false,
+        shown_if: None,
+    }
+}
+
+pub const fn list(path: &'static str, label: &'static str, pattern: Pattern, max: u16) -> Setting {
+    Setting {
+        path,
+        label,
+        hint: "",
+        kind: Kind::List {
+            mono: true,
+            pattern: Some(pattern),
+            max,
+        },
+        optional: false,
+        shown_if: None,
+    }
+}
+
+/// A text with a pattern and a maximum length.
+pub const fn mono_max(
+    path: &'static str,
+    label: &'static str,
+    pattern: Pattern,
+    max: u16,
+) -> Setting {
+    Setting {
+        kind: Kind::Text {
+            mono: true,
+            pattern: Some(pattern),
+            max,
+        },
+        ..mono(path, label, pattern)
     }
 }
 
@@ -760,9 +861,20 @@ fn check_setting(
     };
     let label = setting.label;
     let value = at(base, setting.path);
-    // A toggle's `false` is written as absent: it is never missing.
+    // A toggle's `false` is written as absent, and a choice with a default (a placement's is
+    // the catalogue's) means it when absent: none is ever missing.
     if !is_set(value) {
-        if !setting.optional && !matches!(setting.kind, Kind::Toggle) {
+        if !setting.optional
+            && !matches!(
+                setting.kind,
+                Kind::Toggle
+                    | Kind::Placement
+                    | Kind::Choice {
+                        default: Some(_),
+                        ..
+                    }
+            )
+        {
             problem(out, &path, format!("{label} is required."));
         }
         return;
@@ -807,6 +919,7 @@ fn check_setting(
         },
         Kind::Choice {
             choices: Choices::Fixed(choices),
+            ..
         } => {
             let text = text_of(value).unwrap_or_default();
             if !choices.iter().any(|(v, _)| *v == text) {
@@ -846,7 +959,8 @@ fn check_setting(
             let mut seen = std::collections::BTreeSet::new();
             for (i, row) in rows.iter().enumerate() {
                 let row_path = join(&path, &i.to_string());
-                if let Some(k) = text_of(at(row, key))
+                if !key.is_empty()
+                    && let Some(k) = text_of(at(row, key))
                     && !seen.insert(k.to_ascii_lowercase())
                 {
                     problem(

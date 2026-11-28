@@ -14,7 +14,8 @@
  *   drawer's `save` (instance-put) with {record} and any chosen ChoiceAnswer.change.
  * - credentialRow(credential, ...): a credential's state, never its value; Set or Replace sends
  *   its declared `set` write through confirm({prepare}) (the digest at begin, the value at
- *   finish); Verify runs its `verify` read.
+ *   finish), or, when its change arrives filled in, approves it as it is; Verify runs its
+ *   `verify` read.
  * - collection(connection, ...): items in the record (bucket connections), each with its own
  *   settings and credentials.
  * - checkRow(check, ...): a read check's answer, or a planned check's facts with Start/Cancel.
@@ -254,14 +255,28 @@
       pill(text, tone),
       el("div", { class: "item-acts" }, verify, set));
   }
+  // A write's answer may say what comes next (a fingerprint to bind): shown once it is done.
+  const doneWith = (onDone) => (done) => {
+    const next = done?.data?.next;
+    if (typeof next === "string" && next) toast(next);
+    setTimeout(onDone, 0);
+  };
   function setCredential(c, instance, onDone) {
+    const target = [["Instance", code(instance)], ["Credential", c.label], c.scope && ["Scope", c.scope]].filter(Boolean);
+    // A `set` whose change arrives filled in (a key registered from where it already is) has
+    // no value to type: it is approved as it is.
+    if (c.set.change != null) {
+      confirm({ title: c.set.title, target, action: c.set.action, id: c.set.target, change: c.set.change,
+        danger: c.set.destructive, confirmLabel: "Approve with passkey", onDone: doneWith(onDone) });
+      return;
+    }
     const secret = (name, label) => input({ name, type: "password", mono: true, autocomplete: "off", spellcheck: "false", "aria-label": label });
     const pair = c.input?.kind === "pair";
     const first = secret("first", pair ? c.input.first : c.label);
     const second = pair ? secret("second", c.input.second) : null;
     confirm({
       title: c.set.title,
-      target: [["Instance", code(instance)], ["Credential", c.label], c.scope && ["Scope", c.scope]].filter(Boolean),
+      target,
       form: el("div", { class: "opt-stack" },
         field({ label: pair ? c.input.first : c.label, control: first }),
         pair ? field({ label: c.input.second, control: second }) : null,
@@ -275,7 +290,7 @@
         const value = pair ? `${a}${c.input.sep}${b}` : a;
         return { change: { value }, begin: { digest: await sha256(value) } };
       },
-      onDone: () => setTimeout(onDone, 0),
+      onDone: doneWith(onDone),
     });
   }
 
@@ -491,6 +506,12 @@
             }
             edits.setAt(out, at, item);
           }
+        }
+        // Off, with settings set: the field also gets what turns it on (`{state: "enabled"}`),
+        // so setting a site, say, and approving enables the capability with it.
+        const now = edits.getAt(out, answer.field);
+        if (!answer.on && answer.enable && JSON.stringify(now) !== JSON.stringify(edits.getAt(record, answer.field))) {
+          edits.setAt(out, answer.field, { ...(now || {}), ...answer.enable });
         }
         return out;
       }

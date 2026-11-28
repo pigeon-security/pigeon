@@ -6132,7 +6132,18 @@ fn digitalocean_droplet_plan_is_opted_in_and_passkey_bound() {
 /// records are listed in the plan.
 #[test]
 fn data_and_email_on_linked_instances() {
-    use pigeon_capabilities::catalogue::{Placement, placement, problems};
+    use pigeon_capabilities::catalogue::{Placement, placement};
+    // A record's capability problems: the catalogue's, and its declarations' rules
+    // (console::options), as `record::validate` finds both.
+    let problems = |r: &pigeon_capabilities::instances::record::Instance| -> Vec<String> {
+        let mut out = pigeon_capabilities::catalogue::problems(r);
+        out.extend(
+            pigeon_capabilities::console::options::problems(r)
+                .into_iter()
+                .map(|p| p.message),
+        );
+        out
+    };
     use pigeon_capabilities::instances::data_plan::{
         DataParts, DnsRecord, SeenData, data_parts, data_refusal, data_steps, routing_adds,
     };

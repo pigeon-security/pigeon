@@ -131,50 +131,86 @@ pub fn valid_destination(address: &str) -> bool {
         && !address.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// What is wrong with capability `name`'s email fields on `record`.
-pub fn field_problems(record: &Instance, name: &str, s: &CapabilitySettings) -> Vec<String> {
+/// Why capability `name` other than Email may not hold its fields, when it does: a
+/// field-placement check for `catalogue::problems`, which runs for every capability (Email's
+/// own rules, [`RULES`], run only while it is on).
+pub fn misplaced(name: &str, s: &CapabilitySettings) -> Option<String> {
+    (name != NAME && (s.domain.is_some() || !s.addresses.is_empty() || s.forward.is_some())).then(
+        || format!("The capability \"{name}\" does not accept a domain, addresses or forward."),
+    )
+}
+
+/// What is wrong with Email's fields on `record`, each as `(path, message)` with its path under
+/// `data.email`: `domain`, `addresses.<index>.local`, `addresses.<index>.forward`, `forward.to`.
+pub fn field_problems(record: &Instance) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if name != NAME {
-        if s.domain.is_some() || !s.addresses.is_empty() || s.forward.is_some() {
-            out.push(format!(
-                "The capability \"{name}\" does not accept a domain, addresses or forward."
-            ));
-        }
+    let Some(s) = settings(record) else {
         return out;
-    }
+    };
     match domain(record) {
-        None => out.push("Email needs a domain: the record has no zone.".into()),
-        Some(d) if !record.zones.iter().any(|z| z.eq_ignore_ascii_case(&d)) => out.push(format!(
-            "Email's domain {d} is not one of the instance's zones."
+        None => out.push((
+            "domain".into(),
+            "Email needs a domain: the record has no zone.".into(),
+        )),
+        Some(d) if !record.zones.iter().any(|z| z.eq_ignore_ascii_case(&d)) => out.push((
+            "domain".into(),
+            format!("Email's domain {d} is not one of the instance's zones."),
         )),
         Some(_) => {}
     }
     let mut seen = std::collections::BTreeSet::new();
-    for a in &s.addresses {
+    for (i, a) in s.addresses.iter().enumerate() {
         if !valid_local(&a.local) {
-            out.push(format!(
-                "\"{}\" is not a listed address: use 1 to 64 of a-z, 0-9, '.', '_' and '-', not \
-                 \"{CATCH_ALL}\".",
-                a.local
+            out.push((
+                format!("addresses.{i}.local"),
+                format!(
+                    "\"{}\" is not a listed address: use 1 to 64 of a-z, 0-9, '.', '_' and '-', \
+                     not \"{CATCH_ALL}\".",
+                    a.local
+                ),
             ));
         }
         if !seen.insert(a.local.clone()) {
-            out.push(format!("The address \"{}\" is listed twice.", a.local));
+            out.push((
+                format!("addresses.{i}.local"),
+                format!("The address \"{}\" is listed twice.", a.local),
+            ));
         }
         if let Some(f) = &a.forward
             && !valid_destination(f)
         {
-            out.push(format!("\"{f}\" is not a forward destination address."));
+            out.push((
+                format!("addresses.{i}.forward"),
+                format!("\"{f}\" is not a forward destination address."),
+            ));
         }
     }
     if let Some(f) = &s.forward
         && let Some(to) = &f.to
         && !valid_destination(to)
     {
-        out.push(format!("\"{to}\" is not a forward destination address."));
+        out.push((
+            "forward.to".into(),
+            format!("\"{to}\" is not a forward destination address."),
+        ));
     }
     out
 }
+
+fn field_rule(record: &Instance) -> Vec<crate::console::options::Problem> {
+    field_problems(record)
+        .into_iter()
+        .map(|(path, message)| crate::console::options::Problem {
+            capability: NAME.into(),
+            path,
+            message,
+        })
+        .collect()
+}
+
+/// Email's cross-field rules (docs/plans/capability-options.md, phase 5), its [`OPTIONS`]
+/// `rules`.
+pub const RULES: &[crate::console::options::Rule] = &[field_rule];
 
 /// The record with listed address `local` added (or removed when `remove`), its forward kept.
 pub fn with_address(
@@ -444,6 +480,7 @@ impl Email {
         let record = self.on(cx, args).await?;
         let remove = args["remove"].as_bool().unwrap_or(false);
         let next = with_address(&record, arg(args, "local")?, remove).map_err(bad)?;
+        refuse_problems(&next)?;
         self.propose(cx, next).await
     }
 
@@ -460,7 +497,23 @@ impl Email {
             return Err(bad("give `to` (null to clear) or `scope`"));
         }
         let next = with_forward(&record, args["local"].as_str(), to, scope).map_err(bad)?;
+        refuse_problems(&next)?;
         self.propose(cx, next).await
+    }
+}
+
+/// Refuses `next` when its Email settings have a problem the declarations find
+/// (`console::options::problems`), as the console drawer refuses them.
+fn refuse_problems(next: &Instance) -> Result<()> {
+    let found: Vec<String> = crate::console::options::problems(next)
+        .into_iter()
+        .filter(|p| p.capability == NAME)
+        .map(|p| p.message)
+        .collect();
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(bad(found.join(" ")))
     }
 }
 
@@ -619,3 +672,83 @@ impl Capability for Email {
         })
     }
 }
+
+fn listed_local(local: &str) -> bool {
+    valid_local(local)
+}
+
+fn destination(address: &str) -> bool {
+    valid_destination(address)
+}
+
+const DESTINATION: crate::console::options::Pattern = crate::console::options::Pattern {
+    regex: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+    check: destination,
+};
+
+/// Email's simple settings (docs/plans/capability-options.md): the listed addresses, and
+/// forwarding. Its cross-field rules are [`RULES`].
+const SETTINGS: &[crate::console::options::Setting] = {
+    use crate::console::options::{
+        Kind, Pattern, Setting, choice_default, hint, mono_max, optional,
+    };
+    &[
+        Setting {
+            path: "addresses",
+            label: "Mailbox",
+            hint: "Each listed address is its own mailbox.",
+            kind: Kind::Rows {
+                key: "local",
+                map: false,
+                max: 0,
+                columns: &[
+                    hint(
+                        mono_max(
+                            "local",
+                            "Address",
+                            Pattern {
+                                regex: "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?$",
+                                check: listed_local,
+                            },
+                            64,
+                        ),
+                        "The part before @: 1 to 64 of a-z, 0-9, '.', '_' and '-'.",
+                    ),
+                    hint(
+                        optional(mono_max("forward", "Forward to", DESTINATION, 254)),
+                        "Where this address's mail is forwarded, if anywhere.",
+                    ),
+                ],
+            },
+            optional: true,
+            shown_if: None,
+        },
+        hint(
+            choice_default(
+                "forward.scope",
+                "Forward",
+                &[("listed", "Listed addresses"), ("all", "Every message")],
+                "listed",
+            ),
+            "Which mail goes to the forward address.",
+        ),
+        hint(
+            optional(mono_max("forward.to", "Forward to", DESTINATION, 254)),
+            "An address outside the zone; leave blank to keep mail only in the data store.",
+        ),
+    ]
+};
+
+/// Email's options (docs/plans/capability-options.md).
+pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
+    on: crate::console::options::On::Entry,
+    effect: "Stops receiving the zone's mail; stored messages stay in the data store.",
+    summary: &[crate::console::options::Summary::Rows {
+        path: "addresses",
+        show: "{local}",
+    }],
+    settings: SETTINGS,
+    connections: &[],
+    checks: &[],
+    rules: RULES,
+};

@@ -98,3 +98,87 @@ pub fn lines(instance: &Instance) -> Vec<String> {
         })
         .collect()
 }
+
+fn is_target(to: &str) -> bool {
+    super::record::redirect_target(to).is_ok()
+}
+
+/// Redirects' options (docs/plans/capability-options.md): one rows setting, the field itself.
+/// An absent `status` is 301 and an absent `keep_path` yes, as the record reads them; choosing
+/// either writes it absent. `record::validate` checks the rest (zones, loops, other instances).
+pub const OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{
+        Kind, On, Options, Pattern, Setting, Summary, choice_default, hint, mono,
+    };
+    Options {
+        on: On::NonEmpty,
+        effect: "Removes every redirect from the record. Their hosts stay attached to the \
+                 instance's Worker: pigeon never detaches them.",
+        summary: &[Summary::Rows {
+            path: "",
+            show: "{host} → {to}",
+        }],
+        settings: &[Setting {
+            path: "",
+            label: "Redirects",
+            hint: "",
+            kind: Kind::Rows {
+                key: "host",
+                map: false,
+                max: super::record::MAX_REDIRECTS as u16,
+                columns: &[
+                    hint(
+                        mono(
+                            "host",
+                            "Host",
+                            Pattern {
+                                regex: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$",
+                                check: super::record::dns_name,
+                            },
+                        ),
+                        "A hostname in the instance’s zones. An existing host’s redirect is replaced.",
+                    ),
+                    hint(
+                        mono(
+                            "to",
+                            "Redirect to",
+                            Pattern {
+                                regex: "^https://[^/?#@\\s]+(/[^?#\\s]*)?$",
+                                check: is_target,
+                            },
+                        ),
+                        "An https:// URL, with no query or fragment.",
+                    ),
+                    hint(
+                        choice_default(
+                            "status",
+                            "Status",
+                            &[
+                                ("301", "301"),
+                                ("302", "302"),
+                                ("307", "307"),
+                                ("308", "308"),
+                            ],
+                            "301",
+                        ),
+                        "301 and 308 are permanent; 302 and 307 temporary.",
+                    ),
+                    hint(
+                        choice_default(
+                            "keep_path",
+                            "Keep path",
+                            &[("true", "Yes"), ("false", "No")],
+                            "true",
+                        ),
+                        "Append the request’s path and query to the URL.",
+                    ),
+                ],
+            },
+            optional: false,
+            shown_if: None,
+        }],
+        connections: &[],
+        checks: &[],
+        rules: &[],
+    }
+};
