@@ -98,19 +98,23 @@
           "choices": [
             {
               "value": "301",
-              "label": "301"
+              "label": "301",
+              "json": 301
             },
             {
               "value": "302",
-              "label": "302"
+              "label": "302",
+              "json": 302
             },
             {
               "value": "307",
-              "label": "307"
+              "label": "307",
+              "json": 307
             },
             {
               "value": "308",
-              "label": "308"
+              "label": "308",
+              "json": 308
             }
           ],
           "key": null,

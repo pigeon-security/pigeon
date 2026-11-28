@@ -492,8 +492,12 @@ pub struct SettingAnswer {
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct ChoiceAnswer {
+    /// The choice as the clients compare and show it.
     pub value: String,
     pub label: String,
+    /// The choice as the record stores it, which the client writes: `301` (a number) for a
+    /// redirect's status; null to write the setting as absent (the record's default).
+    pub json: Value,
     /// Merged into the `instance-put` change when this is chosen: `{"jobs_audit": "create"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<Value>,
