@@ -12,7 +12,7 @@ each producer keeps its records, and Jobs reads them through one adapter each.
 | --- | --- | --- |
 | a | Server: `jobs_list` and `jobs_get` (adapters, sharded runs grouped, filters, viewer access), the Jobs view registered for any producer, and the "Stopped (cap)" label with its own audit outcome | landing (`ms93eyXJFezIV6cl`) |
 | b | Console: the Jobs page per the approved mock-up, Ingest removed from the nav, old Ingest URLs redirect to Jobs with Kind Copy, "Plan …" buttons through a console write of `data_ingest_plan` | in progress |
-| c | iOS: the unified Jobs list and read-only detail; IngestScreen removed; `ios-check` CI job | planned |
+| c | iOS: the unified Jobs list and read-only detail; IngestScreen removed; `ios-check` CI job | in progress |
 
 ## Server (slice a)
 

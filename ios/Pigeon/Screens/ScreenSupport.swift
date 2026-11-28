@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 
 // Helpers shared by the phase A screens (Inbox, Overview, Capabilities, Site, Storage, Source,
-// CI, Metrics, Ingest). Formatting follows the web console's views (`views/*.js`).
+// CI, Metrics, Jobs). Formatting follows the web console's views (`views/*.js`).
 
 /// The console's short formats: ages, deadlines, sizes, counts and durations.
 enum ConsoleFormat {

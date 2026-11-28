@@ -30,7 +30,6 @@ enum AreaRegistry {
         case "source": SourceScreen(context: context)
         case "ci": CIScreen(context: context)
         case "metrics": MetricsScreen(context: context)
-        case "ingest": IngestScreen(context: context)
         case "jobs": JobsScreen(context: context)
         case "email": EmailScreen(context: context)
         case "sessions": SessionsScreen(context: context)
@@ -57,7 +56,6 @@ enum AreaSymbol {
         case "ci": return "checkmark.circle"
         case "metrics": return "chart.xyaxis.line"
         case "jobs": return "list.bullet.clipboard"
-        case "ingest": return "square.and.arrow.down"
         case "email": return "envelope"
         case "capabilities": return "puzzlepiece.extension"
         case "sessions": return "waveform.path.ecg"
