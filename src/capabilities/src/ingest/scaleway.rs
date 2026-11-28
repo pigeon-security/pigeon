@@ -64,6 +64,23 @@ impl Lifecycle {
     pub(super) fn uses_broker(&self) -> bool {
         self.broker_origin.is_some()
     }
+
+    /// What Jobs reads of the run's lifecycle (docs/plans/jobs-unified.md).
+    pub(crate) fn facts(&self, facts: &mut crate::jobs::IngestFacts) {
+        facts.deadline_ms = Some(self.deadline_ms);
+        facts.audit_status = Some(self.audit_status);
+        facts.managed = true;
+        if let Some(t) = &self.terminal {
+            facts.terminal = Some(crate::jobs::Ended {
+                outcome: crate::to_value(t.outcome)
+                    .as_str()
+                    .unwrap_or("failed")
+                    .into(),
+                finished_ms: Some(t.finished_ms as i64),
+                counters: None,
+            });
+        }
+    }
 }
 
 fn terminal(run: &RunRecord, outcome: PipelineOutcome, report: Option<Report>) -> PipelineTerminal {
@@ -197,7 +214,9 @@ async fn runner_outcome(
         let outcome = match report.state {
             RunState::Done => PipelineOutcome::Succeeded,
             RunState::Failed => PipelineOutcome::Failed,
-            RunState::Stopped => PipelineOutcome::Cancelled,
+            // A person's stop sets the terminal record first (`request_stop`): a stopped
+            // report on its own is the runner stopping at its cap.
+            RunState::Stopped => PipelineOutcome::StoppedAtCap,
             _ => return Ok(None),
         };
         return Ok(Some(terminal(run, outcome, Some(report))));

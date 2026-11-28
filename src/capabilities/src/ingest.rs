@@ -23,6 +23,7 @@ pub mod scaleway_source;
 pub mod throughput;
 
 pub const NAME: &str = "data-ingest";
+/// Ingest › Runs, until Jobs › Runs replaces it (docs/plans/jobs-unified.md, slice b).
 const INGEST_VIEWS: &[crate::instances::tools::View] = &[crate::instances::tools::View {
     area: "ingest",
     id: "runs",
@@ -30,8 +31,9 @@ const INGEST_VIEWS: &[crate::instances::tools::View] = &[crate::instances::tools
     order: 10,
     since: None,
 }];
-
-const DATA_TOOLS: &[crate::instances::tools::Registration] = &[
+const INGEST_AND_JOBS_VIEWS: &[crate::instances::tools::View] =
+    &[INGEST_VIEWS[0], crate::jobs::VIEWS[0]];
+const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
     crate::instances::tools::Registration {
         name: connections::LIST,
         description: None,
@@ -93,18 +95,34 @@ const DATA_TOOLS: &[crate::instances::tools::Registration] = &[
     },
 ];
 
-fn data_enabled(record: &instances::record::Instance) -> bool {
+/// The ingest tools and Jobs' reads, for an instance whose `jobs` capability is off: Jobs ›
+/// Runs is then this capability's (docs/plans/jobs-unified.md).
+const DATA_AND_JOBS: [crate::instances::tools::Registration; 10] = [
+    DATA_TOOLS[0],
+    DATA_TOOLS[1],
+    DATA_TOOLS[2],
+    DATA_TOOLS[3],
+    DATA_TOOLS[4],
+    DATA_TOOLS[5],
+    DATA_TOOLS[6],
+    DATA_TOOLS[7],
+    crate::jobs::TOOLS[0],
+    crate::jobs::TOOLS[1],
+];
+
+pub(crate) fn data_enabled(record: &instances::record::Instance) -> bool {
     record.capabilities.contains_key(NAME) && crate::data_store::enabled(record)
 }
 
 pub fn data_instance_tools(
     instance: &instances::record::Instance,
 ) -> serde_json::Result<crate::instances::tools::Enabled> {
-    Ok(crate::instances::tools::Enabled::when(
-        data_enabled(instance),
-        DATA_TOOLS,
-        INGEST_VIEWS,
-    ))
+    let on = data_enabled(instance);
+    Ok(if crate::jobs::owned(instance) {
+        crate::instances::tools::Enabled::when(on, &DATA_TOOLS, INGEST_VIEWS)
+    } else {
+        crate::instances::tools::Enabled::when(on, &DATA_AND_JOBS, INGEST_AND_JOBS_VIEWS)
+    })
 }
 
 /// The source and destination a legacy run (a declared [`Target`], not `data-ingest`) copies.
@@ -487,6 +505,16 @@ impl Ingest {
 
     fn host_name(&self) -> &str {
         &self.passkeys.host
+    }
+
+    /// The instance's linked account, checked against its record: what Jobs reads run
+    /// documents through.
+    pub(crate) async fn linked_account(
+        &self,
+        env: &Env,
+        record: &instances::record::Instance,
+    ) -> Result<pigeon_core::Account> {
+        self.checked_link(env, record).await
     }
 
     /// The commit to build: the argument, else the Worker's own build commit.
@@ -1857,6 +1885,26 @@ impl Capability for Ingest {
                 json!({ "instance": instance, "run": run }),
                 &["instance", "run"],
             ),
+            tool(
+                crate::jobs::LIST,
+                "Everything the instance ran on temporary compute, newest first: ingest runs \
+                 (copy, dry run, continuation, pick-ups) and runner checks, each with its \
+                 provider, state, progress, estimated cost and audit export. Read-only.",
+                json!({
+                    "instance": instance,
+                    "kind": { "type": "string", "description": "copy (with continuations), dry_run, continuation, pickup, too_large_pickup, failed_pickup or runner_check." },
+                    "provider": { "type": "string", "enum": ["cloudflare", "digitalocean", "scaleway"] },
+                    "state": { "type": "string", "description": "queued, running, cleaning_up, done, failed, stopped, gone, active or ended." },
+                }),
+                &["instance"],
+            ),
+            tool(
+                crate::jobs::GET,
+                "One job of jobs_list: what it did, its stage timings and the plans a person \
+                 could ask for next (continue, pick up large or failed files). Read-only.",
+                json!({ "instance": instance, "id": { "type": "string", "description": "The job's id from jobs_list." } }),
+                &["instance", "id"],
+            ),
         ]
     }
 
@@ -1898,6 +1946,8 @@ impl Capability for Ingest {
                 "data_ingest_status" => self.status(cx, args).await,
                 "data_ingest_report" => self.report(cx, args).await,
                 "data_ingest_stop" => self.stop(cx, args).await,
+                crate::jobs::LIST => crate::jobs::list(self, cx.env, args).await,
+                crate::jobs::GET => crate::jobs::get(self, cx.env, args).await,
                 other => Err(unknown(other)),
             }
         })

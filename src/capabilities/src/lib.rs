@@ -23,6 +23,7 @@ pub mod federation;
 pub mod github;
 pub mod ingest;
 pub mod instances;
+pub mod jobs;
 pub mod jobs_audit;
 pub mod land;
 pub mod ledger;

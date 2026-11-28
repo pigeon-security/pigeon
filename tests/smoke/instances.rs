@@ -2610,7 +2610,9 @@ fn core_ingest_plans_hosts_and_estimates() {
             "data_ingest_start",
             "data_ingest_status",
             "data_ingest_report",
-            "data_ingest_stop"
+            "data_ingest_stop",
+            "jobs_list",
+            "jobs_get"
         ]
     );
     let slots: Vec<String> = cap.secrets().into_iter().map(|s| s.name).collect();

@@ -802,6 +802,62 @@ struct ManagedRun {
     /// The sharded run this shard belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    /// When a person asked to stop the run (`data_ingest_stop`), so the runner stopping itself
+    /// at its cap reads apart from it (docs/plans/jobs-unified.md). None on older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_requested_ms: Option<i64>,
+}
+
+impl ManagedRun {
+    /// Whether `terminal` is the runner stopping itself at its cap, not a requested stop.
+    fn capped(&self, terminal: &Terminal) -> bool {
+        terminal.outcome == Outcome::Cancelled
+            && crate::jobs::capped(
+                self.started_ms,
+                self.deadline_ms,
+                terminal.finished_ms,
+                self.stop_requested_ms.is_some(),
+            )
+    }
+}
+
+/// What Jobs reads of a managed run (docs/plans/jobs-unified.md): read-only.
+pub(crate) async fn facts(
+    env: &Env,
+    instance: &str,
+    run: &str,
+    facts: &mut crate::jobs::IngestFacts,
+) -> Result<bool> {
+    let Some((_, state)) = current_managed(env, instance, run).await? else {
+        return Ok(false);
+    };
+    facts.deadline_ms = Some(state.deadline_ms);
+    facts.stop_requested = state.stop_requested_ms.is_some();
+    facts.audit_status = Some(state.audit_status);
+    facts.shards = state.shards.clone();
+    facts.parent = state.parent.clone();
+    facts.connection = state
+        .execution
+        .connection
+        .as_ref()
+        .map(|pin| pin.name.clone());
+    facts.containers = state.execution.shards.max(1);
+    facts.managed = true;
+    if let Some(terminal) = &state.terminal {
+        facts.terminal = Some(crate::jobs::Ended {
+            outcome: if state.capped(terminal) {
+                "stopped_at_cap".into()
+            } else {
+                to_value(terminal.outcome)
+                    .as_str()
+                    .unwrap_or("failed")
+                    .into()
+            },
+            finished_ms: Some(terminal.finished_ms),
+            counters: Some(terminal.counters.clone()),
+        });
+    }
+    Ok(true)
 }
 
 /// The shard runs of `run`, when it was split.
@@ -1016,6 +1072,7 @@ pub(crate) async fn start(
                 .as_ref()
                 .map(|s| s.parent.clone())
                 .filter(|_| sharded),
+            stop_requested_ms: None,
         };
         keep(
             env,
@@ -1137,13 +1194,19 @@ pub(crate) async fn status(env: &Env, instance: &str, run: &str) -> Result<Optio
 /// Requests cancellation on the recorded Data Worker. A stopped request and confirmed
 /// container exit are distinct until the durable runtime publishes its terminal notice.
 pub(crate) async fn stop(env: &Env, instance: &str, run: &str) -> Result<Option<Value>> {
-    let Some((_, state)) = current_managed(env, instance, run).await? else {
+    let Some((previous, mut state)) = current_managed(env, instance, run).await? else {
         return Ok(None);
     };
     if state.terminal.is_some() {
         return Ok(Some(
             json!({ "run": run, "state": "ended", "audit_status": state.audit_status }),
         ));
+    }
+    // A person's stop, kept so it reads apart from the runner stopping at its cap. A lost
+    // race only loses the mark; the stop itself goes ahead.
+    if state.stop_requested_ms.is_none() {
+        state.stop_requested_ms = Some(now_ms());
+        replace(env, run, previous, &state).await?;
     }
     if !state.shards.is_empty() {
         let mut shards = Vec::new();
@@ -1177,7 +1240,7 @@ pub(crate) async fn stop(env: &Env, instance: &str, run: &str) -> Result<Option<
     })))
 }
 
-fn pipeline_terminal(terminal: &Terminal) -> PipelineTerminal {
+fn pipeline_terminal(terminal: &Terminal, capped: bool) -> PipelineTerminal {
     let elapsed_ms = terminal
         .finished_ms
         .saturating_sub(terminal.started_ms)
@@ -1191,6 +1254,7 @@ fn pipeline_terminal(terminal: &Terminal) -> PipelineTerminal {
         outcome: match terminal.outcome {
             Outcome::Succeeded => PipelineOutcome::Succeeded,
             Outcome::Failed => PipelineOutcome::Failed,
+            Outcome::Cancelled if capped => PipelineOutcome::StoppedAtCap,
             Outcome::Cancelled => PipelineOutcome::Cancelled,
             Outcome::TimedOut => PipelineOutcome::TimedOut,
         },
@@ -1295,7 +1359,7 @@ pub async fn callback(env: &Env, host: &str, mut req: Request) -> Result<Respons
         &notice.instance,
         (&state.execution.account, &state.execution.audit_bucket),
         PipelineKind::BackblazeIngest,
-        &pipeline_terminal(&terminal),
+        &pipeline_terminal(&terminal, state.capped(&terminal)),
     )
     .await;
     let stored = state.audit_status == ExportStatus::Stored;
@@ -1345,7 +1409,7 @@ async fn finish_sharded(
             instance,
             (&state.execution.account, &state.execution.audit_bucket),
             PipelineKind::BackblazeIngest,
-            &pipeline_terminal(&terminal),
+            &pipeline_terminal(&terminal, state.capped(&terminal)),
         )
         .await;
         if !replace(env, parent, previous, &state).await? {

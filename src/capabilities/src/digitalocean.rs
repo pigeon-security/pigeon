@@ -10,7 +10,7 @@ use crate::console::write::Write;
 use crate::instances::{
     self,
     record::Instance,
-    tools::{Enabled, Registration, View},
+    tools::{Enabled, Registration},
 };
 use crate::{Call, Capability, Context, catalogue, users::directory};
 
@@ -66,14 +66,37 @@ const SPACES_AND_HEALTH: &[Registration] = &[
     HEALTH_TOOL,
 ];
 
+/// With runner checks on an instance with neither the `jobs` capability nor Data Ingest,
+/// Jobs › Runs and its reads are this capability's (docs/plans/jobs-unified.md).
+const ACCOUNT_HEALTH_JOBS: &[Registration] = &[
+    TOOLS[0],
+    TOOLS[1],
+    HEALTH_TOOL,
+    crate::jobs::TOOLS[0],
+    crate::jobs::TOOLS[1],
+];
+const SPACES_HEALTH_JOBS: &[Registration] = &[
+    SPACES_TOOLS[0],
+    SPACES_TOOLS[1],
+    SPACES_TOOLS[2],
+    SPACES_TOOLS[3],
+    HEALTH_TOOL,
+    crate::jobs::TOOLS[0],
+    crate::jobs::TOOLS[1],
+];
+
 pub fn instance_tools(record: &Instance) -> serde_json::Result<Enabled> {
-    let tools = match (spaces::binding(record).is_some(), health::enabled(record)) {
-        (true, true) => SPACES_AND_HEALTH,
-        (true, false) => SPACES_TOOLS,
-        (false, true) => ACCOUNT_AND_HEALTH,
-        (false, false) => &TOOLS,
+    let health = health::enabled(record);
+    let jobs = health && !crate::jobs::owned(record) && !crate::ingest::data_enabled(record);
+    let (tools, views) = match (spaces::binding(record).is_some(), health, jobs) {
+        (true, _, true) => (SPACES_HEALTH_JOBS, crate::jobs::VIEWS),
+        (false, _, true) => (ACCOUNT_HEALTH_JOBS, crate::jobs::VIEWS),
+        (true, true, false) => (SPACES_AND_HEALTH, &[][..]),
+        (true, false, false) => (SPACES_TOOLS, &[][..]),
+        (false, true, false) => (ACCOUNT_AND_HEALTH, &[][..]),
+        (false, false, false) => (&TOOLS[..], &[][..]),
     };
-    Ok(Enabled::when(team(record).is_some(), tools, &[]))
+    Ok(Enabled::when(team(record).is_some(), tools, views))
 }
 
 /// Jobs owns historical inspection independently of current provider connections.
@@ -89,18 +112,13 @@ pub fn jobs_instance_tools(record: &Instance) -> serde_json::Result<Enabled> {
             description: None,
             arguments: &["id"],
         },
+        crate::jobs::TOOLS[0],
+        crate::jobs::TOOLS[1],
     ];
-    const VIEWS: &[View] = &[View {
-        area: "jobs",
-        id: "runs",
-        title: "Runs",
-        order: 10,
-        since: None,
-    }];
     Ok(Enabled::when(
-        catalogue::hosted_enabled(record, catalogue::JOBS),
+        crate::jobs::owned(record),
         HISTORY_TOOLS,
-        VIEWS,
+        crate::jobs::VIEWS,
     ))
 }
 

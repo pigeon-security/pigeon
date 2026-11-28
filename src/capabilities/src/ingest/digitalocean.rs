@@ -910,6 +910,59 @@ pub(super) async fn runs(env: &Env, instance: &str) -> Result<Vec<RunRecord>> {
         .collect()
 }
 
+/// What Jobs reads of the instance's DigitalOcean runs (docs/plans/jobs-unified.md): read-only.
+pub(crate) async fn facts(
+    env: &Env,
+    instance: &str,
+) -> Result<Vec<(RunRecord, crate::jobs::IngestFacts)>> {
+    let rows: Vec<String> = serde_json::from_value(
+        directory(
+            env,
+            "data-ingest.droplet.list",
+            json!({"instance":instance}),
+        )
+        .await?,
+    )?;
+    let time = now();
+    let word = |v: Value| v.as_str().map(str::to_string);
+    rows.into_iter()
+        .map(|raw| {
+            let job: Run = serde_json::from_str(&raw)?;
+            checked_job_for(&job, instance)?;
+            let estimated = match &job.terminal {
+                Some(t) => t.estimated_usd_micros.unwrap_or(0) as f64 / 1_000_000.0,
+                None => estimated_cost(
+                    elapsed(
+                        job.droplet_attempt_ms,
+                        Some(job.droplet_deleted_ms.unwrap_or(time)),
+                    ),
+                    elapsed(
+                        job.volume_attempt_ms,
+                        Some(job.volume_deleted_ms.unwrap_or(time)),
+                    ),
+                    job.plan.volume_gib,
+                ),
+            };
+            let facts = crate::jobs::IngestFacts {
+                job: Some(serde_json::to_value(&job.plan.job)?),
+                deadline_ms: Some(job.deadline_ms as i64),
+                audit_status: Some(job.audit),
+                stage: word(serde_json::to_value(job.stage)?),
+                managed: true,
+                estimated_usd: Some(estimated),
+                terminal: job.outcome.map(|outcome| crate::jobs::Ended {
+                    outcome: word(serde_json::to_value(outcome).unwrap_or_default())
+                        .unwrap_or_else(|| "failed".into()),
+                    finished_ms: job.terminal.as_ref().map(|t| t.finished_ms as i64),
+                    counters: None,
+                }),
+                ..Default::default()
+            };
+            Ok((run_record(&job), facts))
+        })
+        .collect()
+}
+
 async fn read_document(env: &Env, host: &str, job: &Run, path: &str) -> Result<Option<Vec<u8>>> {
     let link =
         crate::linked::account_for_bound(env, host, &job.plan.job.instance, &job.plan.account)
@@ -1349,7 +1402,9 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                 let outcome = match report.state {
                     RunState::Done => Some(PipelineOutcome::Succeeded),
                     RunState::Failed => Some(PipelineOutcome::Failed),
-                    RunState::Stopped => Some(PipelineOutcome::Cancelled),
+                    // A person's stop is recorded by `cancel` before the report; a stopped
+                    // report on its own is the runner stopping at its cap.
+                    RunState::Stopped => Some(PipelineOutcome::StoppedAtCap),
                     _ => None,
                 };
                 if let Some(outcome) = outcome {

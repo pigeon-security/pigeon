@@ -32,6 +32,9 @@ pub enum PipelineOutcome {
     Failed,
     Cancelled,
     TimedOut,
+    /// The runner stopped itself at its approved time or write cap, with a checkpoint to
+    /// continue from (docs/plans/jobs-unified.md). Older records say `cancelled` for this.
+    StoppedAtCap,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

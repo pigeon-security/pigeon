@@ -84,6 +84,12 @@ pub const READS: &[(&str, &[&str])] = &[
     // Ingest › Runs lists an instance's runs here: `data_ingest_status` would also delete the VM of
     // a run that has ended, so the console never calls it.
     ("app_ingest_runs", &["instance"]),
+    // Jobs › Runs (docs/plans/jobs-unified.md): every job of the instance, and one job.
+    (
+        crate::jobs::LIST,
+        &["instance", "kind", "provider", "state"],
+    ),
+    (crate::jobs::GET, &["instance", "id"]),
     // Email (docs/plans/email.md): the instance's mailboxes and messages, read from its data
     // Worker. The writes (`data_email_address_set`, `data_email_forward_set`) are never reads.
     ("data_email_status", &["instance"]),
@@ -140,6 +146,8 @@ pub const INSTANCE_OPS: &[&str] = &[
     "data_ingest_report",
     "data_ingest_connections",
     "data_ingest_connection_verify",
+    crate::jobs::LIST,
+    crate::jobs::GET,
 ];
 
 /// The arguments read `name` may take, when it is one.
