@@ -492,8 +492,12 @@ pub struct SettingAnswer {
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct ChoiceAnswer {
+    /// The choice as the clients compare and show it.
     pub value: String,
     pub label: String,
+    /// The choice as the record stores it, which the client writes: `301` (a number) for a
+    /// redirect's status; null to write the setting as absent (the record's default).
+    pub json: Value,
     /// Merged into the `instance-put` change when this is chosen: `{"jobs_audit": "create"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<Value>,
@@ -505,7 +509,7 @@ pub struct ChoiceAnswer {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConnectionAnswer {
-    Credential(CredentialAnswer),
+    Credential(Box<CredentialAnswer>),
     Collection {
         id: String,
         path: String,
@@ -560,20 +564,24 @@ pub enum CheckAnswer {
         label: String,
         read: Read,
     },
-    Planned {
-        id: String,
-        label: String,
-        /// `unavailable` (what it needs is not set), `ready`, `running`, `done` or `failed`.
-        state: String,
-        /// Why it is unavailable, or the last result, in words.
-        note: Option<String>,
-        facts: Vec<(String, String)>,
-        status: Read,
-        /// Start with the plan's fingerprint resolved; null unless `ready`.
-        start: Option<Write>,
-        /// Cancel with the run id resolved; null unless `running`.
-        cancel: Option<Write>,
-    },
+    Planned(Box<PlannedAnswer>),
+}
+
+/// A planned check, resolved (boxed in [`CheckAnswer`]; serialized flat beside its `kind`).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PlannedAnswer {
+    pub id: String,
+    pub label: String,
+    /// `unavailable` (what it needs is not set), `ready`, `running`, `done` or `failed`.
+    pub state: String,
+    /// Why it is unavailable, or the last result, in words.
+    pub note: Option<String>,
+    pub facts: Vec<(String, String)>,
+    pub status: Read,
+    /// Start with the plan's fingerprint resolved; null unless `ready`.
+    pub start: Option<Write>,
+    /// Cancel with the run id resolved; null unless `running`.
+    pub cancel: Option<Write>,
 }
 
 /// The Danger zone: the same for every capability.

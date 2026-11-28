@@ -51,15 +51,18 @@
           "choices": [
             {
               "value": "digitalocean",
-              "label": "DigitalOcean Spaces"
+              "label": "DigitalOcean Spaces",
+              "json": "digitalocean"
             },
             {
               "value": "backblaze",
-              "label": "Backblaze B2"
+              "label": "Backblaze B2",
+              "json": "backblaze"
             },
             {
               "value": "scaleway",
-              "label": "Scaleway"
+              "label": "Scaleway",
+              "json": "scaleway"
             }
           ],
           "key": null,
