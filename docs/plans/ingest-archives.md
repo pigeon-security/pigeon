@@ -10,8 +10,8 @@ Related: [ingest-head-of-line.md](ingest-head-of-line.md) (the window and the ba
 
 | Slice | What | Needs | State |
 | --- | --- | --- | --- |
-| 1 | Document and package formats (`.docx`, `.epub`, `.jar`, ...) kept whole, never opened | runner image + pin | built, landing |
-| 2 | Archive members through the worker pool: batched lookups, pooled uploads, the walk off the coordinator; archive timings | runner image + pin | building |
+| 1 | Document and package formats (`.docx`, `.epub`, `.jar`, ...) kept whole, never opened | runner image + pin | landing (`Wgdj_fw2PPW4dksN`) |
+| 2 | Archive members through the worker pool: batched lookups, pooled uploads, the walk off the coordinator; archive timings (in the Jobs console too) | runner image + pin | built, landing |
 
 Neither slice changes the Data Worker: the new manifest field and counter are optional, and an
 older Data Worker ignores them (no new flag value, which it could not parse).
@@ -115,9 +115,11 @@ every limit, depth limit, encrypted and symlink members skipped, unsafe paths fl
 write-budget stop (a member's spent grant fails the member, a listed object's stops the run).
 
 **Timings** (`timings` in `status.json`/`report.json`, absent in older runs): `archive_walk`
-(time the walk spends extracting and hashing, with member bytes), `archive_wait` (time the
-walk waits for room or for a nested zip's answer), `archives_in_flight_max` and
-`members_in_flight_max`.
+(one pass per archive opened, nested included; the time the walk spends opening, extracting
+and hashing, with the members' bytes; counted as worker time, so it can be the bottleneck),
+`archive_wait` (time the walk waits for room or for a nested zip's answer) and
+`members_in_flight_max`. The Jobs console lists `archive_walk` as "Unpack archives" with the
+other stages.
 
 Weighed and not chosen: extracting several archives at once (the second archive's verdict
 depends on the first's members, so its walk would be speculative and need undoing); recording
@@ -132,10 +134,19 @@ members out of order (breaks the serial-equals-parallel guarantee and the checkp
 - `ingest_keeps_document_containers_whole`: `.docx`/`.xlsx`/`.epub`/`.jar` and a misnamed
   document stored whole and not opened, a renamed real zip opened, a document inside a backup
   zip kept whole, counters, both engines agree.
-- Slice 2: archives in the serial/parallel equivalence (nested zips, a bomb, too many entries,
-  encrypted and symlink members, the depth limit, members too large for the run, duplicates
-  within an archive and against loose files, failing member uploads, dry runs); a big archive
-  no longer stalls the objects listed after it; a stop mid-archive loses and repeats nothing.
+- `ingest_archives_match_the_serial_engine`: serial against 2, 5, 16 and 64 threads, live,
+  dry and with a size cap: nested zips past the depth limit, a bomb, too many entries,
+  encrypted and symlink members, an unsafe path, an unreadable nested zip, a member over one
+  multipart part and too large for the run, duplicates within an archive and against loose
+  files before and after it, a member R2 holds, a conflict, a failing member upload, an archive
+  R2 holds, a listed copy of a nested zip. Same report, lines, parts, checkpoint, blobs.
+- `ingest_big_archive_does_not_stall_the_run`: 300 members with slow uploads: uploads run many
+  at once (the old engine: one), the objects after the archive are read while it is unpacked,
+  the archive timings count it, and the result is the serial engine's.
+- `ingest_stop_mid_archive_loses_and_repeats_nothing`,
+  `ingest_checkpoint_never_passes_an_unfinished_archive`: a stop while members upload; no
+  checkpoint passes the archive before all its members are recorded; a continuation records
+  every object once, in order.
 
 ## Shipping
 

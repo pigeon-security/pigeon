@@ -3269,3 +3269,568 @@ fn ingest_keeps_document_containers_whole() {
         }
     }
 }
+
+/// `n` bytes that do not compress, from `seed`.
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// A zip whose first member is marked encrypted (bit 0 set by hand in the central directory).
+fn encrypted_zip() -> Vec<u8> {
+    let mut enc = zip_with(&[
+        ("secret.txt", b"classified\n", false),
+        ("open.txt", b"open member\n", false),
+    ]);
+    let cd = enc.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    enc[cd + 8] |= 1;
+    enc
+}
+
+/// A zip holding a symlink, a directory and a file.
+fn symlink_zip() -> Vec<u8> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let o = SimpleFileOptions::default();
+    w.add_symlink("link", "target.txt", o).unwrap();
+    w.add_directory("empty-dir/", o).unwrap();
+    w.start_file("target.txt", o).unwrap();
+    w.write_all(b"symlink target\n").unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+/// Archives with every kind of member: duplicates within an archive and against loose files
+/// listed before and after it, nested zips past the depth limit, an encrypted member, a
+/// symlink, an unsafe path, a document, a gzip, a member R2 holds, a conflict, a member whose
+/// first upload fails, a large member, an unreadable nested zip, a bomb, an archive with too
+/// many entries, an archive R2 holds, and a listed copy of a nested zip; with objects after.
+/// The large member only when `big` (it is slow to deflate in a debug build).
+fn archive_planted(big: bool) -> MemSource {
+    let deep3 = zip_with(&[("level3.txt", b"three levels down\n", true)]);
+    let deep2 = zip_with(&[
+        ("level2.txt", b"two levels down\n", true),
+        ("deep3.zip", &deep3, false),
+    ]);
+    let inner = zip_with(&[
+        ("inner-a.txt", b"inner a\n", true),
+        ("deep2.zip", &deep2, false),
+        ("loose-dup.txt", b"a loose file\n", true),
+        ("bad.zip", b"PK\x03\x04 not a zip at all", false),
+    ]);
+    let doc = office("word/document.xml", "a document in a backup");
+    // Over one multipart part inflated, about half that deflated (a ratio far under the bomb
+    // limit), so a run taking 12 MiB reads the backup and skips this member.
+    let big_bytes = if big {
+        let mut b = noise(7, 8 << 20);
+        b.resize(pigeon_ingest::engine::LARGE_BYTES as usize + 100, 0);
+        b
+    } else {
+        b"small stand-in\n".to_vec()
+    };
+    let enc = encrypted_zip();
+    let links = symlink_zip();
+    let mut members: Vec<(String, Vec<u8>, bool)> = vec![
+        ("docs/a.txt".into(), b"member a\n".to_vec(), true),
+        ("docs/a-again.txt".into(), b"member a\n".to_vec(), true),
+        ("docs/loose.txt".into(), b"a loose file\n".to_vec(), true),
+        (
+            "docs/later.txt".into(),
+            b"listed later too\n".to_vec(),
+            true,
+        ),
+        ("../evil.txt".into(), b"unsafe path\n".to_vec(), true),
+        ("inner.zip".into(), inner.clone(), false),
+        ("enc.zip".into(), enc, false),
+        ("links.zip".into(), links, false),
+        ("report.docx".into(), doc, false),
+        ("data.gz".into(), b"\x1f\x8b\x08\x00 gzip".to_vec(), false),
+        ("known.txt".into(), b"already in r2\n".to_vec(), true),
+        ("conflict.bin".into(), b"conflicting\n".to_vec(), true),
+        ("flaky.txt".into(), b"flaky member\n".to_vec(), true),
+        ("flaky-again.txt".into(), b"flaky member\n".to_vec(), true),
+        ("big.bin".into(), big_bytes, true),
+    ];
+    for i in 0..40 {
+        members.push((
+            format!("m/{i:02}.txt"),
+            format!("member {i}\n").into_bytes(),
+            true,
+        ));
+    }
+    let refs: Vec<(&str, &[u8], bool)> = members
+        .iter()
+        .map(|(n, b, d)| (n.as_str(), b.as_slice(), *d))
+        .collect();
+    let backup = zip_with(&refs);
+    let bomb = zip_with(&[
+        ("ok.txt", b"before the bomb\n", true),
+        ("zeros.bin", &vec![0u8; 3 << 20], true),
+        ("after.txt", b"after the bomb\n", true),
+    ]);
+    let many_members: Vec<(String, Vec<u8>)> = (0..150)
+        .map(|i| (format!("n/{i:03}"), format!("many {i}\n").into_bytes()))
+        .collect();
+    let many_refs: Vec<(&str, &[u8], bool)> = many_members
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice(), true))
+        .collect();
+    let many = zip_with(&many_refs);
+    let known_zip = zip_with(&[("only-in-known.txt", b"only in the known zip\n", true)]);
+    let mut objs = BTreeMap::new();
+    objs.insert("a/loose.txt".to_string(), b"a loose file\n".to_vec());
+    objs.insert("b/backup.zip".to_string(), backup);
+    objs.insert("c/later.txt".to_string(), b"listed later too\n".to_vec());
+    objs.insert("c/known.zip".to_string(), known_zip.clone());
+    objs.insert("d/bomb.zip".to_string(), bomb);
+    objs.insert("e/many.zip".to_string(), many);
+    objs.insert("f/inner-copy.zip".to_string(), inner);
+    for i in 0..30 {
+        objs.insert(format!("g/{i:02}"), format!("after {i}\n").into_bytes());
+    }
+    MemSource {
+        objs,
+        page: 4,
+        jitter_us: 200,
+    }
+}
+
+/// R2 for [`archive_planted`]: holding a member's blob and the known zip, a conflicting blob,
+/// and failing a member's first upload.
+fn archive_dest() -> MemDest {
+    let known_zip = zip_with(&[("only-in-known.txt", b"only in the known zip\n", true)]);
+    let dest = MemDest::default();
+    for bytes in [b"already in r2\n".to_vec(), known_zip] {
+        let m = metrics(&bytes);
+        dest.objs.lock().unwrap().insert(
+            blob_key(&m.sha256),
+            (bytes, Some(m.sha256.clone()), Some(m.blake3.clone())),
+        );
+    }
+    let conflict = metrics(b"conflicting\n");
+    dest.objs.lock().unwrap().insert(
+        blob_key(&conflict.sha256),
+        (b"something else".to_vec(), Some("0".repeat(64)), None),
+    );
+    dest.fail_first
+        .lock()
+        .unwrap()
+        .insert(blob_key(&metrics(b"flaky member\n").sha256), 4);
+    dest
+}
+
+/// The limits the archive tests run under: nested two deep at most, 120 entries.
+fn archive_job(run_id: &str, dry: bool, threads: u32) -> JobSpec {
+    let mut j = job(run_id, dry, threads);
+    j.limits.max_depth = 2;
+    j.limits.max_entries = 120;
+    j
+}
+
+/// Archive members go through the pool, and the parallel engine still makes the serial engine's
+/// every decision: the same counters, flags, lists, manifest lines, checkpoint and stored blobs,
+/// for nested zips, the depth limit, a bomb, too many entries, encrypted and symlink members,
+/// unsafe paths, members too large for the run, duplicates within an archive and against loose
+/// files, a failing member upload, live and dry.
+#[test]
+fn ingest_archives_match_the_serial_engine() {
+    use pigeon_ingest::archive::Flag;
+    for (dry, skip_over) in [(false, None), (true, None), (false, Some(12 << 20))] {
+        let big = skip_over.is_some();
+        let source = archive_planted(big);
+        let serial_dest = archive_dest();
+        let mut j = archive_job("arch", dry, 1);
+        j.skip_over = skip_over;
+        let serial = go(&j, &source, &serial_dest);
+        let lines = serial_dest.lines("arch");
+        let engines: &[u32] = if big { &[16] } else { &[2, 5, 64] };
+        for &threads in engines {
+            let dest = archive_dest();
+            j.threads = threads;
+            let parallel = go(&j, &source, &dest);
+            let case = format!("dry {dry}, skip_over {skip_over:?}, threads {threads}");
+            assert_eq!(serial, parallel, "{case}");
+            assert_eq!(lines, dest.lines("arch"), "{case}");
+            assert_eq!(serial_dest.part_keys("arch"), dest.part_keys("arch"));
+            assert_eq!(
+                serial_dest.get(&checkpoint_key("arch")),
+                dest.get(&checkpoint_key("arch")),
+                "{case}"
+            );
+            assert_eq!(
+                stored(&serial_dest, "blobs/"),
+                stored(&dest, "blobs/"),
+                "{case}"
+            );
+            assert_eq!(
+                stored(&serial_dest, "quarantine/"),
+                stored(&dest, "quarantine/"),
+                "{case}"
+            );
+        }
+
+        // The scenarios are all there.
+        let flag = |f: Flag| {
+            serial
+                .flags
+                .iter()
+                .find(|(g, _)| *g == f)
+                .map_or(0, |(_, n)| *n)
+        };
+        for f in [
+            Flag::Encrypted,
+            Flag::Symlink,
+            Flag::UnsafePath,
+            Flag::BombSuspect,
+            Flag::TooManyEntries,
+            Flag::DepthLimit,
+            Flag::Unreadable,
+            Flag::NotOpened,
+        ] {
+            assert!(flag(f) >= 1, "{f:?} in {:?}", serial.flags);
+        }
+        let member = |path: &str| {
+            lines
+                .iter()
+                .find(|l| l.member.as_ref().is_some_and(|m| m.path == path))
+                .unwrap_or_else(|| panic!("{path}"))
+                .clone()
+        };
+        let top = |key: &str| {
+            lines
+                .iter()
+                .find(|l| l.origin.key == key && l.member.is_none())
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(member("docs/a-again.txt").reason, Reason::SeenInRun);
+        assert_eq!(member("docs/loose.txt").reason, Reason::SeenInRun);
+        assert_eq!(top("c/later.txt").reason, Reason::SeenInRun);
+        assert_eq!(member("known.txt").reason, Reason::InR2);
+        assert_eq!(member("conflict.bin").verdict, Verdict::Conflict);
+        assert_eq!(member("level2.txt").member.unwrap().depth, 3);
+        assert!(member("deep3.zip").flags.contains(&Flag::DepthLimit));
+        assert!(member("bad.zip").flags.contains(&Flag::Unreadable));
+        assert!(member("data.gz").flags.contains(&Flag::NotOpened));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.member.as_ref().is_none_or(|m| m.path != "level3.txt")),
+            "past the depth limit"
+        );
+        assert!(top("d/bomb.zip").flags.contains(&Flag::BombSuspect));
+        assert!(top("e/many.zip").flags.contains(&Flag::TooManyEntries));
+        assert_eq!(top("c/known.zip").reason, Reason::InR2);
+        assert_eq!(top("f/inner-copy.zip").reason, Reason::SeenInRun);
+        let not_opened_parent = |sha: &str| {
+            lines
+                .iter()
+                .filter(|l| l.member.as_ref().is_some_and(|m| m.parent_sha256 == sha))
+                .count()
+        };
+        assert_eq!(not_opened_parent(&top("c/known.zip").sha256), 0);
+        assert_eq!(serial.counters.archives_opened, 7, "{:?}", serial.counters);
+        let big = member("big.bin");
+        match skip_over {
+            Some(_) => {
+                assert_eq!(big.verdict, Verdict::Skipped);
+                assert!(big.flags.contains(&Flag::TooLarge));
+                assert!(big.size > pigeon_ingest::engine::LARGE_BYTES);
+            }
+            None if dry => assert_eq!(big.verdict, Verdict::WouldUpload),
+            None => {
+                assert_eq!(big.verdict, Verdict::Upload);
+                assert_eq!(member("flaky.txt").verdict, Verdict::Failed);
+                assert_eq!(member("flaky-again.txt").verdict, Verdict::Upload);
+            }
+        }
+    }
+}
+
+/// R2 in memory whose blob uploads take a few milliseconds, counting how many run at once and
+/// how many objects listed after the archive were read before its last member was uploaded.
+struct Slow {
+    dest: MemDest,
+    now: AtomicU64,
+    most: AtomicU64,
+    /// Blob keys of the archive's members.
+    members: HashMap<String, ()>,
+    /// The `z/` objects read so far, and when the last member upload began.
+    after_read: Arc<AtomicU64>,
+    after_read_at_last_member: AtomicU64,
+    members_done: AtomicU64,
+}
+
+impl Dest for Slow {
+    fn head(&self, key: &str) -> Result<Option<Head>, Error> {
+        self.dest.head(key)
+    }
+    fn put_blob(
+        &self,
+        key: &str,
+        body: &mut dyn Read,
+        size: u64,
+        m: &Metrics,
+    ) -> Result<(), Error> {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        let out = self.dest.put_blob(key, body, size, m);
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        if self.members.contains_key(key) {
+            let done = self.members_done.fetch_add(1, Ordering::SeqCst) + 1;
+            if done == self.members.len() as u64 {
+                self.after_read_at_last_member
+                    .store(self.after_read.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+        }
+        out
+    }
+    fn head_many(&self, keys: &[String]) -> Result<Vec<Option<Head>>, Error> {
+        self.dest.head_many(keys)
+    }
+    fn put_object(&self, key: &str, body: &[u8], t: &str) -> Result<(), Error> {
+        self.dest.put_object(key, body, t)
+    }
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.dest.get_object(key)
+    }
+}
+
+/// Counts the `z/` objects read.
+struct Counting<'a> {
+    inner: &'a MemSource,
+    after_read: Arc<AtomicU64>,
+}
+
+impl Source for Counting<'_> {
+    fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error> {
+        self.inner.list(after, token)
+    }
+    fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+        if key.starts_with("z/") {
+            self.after_read.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.open(key)
+    }
+}
+
+/// A backup zip of 300 members, then 200 objects.
+fn big_archive() -> (MemSource, Vec<String>) {
+    let members: Vec<(String, Vec<u8>)> = (0..300)
+        .map(|i| {
+            (
+                format!("photos/{i:03}.jpg"),
+                format!("photo {i}\n").into_bytes(),
+            )
+        })
+        .collect();
+    let keys = members
+        .iter()
+        .map(|(_, b)| blob_key(&metrics(b).sha256))
+        .collect();
+    let refs: Vec<(&str, &[u8], bool)> = members
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice(), true))
+        .collect();
+    let mut objs = BTreeMap::new();
+    objs.insert("a/backup.zip".to_string(), zip_with(&refs));
+    for i in 0..200 {
+        objs.insert(format!("z/{i:03}"), format!("later {i}\n").into_bytes());
+    }
+    (
+        MemSource {
+            objs,
+            page: 100,
+            jitter_us: 0,
+        },
+        keys,
+    )
+}
+
+/// A big archive no longer stalls the run: its members' uploads run many at once on the pool
+/// (the old engine uploaded them one at a time on the coordinator), the objects listed after it
+/// are read while it is unpacked, the archive timings count it, and the result is the serial
+/// engine's.
+#[test]
+fn ingest_big_archive_does_not_stall_the_run() {
+    let (inner, member_keys) = big_archive();
+    let serial_dest = MemDest::default();
+    let serial = go(&job("big", false, 1), &inner, &serial_dest);
+    assert_eq!(serial.counters.members, 300);
+
+    let threads = 16;
+    let after_read = Arc::new(AtomicU64::new(0));
+    let source = Counting {
+        inner: &inner,
+        after_read: Arc::clone(&after_read),
+    };
+    let dest = Slow {
+        dest: MemDest::default(),
+        now: AtomicU64::new(0),
+        most: AtomicU64::new(0),
+        members: member_keys.into_iter().map(|k| (k, ())).collect(),
+        after_read: Arc::clone(&after_read),
+        after_read_at_last_member: AtomicU64::new(0),
+        members_done: AtomicU64::new(0),
+    };
+    let mut parallel = run(&Run {
+        job: &job("big", false, threads),
+        source: &source,
+        dest: &dest,
+        spool: &MemSpool,
+        clock: &Ticking(AtomicU64::new(0)),
+        stop: &AtomicBool::new(false),
+    })
+    .unwrap();
+    let t = parallel.timings.take().unwrap();
+    let most = dest.most.load(Ordering::SeqCst);
+    assert!(most >= 4, "uploads at once: {most}");
+    let read_ahead = dest.after_read_at_last_member.load(Ordering::SeqCst);
+    assert!(
+        read_ahead >= 32,
+        "objects after the archive read while it was unpacked: {read_ahead}"
+    );
+    assert_eq!(t.archive_walk.count, 1);
+    assert_eq!(t.archive_walk.bytes, 10 * 8 + 90 * 9 + 200 * 10);
+    assert!(t.members_in_flight_max > 1);
+    assert!(t.members_in_flight_max <= u64::from(threads) * 4);
+    assert_eq!(parallel.counters, serial.counters);
+    assert_eq!(serial_dest.lines("big").len(), dest.dest.lines("big").len());
+    let strip = |mut ls: Vec<ManifestLine>| {
+        for l in &mut ls {
+            l.at_ms = 0;
+        }
+        ls
+    };
+    assert_eq!(
+        strip(serial_dest.lines("big")),
+        strip(dest.dest.lines("big"))
+    );
+    assert_eq!(stored(&serial_dest, "blobs/"), stored(&dest.dest, "blobs/"));
+}
+
+/// A stop while an archive is unpacked: no checkpoint passes the archive before all its members
+/// are recorded, the run finishes the archive and stops, and a continuation records every
+/// object exactly once, in listing order.
+#[test]
+fn ingest_stop_mid_archive_loses_and_repeats_nothing() {
+    let (inner, _) = big_archive();
+    let flag = Arc::new(AtomicBool::new(false));
+    // Raise the stop once the archive's walk is under way: when the first object after it is
+    // read, which happens while its members are decided.
+    let stopping = StopAt {
+        inner: &inner,
+        key: "z/000".into(),
+        flag: Arc::clone(&flag),
+    };
+    let dest = MemDest::default();
+    let first = go_until(&job("mid", false, 16), &stopping, &dest, &flag);
+    assert_eq!(first.state, pigeon_ingest::manifest::RunState::Stopped);
+    let cp: Checkpoint =
+        serde_json::from_slice(&dest.get(&checkpoint_key("mid")).unwrap()).unwrap();
+    // The archive was finished, members and all, before its key became the watermark.
+    let lines = dest.lines("mid");
+    if cp.after_key.as_deref() >= Some("a/backup.zip") {
+        assert_eq!(
+            lines.iter().filter(|l| l.member.is_some()).count(),
+            300,
+            "all members recorded"
+        );
+    } else {
+        assert!(lines.is_empty());
+    }
+    let again = go(&job("mid", false, 16), &inner, &dest);
+    assert_eq!(again.state, pigeon_ingest::manifest::RunState::Done);
+    let lines = dest.lines("mid");
+    let tops: Vec<String> = lines
+        .iter()
+        .filter(|l| l.member.is_none())
+        .map(|l| l.origin.key.clone())
+        .collect();
+    let want: Vec<String> = inner.objs.keys().cloned().collect();
+    assert_eq!(tops, want, "every object once, in listing order");
+    assert_eq!(lines.iter().filter(|l| l.member.is_some()).count(), 300);
+    assert_eq!(again.counters.failed, 0);
+}
+
+/// Checkpoints written while an archive's members are uploading never pass the archive.
+#[test]
+fn ingest_checkpoint_never_passes_an_unfinished_archive() {
+    let (inner, member_keys) = big_archive();
+    // Small parts, so checkpoints are written all through the run.
+    struct Watch {
+        dest: MemDest,
+        members: Vec<String>,
+        passed: Mutex<Vec<String>>,
+    }
+    impl Dest for Watch {
+        fn head(&self, key: &str) -> Result<Option<Head>, Error> {
+            self.dest.head(key)
+        }
+        fn put_blob(
+            &self,
+            key: &str,
+            body: &mut dyn Read,
+            size: u64,
+            m: &Metrics,
+        ) -> Result<(), Error> {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.dest.put_blob(key, body, size, m)
+        }
+        fn head_many(&self, keys: &[String]) -> Result<Vec<Option<Head>>, Error> {
+            self.dest.head_many(keys)
+        }
+        fn put_object(&self, key: &str, body: &[u8], t: &str) -> Result<(), Error> {
+            if key == checkpoint_key("watch") {
+                let cp: Checkpoint = serde_json::from_slice(body).unwrap();
+                let stored = self
+                    .members
+                    .iter()
+                    .filter(|k| self.dest.get(k).is_some())
+                    .count();
+                if cp.after_key.as_deref() >= Some("a/backup.zip")
+                    && (stored < self.members.len() || cp.counters.members < 300)
+                {
+                    self.passed.lock().unwrap().push(cp.after_key.unwrap());
+                }
+            }
+            self.dest.put_object(key, body, t)
+        }
+        fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+            self.dest.get_object(key)
+        }
+    }
+    let dest = Watch {
+        dest: MemDest::default(),
+        members: member_keys,
+        passed: Mutex::new(Vec::new()),
+    };
+    let flag = Arc::new(AtomicBool::new(false));
+    let stopping = StopAt {
+        inner: &inner,
+        key: "z/000".into(),
+        flag: Arc::clone(&flag),
+    };
+    run(&Run {
+        job: &job("watch", false, 16),
+        source: &stopping,
+        dest: &dest,
+        spool: &MemSpool,
+        clock: &Fixed,
+        stop: &flag,
+    })
+    .unwrap();
+    assert!(
+        dest.passed.lock().unwrap().is_empty(),
+        "a checkpoint passed the unfinished archive: {:?}",
+        dest.passed.lock().unwrap()
+    );
+}

@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::archive::{Budget, Container, Flag, NotOpened, NotOpenedReason, Zip, classify};
+use crate::archive::{Budget, Container, Entry, Flag, NotOpened, NotOpenedReason, Zip, classify};
 use crate::decide::{Head, Lookup, Reason, Verdict, decide};
 use crate::manifest::{
     Checkpoint, Counters, Hint, JobSpec, ManifestLine, Member, Origin, PART_BYTES, PART_LINES,
@@ -415,6 +415,7 @@ fn refine(
 }
 
 /// What a decided file's type adds to its line (docs/plans/ingest-archives.md).
+#[derive(Default)]
 struct Fate {
     flags: Vec<Flag>,
     /// It counts as an archive not opened (`archives_not_opened`, the report's list).
@@ -442,19 +443,27 @@ fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32) -> Fate {
             format,
         });
     } else if staged.zip {
-        if verdict == Verdict::Duplicate {
-            // R2 holds it, so it was opened when it was stored.
-        } else if depth > max_depth {
-            f.flags.push(Flag::DepthLimit);
-            f.not_opened = true;
-        } else {
-            f.open = true;
-        }
+        f = zip_fate(verdict, depth, max_depth);
     } else if staged.metrics.kind == Kind::Archive {
         if !staged.over_spool {
             f.flags.push(Flag::NotOpened);
         }
         f.not_opened = true;
+    }
+    f
+}
+
+/// The [`Fate`] of a zip to open at `depth`, decided `verdict`: opened unless R2 already held
+/// it (it was opened when it was stored) or it is nested deeper than `max_depth`.
+fn zip_fate(verdict: Verdict, depth: u32, max_depth: u32) -> Fate {
+    let mut f = Fate::default();
+    if verdict == Verdict::Duplicate {
+        // Not opened again.
+    } else if depth > max_depth {
+        f.flags.push(Flag::DepthLimit);
+        f.not_opened = true;
+    } else {
+        f.open = true;
     }
     f
 }
@@ -755,17 +764,47 @@ fn looker(
     }
 }
 
+/// Which upload a result is for: a listed object's, or an archive member's (its archive's
+/// sequence number and its place among the archive's events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutId {
+    Top(u64),
+    Member(u64, usize),
+}
+
+impl PutId {
+    /// The listed object's sequence number (the archive's, for a member).
+    fn seq(self) -> u64 {
+        match self {
+            PutId::Top(seq) | PutId::Member(seq, _) => seq,
+        }
+    }
+}
+
+/// A walk's answer for a nested zip: its file to open, or none to keep it unopened.
+type Opening = Option<Box<dyn SpoolFile>>;
+
 /// Work for a worker thread of the parallel engine.
 enum Task {
     /// Read and hash a listed object.
     Stage { seq: u64, key: String, size: u64 },
-    /// Upload a decided blob.
+    /// Upload a decided blob; `keep` sends the file back with the result (a zip that may be
+    /// opened).
     Put {
-        seq: u64,
+        id: PutId,
         key: String,
         file: Option<Box<dyn SpoolFile>>,
         metrics: Metrics,
         reopen: Option<String>,
+        keep: bool,
+    },
+    /// Walk an archive (docs/plans/ingest-archives.md): extract and hash its members in
+    /// directory order, nested archives included, and send them to be decided.
+    Walk {
+        seq: u64,
+        file: Box<dyn SpoolFile>,
+        parent_sha: String,
+        answers: mpsc::Receiver<Opening>,
     },
 }
 
@@ -776,13 +815,351 @@ enum Done {
         result: Result<Staged, Error>,
     },
     Put {
-        seq: u64,
+        id: PutId,
         result: Result<(), Error>,
+        /// The file, when the task kept it.
+        file: Option<Box<dyn SpoolFile>>,
     },
     /// Existence answers for a batch of first-seen SHA-256s.
-    Looked {
-        answers: Vec<(String, Answer)>,
+    Looked { answers: Vec<(String, Answer)> },
+    /// One step of the walk of listed archive `seq`, in walk order.
+    Walk { seq: u64, event: Box<WalkEvent> },
+}
+
+/// A member as the walk found it: what its line needs besides the decision.
+#[derive(Clone)]
+struct MemberItem {
+    name: String,
+    member: Member,
+    chain: Vec<u64>,
+    /// Flags from the archive directory (`unsafe_path`).
+    flags: Vec<Flag>,
+    depth: u32,
+    declared: u64,
+}
+
+impl MemberItem {
+    /// The item of this member of a listed object from `origin`.
+    fn item<'x>(&self, origin: &'x Origin) -> Item<'x> {
+        Item {
+            origin,
+            name: self.name.clone(),
+            member: Some(self.member.clone()),
+            chain: self.chain.clone(),
+            flags: self.flags.clone(),
+            depth: self.depth,
+            declared: self.declared,
+            reopen: None,
+        }
+    }
+}
+
+/// One step of an archive's walk, in the order [`Engine::open_zip`] takes them. Each `Skip`,
+/// `Fail` and `Staged` is one line; lines are numbered from 1 in walk order, the listed
+/// archive's own line being 0.
+enum WalkEvent {
+    /// An archive was opened (`archives_opened`).
+    Opened,
+    /// A flag for the line of the archive numbered `target` (`unreadable`, `bomb_suspect`,
+    /// `too_many_entries`), counted as an archive not opened.
+    Flag { target: usize, flag: Flag },
+    /// A member not read, with the flags saying why.
+    Skip { item: MemberItem, flags: Vec<Flag> },
+    /// A member that could not be read or hashed.
+    Fail {
+        item: MemberItem,
+        flags: Vec<Flag>,
+        error: Error,
     },
+    /// A member read and hashed, holding one of the walk's credits (a large one when
+    /// `large`). When `asks`, it is a zip and the walk waits to hear whether to open it.
+    Staged {
+        item: MemberItem,
+        staged: Staged,
+        large: bool,
+        asks: bool,
+    },
+    /// The walk is over.
+    End,
+}
+
+/// Room for archive members extracted and not yet finished (waiting for their decision or
+/// uploading), so a walk never runs far ahead of the uploads: at most `max`, `max_large` of
+/// them over one multipart part.
+struct Credits {
+    held: Mutex<(usize, usize)>,
+    freed: Condvar,
+    max: usize,
+    max_large: usize,
+}
+
+impl Credits {
+    fn new(max: usize, max_large: usize) -> Self {
+        Self {
+            held: Mutex::new((0, 0)),
+            freed: Condvar::new(),
+            max: max.max(1),
+            max_large: max_large.max(1),
+        }
+    }
+
+    /// Waits for room for one more member; false when the run is cancelled meanwhile.
+    fn acquire(&self, large: bool, cancel: &AtomicBool, stages: &Stages) -> bool {
+        let Ok(mut held) = self.held.lock() else {
+            return false;
+        };
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            if held.0 < self.max && (!large || held.1 < self.max_large) {
+                held.0 += 1;
+                if large {
+                    held.1 += 1;
+                }
+                stages.peak(Peak::MembersInFlight, held.0 as u64);
+                return true;
+            }
+            held = match self.freed.wait_timeout(held, Duration::from_millis(100)) {
+                Ok((held, _)) => held,
+                Err(_) => return false,
+            };
+        }
+    }
+
+    /// Gives one member's room back.
+    fn release(&self, large: bool) {
+        if let Ok(mut held) = self.held.lock() {
+            held.0 = held.0.saturating_sub(1);
+            if large {
+                held.1 = held.1.saturating_sub(1);
+            }
+        }
+        self.freed.notify_all();
+    }
+}
+
+/// The walk of one listed archive, on a worker thread (docs/plans/ingest-archives.md): the
+/// extraction and hashing of [`Engine::open_zip`], in the same order and charging the same
+/// [`Budget`], with each member sent to the coordinator to be decided instead of decided here.
+struct Walker<'w, 'r, 'a> {
+    r: &'r Run<'a>,
+    sh: &'r Shared,
+    seq: u64,
+    done: &'w mpsc::Sender<Done>,
+    answers: &'w mpsc::Receiver<Opening>,
+    credits: &'w Credits,
+    cancel: &'w AtomicBool,
+    /// Lines sent so far.
+    lines: usize,
+}
+
+impl Walker<'_, '_, '_> {
+    /// Sends one step; false when the coordinator has hung up.
+    fn send(&mut self, event: WalkEvent) -> bool {
+        if matches!(
+            event,
+            WalkEvent::Skip { .. } | WalkEvent::Fail { .. } | WalkEvent::Staged { .. }
+        ) {
+            self.lines += 1;
+        }
+        self.done
+            .send(Done::Walk {
+                seq: self.seq,
+                event: Box::new(event),
+            })
+            .is_ok()
+    }
+
+    /// Goes through the zip in `file` (the archive whose line is numbered `target`, with SHA-256
+    /// `parent_sha`, at `chain` and `depth`), as [`Engine::open_zip`] does. False when the run
+    /// ended under it.
+    fn walk(
+        &mut self,
+        file: Box<dyn SpoolFile>,
+        parent_sha: &str,
+        chain: &[u64],
+        depth: u32,
+        target: usize,
+        budget: &mut Budget,
+    ) -> bool {
+        let r = self.r;
+        let opened = r.clock.now_us();
+        let mut zip = match Zip::open(file) {
+            Ok(z) => z,
+            Err(_) => {
+                return self.send(WalkEvent::Flag {
+                    target,
+                    flag: Flag::Unreadable,
+                });
+            }
+        };
+        self.sh.stages.add(
+            Stage::ArchiveWalk,
+            r.clock.now_us().saturating_sub(opened),
+            0,
+        );
+        if !self.send(WalkEvent::Opened) {
+            return false;
+        }
+        for entry in zip.entries() {
+            if entry.is_dir {
+                continue;
+            }
+            let child = member_item(&entry, parent_sha, chain, depth);
+            if entry
+                .flags
+                .iter()
+                .any(|f| matches!(f, Flag::Encrypted | Flag::Symlink))
+            {
+                let flags = entry.flags.clone();
+                if !self.send(WalkEvent::Skip { item: child, flags }) {
+                    return false;
+                }
+                continue;
+            }
+            let large = entry.declared_size > LARGE_BYTES;
+            let waiting = r.clock.now_us();
+            if !self.credits.acquire(large, self.cancel, &self.sh.stages) {
+                return false;
+            }
+            self.sh
+                .stages
+                .wait(Stage::ArchiveWait, r.clock.now_us().saturating_sub(waiting));
+            let at = r.clock.now_us();
+            let mut out = match r.spool.create() {
+                Ok(f) => f,
+                Err(error) => {
+                    self.credits.release(large);
+                    let flags = child.flags.clone();
+                    if !self.send(WalkEvent::Fail {
+                        item: child,
+                        flags,
+                        error,
+                    }) {
+                        return false;
+                    }
+                    continue;
+                }
+            };
+            let extracted = zip.extract(entry.index, budget, &mut out);
+            let hashed = match extracted {
+                Ok(Ok(_)) => {
+                    let fingerprint = r.job.fingerprints;
+                    Some(retry(|| hash_file(out.as_mut(), fingerprint)))
+                }
+                _ => None,
+            };
+            let bytes = match &hashed {
+                Some(Ok(m)) => m.size,
+                _ => 0,
+            };
+            self.sh.stages.extend(
+                Stage::ArchiveWalk,
+                r.clock.now_us().saturating_sub(at),
+                bytes,
+            );
+            let event = match (extracted, hashed) {
+                (Ok(Err(flag @ (Flag::BombSuspect | Flag::TooManyEntries))), _) => {
+                    self.credits.release(large);
+                    // The rest of this archive is not opened.
+                    return self.send(WalkEvent::Flag { target, flag });
+                }
+                (Ok(Err(flag)), _) => {
+                    self.credits.release(large);
+                    let mut flags = child.flags.clone();
+                    flags.push(flag);
+                    WalkEvent::Skip { item: child, flags }
+                }
+                (Err(error), _) | (Ok(Ok(_)), Some(Err(error))) => {
+                    self.credits.release(large);
+                    let flags = child.flags.clone();
+                    WalkEvent::Fail {
+                        item: child,
+                        flags,
+                        error,
+                    }
+                }
+                (Ok(Ok(_)), Some(Ok(mut metrics))) => {
+                    let mut file = Some(out);
+                    let (zip_member, container) = refine(&mut metrics, &mut file, &child.name);
+                    let sha = metrics.sha256.clone();
+                    let (chain, depth) = (child.chain.clone(), child.depth);
+                    let line = self.lines + 1;
+                    if !self.send(WalkEvent::Staged {
+                        item: child,
+                        staged: Staged {
+                            metrics,
+                            file,
+                            over_spool: false,
+                            zip: zip_member,
+                            container,
+                        },
+                        large,
+                        asks: zip_member,
+                    }) {
+                        return false;
+                    }
+                    if zip_member {
+                        let waiting = r.clock.now_us();
+                        let answer = self.answers.recv();
+                        self.sh
+                            .stages
+                            .wait(Stage::ArchiveWait, r.clock.now_us().saturating_sub(waiting));
+                        match answer {
+                            Ok(Some(nested)) => {
+                                if !self.walk(nested, &sha, &chain, depth, line, budget) {
+                                    return false;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => return false,
+                        }
+                    }
+                    continue;
+                }
+                (Ok(Ok(_)), None) => continue,
+            };
+            if !self.send(event) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The member item of `entry` in the archive with SHA-256 `parent_sha` at `chain` and `depth`.
+fn member_item(entry: &Entry, parent_sha: &str, chain: &[u64], depth: u32) -> MemberItem {
+    let mut chain = chain.to_vec();
+    chain.push(entry.index);
+    MemberItem {
+        name: entry.path.clone(),
+        member: Member {
+            parent_sha256: parent_sha.to_string(),
+            path: entry.path.clone(),
+            raw_name: entry.raw_name.clone(),
+            index: entry.index,
+            depth: depth + 1,
+            chain: chain.clone(),
+        },
+        chain,
+        flags: entry
+            .flags
+            .iter()
+            .copied()
+            .filter(|f| *f == Flag::UnsafePath)
+            .collect(),
+        depth: depth + 1,
+        declared: entry.declared_size,
+    }
+}
+
+/// The budget of a listed archive and the archives nested in it: the job's limits, and no more
+/// inflated bytes than the spool has free.
+fn archive_budget(r: &Run<'_>) -> Budget {
+    let mut limits = r.job.limits.clone();
+    limits.max_total_bytes = limits.max_total_bytes.min(r.spool.free_bytes());
+    Budget::new(limits)
 }
 
 /// A worker thread: takes tasks until the coordinator hangs up or cancels what is queued.
@@ -792,6 +1169,7 @@ fn worker(
     tasks: &Mutex<mpsc::Receiver<Task>>,
     done: mpsc::Sender<Done>,
     cancel: &AtomicBool,
+    credits: &Credits,
 ) {
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -808,15 +1186,45 @@ fn worker(
                 result: retry(|| stage(r, sh, &key, size)),
             },
             Task::Put {
-                seq,
+                id,
                 key,
                 mut file,
                 metrics,
                 reopen,
-            } => Done::Put {
+                keep,
+            } => {
+                let result = put(r, sh, &key, &mut file, &metrics, reopen.as_deref());
+                Done::Put {
+                    id,
+                    result,
+                    file: if keep { file } else { None },
+                }
+            }
+            Task::Walk {
                 seq,
-                result: put(r, sh, &key, &mut file, &metrics, reopen.as_deref()),
-            },
+                file,
+                parent_sha,
+                answers,
+            } => {
+                let mut walker = Walker {
+                    r,
+                    sh,
+                    seq,
+                    done: &done,
+                    answers: &answers,
+                    credits,
+                    cancel,
+                    lines: 0,
+                };
+                let mut budget = archive_budget(r);
+                if !walker.walk(file, &parent_sha, &[], 0, 0, &mut budget) {
+                    return;
+                }
+                Done::Walk {
+                    seq,
+                    event: Box::new(WalkEvent::End),
+                }
+            }
         };
         if done.send(out).is_err() {
             return;
@@ -875,9 +1283,70 @@ struct Pending {
     bytes_read: u64,
     outcome: Outcome,
     upload: Upload,
+    /// An archive's walk, in walk order (docs/plans/ingest-archives.md).
+    unit: Vec<UnitEvent>,
+    /// Its walk is not over.
+    walking: bool,
 }
 
-/// What was decided for a pending object.
+impl Pending {
+    /// A pending object with nothing to walk.
+    fn plain(seq: u64, obj: Object, bytes_read: u64, outcome: Outcome, upload: Upload) -> Self {
+        Self {
+            seq,
+            obj,
+            bytes_read,
+            outcome,
+            upload,
+            unit: Vec::new(),
+            walking: false,
+        }
+    }
+
+    /// Whether it and everything in its walk is finished, so it can be recorded.
+    fn finished(&self) -> bool {
+        !matches!(self.upload, Upload::InFlight)
+            && !self.walking
+            && self.unit.iter().all(|e| match e {
+                UnitEvent::Line(l) => !matches!(l.upload, Upload::InFlight),
+                _ => true,
+            })
+    }
+}
+
+/// One step of a listed archive's walk, as the coordinator keeps it until the archive is
+/// recorded.
+enum UnitEvent {
+    Opened,
+    Flag { target: usize, flag: Flag },
+    Line(Box<MemberLine>),
+}
+
+/// A member decided in walk order.
+struct MemberLine {
+    item: MemberItem,
+    outcome: Outcome,
+    upload: Upload,
+    /// Over one multipart part, for its credit.
+    large: bool,
+    /// Still holds a walk credit (its upload is in flight).
+    credit: bool,
+}
+
+/// The coordinator's side of the walk in progress: at most one, since the next archive is
+/// decided only after the members of this one.
+struct Walk {
+    /// The listed archive.
+    seq: u64,
+    /// None while the archive's own upload decides whether it is opened.
+    answers: Option<mpsc::Sender<Opening>>,
+    /// Steps received and not yet decided, in walk order.
+    queue: VecDeque<WalkEvent>,
+    /// The nested zip (its place in the unit) the walk waits on, while its upload decides.
+    asking: Option<usize>,
+}
+
+/// What was decided for a pending object or member.
 enum Outcome {
     /// Reading, hashing or the existence check failed.
     Failed(Option<Metrics>, Vec<Flag>, Error),
@@ -889,13 +1358,29 @@ enum Outcome {
         metrics: Metrics,
         verdict: Verdict,
         reason: Reason,
+        /// The flags before its type's ([`Fate`]): a failed upload records only these.
         flags: Vec<Flag>,
         r2_key: Option<String>,
         first_time: bool,
-        not_opened: bool,
-        /// A document or package format, kept whole.
-        note: Option<NotOpened>,
+        /// What its type adds; none while a zip's upload decides whether it is opened.
+        fate: Option<Fate>,
+        /// Its depth, for a zip's fate.
+        depth: u32,
     },
+}
+
+/// The parallel coordinator's state between listing and recording.
+struct Flow<'c> {
+    reading: Reading,
+    pending: VecDeque<Pending>,
+    /// Blobs uploading, by SHA-256, with their upload.
+    uploading: HashMap<String, PutId>,
+    hints: HashMap<String, Answer>,
+    tasks: mpsc::Sender<Task>,
+    lookups: Lookups,
+    slots: Slots,
+    walk: Option<Walk>,
+    credits: &'c Credits,
 }
 
 impl<'r, 'a> Engine<'r, 'a> {
@@ -1035,7 +1520,7 @@ impl<'r, 'a> Engine<'r, 'a> {
     }
 
     /// Keeps a `Failed` line: never a duplicate.
-    fn fail(&mut self, item: &Item<'_>, m: Option<&Metrics>, flags: Vec<Flag>, e: Error) {
+    fn fail(&mut self, item: &Item<'_>, m: Option<&Metrics>, flags: Vec<Flag>, e: Error) -> usize {
         let msg = e.to_string();
         self.last_error = Some(msg.clone());
         let line = self.make_line(
@@ -1048,11 +1533,11 @@ impl<'r, 'a> Engine<'r, 'a> {
             None,
             Some(msg),
         );
-        self.push_line(line, false);
+        self.push_line(line, false)
     }
 
     /// Keeps a `Skipped` line: the bytes were not read.
-    fn skip(&mut self, item: &Item<'_>, flags: Vec<Flag>) {
+    fn skip(&mut self, item: &Item<'_>, flags: Vec<Flag>) -> usize {
         let line = self.make_line(
             item,
             None,
@@ -1063,7 +1548,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             None,
             None,
         );
-        self.push_line(line, false);
+        self.push_line(line, false)
     }
 
     /// In-run hints for a first sighting of `sha`.
@@ -1299,7 +1784,9 @@ impl<'r, 'a> Engine<'r, 'a> {
                     };
                     self.finish_file(&child, staged, Some(&mut *budget));
                 }
-                Err(e) => self.fail(&child, None, child.flags.clone(), e),
+                Err(e) => {
+                    self.fail(&child, None, child.flags.clone(), e);
+                }
             }
         }
     }
@@ -1345,7 +1832,7 @@ impl<'r, 'a> Engine<'r, 'a> {
 
     /// Records the line of an unchanged object (not read): its blob is stored, so a later
     /// sighting of the same bytes in this run is a duplicate. The caller counts it as listed.
-    fn unchanged_line(&mut self, item: &Item<'_>, k: &Known) {
+    fn unchanged_line(&mut self, item: &Item<'_>, k: &Known) -> usize {
         let m = known_metrics(k);
         let line = self.make_line(
             item,
@@ -1357,7 +1844,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             Some(blob_key(&k.sha256)),
             None,
         );
-        self.push_line(line, false);
+        self.push_line(line, false)
     }
 
     /// Records a listed object the index knows unchanged, without reading it.
@@ -1384,7 +1871,9 @@ impl<'r, 'a> Engine<'r, 'a> {
                 self.counters.bytes_read += staged.metrics.size;
                 self.finish_file(&item, staged, None);
             }
-            Err(e) => self.fail(&item, None, Vec::new(), e),
+            Err(e) => {
+                self.fail(&item, None, Vec::new(), e);
+            }
         }
         if self.exhausted {
             // Not recorded: the continuation starts at this object.
@@ -1406,36 +1895,30 @@ impl<'r, 'a> Engine<'r, 'a> {
         Ok(())
     }
 
-    /// Decides a staged top-level object that is not a zip, in listing order: the same rules
-    /// and state as [`Engine::finish_file`], with the upload handed to the pool.
-    fn decide_one(
+    /// Decides a staged file or member in order, with the rules and state of
+    /// [`Engine::finish_file`]: looks it up (an answer from the pool, else one HEAD), decides,
+    /// and hands a write to the pool as upload `id`. `base` is its flags before any the
+    /// decision adds. A zip to open keeps its file: answered here when nothing is written, else
+    /// sent back with the upload's result, which also decides its [`Fate`].
+    fn decide_staged(
         &mut self,
-        seq: u64,
-        obj: Object,
-        staged: Staged,
-        hints: &mut HashMap<String, Answer>,
-        tasks: &mpsc::Sender<Task>,
-        uploading: &mut HashMap<String, u64>,
-    ) -> Pending {
+        flow: &mut Flow<'_>,
+        id: PutId,
+        mut staged: Staged,
+        base: Vec<Flag>,
+        depth: u32,
+        reopen: Option<String>,
+    ) -> (Outcome, Upload, Option<Box<dyn SpoolFile>>) {
         let r = self.r;
-        // Not a zip to open here: a document or package format is kept whole, another
-        // archive unopened.
-        let fate = fate(&staged, Verdict::Upload, 0, r.job.limits.max_depth);
-        let Staged {
-            metrics,
-            file,
-            over_spool,
-            ..
-        } = staged;
-        let bytes_read = metrics.size;
+        let metrics = staged.metrics.clone();
         let sha = metrics.sha256.clone();
         let first_time = !self.seen.contains(&sha);
-        let mut flags = Vec::new();
-        if over_spool {
+        let mut flags = base;
+        if staged.over_spool {
             flags.push(Flag::OverSpool);
         }
         // An answer for a hash already seen in this run is not needed any more.
-        let answer = hints.remove(&sha);
+        let answer = flow.hints.remove(&sha);
         let lookup = if first_time {
             let head = match answer {
                 Some(answer) => answer,
@@ -1447,15 +1930,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             match head {
                 Ok(None) => Lookup::Absent,
                 Ok(Some(h)) => Lookup::Present(h),
-                Err(e) => {
-                    return Pending {
-                        seq,
-                        obj,
-                        bytes_read,
-                        outcome: Outcome::Failed(Some(metrics), flags, e),
-                        upload: Upload::None,
-                    };
-                }
+                Err(e) => return (Outcome::Failed(Some(metrics), flags, e), Upload::None, None),
             }
         } else {
             Lookup::SeenInRun
@@ -1469,85 +1944,136 @@ impl<'r, 'a> Engine<'r, 'a> {
         let writes = !self.dry() && matches!(d.verdict, Verdict::Upload | Verdict::Conflict);
         if writes && too_large(r, metrics.size) {
             flags.push(Flag::TooLarge);
-            return Pending {
-                seq,
-                obj,
-                bytes_read,
-                outcome: Outcome::Skipped(flags),
-                upload: Upload::None,
-            };
+            return (Outcome::Skipped(flags), Upload::None, None);
         }
-        flags.extend(fate.flags);
-        let not_opened = fate.not_opened;
         // Remembered now, so a later sighting is a duplicate; forgotten again if the upload
         // fails (a later sighting of an uploading blob waits for its result).
-        if d.verdict != Verdict::Conflict {
+        let conflict = d.verdict == Verdict::Conflict;
+        if !conflict {
             self.seen.insert(sha.clone());
         }
-        let upload = match (&r2_key, writes) {
+        let max_depth = r.job.limits.max_depth;
+        let mut kept = None;
+        let (upload, fate) = match (&r2_key, writes) {
             (Some(key), true) => {
+                // A zip's fate waits for its upload: a create-only write that finds the blob
+                // makes it a duplicate, which is not opened.
+                let deferred = staged.zip;
                 let task = Task::Put {
-                    seq,
+                    id,
                     key: key.clone(),
-                    file,
+                    file: staged.file.take(),
                     metrics: metrics.clone(),
-                    reopen: Some(obj.key.clone()),
+                    reopen,
+                    keep: deferred,
                 };
-                if tasks.send(task).is_ok() {
-                    if d.verdict != Verdict::Conflict {
-                        uploading.insert(sha.clone(), seq);
+                if flow.tasks.send(task).is_ok() {
+                    if !conflict {
+                        flow.uploading.insert(sha.clone(), id);
                     }
-                    Upload::InFlight
+                    let fate = (!deferred).then(|| fate(&staged, d.verdict, depth, max_depth));
+                    (Upload::InFlight, fate)
                 } else {
-                    if d.verdict != Verdict::Conflict {
+                    if !conflict {
                         self.seen.remove(&sha);
                     }
-                    Upload::Finished(Err(Error::Io("the worker pool ended".into())))
+                    let ended = Err(Error::Io("the worker pool ended".into()));
+                    (Upload::Finished(ended), Some(Fate::default()))
                 }
             }
-            _ => Upload::None,
+            _ => {
+                let fate = fate(&staged, d.verdict, depth, max_depth);
+                if fate.open {
+                    kept = staged.file.take();
+                }
+                (Upload::None, Some(fate))
+            }
         };
-        Pending {
-            seq,
-            obj,
-            bytes_read,
-            outcome: Outcome::Decided {
-                metrics,
-                verdict: d.verdict,
-                reason: d.reason,
-                flags,
-                r2_key,
-                first_time,
-                not_opened,
-                note: fate.note,
-            },
-            upload,
-        }
+        let outcome = Outcome::Decided {
+            metrics,
+            verdict: d.verdict,
+            reason: d.reason,
+            flags,
+            r2_key,
+            first_time,
+            fate,
+            depth,
+        };
+        (outcome, upload, kept)
     }
 
-    /// Records an upload's result on its pending object.
+    /// Hands the walk of listed archive `seq` (SHA-256 `parent_sha`, in `file`) to the pool.
+    fn start_walk(
+        &mut self,
+        flow: &mut Flow<'_>,
+        seq: u64,
+        file: Box<dyn SpoolFile>,
+        parent_sha: String,
+    ) -> Result<(), Error> {
+        let (tx, rx) = mpsc::channel();
+        flow.tasks
+            .send(Task::Walk {
+                seq,
+                file,
+                parent_sha,
+                answers: rx,
+            })
+            .map_err(|_| Error::Io("the worker pool ended".into()))?;
+        if let Ok(at) = flow.pending.binary_search_by_key(&seq, |p| p.seq) {
+            flow.pending[at].walking = true;
+        }
+        flow.walk = Some(Walk {
+            seq,
+            answers: Some(tx),
+            queue: VecDeque::new(),
+            asking: None,
+        });
+        Ok(())
+    }
+
+    /// Records an upload's result on its pending object or member. A zip waiting on it learns
+    /// its fate: a listed archive's walk starts, or a walk waiting on a nested zip hears
+    /// whether to open it.
     fn put_done(
         &mut self,
-        pending: &mut VecDeque<Pending>,
-        uploading: &mut HashMap<String, u64>,
-        slots: &mut Slots,
-        seq: u64,
+        flow: &mut Flow<'_>,
+        id: PutId,
         result: Result<(), Error>,
-    ) {
-        slots.release(seq);
+        file: Option<Box<dyn SpoolFile>>,
+    ) -> Result<(), Error> {
+        let seq = id.seq();
+        if let PutId::Top(_) = id {
+            flow.slots.release(seq);
+        }
         // Pending objects are in sequence order.
-        let Ok(at) = pending.binary_search_by_key(&seq, |p| p.seq) else {
-            return;
+        let Ok(at) = flow.pending.binary_search_by_key(&seq, |p| p.seq) else {
+            return Ok(());
         };
-        let p = &mut pending[at];
+        let max_depth = self.r.job.limits.max_depth;
+        let p = &mut flow.pending[at];
+        let (outcome, upload) = match id {
+            PutId::Top(_) => (&mut p.outcome, &mut p.upload),
+            PutId::Member(_, i) => match p.unit.get_mut(i) {
+                Some(UnitEvent::Line(l)) => {
+                    if l.credit {
+                        l.credit = false;
+                        flow.credits.release(l.large);
+                    }
+                    (&mut l.outcome, &mut l.upload)
+                }
+                _ => return Ok(()),
+            },
+        };
         let Outcome::Decided {
             metrics,
             verdict,
             reason,
+            fate,
+            depth,
             ..
-        } = &mut p.outcome
+        } = outcome
         else {
-            return;
+            return Ok(());
         };
         let result = match result {
             // The create-only write found the blob: R2 holds these bytes.
@@ -1561,22 +2087,102 @@ impl<'r, 'a> Engine<'r, 'a> {
             other => other,
         };
         if *verdict != Verdict::Conflict {
-            if uploading.get(&metrics.sha256) == Some(&seq) {
-                uploading.remove(&metrics.sha256);
+            if flow.uploading.get(&metrics.sha256) == Some(&id) {
+                flow.uploading.remove(&metrics.sha256);
             }
             if result.is_err() {
                 self.seen.remove(&metrics.sha256);
             }
         }
-        p.upload = Upload::Finished(result);
+        let mut open = None;
+        if fate.is_none() {
+            let decided = if result.is_ok() {
+                zip_fate(*verdict, *depth, max_depth)
+            } else {
+                Fate::default()
+            };
+            if decided.open {
+                open = file;
+            }
+            *fate = Some(decided);
+        }
+        let sha = metrics.sha256.clone();
+        *upload = Upload::Finished(result);
+        match id {
+            PutId::Top(seq) => {
+                if flow
+                    .walk
+                    .as_ref()
+                    .is_some_and(|w| w.seq == seq && w.answers.is_none())
+                {
+                    match open {
+                        Some(file) => self.start_walk(flow, seq, file, sha)?,
+                        None => flow.walk = None,
+                    }
+                }
+            }
+            PutId::Member(seq, i) => {
+                if let Some(w) = flow.walk.as_mut()
+                    && w.seq == seq
+                    && w.asking == Some(i)
+                {
+                    w.asking = None;
+                    if let Some(tx) = &w.answers {
+                        let _ = tx.send(open);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Keeps the lines of every finished object at the front of `pending`, in order.
+    /// Keeps the line of a decided object or member as the serial engine would. Answers its
+    /// index in the open part.
+    fn record(&mut self, item: &Item<'_>, outcome: Outcome, upload: Upload) -> usize {
+        match outcome {
+            Outcome::Failed(m, flags, e) => self.fail(item, m.as_ref(), flags, e),
+            Outcome::Skipped(flags) => self.skip(item, flags),
+            Outcome::Unchanged(k) => self.unchanged_line(item, &k),
+            Outcome::Decided {
+                metrics,
+                verdict,
+                reason,
+                mut flags,
+                r2_key,
+                first_time,
+                fate,
+                ..
+            } => match upload {
+                Upload::Finished(Err(e)) => self.fail(item, Some(&metrics), flags, e),
+                _ => {
+                    let fate = fate.unwrap_or_default();
+                    flags.extend(fate.flags);
+                    let hints = if first_time {
+                        self.hints_for(item, &metrics)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut line = self.make_line(
+                        item,
+                        Some(&metrics),
+                        verdict,
+                        reason,
+                        flags,
+                        hints,
+                        r2_key,
+                        None,
+                    );
+                    line.not_opened = fate.note;
+                    self.push_line(line, fate.not_opened)
+                }
+            },
+        }
+    }
+
+    /// Keeps the lines of every finished object at the front of `pending`, in order: an
+    /// archive's own line, then its walk's, in walk order.
     fn drain(&mut self, pending: &mut VecDeque<Pending>) -> Result<(), Error> {
-        while pending
-            .front()
-            .is_some_and(|p| !matches!(p.upload, Upload::InFlight))
-        {
+        while pending.front().is_some_and(Pending::finished) {
             if pending
                 .front()
                 .is_some_and(|p| matches!(p.upload, Upload::Finished(Err(Error::Exhausted))))
@@ -1593,41 +2199,23 @@ impl<'r, 'a> Engine<'r, 'a> {
             self.counters.listed += 1;
             self.counters.listed_bytes += p.obj.size;
             self.counters.bytes_read += p.bytes_read;
-            match p.outcome {
-                Outcome::Failed(m, flags, e) => self.fail(&item, m.as_ref(), flags, e),
-                Outcome::Skipped(flags) => self.skip(&item, flags),
-                Outcome::Unchanged(k) => self.unchanged_line(&item, &k),
-                Outcome::Decided {
-                    metrics,
-                    verdict,
-                    reason,
-                    flags,
-                    r2_key,
-                    first_time,
-                    not_opened,
-                    note,
-                } => match p.upload {
-                    Upload::Finished(Err(e)) => self.fail(&item, Some(&metrics), flags, e),
-                    _ => {
-                        let hints = if first_time {
-                            self.hints_for(&item, &metrics)
-                        } else {
-                            Vec::new()
-                        };
-                        let mut line = self.make_line(
-                            &item,
-                            Some(&metrics),
-                            verdict,
-                            reason,
-                            flags,
-                            hints,
-                            r2_key,
-                            None,
-                        );
-                        line.not_opened = note;
-                        self.push_line(line, not_opened);
+            let top = self.record(&item, p.outcome, p.upload);
+            // Line indexes by walk line number, the archive's own first.
+            let mut targets = vec![top];
+            for step in p.unit {
+                match step {
+                    UnitEvent::Opened => self.counters.archives_opened += 1,
+                    UnitEvent::Flag { target, flag } => {
+                        if let Some(&idx) = targets.get(target) {
+                            self.flag_line(idx, flag, true);
+                        }
                     }
-                },
+                    UnitEvent::Line(l) => {
+                        let l = *l;
+                        let member = l.item.item(&origin);
+                        targets.push(self.record(&member, l.outcome, l.upload));
+                    }
+                }
             }
             self.after_key = Some(p.obj.key.clone());
             self.after_object()?;
@@ -1635,31 +2223,36 @@ impl<'r, 'a> Engine<'r, 'a> {
         Ok(())
     }
 
-    /// Sends the first-seen hashes among the objects read so far to the existence-check pool,
-    /// in batches of up to [`HEAD_BATCH`], while it has room. The coordinator never waits on a
-    /// check: an object whose answer is still out waits in order, as one whose hash is uploading
-    /// does (docs/plans/ingest-bytes.md).
-    fn request_lookups(
-        &self,
-        reading: &Reading,
-        hints: &mut HashMap<String, Answer>,
-        uploading: &HashMap<String, u64>,
-        lookups: &mut Lookups,
-    ) {
-        if hints.len() > 4 * HEAD_BATCH {
+    /// Sends the first-seen hashes among the members and objects read so far to the
+    /// existence-check pool, in batches of up to [`HEAD_BATCH`], while it has room: the walk's
+    /// members first, since they are next in order. The coordinator never waits on a check: an
+    /// object whose answer is still out waits in order, as one whose hash is uploading does
+    /// (docs/plans/ingest-bytes.md).
+    fn request_lookups(&self, flow: &mut Flow<'_>) {
+        if flow.hints.len() > 4 * HEAD_BATCH {
             // Unused answers (hashes decided another way); any still needed are asked again.
-            hints.clear();
+            flow.hints.clear();
         }
-        while lookups.in_flight < lookups.threads {
+        while flow.lookups.in_flight < flow.lookups.threads {
             let mut want: Vec<String> = Vec::new();
             let mut batch = HashSet::new();
-            for (_, staged, _) in reading.values() {
-                let Some(Ok(staged)) = staged else { continue };
-                let sha = &staged.metrics.sha256;
+            let members = flow
+                .walk
+                .iter()
+                .flat_map(|w| w.queue.iter())
+                .filter_map(|e| match e {
+                    WalkEvent::Staged { staged, .. } => Some(&staged.metrics.sha256),
+                    _ => None,
+                });
+            let listed = flow.reading.values().filter_map(|(_, s, _)| match s {
+                Some(Ok(staged)) => Some(&staged.metrics.sha256),
+                _ => None,
+            });
+            for sha in members.chain(listed) {
                 if !self.seen.contains(sha)
-                    && !hints.contains_key(sha)
-                    && !uploading.contains_key(sha)
-                    && !lookups.asked.contains(sha)
+                    && !flow.hints.contains_key(sha)
+                    && !flow.uploading.contains_key(sha)
+                    && !flow.lookups.asked.contains(sha)
                     && batch.insert(sha.clone())
                 {
                     want.push(sha.clone());
@@ -1671,112 +2264,195 @@ impl<'r, 'a> Engine<'r, 'a> {
             if want.is_empty() {
                 return;
             }
-            lookups.asked.extend(want.iter().cloned());
-            if lookups.tx.send(want).is_err() {
+            flow.lookups.asked.extend(want.iter().cloned());
+            if flow.lookups.tx.send(want).is_err() {
                 return;
             }
-            lookups.in_flight += 1;
+            flow.lookups.in_flight += 1;
         }
     }
 
-    /// Decides every object read so far that is next in listing order.
-    #[allow(clippy::too_many_arguments)]
-    fn decide_ready(
-        &mut self,
-        reading: &mut Reading,
-        pending: &mut VecDeque<Pending>,
-        uploading: &mut HashMap<String, u64>,
-        hints: &mut HashMap<String, Answer>,
-        tasks: &mpsc::Sender<Task>,
-        lookups: &mut Lookups,
-        slots: &mut Slots,
-    ) -> Result<(), Error> {
-        self.request_lookups(reading, hints, uploading, lookups);
-        while !self.exhausted
-            && let Some(mut entry) = reading.first_entry()
-        {
+    /// Decides the steps of the walk in progress, in walk order, as far as their existence
+    /// answers and the uploads of the same blobs allow.
+    fn decide_walk(&mut self, flow: &mut Flow<'_>) -> Result<(), Error> {
+        loop {
+            let Some(w) = flow.walk.as_mut() else {
+                return Ok(());
+            };
+            if w.answers.is_none() || w.asking.is_some() {
+                return Ok(());
+            }
+            let Some(front) = w.queue.front() else {
+                return Ok(());
+            };
+            if let WalkEvent::Staged { staged, .. } = front {
+                let sha = &staged.metrics.sha256;
+                // The same blob is uploading, or a first sighting has no answer yet.
+                if flow.uploading.contains_key(sha)
+                    || (!self.seen.contains(sha) && !flow.hints.contains_key(sha))
+                {
+                    return Ok(());
+                }
+            }
+            let Some(event) = w.queue.pop_front() else {
+                return Ok(());
+            };
+            let seq = w.seq;
+            let at = flow
+                .pending
+                .binary_search_by_key(&seq, |p| p.seq)
+                .map_err(|_| Error::Io("an archive's walk lost its object".into()))?;
+            let i = flow.pending[at].unit.len();
+            let line = |item, outcome| {
+                UnitEvent::Line(Box::new(MemberLine {
+                    item,
+                    outcome,
+                    upload: Upload::None,
+                    large: false,
+                    credit: false,
+                }))
+            };
+            let step = match event {
+                WalkEvent::Opened => UnitEvent::Opened,
+                WalkEvent::Flag { target, flag } => UnitEvent::Flag { target, flag },
+                WalkEvent::Skip { item, flags } => line(item, Outcome::Skipped(flags)),
+                WalkEvent::Fail { item, flags, error } => {
+                    line(item, Outcome::Failed(None, flags, error))
+                }
+                WalkEvent::Staged {
+                    item,
+                    staged,
+                    large,
+                    asks,
+                } => {
+                    let base = item.flags.clone();
+                    let id = PutId::Member(seq, i);
+                    let (outcome, upload, kept) =
+                        self.decide_staged(flow, id, staged, base, item.depth, None);
+                    let in_flight = matches!(upload, Upload::InFlight);
+                    if !in_flight {
+                        flow.credits.release(large);
+                    }
+                    if asks && let Some(w) = flow.walk.as_mut() {
+                        if matches!(outcome, Outcome::Decided { fate: None, .. }) {
+                            w.asking = Some(i);
+                        } else if let Some(tx) = &w.answers {
+                            let _ = tx.send(kept);
+                        }
+                    }
+                    UnitEvent::Line(Box::new(MemberLine {
+                        item,
+                        outcome,
+                        upload,
+                        large,
+                        credit: in_flight,
+                    }))
+                }
+                WalkEvent::End => {
+                    flow.pending[at].walking = false;
+                    flow.walk = None;
+                    return Ok(());
+                }
+            };
+            flow.pending[at].unit.push(step);
+        }
+    }
+
+    /// Decides every object and member read so far that is next in order: while an archive is
+    /// walked, its members; else the listed objects.
+    fn decide_ready(&mut self, flow: &mut Flow<'_>) -> Result<(), Error> {
+        self.request_lookups(flow);
+        while !self.exhausted {
+            if flow.walk.is_some() {
+                // Listed objects after an archive are decided after its members.
+                self.decide_walk(flow)?;
+                self.drain(&mut flow.pending)?;
+                if flow.walk.is_some() {
+                    break;
+                }
+                continue;
+            }
+            let Some(entry) = flow.reading.first_entry() else {
+                break;
+            };
             let seq = *entry.key();
             // Unchanged: recorded in order without reading, once an upload of the same blob
             // before it has its result (as the serial engine has it by then).
             if let Some(k) = &entry.get().2 {
-                if uploading.contains_key(&k.sha256) {
+                if flow.uploading.contains_key(&k.sha256) {
                     break;
                 }
                 let (obj, _, known) = entry.remove();
                 let Some(k) = known else { break };
                 self.seen.insert(k.sha256.clone());
-                pending.push_back(Pending {
-                    seq,
-                    obj,
-                    bytes_read: 0,
-                    outcome: Outcome::Unchanged(k),
-                    upload: Upload::None,
-                });
-                self.drain(pending)?;
+                let p = Pending::plain(seq, obj, 0, Outcome::Unchanged(k), Upload::None);
+                flow.pending.push_back(p);
+                self.drain(&mut flow.pending)?;
                 continue;
             }
-            let (zip, waits, unanswered) = match entry.get_mut().1.as_mut() {
+            let (waits, unanswered) = match entry.get().1.as_ref() {
                 None => break,
-                Some(Err(_)) => (false, false, false),
+                Some(Err(_)) => (false, false),
                 Some(Ok(staged)) => {
                     let sha = &staged.metrics.sha256;
                     (
-                        staged.zip,
-                        uploading.contains_key(sha),
-                        !self.seen.contains(sha) && !hints.contains_key(sha),
+                        flow.uploading.contains_key(sha),
+                        !self.seen.contains(sha) && !flow.hints.contains_key(sha),
                     )
                 }
             };
             // The same blob is uploading: its result decides whether this one is canonical.
-            if waits {
-                break;
-            }
-            // A zip is opened in order, after everything before it is finished.
-            if zip && !pending.is_empty() {
-                break;
-            }
-            // A first sighting waits for its existence answer (a zip looks itself up).
-            if unanswered && !zip {
+            // A first sighting waits for its existence answer.
+            if waits || unanswered {
                 break;
             }
             let (obj, staged, _) = entry.remove();
             let Some(staged) = staged else { break };
             if too_large(self.r, obj.size) {
-                pending.push_back(Pending {
-                    seq,
-                    obj,
-                    bytes_read: 0,
-                    outcome: Outcome::Skipped(vec![Flag::TooLarge]),
-                    upload: Upload::None,
-                });
-                self.drain(pending)?;
+                let skipped = Outcome::Skipped(vec![Flag::TooLarge]);
+                flow.pending
+                    .push_back(Pending::plain(seq, obj, 0, skipped, Upload::None));
+                self.drain(&mut flow.pending)?;
                 continue;
             }
-            if zip {
-                self.object_staged(&obj, staged);
-                slots.release(seq);
-                self.after_object()?;
-                continue;
+            match staged {
+                Ok(staged) => {
+                    let bytes_read = staged.metrics.size;
+                    let sha = staged.metrics.sha256.clone();
+                    let reopen = Some(obj.key.clone());
+                    let (outcome, upload, kept) =
+                        self.decide_staged(flow, PutId::Top(seq), staged, Vec::new(), 0, reopen);
+                    let deferred = matches!(outcome, Outcome::Decided { fate: None, .. });
+                    // Decided: only an upload still holds the worker's resources.
+                    if !matches!(upload, Upload::InFlight) {
+                        flow.slots.release(seq);
+                    }
+                    flow.pending
+                        .push_back(Pending::plain(seq, obj, bytes_read, outcome, upload));
+                    if let Some(file) = kept {
+                        self.start_walk(flow, seq, file, sha)?;
+                    } else if deferred {
+                        // Its upload decides whether it is opened; nothing after it is decided
+                        // until then.
+                        flow.walk = Some(Walk {
+                            seq,
+                            answers: None,
+                            queue: VecDeque::new(),
+                            asking: None,
+                        });
+                    }
+                }
+                Err(e) => {
+                    flow.slots.release(seq);
+                    let failed = Outcome::Failed(None, Vec::new(), e);
+                    flow.pending
+                        .push_back(Pending::plain(seq, obj, 0, failed, Upload::None));
+                }
             }
-            let p = match staged {
-                Ok(staged) => self.decide_one(seq, obj, staged, hints, tasks, uploading),
-                Err(e) => Pending {
-                    seq,
-                    obj,
-                    bytes_read: 0,
-                    outcome: Outcome::Failed(None, Vec::new(), e),
-                    upload: Upload::None,
-                },
-            };
-            // Decided: only an upload still holds the worker's resources.
-            if !matches!(p.upload, Upload::InFlight) {
-                slots.release(seq);
-            }
-            pending.push_back(p);
-            self.drain(pending)?;
+            self.drain(&mut flow.pending)?;
         }
         // Answers consumed above may leave a waiting first sighting with none: ask now.
-        self.request_lookups(reading, hints, uploading, lookups);
+        self.request_lookups(flow);
         Ok(())
     }
 
@@ -1800,7 +2476,8 @@ impl<'r, 'a> Engine<'r, 'a> {
         tasks: mpsc::Sender<Task>,
         done: mpsc::Receiver<Done>,
         pages: mpsc::Receiver<Listed>,
-        mut lookups: Lookups,
+        lookups: Lookups,
+        credits: &Credits,
     ) -> Result<bool, Error> {
         let r = self.r;
         let stages = &self.sh.stages;
@@ -1811,13 +2488,19 @@ impl<'r, 'a> Engine<'r, 'a> {
         let mut list_error = None;
         let mut stopping = false;
         let mut next_seq = 0u64;
-        let mut reading: Reading = BTreeMap::new();
-        let mut pending: VecDeque<Pending> = VecDeque::new();
-        let mut uploading: HashMap<String, u64> = HashMap::new();
-        let mut hints: HashMap<String, Answer> = HashMap::new();
+        let mut flow = Flow {
+            reading: BTreeMap::new(),
+            pending: VecDeque::new(),
+            uploading: HashMap::new(),
+            hints: HashMap::new(),
+            tasks,
+            lookups,
+            slots: Slots::default(),
+            walk: None,
+            credits,
+        };
         // Objects in the backlog still to be sent to be read, in listing order.
         let mut unsent: VecDeque<u64> = VecDeque::new();
-        let mut slots = Slots::default();
         loop {
             if !stopping && r.stop.load(Ordering::SeqCst) {
                 stopping = true;
@@ -1825,7 +2508,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 // Objects not yet sent to be read are left for a continuation, with everything
                 // listed after them: the checkpoint never passes them.
                 if let Some(&first_unsent) = unsent.front() {
-                    reading.split_off(&first_unsent);
+                    flow.reading.split_off(&first_unsent);
                     unsent.clear();
                 }
                 // Record the finished watermark at once: a host that stops the container soon
@@ -1836,7 +2519,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 self.status(RunState::Stopped);
             }
             while listing && !stopping && queue.len() < window {
-                let idle = queue.is_empty() && reading.is_empty() && pending.is_empty();
+                let idle = queue.is_empty() && flow.reading.is_empty() && flow.pending.is_empty();
                 let got = if idle {
                     let at = r.clock.now_us();
                     let page = pages.recv().map_err(|_| TryRecvError::Disconnected);
@@ -1872,18 +2555,18 @@ impl<'r, 'a> Engine<'r, 'a> {
                 }
             }
             // Into the backlog: an unchanged or too-large object needs no read.
-            while !stopping && reading.len() + pending.len() < backlog {
+            while !stopping && flow.reading.len() + flow.pending.len() < backlog {
                 let Some((obj, known)) = queue.pop_front() else {
                     break;
                 };
                 let cheap = known.is_some() || too_large(r, obj.size);
                 if cheap {
-                    reading.insert(
+                    flow.reading.insert(
                         next_seq,
                         (obj, Some(Err(Error::Io("not read".into()))), known),
                     );
                 } else {
-                    reading.insert(next_seq, (obj, None, None));
+                    flow.reading.insert(next_seq, (obj, None, None));
                     unsent.push_back(next_seq);
                 }
                 next_seq += 1;
@@ -1891,46 +2574,41 @@ impl<'r, 'a> Engine<'r, 'a> {
             // To the pool, in listing order, while the window (and, for a large object, the
             // large-object bound) has room.
             while let Some(&seq) = unsent.front() {
-                if slots.active.len() >= window {
+                if flow.slots.active.len() >= window {
                     break;
                 }
-                let Some((obj, _, _)) = reading.get(&seq) else {
+                let Some((obj, _, _)) = flow.reading.get(&seq) else {
                     unsent.pop_front();
                     continue;
                 };
                 let is_large = obj.size > LARGE_BYTES;
-                if is_large && slots.large.len() >= large {
+                if is_large && flow.slots.large.len() >= large {
                     break;
                 }
-                tasks
+                flow.tasks
                     .send(Task::Stage {
                         seq,
                         key: obj.key.clone(),
                         size: obj.size,
                     })
                     .map_err(|_| Error::Io("the worker pool ended".into()))?;
-                slots.active.insert(seq);
+                flow.slots.active.insert(seq);
                 if is_large {
-                    slots.large.insert(seq);
+                    flow.slots.large.insert(seq);
                 }
                 unsent.pop_front();
             }
-            stages.peak(Peak::LargeInFlight, slots.large.len() as u64);
-            stages.peak(Peak::Backlog, (reading.len() + pending.len()) as u64);
-            self.decide_ready(
-                &mut reading,
-                &mut pending,
-                &mut uploading,
-                &mut hints,
-                &tasks,
-                &mut lookups,
-                &mut slots,
-            )?;
-            self.drain(&mut pending)?;
+            stages.peak(Peak::LargeInFlight, flow.slots.large.len() as u64);
+            stages.peak(
+                Peak::Backlog,
+                (flow.reading.len() + flow.pending.len()) as u64,
+            );
+            self.decide_ready(&mut flow)?;
+            self.drain(&mut flow.pending)?;
             if self.exhausted {
                 return Ok(true);
             }
-            if reading.is_empty() && pending.is_empty() {
+            if flow.reading.is_empty() && flow.pending.is_empty() {
                 if (queue.is_empty() || stopping) && (!listing || stopping) {
                     if let Some(e) = list_error {
                         return Err(e);
@@ -1939,9 +2617,9 @@ impl<'r, 'a> Engine<'r, 'a> {
                 }
                 continue;
             }
-            let waiting = if reading.len() + pending.len() >= backlog {
+            let waiting = if flow.reading.len() + flow.pending.len() >= backlog {
                 Stage::HeadBlocked
-            } else if slots.active.len() >= window || !unsent.is_empty() {
+            } else if flow.slots.active.len() >= window || !unsent.is_empty() {
                 Stage::WindowFull
             } else {
                 Stage::CoordinatorWait
@@ -1959,18 +2637,23 @@ impl<'r, 'a> Engine<'r, 'a> {
             while let Some(d) = next {
                 match d {
                     Done::Staged { seq, result } => {
-                        if let Some(entry) = reading.get_mut(&seq) {
+                        if let Some(entry) = flow.reading.get_mut(&seq) {
                             entry.1 = Some(result);
                         }
                     }
-                    Done::Put { seq, result } => {
-                        self.put_done(&mut pending, &mut uploading, &mut slots, seq, result)
+                    Done::Put { id, result, file } => self.put_done(&mut flow, id, result, file)?,
+                    Done::Walk { seq, event } => {
+                        if let Some(w) = flow.walk.as_mut()
+                            && w.seq == seq
+                        {
+                            w.queue.push_back(*event);
+                        }
                     }
                     Done::Looked { answers } => {
-                        lookups.in_flight = lookups.in_flight.saturating_sub(1);
+                        flow.lookups.in_flight = flow.lookups.in_flight.saturating_sub(1);
                         for (sha, answer) in answers {
-                            lookups.asked.remove(&sha);
-                            hints.insert(sha, answer);
+                            flow.lookups.asked.remove(&sha);
+                            flow.hints.insert(sha, answer);
                         }
                     }
                 }
@@ -1993,11 +2676,15 @@ impl<'r, 'a> Engine<'r, 'a> {
         let lookup_threads = (threads / 8).clamp(2, MAX_LOOKUPS);
         let cancel = AtomicBool::new(false);
         let sh = self.sh;
+        let window = threads * WINDOW_PER_THREAD;
+        let large = (threads / 4).clamp(1, MAX_LARGE);
+        // Archive members extracted and not yet finished share the window's bounds.
+        let credits = Credits::new(window, large);
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 let done = done_tx.clone();
-                let (tasks, cancel) = (&task_rx, &cancel);
-                scope.spawn(move || worker(r, sh, tasks, done, cancel));
+                let (tasks, cancel, credits) = (&task_rx, &cancel, &credits);
+                scope.spawn(move || worker(r, sh, tasks, done, cancel, credits));
             }
             for _ in 0..lookup_threads {
                 let done = done_tx.clone();
@@ -2050,13 +2737,14 @@ impl<'r, 'a> Engine<'r, 'a> {
                 asked: HashSet::new(),
             };
             let ended = self.coordinate(
-                threads * WINDOW_PER_THREAD,
-                (threads / 4).clamp(1, MAX_LARGE),
+                window,
+                large,
                 (threads * BACKLOG_PER_THREAD).min(MAX_BACKLOG),
                 task_tx,
                 done_rx,
                 page_rx,
                 lookups,
+                &credits,
             );
             // Queued work is not needed once the coordinator has ended.
             cancel.store(true, Ordering::SeqCst);

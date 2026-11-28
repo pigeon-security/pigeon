@@ -72,9 +72,10 @@ the serial-equals-parallel guarantee; letting `unchanged` decisions skip the ord
 cost. Sizing the window in bytes alone would still count decided objects. The backlog gets the
 throughput without either.
 
-**Left as is.** A zip is opened in order once everything before it is recorded, so a zip behind
-a slow upload still waits for it (zips are rare in these buckets; opening members out of order
-would change line order).
+**Left as is (then).** A zip was opened in order once everything before it was recorded, on the
+coordinator, one member round trip at a time. Since replaced: an archive is decided in order
+like any object and its members go through the pool
+([ingest-archives.md](ingest-archives.md)).
 
 **Metrics** (`status.json` / `report.json` `timings`, absent in older runs):
 

@@ -587,13 +587,14 @@ fn stage_label(stage: &str, source: &str) -> String {
         "lookup" => "Exists check".into(),
         "upload" => "Upload".into(),
         "control" => "Control writes".into(),
+        "archive_walk" => "Unpack archives".into(),
         other => other.replace('_', " "),
     }
 }
 
 /// A run's worker stages, slowest first, with each one's share of the slowest. Pure.
 pub fn stages(t: &Timings, source: &str) -> Value {
-    let all: [(&str, &StageTime); 8] = [
+    let all: [(&str, &StageTime); 9] = [
         ("list", &t.list),
         ("source_open", &t.source_open),
         ("source_read", &t.source_read),
@@ -602,6 +603,7 @@ pub fn stages(t: &Timings, source: &str) -> Value {
         ("lookup", &t.lookup),
         ("upload", &t.upload),
         ("control", &t.control),
+        ("archive_walk", &t.archive_walk),
     ];
     let mut rows: Vec<&(&str, &StageTime)> = all.iter().filter(|(_, s)| s.ms > 0).collect();
     rows.sort_by_key(|a| std::cmp::Reverse(a.1.ms));
@@ -624,6 +626,7 @@ pub fn stages(t: &Timings, source: &str) -> Value {
         "head_blocked_ms": t.head_blocked.ms, "window_full_ms": t.window_full.ms,
         "large_in_flight_max": t.large_in_flight_max, "parts_in_flight_max": t.parts_in_flight_max,
         "backlog_max": t.backlog_max,
+        "archive_wait_ms": t.archive_wait.ms, "members_in_flight_max": t.members_in_flight_max,
     })
 }
 

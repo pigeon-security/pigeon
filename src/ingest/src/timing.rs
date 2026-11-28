@@ -33,9 +33,15 @@ pub enum Stage {
     /// unfinished one is decided and waits to be recorded in order
     /// (docs/plans/ingest-head-of-line.md).
     HeadBlocked,
+    /// An archive's walk extracting and hashing its members, once per archive opened, with
+    /// the members' bytes (docs/plans/ingest-archives.md).
+    ArchiveWalk,
+    /// An archive's walk waiting: for room for another member, or for whether to open a
+    /// nested zip.
+    ArchiveWait,
 }
 
-const STAGES: usize = 11;
+const STAGES: usize = 13;
 
 /// A high-water mark of a run (docs/plans/ingest-head-of-line.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +50,12 @@ pub enum Peak {
     LargeInFlight,
     /// Objects held between listing and recording (the backlog).
     Backlog,
+    /// Archive members extracted and not yet finished (waiting for their decision or
+    /// uploading).
+    MembersInFlight,
 }
 
-const PEAKS: usize = 2;
+const PEAKS: usize = 3;
 
 impl Stage {
     fn index(self) -> usize {
@@ -122,6 +131,13 @@ impl Stages {
         self.us[stage.index()].fetch_add(us, Ordering::Relaxed);
     }
 
+    /// Adds time and bytes to `stage` without counting a pass (one pass's work, in slices).
+    pub fn extend(&self, stage: Stage, us: u64, bytes: u64) {
+        let i = stage.index();
+        self.us[i].fetch_add(us, Ordering::Relaxed);
+        self.bytes[i].fetch_add(bytes, Ordering::Relaxed);
+    }
+
     fn time(&self, stage: Stage) -> StageTime {
         let i = stage.index();
         let (p50_ms, p95_ms) = match stage.histogram() {
@@ -159,6 +175,10 @@ impl Stages {
             coordinator_wait: self.time(Stage::CoordinatorWait),
             window_full: self.time(Stage::WindowFull),
             head_blocked: self.time(Stage::HeadBlocked),
+            archive_walk: self.time(Stage::ArchiveWalk),
+            archive_wait: self.time(Stage::ArchiveWait),
+            members_in_flight_max: self.peaks[Peak::MembersInFlight as usize]
+                .load(Ordering::Relaxed),
             large_in_flight_max: self.peaks[Peak::LargeInFlight as usize].load(Ordering::Relaxed),
             backlog_max: self.peaks[Peak::Backlog as usize].load(Ordering::Relaxed),
             parts_in_flight_max: 0,
@@ -171,6 +191,7 @@ impl Stages {
             ("spool_write", t.spool_write.ms),
             ("hash", t.hash.ms),
             ("upload", t.upload.ms),
+            ("archive_walk", t.archive_walk.ms),
         ];
         let busy: u64 = workers.iter().map(|(_, ms)| ms).sum();
         let capacity = u64::from(threads.max(1)).saturating_mul(elapsed_ms);
@@ -265,6 +286,15 @@ pub struct Timings {
     /// The coordinator waiting with its backlog full behind the oldest unfinished object.
     #[serde(default)]
     pub head_blocked: StageTime,
+    /// Archives' walks extracting and hashing members (docs/plans/ingest-archives.md).
+    #[serde(default)]
+    pub archive_walk: StageTime,
+    /// Archives' walks waiting for room or for a nested zip's answer.
+    #[serde(default)]
+    pub archive_wait: StageTime,
+    /// The most archive members extracted and not yet finished at once.
+    #[serde(default)]
+    pub members_in_flight_max: u64,
     /// The most large objects (over one multipart part) staged or uploading at once.
     #[serde(default)]
     pub large_in_flight_max: u64,
@@ -298,12 +328,15 @@ impl Timings {
             (&mut self.coordinator_wait, &other.coordinator_wait),
             (&mut self.window_full, &other.window_full),
             (&mut self.head_blocked, &other.head_blocked),
+            (&mut self.archive_walk, &other.archive_walk),
+            (&mut self.archive_wait, &other.archive_wait),
         ] {
             a.merge(b);
         }
         // Shards run at once: their peaks add up.
         self.large_in_flight_max += other.large_in_flight_max;
         self.backlog_max += other.backlog_max;
+        self.members_in_flight_max += other.members_in_flight_max;
         self.parts_in_flight_max += other.parts_in_flight_max;
         if self.bottleneck.is_empty() {
             self.bottleneck = other.bottleneck.clone();
