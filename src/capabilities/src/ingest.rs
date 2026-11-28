@@ -11,6 +11,7 @@
 
 pub mod backblaze;
 pub mod connections;
+mod declaration;
 pub mod digitalocean;
 pub mod digitalocean_compute;
 pub mod hosts;
@@ -23,6 +24,7 @@ pub mod scaleway_source;
 pub mod throughput;
 
 pub const NAME: &str = "data-ingest";
+pub use declaration::OPTIONS;
 const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
     crate::instances::tools::Registration {
         name: connections::LIST,
@@ -1913,16 +1915,46 @@ impl Capability for Ingest {
                                 let Some(name) = row["name"].as_str() else {
                                     continue;
                                 };
-                                let verify = args["compute_preview"].as_str() == Some(name);
-                                if scaleway_compute::project_scope(&record, name).is_ok() {
-                                    row["compute"] =
-                                        scaleway_compute::preview(cx, &record, name, verify)
-                                            .await?;
+                                let asked = args["compute_preview"].as_str() == Some(name);
+                                let provider = if scaleway_compute::project_scope(&record, name)
+                                    .is_ok()
+                                {
+                                    "scaleway"
                                 } else if digitalocean_compute::team_scope(&record, name).is_ok() {
-                                    row["compute"] =
-                                        digitalocean_compute::preview(cx, &record, name, verify)
-                                            .await?;
-                                }
+                                    "digitalocean"
+                                } else {
+                                    continue;
+                                };
+                                let record = &record;
+                                let preview = |verify| async move {
+                                    if provider == "scaleway" {
+                                        scaleway_compute::preview(cx, record, name, verify).await
+                                    } else {
+                                        digitalocean_compute::preview(cx, record, name, verify)
+                                            .await
+                                    }
+                                };
+                                // Asked for this one: its fingerprint, or why not. Else the
+                                // fingerprint when the next slot's secret exists, so the
+                                // drawer can offer Register (docs/plans/capability-options.md).
+                                let mut compute = if asked {
+                                    preview(true).await?
+                                } else {
+                                    match preview(true).await {
+                                        Ok(found) => found,
+                                        Err(_) => preview(false).await?,
+                                    }
+                                };
+                                let state = match (
+                                    compute["generation"].is_string(),
+                                    compute["fingerprint"].is_string(),
+                                ) {
+                                    (true, _) => "registered",
+                                    (false, true) => "ready",
+                                    (false, false) => "missing",
+                                };
+                                compute[provider] = json!(state);
+                                row["compute"] = compute;
                             }
                         }
                         Ok(listed)

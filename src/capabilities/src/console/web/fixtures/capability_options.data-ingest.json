@@ -1,15 +1,561 @@
 {
-  "instance": "docs",
-  "capability": "data-ingest",
-  "title": "Data ingest",
   "about": "Import external storage into the data store",
+  "attention": {
+    "text": "2 keys need attention",
+    "tone": "warn"
+  },
+  "capability": "data-ingest",
+  "checks": [
+    {
+      "id": "runs",
+      "kind": "read",
+      "label": "Last ingest run",
+      "read": {
+        "args": {
+          "instance": "docs"
+        },
+        "op": "jobs_list"
+      }
+    }
+  ],
+  "connections": [
+    {
+      "id": "connections",
+      "item": [
+        {
+          "choices": [
+            {
+              "json": "digitalocean",
+              "label": "DigitalOcean Spaces",
+              "value": "digitalocean"
+            },
+            {
+              "json": "backblaze",
+              "label": "Backblaze B2",
+              "value": "backblaze"
+            },
+            {
+              "json": "scaleway",
+              "label": "Scaleway Object Storage",
+              "value": "scaleway"
+            }
+          ],
+          "columns": [],
+          "hint": "",
+          "key": null,
+          "kind": "choice",
+          "label": "Provider",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": false,
+          "path": "provider",
+          "pattern": null,
+          "record_path": "provider",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        },
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "",
+          "key": null,
+          "kind": "text",
+          "label": "Region",
+          "map": false,
+          "max": 0,
+          "mono": true,
+          "optional": false,
+          "path": "region",
+          "pattern": "^[a-z0-9-]{2,32}$",
+          "record_path": "region",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        },
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "",
+          "key": null,
+          "kind": "text",
+          "label": "Bucket",
+          "map": false,
+          "max": 0,
+          "mono": true,
+          "optional": false,
+          "path": "bucket",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{1,61}[A-Za-z0-9]$",
+          "record_path": "bucket",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        },
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "Leave blank to include the entire bucket.",
+          "key": null,
+          "kind": "text",
+          "label": "Prefix",
+          "map": false,
+          "max": 0,
+          "mono": true,
+          "optional": true,
+          "path": "prefix",
+          "pattern": "^\\P{Cc}{0,1024}$",
+          "record_path": "prefix",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        },
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "Scaleway only: the project that owns the bucket.",
+          "key": null,
+          "kind": "text",
+          "label": "Scaleway project ID",
+          "map": false,
+          "max": 0,
+          "mono": true,
+          "optional": true,
+          "path": "project",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "record_path": "project",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        },
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "Backblaze only: a stable name for provenance, up to 32 characters; use the connection name.",
+          "key": null,
+          "kind": "text",
+          "label": "Backblaze source name",
+          "map": false,
+          "max": 0,
+          "mono": true,
+          "optional": true,
+          "path": "name",
+          "pattern": "^[a-z0-9-]{1,32}$",
+          "record_path": "name",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        }
+      ],
+      "items": [
+        {
+          "credentials": [
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "key",
+              "input": {
+                "first": "Access key ID",
+                "kind": "pair",
+                "second": "Secret access key",
+                "sep": ":"
+              },
+              "label": "Read key",
+              "scope": "read-only, this bucket",
+              "set": {
+                "action": "data-ingest-connection-key-set",
+                "change": null,
+                "destructive": false,
+                "target": {
+                  "generation": "g2",
+                  "instance": "docs",
+                  "name": "archive",
+                  "version": 4
+                },
+                "title": "Set a bucket connection credential"
+              },
+              "shown": true,
+              "state": "saved",
+              "verify": {
+                "args": {
+                  "connection": "archive",
+                  "instance": "docs"
+                },
+                "op": "data_ingest_connection_verify"
+              },
+              "why": null
+            },
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "scaleway-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "Scaleway compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": null,
+              "shown": false,
+              "state": "missing",
+              "verify": null,
+              "why": "Register the connection's key first."
+            },
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "digitalocean-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "DigitalOcean compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": null,
+              "shown": false,
+              "state": "missing",
+              "verify": null,
+              "why": "Register the connection's key first."
+            }
+          ],
+          "facts": [
+            [
+              "Provider",
+              "backblaze"
+            ],
+            [
+              "Region",
+              "ca-east-006"
+            ],
+            [
+              "Bucket",
+              "docs-archive-2024"
+            ]
+          ],
+          "key": "archive",
+          "values": {
+            "bucket": "docs-archive-2024",
+            "name": "archive",
+            "provider": "backblaze",
+            "region": "ca-east-006"
+          }
+        },
+        {
+          "credentials": [
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "key",
+              "input": {
+                "first": "Access key ID",
+                "kind": "pair",
+                "second": "Secret access key",
+                "sep": ":"
+              },
+              "label": "Read key",
+              "scope": "read-only, this bucket",
+              "set": {
+                "action": "data-ingest-connection-key-set",
+                "change": null,
+                "destructive": false,
+                "target": {
+                  "generation": null,
+                  "instance": "docs",
+                  "name": "archive-misc",
+                  "version": 4
+                },
+                "title": "Set a bucket connection credential"
+              },
+              "shown": true,
+              "state": "missing",
+              "verify": {
+                "args": {
+                  "connection": "archive-misc",
+                  "instance": "docs"
+                },
+                "op": "data_ingest_connection_verify"
+              },
+              "why": null
+            },
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "scaleway-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "Scaleway compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": null,
+              "shown": false,
+              "state": "missing",
+              "verify": null,
+              "why": "Register the connection's key first."
+            },
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "digitalocean-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "DigitalOcean compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": null,
+              "shown": false,
+              "state": "missing",
+              "verify": null,
+              "why": "Register the connection's key first."
+            }
+          ],
+          "facts": [
+            [
+              "Provider",
+              "backblaze"
+            ],
+            [
+              "Region",
+              "ca-east-006"
+            ],
+            [
+              "Bucket",
+              "docs-archive-misc"
+            ]
+          ],
+          "key": "archive-misc",
+          "values": {
+            "bucket": "docs-archive-misc",
+            "name": "archive-misc",
+            "provider": "backblaze",
+            "region": "ca-east-006",
+            "runtime": {
+              "image": "registry.cloudflare.com/0123456789abcdef0123456789abcdef/pigeon-ingest-runner@sha256:506512155ce03952ecb9f3406dcee18db6f47a36cdb4199ef0967eb31d88092e",
+              "revision": "cd5a6eec81cb844ba08b4a45c52c766cbdbb9a5a"
+            }
+          }
+        },
+        {
+          "credentials": [
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "key",
+              "input": {
+                "first": "Access key ID",
+                "kind": "pair",
+                "second": "Secret access key",
+                "sep": ":"
+              },
+              "label": "Read key",
+              "scope": "read-only, this bucket",
+              "set": {
+                "action": "data-ingest-connection-key-set",
+                "change": null,
+                "destructive": false,
+                "target": {
+                  "generation": "g3",
+                  "instance": "docs",
+                  "name": "mail",
+                  "version": 4
+                },
+                "title": "Set a bucket connection credential"
+              },
+              "shown": true,
+              "state": "saved",
+              "verify": {
+                "args": {
+                  "connection": "mail",
+                  "instance": "docs"
+                },
+                "op": "data_ingest_connection_verify"
+              },
+              "why": null
+            },
+            {
+              "action": "Register the compute key.",
+              "expires_ms": null,
+              "id": "scaleway-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "Scaleway compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": {
+                "action": "data-ingest-scaleway-compute-register",
+                "change": {},
+                "destructive": false,
+                "target": {
+                  "fingerprint": "ccccccccccccccccccccccccccccccccccccccccccc",
+                  "generation": null,
+                  "instance": "docs",
+                  "name": "mail",
+                  "version": 4
+                },
+                "title": "Register a Scaleway compute credential"
+              },
+              "shown": true,
+              "state": "needs_action",
+              "verify": null,
+              "why": null
+            },
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "digitalocean-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "DigitalOcean compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": {
+                "action": "data-ingest-digitalocean-compute-register",
+                "change": {},
+                "destructive": false,
+                "target": {
+                  "fingerprint": "ccccccccccccccccccccccccccccccccccccccccccc",
+                  "generation": null,
+                  "instance": "docs",
+                  "name": "mail",
+                  "version": 4
+                },
+                "title": "Register a DigitalOcean compute credential"
+              },
+              "shown": false,
+              "state": "missing",
+              "verify": null,
+              "why": null
+            }
+          ],
+          "facts": [
+            [
+              "Provider",
+              "scaleway"
+            ],
+            [
+              "Region",
+              "fr-par"
+            ],
+            [
+              "Bucket",
+              "docs-mail"
+            ],
+            [
+              "Scaleway project ID",
+              "3e0aa338-3f3a-41d4-a511-f1e81704df38"
+            ]
+          ],
+          "key": "mail",
+          "values": {
+            "bucket": "docs-mail",
+            "name": "mail",
+            "project": "3e0aa338-3f3a-41d4-a511-f1e81704df38",
+            "provider": "scaleway",
+            "region": "fr-par"
+          }
+        },
+        {
+          "credentials": [
+            {
+              "action": "Scope changed. Replace the key.",
+              "expires_ms": null,
+              "id": "key",
+              "input": {
+                "first": "Access key ID",
+                "kind": "pair",
+                "second": "Secret access key",
+                "sep": ":"
+              },
+              "label": "Read key",
+              "scope": "read-only, this bucket",
+              "set": {
+                "action": "data-ingest-connection-key-set",
+                "change": null,
+                "destructive": false,
+                "target": {
+                  "generation": "g1",
+                  "instance": "docs",
+                  "name": "photos",
+                  "version": 4
+                },
+                "title": "Set a bucket connection credential"
+              },
+              "shown": true,
+              "state": "needs_action",
+              "verify": {
+                "args": {
+                  "connection": "photos",
+                  "instance": "docs"
+                },
+                "op": "data_ingest_connection_verify"
+              },
+              "why": null
+            },
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "scaleway-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "Scaleway compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": null,
+              "shown": false,
+              "state": "missing",
+              "verify": null,
+              "why": "Create the secret DATA_INGEST_DO_DOCS_1 in the linked account's Secrets Store (Workers scope), then reload to register it."
+            },
+            {
+              "action": null,
+              "expires_ms": null,
+              "id": "digitalocean-compute",
+              "input": {
+                "kind": "single"
+              },
+              "label": "DigitalOcean compute key",
+              "scope": "a Secrets Store secret in the linked account, Workers scope",
+              "set": null,
+              "shown": true,
+              "state": "missing",
+              "verify": null,
+              "why": "Create the secret DATA_INGEST_DO_DOCS_1 in the linked account's Secrets Store (Workers scope), then reload to register it."
+            }
+          ],
+          "facts": [
+            [
+              "Provider",
+              "digitalocean"
+            ],
+            [
+              "Region",
+              "ams3"
+            ],
+            [
+              "Bucket",
+              "docs-photos"
+            ]
+          ],
+          "key": "photos",
+          "values": {
+            "bucket": "docs-photos",
+            "name": "photos",
+            "provider": "digitalocean",
+            "region": "ams3"
+          }
+        }
+      ],
+      "kind": "collection",
+      "noun": "bucket connection",
+      "path": "connections",
+      "record_path": "data.ingest.connections"
+    }
+  ],
+  "danger": {
+    "also_remove_fields": [],
+    "also_removes": [],
+    "can_disable": true,
+    "effect": "Removes Data Ingest and its bucket connections from the record; saved keys are no longer used."
+  },
   "declared": true,
-  "on": true,
-  "on_kind": "entry",
   "enable": {},
-  "read_only": false,
-  "version": 4,
-  "field": "data.ingest",
   "facts": [
     [
       "Placement",
@@ -24,267 +570,32 @@
       "data"
     ]
   ],
-  "attention": {
-    "tone": "warn",
-    "text": "1 key to replace"
-  },
-  "settings": [],
-  "connections": [
-    {
-      "kind": "collection",
-      "id": "connections",
-      "path": "connections",
-      "record_path": "data.ingest.connections",
-      "noun": "bucket connection",
-      "item": [
-        {
-          "path": "provider",
-          "record_path": "provider",
-          "label": "Provider",
-          "hint": "",
-          "kind": "choice",
-          "mono": false,
-          "pattern": null,
-          "max": 0,
-          "optional": false,
-          "shown_if": null,
-          "shown": true,
-          "value": null,
-          "choices": [
-            {
-              "value": "digitalocean",
-              "label": "DigitalOcean Spaces",
-              "json": "digitalocean"
-            },
-            {
-              "value": "backblaze",
-              "label": "Backblaze B2",
-              "json": "backblaze"
-            },
-            {
-              "value": "scaleway",
-              "label": "Scaleway",
-              "json": "scaleway"
-            }
-          ],
-          "key": null,
-          "map": false,
-          "columns": []
-        },
-        {
-          "path": "region",
-          "record_path": "region",
-          "label": "Region",
-          "hint": "",
-          "kind": "text",
-          "mono": true,
-          "pattern": "^[a-z0-9-]{2,32}$",
-          "max": 0,
-          "optional": false,
-          "shown_if": null,
-          "shown": true,
-          "value": null,
-          "choices": [],
-          "key": null,
-          "map": false,
-          "columns": []
-        },
-        {
-          "path": "bucket",
-          "record_path": "bucket",
-          "label": "Bucket",
-          "hint": "",
-          "kind": "text",
-          "mono": true,
-          "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$",
-          "max": 0,
-          "optional": false,
-          "shown_if": null,
-          "shown": true,
-          "value": null,
-          "choices": [],
-          "key": null,
-          "map": false,
-          "columns": []
-        },
-        {
-          "path": "prefix",
-          "record_path": "prefix",
-          "label": "Prefix",
-          "hint": "",
-          "kind": "text",
-          "mono": true,
-          "pattern": "^[^\\s]*$",
-          "max": 0,
-          "optional": true,
-          "shown_if": null,
-          "shown": true,
-          "value": null,
-          "choices": [],
-          "key": null,
-          "map": false,
-          "columns": []
-        }
-      ],
-      "items": [
-        {
-          "key": "archive",
-          "facts": [
-            [
-              "Provider",
-              "Backblaze B2"
-            ],
-            [
-              "Bucket",
-              "docs-archive"
-            ],
-            [
-              "Region",
-              "eu-central-003"
-            ]
-          ],
-          "values": {
-            "provider": "backblaze",
-            "region": "eu-central-003",
-            "bucket": "docs-archive",
-            "prefix": "2024/"
-          },
-          "credentials": [
-            {
-              "id": "key",
-              "label": "Read key",
-              "scope": "read-only, this source",
-              "input": {
-                "kind": "pair",
-                "sep": ":",
-                "first": "Key ID",
-                "second": "Secret"
-              },
-              "shown": true,
-              "state": "saved",
-              "action": null,
-              "expires_ms": null,
-              "set": {
-                "action": "data-ingest-connection-key-set",
-                "title": "Set a bucket connection credential",
-                "destructive": false,
-                "target": {
-                  "instance": "docs",
-                  "name": "archive",
-                  "version": 4,
-                  "generation": "g2"
-                },
-                "change": null
-              },
-              "verify": {
-                "op": "data_ingest_connection_verify",
-                "args": {
-                  "instance": "docs",
-                  "connection": "archive"
-                }
-              },
-              "why": null
-            }
-          ]
-        },
-        {
-          "key": "photos",
-          "facts": [
-            [
-              "Provider",
-              "DigitalOcean Spaces"
-            ],
-            [
-              "Bucket",
-              "docs-photos"
-            ],
-            [
-              "Region",
-              "ams3"
-            ]
-          ],
-          "values": {
-            "provider": "digitalocean",
-            "region": "ams3",
-            "bucket": "docs-photos",
-            "prefix": null
-          },
-          "credentials": [
-            {
-              "id": "key",
-              "label": "Read key",
-              "scope": "read-only, this source",
-              "input": {
-                "kind": "pair",
-                "sep": ":",
-                "first": "Key ID",
-                "second": "Secret"
-              },
-              "shown": true,
-              "state": "needs_action",
-              "action": "Scope changed. Replace the key.",
-              "expires_ms": null,
-              "set": {
-                "action": "data-ingest-connection-key-set",
-                "title": "Set a bucket connection credential",
-                "destructive": false,
-                "target": {
-                  "instance": "docs",
-                  "name": "photos",
-                  "version": 4,
-                  "generation": "g1"
-                },
-                "change": null
-              },
-              "verify": {
-                "op": "data_ingest_connection_verify",
-                "args": {
-                  "instance": "docs",
-                  "connection": "photos"
-                }
-              },
-              "why": null
-            }
-          ]
-        }
-      ]
-    }
-  ],
-  "checks": [
-    {
-      "kind": "read",
-      "id": "runs",
-      "label": "Last ingest run",
-      "read": {
-        "op": "jobs_list",
-        "args": {
-          "instance": "docs"
-        }
-      }
-    }
-  ],
-  "danger": {
-    "can_disable": true,
-    "effect": "Removes every bucket connection; their stored keys are no longer used.",
-    "also_removes": [],
-    "also_remove_fields": []
-  },
+  "field": "data.ingest",
+  "instance": "docs",
+  "on": true,
+  "on_kind": "entry",
   "problems": [],
-  "save": {
-    "action": "instance-put",
-    "title": "Save an instance record",
-    "destructive": false,
-    "target": "docs",
-    "change": null
-  },
+  "read_only": false,
   "reads": [
     "capability_options",
     "data_ingest_connections",
     "data_ingest_connection_verify",
     "jobs_list"
   ],
+  "save": {
+    "action": "instance-put",
+    "change": null,
+    "destructive": false,
+    "target": "docs",
+    "title": "Save an instance record"
+  },
+  "settings": [],
+  "title": "Data ingest",
+  "version": 4,
   "writes": [
     "instance-put",
-    "data-ingest-connection-key-set"
+    "data-ingest-connection-key-set",
+    "data-ingest-scaleway-compute-register",
+    "data-ingest-digitalocean-compute-register"
   ]
 }

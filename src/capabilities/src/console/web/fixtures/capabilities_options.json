@@ -118,9 +118,9 @@
       ],
       "enablement": "opt_in",
       "on": true,
-      "declared": false,
+      "declared": true,
       "read_only": false,
-      "summary": "own_worker",
+      "summary": "",
       "attention": null,
       "needs": [],
       "can_enable": false,
@@ -140,10 +140,10 @@
       "on": true,
       "declared": true,
       "read_only": false,
-      "summary": "2 bucket connections",
+      "summary": "4 bucket connections",
       "attention": {
-        "tone": "warn",
-        "text": "1 key to replace"
+        "text": "2 keys need attention",
+        "tone": "warn"
       },
       "needs": [],
       "can_enable": false,
@@ -156,14 +156,14 @@
       "about": "Receive the zone's mail into the data store",
       "adds": [],
       "enablement": "opt_in",
-      "on": false,
+      "on": true,
       "declared": true,
       "read_only": false,
       "summary": "",
       "attention": null,
       "needs": [],
-      "can_enable": true,
-      "can_disable": false,
+      "can_enable": false,
+      "can_disable": true,
       "also_removes": []
     },
     {

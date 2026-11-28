@@ -596,30 +596,22 @@ pub fn problems(record: &Instance) -> Vec<String> {
                 "The capability \"{name}\" does not accept a Data multipart publisher."
             ));
         }
-        out.extend(crate::ingest::connections::field_problems(record, name));
-        if let Some(problem) =
-            crate::ingest::scaleway_source::field_problems(name, &record.capabilities[name])
-        {
-            out.push(problem);
-        }
-        if let Some(source) = &record.capabilities[name].backblaze {
-            if name != crate::ingest::NAME {
+        // Data Ingest's, Email's and Data's own rules are their declarations' (console::options,
+        // `Options::rules`); what stays here is each field on a capability that is not its own.
+        out.extend(crate::ingest::connections::misplaced(
+            name,
+            &record.capabilities[name],
+        ));
+        if name != crate::ingest::NAME {
+            out.extend(crate::ingest::scaleway_source::field_problems(
+                name,
+                &record.capabilities[name],
+            ));
+            if record.capabilities[name].backblaze.is_some() {
                 out.push(format!(
                     "The capability \"{name}\" does not accept a Backblaze source."
                 ));
-            } else if let Err(why) = source.validate() {
-                out.push(why.into());
-            } else if crate::data_store::settings(record)
-                .and_then(|data| data.backup.as_ref())
-                .is_some_and(|backup| backup.bucket.eq_ignore_ascii_case(&source.bucket))
-            {
-                out.push("Backblaze ingest and backup must use separate buckets.".into());
             }
-        }
-        if name == crate::ingest::NAME
-            && let Some(why) = crate::instances::data_ingest_runtime::record_problem(record)
-        {
-            out.push(why.into());
         }
         let grants = &record.capabilities[name].federation;
         if !crate::federation::valid_grants(record, name, grants) {
@@ -632,14 +624,7 @@ pub fn problems(record: &Instance) -> Vec<String> {
             name,
             &record.capabilities[name],
         ));
-        if name == crate::data_store::NAME {
-            out.extend(crate::data_store::placement_problems(record));
-        }
-        out.extend(crate::email::field_problems(
-            record,
-            name,
-            &record.capabilities[name],
-        ));
+        out.extend(crate::email::misplaced(name, &record.capabilities[name]));
         for r in e.requires {
             if !record.capabilities.contains_key(*r) {
                 out.push(format!(

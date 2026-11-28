@@ -390,60 +390,6 @@ const REDIRECTS: Options = Options {
     rules: &[],
 };
 
-/// `data-ingest`: a collection of bucket connections and a read check.
-const DATA_INGEST: Options = Options {
-    on: On::Entry,
-    effect: "",
-    summary: &[Summary::Count {
-        path: "connections",
-        noun: "bucket connection",
-    }],
-    settings: &[],
-    connections: &[Connection::Collection {
-        id: "connections",
-        path: "connections",
-        noun: "bucket connection",
-        item: &[
-            choice(
-                "provider",
-                "Provider",
-                &[("digitalocean", "DigitalOcean"), ("scaleway", "Scaleway")],
-            ),
-            mono("region", "Region", REGION),
-            mono("bucket", "Bucket", BUCKET),
-            optional_mono("prefix", "Prefix", PREFIX),
-        ],
-        credentials: &[Credential {
-            id: "key",
-            label: "Read key",
-            scope: "read-only, this source",
-            input: Input::Pair {
-                sep: ":",
-                first: "Key ID",
-                second: "Secret",
-            },
-            shown_if: None,
-            status: Probe {
-                tool: "data_ingest_connections",
-                at: "state",
-                states: &[
-                    ("configured", State::Saved),
-                    ("missing", State::Missing),
-                    ("scope_changed", State::NeedsAction("1 key to replace")),
-                ],
-            },
-            set: "data-ingest-connection-key-set",
-            verify: Some("data_ingest_connection_verify"),
-        }],
-    }],
-    checks: &[Check::Read {
-        id: "runs",
-        label: "Last ingest run",
-        tool: "jobs_list",
-    }],
-    rules: &[],
-};
-
 /// A declaration naming what does not exist.
 const BROKEN: Options = Options {
     on: On::Entry,
@@ -498,11 +444,7 @@ fn every_declaration_names_real_reads_writes_and_record_paths() {
         let _ = Decl::of(o);
     }
     // The walker on the plan's worked examples finds nothing wrong.
-    for (name, o) in [
-        ("digitalocean", &DIGITALOCEAN),
-        ("redirects", &REDIRECTS),
-        ("data-ingest", &DATA_INGEST),
-    ] {
+    for (name, o) in [("digitalocean", &DIGITALOCEAN), ("redirects", &REDIRECTS)] {
         assert_eq!(walk(name, o), Vec::<String>::new(), "{name}");
     }
     // And on one that names what does not exist, it finds each.
@@ -611,16 +553,61 @@ fn recorded() -> Instance {
         { "host": "old.docs.example.org", "to": "https://docs.example.org/archive/", "status": 302, "keep_path": false },
     ]});
     r["repo"]["source"] = json!({ "state": "enabled" });
+    r["data"] = data_shaped();
     record(r)
+}
+
+/// A `data` field shaped like the stored records' (made-up values): bucket connections on
+/// Backblaze (one with a pinned runner), Scaleway (with its project) and DigitalOcean; a minted
+/// large-file key on a store in its own Worker; email addresses and a forward.
+fn data_shaped() -> Value {
+    json!({
+        "placement": "own_worker",
+        "multipart_mint": true,
+        "ingest": { "connections": {
+            "archive": { "provider": "backblaze", "name": "archive", "region": "ca-east-006",
+                         "bucket": "docs-archive-2024" },
+            "archive-misc": { "provider": "backblaze", "name": "archive-misc",
+                "region": "ca-east-006", "bucket": "docs-archive-misc",
+                "runtime": {
+                    "image": "registry.cloudflare.com/0123456789abcdef0123456789abcdef/pigeon-ingest-runner@sha256:506512155ce03952ecb9f3406dcee18db6f47a36cdb4199ef0967eb31d88092e",
+                    "revision": "cd5a6eec81cb844ba08b4a45c52c766cbdbb9a5a"
+                } },
+            "mail": { "provider": "scaleway", "project": "3e0aa338-3f3a-41d4-a511-f1e81704df38",
+                      "region": "fr-par", "bucket": "docs-mail" },
+            "photos": { "provider": "digitalocean", "region": "ams3", "bucket": "docs-photos" }
+        } },
+        "email": {
+            "addresses": [{ "local": "hello" }, { "local": "billing" }],
+            "forward": { "scope": "all", "to": "owner@example.net" }
+        }
+    })
+}
+
+/// What `data_ingest_connections` and `data_ingest_multipart_check` answer for [`recorded`].
+fn data_probes(f: &mut Facts<'_>) {
+    f.probes.insert(
+        "data_ingest_connections".into(),
+        json!({ "instance": "docs", "version": 4, "connections": [
+            { "name": "archive", "state": "configured", "generation": "g2", "reseal_pending": false },
+            { "name": "archive-misc", "state": "missing", "generation": null, "reseal_pending": false },
+            { "name": "mail", "state": "configured", "generation": "g3", "reseal_pending": false,
+              "compute": { "generation": null, "slot": "DATA_INGEST_SCW_DOCS_1",
+                           "fingerprint": "c".repeat(43), "scaleway": "ready" } },
+            { "name": "photos", "state": "scope_changed", "generation": "g1", "reseal_pending": false,
+              "compute": { "generation": null, "slot": "DATA_INGEST_DO_DOCS_1", "team": "team-7f3a2c",
+                           "fingerprint": null, "digitalocean": "missing" } }
+        ]}),
+    );
+    f.probes.insert(
+        "data_ingest_multipart_check".into(),
+        json!({ "instance": "docs", "available": true, "passed": true }),
+    );
 }
 
 fn facts(r: &Instance) -> Facts<'_> {
     let mut f = Facts::new(r);
-    for (name, o) in [
-        ("digitalocean", &DIGITALOCEAN),
-        ("redirects", &REDIRECTS),
-        ("data-ingest", &DATA_INGEST),
-    ] {
+    for (name, o) in [("digitalocean", &DIGITALOCEAN), ("redirects", &REDIRECTS)] {
         f.remote.insert(name.to_string(), Decl::of(o));
     }
     f.probes = BTreeMap::from([
@@ -644,6 +631,7 @@ fn facts(r: &Instance) -> Facts<'_> {
     f.expiry = json!({ "credentials": [
         { "name": "token", "expiry": { "kind": "at", "at_ms": 1803513600000u64 } }
     ]});
+    data_probes(&mut f);
     f
 }
 
@@ -695,7 +683,14 @@ fn fixture(name: &str) -> Value {
 fn resolved_answers_have_the_fixtures_fields() {
     let r = recorded();
     let f = facts(&r);
-    for name in ["digitalocean", "redirects", "source", "data-ingest"] {
+    for name in [
+        "digitalocean",
+        "redirects",
+        "source",
+        "data-ingest",
+        "data",
+        "data-email",
+    ] {
         let ours = serde_json::to_value(drawer(&f, name).unwrap()).unwrap();
         let mut out = Vec::new();
         same_shape(
@@ -821,6 +816,167 @@ fn resolved_answers_have_the_fixtures_fields() {
         row.summary,
         "www.docs.example.org → https://docs.example.org/ · old.docs.example.org → https://docs.example.org/archive/"
     );
+}
+
+#[test]
+fn data_ingest_data_and_email_declare_what_the_console_drew() {
+    let rules = Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    // A record shaped like the stored ones gains no problem.
+    let r = recorded();
+    assert_eq!(options::problems(&r), Vec::new());
+    // And validation finds what it found without the data fields.
+    let mut plain = serde_json::to_value(&r).unwrap();
+    plain.as_object_mut().unwrap().remove("data");
+    assert_eq!(
+        record::validate(&r, &[], &rules),
+        record::validate(&record(plain), &[], &rules)
+    );
+
+    let f = facts(&r);
+    let d = serde_json::to_value(drawer(&f, "data-ingest").unwrap()).unwrap();
+    assert_eq!(d["settings"], json!([]), "large-file settings are data's");
+    let coll = &d["connections"][0];
+    assert_eq!(coll["record_path"], "data.ingest.connections");
+    let item = |key: &str| {
+        coll["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == key)
+            .unwrap()
+            .clone()
+    };
+    let cred = |key: &str, id: &str| {
+        item(key)["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(cred("archive", "key")["state"], "saved");
+    assert_eq!(
+        cred("archive", "key")["set"]["target"],
+        json!({ "instance": "docs", "name": "archive", "version": 4, "generation": "g2" })
+    );
+    assert_eq!(
+        cred("archive", "key")["verify"]["args"],
+        json!({ "instance": "docs", "connection": "archive" })
+    );
+    assert_eq!(cred("archive-misc", "key")["state"], "missing");
+    assert_eq!(cred("photos", "key")["state"], "needs_action");
+    assert_eq!(
+        cred("photos", "key")["action"],
+        "Scope changed. Replace the key."
+    );
+    // A compute key only where the listing answers one, for its provider.
+    assert_eq!(cred("archive", "scaleway-compute")["shown"], false);
+    assert_eq!(cred("photos", "scaleway-compute")["shown"], false);
+    let scw = cred("mail", "scaleway-compute");
+    assert_eq!(
+        (&scw["shown"], &scw["state"]),
+        (&json!(true), &json!("needs_action"))
+    );
+    assert_eq!(
+        scw["set"]["target"],
+        json!({ "instance": "docs", "name": "mail", "version": 4, "generation": null,
+                "fingerprint": "c".repeat(43) })
+    );
+    // Registering sends no value: its change arrives filled in.
+    assert_eq!(scw["set"]["change"], json!({}));
+    let doc = cred("photos", "digitalocean-compute");
+    assert_eq!(
+        (&doc["shown"], &doc["state"]),
+        (&json!(true), &json!("missing"))
+    );
+    assert_eq!(doc["set"], Value::Null);
+    assert!(
+        doc["why"]
+            .as_str()
+            .unwrap()
+            .contains("DATA_INGEST_DO_DOCS_1")
+    );
+    // The key is the item's title, not a fact; the Backblaze runner pin and provenance name
+    // stay in the item's values for Edit source.
+    assert!(
+        !item("archive")["facts"]
+            .to_string()
+            .contains("Backblaze source name")
+    );
+    assert!(item("archive-misc")["values"]["runtime"].is_object());
+    assert_eq!(d["checks"][0]["read"]["op"], "jobs_list");
+    assert_eq!(d["attention"]["text"], "2 keys need attention");
+
+    // data: the large-file part.
+    let d = serde_json::to_value(drawer(&f, "data").unwrap()).unwrap();
+    let paths: Vec<&str> = d["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"multipart_mint") && paths.contains(&"multipart_publisher"));
+    assert_eq!(d["connections"][0]["state"], "verified");
+    assert_eq!(
+        d["connections"][0]["set"]["action"],
+        "data-multipart-key-set"
+    );
+    // Where large-file uploads are not offered, the key is not shown.
+    let mut f = facts(&r);
+    f.probes.insert(
+        "data_ingest_multipart_check".into(),
+        json!({ "instance": "docs", "available": false }),
+    );
+    let d = serde_json::to_value(drawer(&f, "data").unwrap()).unwrap();
+    assert_eq!(d["connections"][0]["shown"], false);
+
+    // The rules, each problem at its setting's path.
+    let bad = |edit: &dyn Fn(&mut Value)| {
+        let mut v = serde_json::to_value(recorded()).unwrap();
+        edit(&mut v);
+        options::problems(&record(v))
+            .into_iter()
+            .map(|p| (p.capability, p.path))
+            .collect::<Vec<_>>()
+    };
+    let has = |found: &[(String, String)], c: &str, p: &str| {
+        found.iter().any(|(fc, fp)| fc == c && fp == p)
+    };
+    let found = bad(&|v| v["data"]["ingest"]["connections"]["mail"]["region"] = json!("xx-yyy"));
+    assert!(has(&found, "data-ingest", "connections.mail"), "{found:?}");
+    let found = bad(&|v| {
+        v["data"]["backup"] = json!({ "bucket": "docs-archive-2024",
+            "endpoint": "https://s3.ca-east-006.backblazeb2.com", "region": "ca-east-006" });
+        v["jobs"] = json!({ "audit_bucket": "docs-jobs-audit" });
+    });
+    assert!(
+        has(&found, "data-ingest", "connections.archive"),
+        "{found:?}"
+    );
+    let found = bad(&|v| {
+        v["data"]["ingest"]["connections"]["archive"]["runtime"] = json!({
+            "image": "registry.cloudflare.com/0123456789abcdef0123456789abcdef/pigeon-ingest-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "revision": "cd5a6eec81cb844ba08b4a45c52c766cbdbb9a5a" })
+    });
+    assert!(has(&found, "data-ingest", "connections"), "{found:?}");
+    let found = bad(&|v| v["data"]["multipart_publisher"] = json!("a".repeat(64)));
+    assert!(has(&found, "data", "multipart_mint"), "{found:?}");
+    let found = bad(&|v| v["data"]["placement"] = json!("inline"));
+    assert!(has(&found, "data", "multipart_mint"), "{found:?}");
+    let found = bad(&|v| v["data"]["email"]["addresses"][1]["local"] = json!("hello"));
+    assert!(has(&found, "data-email", "addresses.1.local"), "{found:?}");
+    let found = bad(&|v| v["data"]["email"]["forward"]["to"] = json!("not an address"));
+    assert!(has(&found, "data-email", "forward.to"), "{found:?}");
+    // The MCP tools propose through the same checks: an address they add is checked as the
+    // drawer's would be.
+    let next = pigeon_capabilities::email::with_address(&r, "news", false).unwrap();
+    assert!(options::problems(&next).is_empty());
 }
 
 #[test]

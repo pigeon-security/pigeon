@@ -20,26 +20,39 @@ pub const CHECK: &str = "data_ingest_multipart_check";
 /// The console write that checks and stores a manual R2 key.
 pub const SET_KEY: &str = "data-multipart-key-set";
 
+/// Why large-file uploads are not offered for `record`: they need a linked instance whose
+/// Data store runs in its own Worker.
+const UNAVAILABLE: &str =
+    "Large-file uploads need a linked instance whose Data store runs in its own Worker.";
+
+fn available(record: &Instance) -> bool {
+    data_store::enabled(record)
+        && !data_store::inline(record)
+        && matches!(record.account, AccountRef::Linked { .. })
+}
+
 /// The approved instance a multipart write or check is for: linked, with a standalone Data
 /// Worker.
 async fn target(env: &Env, id: &str) -> Result<Instance> {
     let record = instances::one(env, id)
         .await?
         .ok_or_else(|| bad("There is no approved instance."))?;
-    if !data_store::enabled(&record)
-        || data_store::inline(&record)
-        || !matches!(record.account, AccountRef::Linked { .. })
-    {
-        return Err(bad(
-            "Large-file uploads need a linked instance whose Data store runs in its own Worker.",
-        ));
+    if !available(&record) {
+        return Err(bad(UNAVAILABLE));
     }
     Ok(record)
 }
 
-/// `data_ingest_multipart_check {instance}`: the Data Worker's canary, answered as it ran.
+/// `data_ingest_multipart_check {instance}`: the Data Worker's canary, answered as it ran. An
+/// instance large-file uploads are not offered for answers `available: false` and no
+/// `passed`, so `data`'s drawer does not show the large-file key there.
 pub(super) async fn check(env: &Env, instance: &str) -> Result<Value> {
-    let record = target(env, instance).await?;
+    let record = instances::one(env, instance)
+        .await?
+        .ok_or_else(|| bad("There is no approved instance."))?;
+    if !available(&record) {
+        return Ok(json!({ "instance": record.id, "available": false, "note": UNAVAILABLE }));
+    }
     let (origin, key) = data_store::reach(env, &record).await?;
     if !wire::valid_origin(&origin) {
         return Err(bad("The Data Worker has no approved HTTPS origin."));
@@ -56,6 +69,7 @@ pub(super) async fn check(env: &Env, instance: &str) -> Result<Value> {
     let passed = canary["passed"].as_bool() == Some(true);
     Ok(json!({
         "instance": record.id,
+        "available": true,
         "passed": passed,
         "canary": canary,
         "note": if passed {
@@ -108,13 +122,16 @@ pub(super) async fn save(cx: &Context<'_>, host: &str, w: &Write<'_>) -> Result<
     let (text, fingerprint) = data_publisher::credential(&account.id, &bucket, &keys);
     let slot = data_publisher::slot_for(&record.id, &fingerprint);
     data_publisher::write_slot(&account, &store, &slot, &text).await?;
+    let next = format!(
+        "Saved. Set data.multipart_publisher to {fingerprint} and approve; the Data plan then \
+         binds it, and data_ingest_multipart_check verifies it."
+    );
     Ok(json!({
         "instance": record.id,
         "bucket": bucket,
         "slot": slot,
         "fingerprint": fingerprint,
         "verified": true,
-        "next": "Propose data.multipart_publisher set to this fingerprint; once approved, the \
-                 Data plan binds it, then run data_ingest_multipart_check.",
+        "next": next,
     }))
 }

@@ -1,13 +1,54 @@
 {
-  "instance": "docs",
-  "capability": "data",
-  "title": "Data",
   "about": "The instance's data store, and reading external storage",
-  "declared": false,
-  "on": true,
-  "read_only": false,
-  "version": 4,
-  "field": "data",
+  "attention": null,
+  "capability": "data",
+  "checks": [],
+  "connections": [
+    {
+      "action": null,
+      "expires_ms": null,
+      "id": "multipart",
+      "input": {
+        "first": "Access key ID",
+        "kind": "pair",
+        "second": "Secret access key",
+        "sep": ":"
+      },
+      "kind": "credential",
+      "label": "Large-file key",
+      "scope": "R2 Object Read & Write, the Data bucket only",
+      "set": {
+        "action": "data-multipart-key-set",
+        "change": null,
+        "destructive": false,
+        "target": "docs",
+        "title": "Check and store an R2 key for large-file uploads"
+      },
+      "shown": true,
+      "state": "verified",
+      "verify": {
+        "args": {
+          "instance": "docs"
+        },
+        "op": "data_ingest_multipart_check"
+      },
+      "why": null
+    }
+  ],
+  "danger": {
+    "also_remove_fields": [
+      "data.ingest",
+      "data.email"
+    ],
+    "also_removes": [
+      "data-ingest",
+      "data-email"
+    ],
+    "can_disable": true,
+    "effect": "Removes Jobs › Runs, Email › Mailboxes from this instance's console and data and data-ingest and data-email from its MCP tools. Nothing in the account is deleted."
+  },
+  "declared": true,
+  "enable": {},
   "facts": [
     [
       "Placement",
@@ -18,30 +59,65 @@
       "docs-data"
     ]
   ],
-  "attention": null,
-  "settings": [],
-  "connections": [],
-  "checks": [],
-  "danger": {
-    "can_disable": true,
-    "effect": "Removes the data store from the record; its bucket and database stay in the account.",
-    "also_removes": [
-      "data-ingest",
-      "data-email"
-    ]
-  },
+  "field": "data",
+  "instance": "docs",
+  "on": true,
+  "on_kind": "entry",
   "problems": [],
+  "read_only": false,
+  "reads": [
+    "capability_options",
+    "data_ingest_multipart_check"
+  ],
   "save": {
     "action": "instance-put",
-    "title": "Save an instance record",
+    "change": null,
     "destructive": false,
     "target": "docs",
-    "change": null
+    "title": "Save an instance record"
   },
-  "reads": [
-    "capability_options"
+  "settings": [
+    {
+      "choices": [],
+      "columns": [],
+      "hint": "Large-file uploads (objects over 16 MiB). Pigeon mints one R2 token on the Data bucket only, as a step of a plan you approve; this needs the link's Account API Tokens Write scope. Or provide your own key below instead.",
+      "key": null,
+      "kind": "toggle",
+      "label": "Let pigeon mint the large-file key",
+      "map": false,
+      "max": 0,
+      "mono": false,
+      "optional": true,
+      "path": "multipart_mint",
+      "pattern": null,
+      "record_path": "data.multipart_mint",
+      "shown": true,
+      "shown_if": null,
+      "value": true
+    },
+    {
+      "choices": [],
+      "columns": [],
+      "hint": "Saving your large-file key answers its fingerprint: set it here and approve, then the Data plan binds it.",
+      "key": null,
+      "kind": "text",
+      "label": "Your large-file key's fingerprint",
+      "map": false,
+      "max": 0,
+      "mono": true,
+      "optional": true,
+      "path": "multipart_publisher",
+      "pattern": "^[0-9a-f]{64}$",
+      "record_path": "data.multipart_publisher",
+      "shown": true,
+      "shown_if": null,
+      "value": null
+    }
   ],
+  "title": "Data",
+  "version": 4,
   "writes": [
-    "instance-put"
+    "instance-put",
+    "data-multipart-key-set"
   ]
 }

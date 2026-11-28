@@ -828,13 +828,26 @@ fn write(
         }
         Target::IngestConnection | Target::IngestCompute => {
             let (key, found) = item.ok_or("Add the connection first.")?;
+            // A compute key's generation and fingerprint are its own, under `compute`.
+            let compute = a.target == Target::IngestCompute;
+            let found = if compute {
+                found.map(|e| &e["compute"])
+            } else {
+                found
+            };
             let generation = found.map_or(Value::Null, |e| e["generation"].clone());
             let mut t = json!({"instance": instance, "name": key, "version": version, "generation": generation});
-            if a.target == Target::IngestCompute {
+            if compute {
                 t["fingerprint"] = found
                     .and_then(|e| text(&e["fingerprint"]))
                     .map(Value::String)
-                    .ok_or("Register the connection's key first.")?;
+                    .ok_or_else(|| match found.and_then(|e| text(&e["slot"])) {
+                        Some(slot) => format!(
+                            "Create the secret {slot} in the linked account's Secrets Store \
+                             (Workers scope), then reload to register it."
+                        ),
+                        None => "Register the connection's key first.".to_string(),
+                    })?;
             }
             t
         }
@@ -883,7 +896,13 @@ fn credential(
         .find(|row| row["name"].as_str() == Some(c.id.as_str()))
         .and_then(|row| row["expiry"]["at_ms"].as_u64());
     let item_target = item.map(|k| (k, found.filter(|_| answer.is_some())));
-    let (set, why) = match write(f, &c.set, name, Some(&c.id), item_target, Value::Null) {
+    // A write whose change is nothing (a compute key registered from its Secrets Store slot)
+    // carries `{}`: the client sends it as it is, with no value to type.
+    let change = match action(&c.set).map(|a| a.change) {
+        Some(Change::Nothing) => json!({}),
+        _ => Value::Null,
+    };
+    let (set, why) = match write(f, &c.set, name, Some(&c.id), item_target, change) {
         Ok(w) => (Some(w), None),
         Err(why) => (None, Some(why)),
     };
@@ -911,7 +930,11 @@ fn credential(
                 second: intern(second),
             },
         },
-        shown: c.shown_if.as_ref().is_none_or(|p| is_set(at(base, p))),
+        // Shown while `shown_if` holds, unless the probe answered for it with no state at all:
+        // it does not apply there (a compute key on a provider with none, the large-file key
+        // where large-file uploads are not offered).
+        shown: c.shown_if.as_ref().is_none_or(|p| is_set(at(base, p)))
+            && found.is_none_or(|e| !at(e, &c.status.at).is_null()),
         state: state.to_string(),
         action: action_text,
         expires_ms,
@@ -960,8 +983,10 @@ fn connections(f: &Facts, name: &str, decl: &Decl) -> Vec<ConnectionAnswer> {
                     .into_iter()
                     .filter_map(|row| {
                         let key = text(&row["name"])?;
+                        // The key is the item's title, not one of its facts.
                         let facts = item
                             .iter()
+                            .filter(|s| s.path != "name")
                             .filter_map(|s| Some((s.label.clone(), text(at(&row, &s.path))?)))
                             .collect();
                         let credentials = credentials

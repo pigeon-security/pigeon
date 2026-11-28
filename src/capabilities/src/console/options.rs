@@ -39,7 +39,13 @@ use crate::instances::record::Instance;
 
 /// Every declaration, by capability name. Phase 1 lands it empty; each capability's phase adds
 /// its line here and its `OPTIONS` in its own module.
-pub const DECLARED: &[(&str, &Options)] = &[];
+pub const DECLARED: &[(&str, &Options)] = &[
+    // Phase 3 declares `data` and `data-email`; phase 5 adds data's large-file part and
+    // email's rules to those declarations (these two lines are phase 3's).
+    (crate::data_store::NAME, &crate::data_store::OPTIONS),
+    (crate::email::NAME, &crate::email::OPTIONS),
+    (crate::ingest::NAME, &crate::ingest::OPTIONS),
+];
 
 /// The declaration for `capability`, if it has one.
 pub fn declared(capability: &str) -> Option<&'static Options> {
