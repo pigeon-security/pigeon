@@ -348,3 +348,19 @@ pub async fn call(env: &Env, record: &Instance, call: DataCall) -> Result<Value>
     let text = crate::ingest::net::data_post(&url, datastore::CALL_PATH, &key, now, &body).await?;
     serde_json::from_str(&text).map_err(|_| bad("the data Worker's answer was not JSON"))
 }
+
+/// The data store's own settings in its options: where it runs.
+const SETTINGS: &[crate::console::options::Setting] = &[crate::console::options::placement(
+    "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
+)];
+
+/// The data store's options (docs/plans/capability-options.md).
+pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
+    on: crate::console::options::On::Entry,
+    effect: "Removes the data store from the record; its bucket and database stay in the account.",
+    summary: &[crate::console::options::Summary::Value { path: "placement" }],
+    settings: SETTINGS,
+    connections: &[],
+    checks: &[],
+    rules: &[],
+};

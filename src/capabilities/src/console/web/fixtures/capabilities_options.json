@@ -7,11 +7,12 @@
       "title": "Publishing",
       "about": "Publish the instance's site from its repository",
       "adds": [
+        "Site › Sites",
         "Site › Deployments"
       ],
       "enablement": "on",
       "on": true,
-      "declared": false,
+      "declared": true,
       "read_only": false,
       "summary": "docs",
       "attention": null,
@@ -25,7 +26,7 @@
     {
       "name": "site_passkeys",
       "title": "Site passkeys",
-      "about": "Gate a site’s platform subdomains behind visitor passkeys",
+      "about": "Gate a site's platform subdomains behind visitor passkeys",
       "adds": [
         "Site › Visitors"
       ],
@@ -33,7 +34,7 @@
       "on": true,
       "declared": true,
       "read_only": false,
-      "summary": "staging: site",
+      "summary": "docs",
       "attention": null,
       "needs": [],
       "can_enable": false,
@@ -79,9 +80,9 @@
       "adds": [],
       "enablement": "opt_in",
       "on": true,
-      "declared": false,
+      "declared": true,
       "read_only": false,
-      "summary": "",
+      "summary": "inline",
       "attention": null,
       "needs": [],
       "can_enable": false,
@@ -118,7 +119,7 @@
       ],
       "enablement": "opt_in",
       "on": true,
-      "declared": false,
+      "declared": true,
       "read_only": false,
       "summary": "own_worker",
       "attention": null,
@@ -126,7 +127,7 @@
       "can_enable": false,
       "can_disable": true,
       "also_removes": [
-        "data-ingest"
+        "data-email"
       ]
     },
     {
@@ -154,37 +155,73 @@
       "name": "data-email",
       "title": "Email",
       "about": "Receive the zone's mail into the data store",
-      "adds": [],
+      "adds": [
+        "Email › Mailboxes"
+      ],
       "enablement": "opt_in",
-      "on": false,
+      "on": true,
       "declared": true,
       "read_only": false,
-      "summary": "",
+      "summary": "hello · billing",
       "attention": null,
       "needs": [],
-      "can_enable": true,
-      "can_disable": false,
+      "can_enable": false,
+      "can_disable": true,
       "also_removes": []
     },
     {
       "name": "jobs",
       "title": "Jobs",
       "about": "Read the history of jobs run for the instance",
-      "adds": [],
+      "adds": [
+        "Jobs › Runs"
+      ],
       "enablement": "opt_in",
+      "on": true,
+      "declared": true,
+      "read_only": false,
+      "summary": "docs-jobs-audit",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": []
+    },
+    {
+      "name": "ci",
+      "title": "CI",
+      "about": "See CI jobs of the record's repository",
+      "adds": [],
+      "enablement": "on",
       "on": false,
-      "declared": false,
+      "declared": true,
       "read_only": false,
       "summary": "",
       "attention": null,
       "needs": [
         {
           "capability": null,
-          "why": "A linked account with an audit bucket."
+          "why": "Needs a home-account Artifacts repository."
         }
       ],
-      "can_enable": true,
+      "can_enable": false,
       "can_disable": false,
+      "also_removes": []
+    },
+    {
+      "name": "mcp-federation",
+      "title": "MCP Federation",
+      "about": "Share approved read tools with peer instances",
+      "adds": [],
+      "enablement": "opt_in",
+      "on": true,
+      "declared": true,
+      "read_only": false,
+      "summary": "1 grant",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
       "also_removes": []
     }
   ]

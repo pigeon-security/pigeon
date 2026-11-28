@@ -492,6 +492,12 @@
             edits.setAt(out, at, item);
           }
         }
+        // Off, with settings set: the field also gets what turns it on (`{state: "enabled"}`),
+        // so setting a site, say, and approving enables the capability with it.
+        const now = edits.getAt(out, answer.field);
+        if (!answer.on && answer.enable && JSON.stringify(now) !== JSON.stringify(edits.getAt(record, answer.field))) {
+          edits.setAt(out, answer.field, { ...(now || {}), ...answer.enable });
+        }
         return out;
       }
       function update() {

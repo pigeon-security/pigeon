@@ -33,15 +33,15 @@
       "value": [
         {
           "host": "www.docs.example.org",
-          "to": "https://docs.example.org/",
+          "keep_path": "true",
           "status": "301",
-          "keep_path": true
+          "to": "https://docs.example.org/"
         },
         {
           "host": "old.docs.example.org",
-          "to": "https://docs.example.org/archive/",
+          "keep_path": "false",
           "status": "302",
-          "keep_path": false
+          "to": "https://docs.example.org/archive/"
         }
       ],
       "choices": [],
@@ -52,10 +52,10 @@
           "path": "host",
           "record_path": "host",
           "label": "Host",
-          "hint": "A hostname in the instance’s zones.",
+          "hint": "A hostname in the instance’s zones. An existing host’s redirect is replaced.",
           "kind": "text",
           "mono": true,
-          "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
+          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$",
           "max": 0,
           "optional": false,
           "shown_if": null,
@@ -73,7 +73,7 @@
           "hint": "An https:// URL, with no query or fragment.",
           "kind": "text",
           "mono": true,
-          "pattern": "^https://[^?#\\s]+$",
+          "pattern": "^https://[^/?#@\\s]+(/[^?#\\s]*)?$",
           "max": 0,
           "optional": false,
           "shown_if": null,
@@ -88,7 +88,7 @@
           "path": "status",
           "record_path": "status",
           "label": "Status",
-          "hint": "",
+          "hint": "301 and 308 are permanent; 302 and 307 temporary.",
           "kind": "choice",
           "mono": false,
           "pattern": null,
@@ -101,7 +101,7 @@
             {
               "value": "301",
               "label": "301",
-              "json": 301
+              "json": null
             },
             {
               "value": "302",
@@ -127,16 +127,27 @@
           "path": "keep_path",
           "record_path": "keep_path",
           "label": "Keep path",
-          "hint": "",
-          "kind": "toggle",
+          "hint": "Append the request’s path and query to the URL.",
+          "kind": "choice",
           "mono": false,
           "pattern": null,
           "max": 0,
-          "optional": true,
+          "optional": false,
           "shown_if": null,
           "shown": true,
           "value": null,
-          "choices": [],
+          "choices": [
+            {
+              "value": "true",
+              "label": "Yes",
+              "json": null
+            },
+            {
+              "value": "false",
+              "label": "No",
+              "json": false
+            }
+          ],
           "key": null,
           "map": false,
           "columns": []
@@ -148,7 +159,7 @@
   "checks": [],
   "danger": {
     "can_disable": true,
-    "effect": "Removes every redirect; those hosts stop answering.",
+    "effect": "Removes every redirect from the record. Their hosts stay attached to the instance's Worker: pigeon never detaches them.",
     "also_removes": [],
     "also_remove_fields": []
   },

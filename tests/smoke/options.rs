@@ -83,7 +83,8 @@ fn walk_setting(name: &str, field: &str, s: &Setting, out: &mut Vec<String>) {
         key, map, columns, ..
     } = s.kind
     {
-        if !columns.iter().any(|c| c.path == key) {
+        // An empty key: rows with no one distinct column (federation grants), never a map.
+        if (map || !key.is_empty()) && !columns.iter().any(|c| c.path == key) {
             out.push(format!("{name}: rows {at} key {key} is not a column"));
         }
         for c in columns {
@@ -536,8 +537,8 @@ fn docs() -> Instance {
 
 #[test]
 fn validation_finds_what_declarations_say() {
-    // With DECLARED empty (phase 1), no record gains a problem.
-    if DECLARED.is_empty() {
+    // A plain record gains no problem from the declarations.
+    {
         for r in [
             docs(),
             record(json!({ "id": "x", "title": "X", "account": { "kind": "linked" } })),
@@ -611,6 +612,20 @@ fn recorded() -> Instance {
         { "host": "old.docs.example.org", "to": "https://docs.example.org/archive/", "status": 302, "keep_path": false },
     ]});
     r["repo"]["source"] = json!({ "state": "enabled" });
+    // Phase 3's settings: a published and gated site, the data store with mail, Jobs' audit
+    // bucket and a federation grant.
+    r["sites"] = json!([{ "name": "docs", "bucket": "docs-site",
+                          "targets": [{ "kind": "subdomain", "label": "docs" }] }]);
+    r["site"] = json!({ "publishing": { "state": "enabled", "site": "docs" },
+                        "passkeys": { "docs": { "allow": ["site"] } } });
+    r["cloud"]["gateway"] = json!({ "placement": "inline" });
+    r["data"] = json!({ "placement": "own_worker", "email": {
+        "addresses": [{ "local": "hello" }, { "local": "billing", "forward": "accounts@example.net" }],
+        "forward": { "scope": "all", "to": "owner@example.net" } } });
+    r["jobs"] = json!({ "audit_bucket": "docs-jobs-audit" });
+    r["instance"] = json!({ "mcp-federation": { "federation": [{
+        "peer": "pigeon.dev", "person": "p-7f3a2c", "all_apps": true,
+        "tools": ["digitalocean_droplet_status"] }] } });
     record(r)
 }
 
@@ -644,6 +659,34 @@ fn facts(r: &Instance) -> Facts<'_> {
     f.expiry = json!({ "credentials": [
         { "name": "token", "expiry": { "kind": "at", "at_ms": 1803513600000u64 } }
     ]});
+    // What the data Worker's own section adds, as the hosted capabilities say at run time.
+    f.sections
+        .insert("data".into(), vec!["Data › Browse".into()]);
+    // The sources the server resolves with I/O, as their reads answer.
+    f.sources.insert(
+        "instances".into(),
+        options_read::peers(
+            r,
+            &json!([
+                { "id": "docs", "title": "Docs", "account": { "kind": "linked" } },
+                { "id": "pigeon.dev", "title": "pigeon", "account": { "kind": "home" } },
+                { "id": "other", "title": "Other", "account": { "kind": "linked" } },
+            ]),
+        ),
+    );
+    f.sources.insert(
+        "members".into(),
+        vec![options::ChoiceAnswer {
+            value: "p-7f3a2c".into(),
+            label: "Ada".into(),
+            json: json!("p-7f3a2c"),
+            change: None,
+        }],
+    );
+    f.sources.insert(
+        "jobs_audit_buckets".into(),
+        options_read::audit_choices(&json!({ "bucket": "docs-jobs-audit", "action": "reuse" })),
+    );
     f
 }
 
@@ -695,7 +738,20 @@ fn fixture(name: &str) -> Value {
 fn resolved_answers_have_the_fixtures_fields() {
     let r = recorded();
     let f = facts(&r);
-    for name in ["digitalocean", "redirects", "source", "data-ingest"] {
+    for name in [
+        "digitalocean",
+        "redirects",
+        "source",
+        "data-ingest",
+        "publishing",
+        "site_passkeys",
+        "ci",
+        "cloud",
+        "data",
+        "jobs",
+        "mcp-federation",
+        "data-email",
+    ] {
         let ours = serde_json::to_value(drawer(&f, name).unwrap()).unwrap();
         let mut out = Vec::new();
         same_shape(
@@ -943,4 +999,153 @@ fn a_remote_declaration_is_checked_as_it_is_read() {
     f.remote.insert("remote-x".into(), Decl::of(&REDIRECTS));
     assert!(drawer(&f, "remote-x").unwrap().declared);
     let _ = (Choices::From(options::Source::Sites), options_read::LIST);
+}
+
+/// Phase 3: display defaults, server-resolved choices, the rules moved into declarations, secret
+/// slots as credentials and the re-link row.
+#[test]
+fn phase_three_settings_resolve_and_validate() {
+    let r = recorded();
+    let f = facts(&r);
+
+    // A redirect's absent status and keep_path read as their defaults; choosing a default
+    // writes the setting absent (`json` null), any other its stored form.
+    let d = drawer(&f, "redirects").unwrap();
+    let rows = &d.settings[0];
+    assert_eq!(rows.value[0]["status"], "301");
+    assert_eq!(rows.value[0]["keep_path"], "true");
+    assert_eq!(rows.value[1]["keep_path"], "false");
+    let keep = &rows.columns[3];
+    assert_eq!(keep.choices[0].json, Value::Null);
+    assert_eq!(keep.choices[1].json, json!(false));
+    assert_eq!(rows.columns[2].choices[0].json, Value::Null);
+    // A default written out still reads as its choice.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v["network"]["redirects"][0]["status"] = json!(301);
+    let written = record(v);
+    let d = drawer(&facts(&written), "redirects").unwrap();
+    assert_eq!(d.settings[0].value[0]["status"], "301");
+
+    // Placement: absent is the catalogue's default, which is written absent.
+    let d = drawer(&f, "data").unwrap();
+    assert_eq!(d.settings[0].kind, "placement");
+    assert_eq!(d.settings[0].value, "own_worker");
+    let own = d.settings[0]
+        .choices
+        .iter()
+        .find(|c| c.value == "own_worker")
+        .unwrap();
+    assert_eq!(own.json, Value::Null);
+
+    // Jobs' audit bucket: the plan's one choice, which adds `jobs_audit` to the change.
+    let d = drawer(&f, "jobs").unwrap();
+    assert_eq!(d.settings[0].value, "docs-jobs-audit");
+    assert_eq!(
+        d.settings[0].choices[0].change,
+        Some(json!({ "jobs_audit": "reuse" }))
+    );
+    assert!(options_read::audit_choices(&json!({ "bucket": "b-x", "action": "drop" })).is_empty());
+
+    // Federation: grants as rows, with peers a linked instance may federate with (home).
+    let d = drawer(&f, "mcp-federation").unwrap();
+    assert_eq!(d.settings[0].kind, "rows");
+    let peers: Vec<&str> = d.settings[0].columns[0]
+        .choices
+        .iter()
+        .map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(peers, ["pigeon.dev"]);
+    assert_eq!(d.settings[0].columns[1].choices[0].label, "Ada");
+
+    // The rules moved into declarations name their settings.
+    let mut v = serde_json::to_value(&r).unwrap();
+    let grant = v["instance"]["mcp-federation"]["federation"][0].clone();
+    v["instance"]["mcp-federation"]["federation"] = json!([grant.clone(), grant]);
+    v["jobs"]["audit_bucket"] = json!("Not A Bucket");
+    let bad = record(v);
+    let found = options::problems(&bad);
+    let at = |c: &str| {
+        found
+            .iter()
+            .find(|p| p.capability == c)
+            .map(|p| p.path.as_str())
+    };
+    assert_eq!(at("mcp-federation"), Some("federation"), "{found:?}");
+    assert_eq!(at("jobs"), Some("audit_bucket"), "{found:?}");
+    let rules = Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    let all = record::validate(&bad, &[], &rules);
+    assert_eq!(
+        all.iter()
+            .filter(|p| p.starts_with("MCP Federation requires distinct"))
+            .count(),
+        1,
+        "{all:?}"
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|p| p.starts_with("The audit bucket belongs only to Jobs"))
+            .count(),
+        1,
+        "{all:?}"
+    );
+    // A declared email pattern, at its row.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v["data"]["email"]["addresses"][0]["local"] = json!("Bad Address");
+    let found = options::problems(&record(v));
+    assert!(
+        found
+            .iter()
+            .any(|p| p.capability == "data-email" && p.path == "addresses.0.local"),
+        "{found:?}"
+    );
+
+    // Secret slots: on home each is a credential in its capability's drawer, set through
+    // `secret-set`, its state from `secrets_list`; a link missing the scope adds a re-link row.
+    let home = record(
+        json!({ "id": "pigeon.dev", "title": "pigeon", "account": { "kind": "home" },
+        "zones": ["pigeon.dev"], "repo": { "kind": "artifacts", "namespace": "n", "repo": "r" },
+        "ci": { "state": "enabled", "jobs": ["test"] } }),
+    );
+    let mut f = Facts::new(&home);
+    f.slots.insert(
+        "ci".into(),
+        vec![options_read::SlotD {
+            name: "CI_TOKEN".into(),
+            scopes: vec!["workers".into()],
+        }],
+    );
+    f.probes.insert(
+        "secrets_list".into(),
+        json!([{ "name": "CI_TOKEN", "owner": "ci", "purpose": "", "set": true, "modified": null }]),
+    );
+    f.expiry = json!({ "credentials": [
+        { "name": "CI_TOKEN", "expiry": { "kind": "at", "at_ms": 1803513600000u64 } }
+    ]});
+    f.relink_for = vec!["ci".into()];
+    let d = serde_json::to_value(drawer(&f, "ci").unwrap()).unwrap();
+    let conns = d["connections"].as_array().unwrap();
+    assert_eq!(conns[0]["id"], "CI_TOKEN");
+    assert_eq!(conns[0]["state"], "saved");
+    assert_eq!(conns[0]["expires_ms"], 1803513600000u64);
+    assert_eq!(conns[0]["set"]["action"], "secret-set");
+    assert_eq!(conns[0]["set"]["target"], "CI_TOKEN");
+    assert_eq!(conns[1]["state"], "needs_action");
+    assert_eq!(conns[1]["action"], "Re-link to allow CI");
+    assert!(
+        d["reads"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("secrets_list"))
+    );
+    assert!(
+        d["writes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("secret-set"))
+    );
 }

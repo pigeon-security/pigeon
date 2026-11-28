@@ -222,3 +222,36 @@ impl Capability for Local {
         serde_json::from_value(self.ci.footprint()).unwrap_or_default()
     }
 }
+
+fn job_name_ok(name: &str) -> bool {
+    pigeon_ci::config::job_name(name).is_ok()
+}
+
+/// CI's options (docs/plans/capability-options.md): the job names it shows. [`scope`] checks
+/// their number and that each appears once.
+pub const OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{On, Options, Pattern, Summary, hint, list};
+    Options {
+        on: On::State,
+        effect: "",
+        summary: &[Summary::Count {
+            path: "jobs",
+            noun: "job",
+        }],
+        settings: &[hint(
+            list(
+                "jobs",
+                "Job names",
+                Pattern {
+                    regex: "^[a-z0-9_-]{1,64}$",
+                    check: job_name_ok,
+                },
+                64,
+            ),
+            "Comma-separated, 1 to 64.",
+        )],
+        connections: &[],
+        checks: &[],
+        rules: &[],
+    }
+};

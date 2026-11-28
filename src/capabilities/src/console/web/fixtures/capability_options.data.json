@@ -3,8 +3,10 @@
   "capability": "data",
   "title": "Data",
   "about": "The instance's data store, and reading external storage",
-  "declared": false,
+  "declared": true,
   "on": true,
+  "on_kind": "entry",
+  "enable": {},
   "read_only": false,
   "version": 4,
   "field": "data",
@@ -19,15 +21,47 @@
     ]
   ],
   "attention": null,
-  "settings": [],
+  "settings": [
+    {
+      "path": "placement",
+      "record_path": "data.placement",
+      "label": "Worker placement",
+      "hint": "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
+      "kind": "placement",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "own_worker",
+      "choices": [
+        {
+          "value": "inline",
+          "label": "Inline",
+          "json": "inline"
+        },
+        {
+          "value": "own_worker",
+          "label": "Separate Worker",
+          "json": null
+        }
+      ],
+      "key": null,
+      "map": false,
+      "columns": []
+    }
+  ],
   "connections": [],
   "checks": [],
   "danger": {
     "can_disable": true,
     "effect": "Removes the data store from the record; its bucket and database stay in the account.",
     "also_removes": [
-      "data-ingest",
       "data-email"
+    ],
+    "also_remove_fields": [
+      "data.email"
     ]
   },
   "problems": [],

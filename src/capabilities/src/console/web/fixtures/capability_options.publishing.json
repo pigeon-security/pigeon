@@ -3,8 +3,12 @@
   "capability": "publishing",
   "title": "Publishing",
   "about": "Publish the instance's site from its repository",
-  "declared": false,
+  "declared": true,
   "on": true,
+  "on_kind": "state",
+  "enable": {
+    "state": "enabled"
+  },
   "read_only": false,
   "version": 4,
   "field": "site.publishing",
@@ -15,7 +19,32 @@
     ]
   ],
   "attention": null,
-  "settings": [],
+  "settings": [
+    {
+      "path": "site",
+      "record_path": "site.publishing.site",
+      "label": "Site",
+      "hint": "The site that Publish and Roll back act on.",
+      "kind": "choice",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "docs",
+      "choices": [
+        {
+          "value": "docs",
+          "label": "docs",
+          "json": "docs"
+        }
+      ],
+      "key": null,
+      "map": false,
+      "columns": []
+    }
+  ],
   "connections": [],
   "checks": [],
   "danger": {
@@ -23,6 +52,9 @@
     "effect": "Stops publishing the site; its last deployment keeps serving.",
     "also_removes": [
       "site_passkeys"
+    ],
+    "also_remove_fields": [
+      "site.passkeys"
     ]
   },
   "problems": [],
