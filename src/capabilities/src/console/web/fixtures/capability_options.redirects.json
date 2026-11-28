@@ -5,6 +5,8 @@
   "about": "Redirect hosts to other addresses",
   "declared": true,
   "on": true,
+  "on_kind": "non_empty",
+  "enable": null,
   "read_only": false,
   "version": 4,
   "field": "network.redirects",
@@ -147,7 +149,8 @@
   "danger": {
     "can_disable": true,
     "effect": "Removes every redirect; those hosts stop answering.",
-    "also_removes": []
+    "also_removes": [],
+    "also_remove_fields": []
   },
   "problems": [],
   "save": {

@@ -433,6 +433,11 @@ pub struct Drawer {
     /// Whether a declaration exists (false: the four sections are empty).
     pub declared: bool,
     pub on: bool,
+    /// How it is on (the declaration's [`On`]): `state`, `entry` or `non_empty`.
+    pub on_kind: On,
+    /// The record value a client writes at `field` to turn it on: `{"state": "enabled"}`, `{}`,
+    /// or null for `non_empty`, where adding the first row turns it on.
+    pub enable: Value,
     /// Whether the record cannot be changed here (home's platform capabilities).
     pub read_only: bool,
     /// The record's version the answer was resolved from: an `instance-put` must name it.
@@ -504,8 +509,6 @@ pub struct ChoiceAnswer {
 }
 
 /// A credential or a collection, resolved.
-// Answers are built once and serialized; boxing would only add noise.
-#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConnectionAnswer {
@@ -553,8 +556,6 @@ pub struct ItemAnswer {
     pub credentials: Vec<CredentialAnswer>,
 }
 
-// Answers are built once and serialized; boxing would only add noise.
-#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckAnswer {
@@ -593,6 +594,8 @@ pub struct Danger {
     pub effect: String,
     /// Capabilities that go with it, because they require it.
     pub also_removes: Vec<String>,
+    /// The dotted record field of each of `also_removes`, in the same order.
+    pub also_remove_fields: Vec<String>,
 }
 
 /// `capabilities_options {instance}`.

@@ -5,6 +5,10 @@
   "about": "Mirror the instance's repository and read its files",
   "declared": false,
   "on": true,
+  "on_kind": "state",
+  "enable": {
+    "state": "enabled"
+  },
   "read_only": false,
   "version": 4,
   "field": "repo.source",
@@ -21,7 +25,8 @@
   "danger": {
     "can_disable": true,
     "effect": "Stops reading the repository's files.",
-    "also_removes": []
+    "also_removes": [],
+    "also_remove_fields": []
   },
   "problems": [],
   "save": {

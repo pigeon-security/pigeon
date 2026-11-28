@@ -5,6 +5,8 @@
   "about": "Connect a DigitalOcean team: Droplets and Spaces",
   "declared": true,
   "on": true,
+  "on_kind": "entry",
+  "enable": {},
   "read_only": false,
   "version": 4,
   "field": "cloud.digitalocean",
@@ -249,7 +251,8 @@
   "danger": {
     "can_disable": true,
     "effect": "Removes the DigitalOcean settings; stored tokens and keys stay until removed in Access › Secrets.",
-    "also_removes": []
+    "also_removes": [],
+    "also_remove_fields": []
   },
   "problems": [],
   "save": {

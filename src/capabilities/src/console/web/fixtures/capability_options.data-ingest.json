@@ -5,6 +5,8 @@
   "about": "Import external storage into the data store",
   "declared": true,
   "on": true,
+  "on_kind": "entry",
+  "enable": {},
   "read_only": false,
   "version": 4,
   "field": "data.ingest",
@@ -264,7 +266,8 @@
   "danger": {
     "can_disable": true,
     "effect": "Removes every bucket connection; their stored keys are no longer used.",
-    "also_removes": []
+    "also_removes": [],
+    "also_remove_fields": []
   },
   "problems": [],
   "save": {

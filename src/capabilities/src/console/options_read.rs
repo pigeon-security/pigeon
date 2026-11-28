@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 
 use super::options::{
     self, Attention, CheckAnswer, ChoiceAnswer, ConnectionAnswer, CredentialAnswer, Danger, Drawer,
-    Input, ItemAnswer, List, Need, On, Problem, Read, Row, SettingAnswer, Write, at, is_set,
-    rows_of,
+    Input, ItemAnswer, List, Need, On, PlannedAnswer, Problem, Read, Row, SettingAnswer, Write, at,
+    is_set, rows_of,
 };
 use super::write::{Change, Target, action};
 use crate::catalogue::{self, Placement};
@@ -399,6 +399,7 @@ impl<'a> Facts<'a> {
                 .into_iter()
                 .map(|v| ChoiceAnswer {
                     label: v.clone(),
+                    json: Value::String(v.clone()),
                     value: v,
                     change: None,
                 })
@@ -639,6 +640,19 @@ fn join(a: &str, b: &str) -> String {
     }
 }
 
+/// A fixed choice's value as the record stores it: a number when it reads as one (a redirect's
+/// `301`), `true`/`false` as a bool, else the text.
+fn stored(v: &str) -> Value {
+    if let Ok(n) = v.parse::<i64>() {
+        return json!(n);
+    }
+    match v {
+        "true" => json!(true),
+        "false" => json!(false),
+        _ => json!(v),
+    }
+}
+
 fn kind_name(k: &KindD) -> &'static str {
     match k {
         KindD::Text { .. } => "text",
@@ -663,6 +677,7 @@ fn placement_choices(record: &Instance, name: &str) -> Vec<ChoiceAnswer> {
         .iter()
         .map(|p| ChoiceAnswer {
             value: p.as_str().to_string(),
+            json: json!(p.as_str()),
             label: match p {
                 Placement::Inline => "Inline",
                 Placement::OwnWorker => "Separate Worker",
@@ -671,6 +686,32 @@ fn placement_choices(record: &Instance, name: &str) -> Vec<ChoiceAnswer> {
             change: None,
         })
         .collect()
+}
+
+/// A value as the clients show it: for a choice, the `value` of the choice the record holds
+/// (`302` → `"302"`), or of the choice that stands for absent (`json` null); else as stored.
+fn display(kind: &KindD, raw: &Value, choices: &[ChoiceAnswer]) -> Value {
+    match kind {
+        KindD::Choice { .. } | KindD::Placement => choices
+            .iter()
+            .find(|c| c.json == *raw)
+            .map(|c| Value::String(c.value.clone()))
+            .unwrap_or_else(|| raw.clone()),
+        _ => raw.clone(),
+    }
+}
+
+/// A row with each choice column in its display form.
+fn display_row(f: &Facts, name: &str, columns: &[SettingD], mut row: Value) -> Value {
+    for c in columns {
+        let shown = setting(f, name, c, &row, "").value;
+        if let Some(o) = row.as_object_mut()
+            && !shown.is_null()
+        {
+            o.insert(c.path.clone(), shown);
+        }
+    }
+    row
 }
 
 /// One setting resolved: `base` is the value its path is under; `field` the record path of
@@ -692,6 +733,7 @@ fn setting(f: &Facts, name: &str, s: &SettingD, base: &Value, field: &str) -> Se
             .map(|(v, l)| ChoiceAnswer {
                 value: v.clone(),
                 label: l.clone(),
+                json: stored(v),
                 change: None,
             })
             .collect(),
@@ -715,12 +757,17 @@ fn setting(f: &Facts, name: &str, s: &SettingD, base: &Value, field: &str) -> Se
                 })
                 .collect(),
             if is_set(raw) {
-                Value::Array(rows_of(raw, key, *map))
+                Value::Array(
+                    rows_of(raw, key, *map)
+                        .into_iter()
+                        .map(|row| display_row(f, name, columns, row))
+                        .collect(),
+                )
             } else {
                 Value::Null
             },
         ),
-        _ => (None, false, Vec::new(), raw.clone()),
+        _ => (None, false, Vec::new(), display(&s.kind, raw, &choices)),
     };
     SettingAnswer {
         path: s.path.clone(),
@@ -899,7 +946,7 @@ fn connections(f: &Facts, name: &str, decl: &Decl) -> Vec<ConnectionAnswer> {
         .iter()
         .map(|c| match c {
             ConnectionD::Credential(c) => {
-                ConnectionAnswer::Credential(credential(f, name, c, base, None))
+                ConnectionAnswer::Credential(Box::new(credential(f, name, c, base, None)))
             }
             ConnectionD::Collection {
                 id,
@@ -1019,7 +1066,7 @@ fn checks(f: &Facts, name: &str, decl: &Decl, creds: &[CredentialAnswer]) -> Vec
                     .as_ref()
                     .filter(|_| running)
                     .and_then(|c| write(f, c, name, None, None, change_for(c)).ok());
-                CheckAnswer::Planned {
+                CheckAnswer::Planned(Box::new(PlannedAnswer {
                     id: id.clone(),
                     label: label.clone(),
                     state: state.to_string(),
@@ -1034,7 +1081,7 @@ fn checks(f: &Facts, name: &str, decl: &Decl, creds: &[CredentialAnswer]) -> Vec
                     },
                     start,
                     cancel,
-                }
+                }))
             }
         })
         .collect()
@@ -1088,7 +1135,7 @@ fn all_credentials(connections: &[ConnectionAnswer]) -> Vec<CredentialAnswer> {
     connections
         .iter()
         .flat_map(|c| match c {
-            ConnectionAnswer::Credential(c) => vec![c.clone()],
+            ConnectionAnswer::Credential(c) => vec![(**c).clone()],
             ConnectionAnswer::Collection { items, .. } => {
                 items.iter().flat_map(|i| i.credentials.clone()).collect()
             }
@@ -1144,6 +1191,9 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
     let record = f.record;
     let decl = f.decl(name);
     let on = f.on(name);
+    let on_kind = decl
+        .as_ref()
+        .map_or_else(|| catalogue::on_of(name), |d| d.on);
     let read_only = read_only(record, name);
     let field = catalogue::field_of(name);
     let base = f.base(name);
@@ -1159,7 +1209,7 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
     let top: Vec<CredentialAnswer> = connections
         .iter()
         .filter_map(|c| match c {
-            ConnectionAnswer::Credential(c) => Some(c.clone()),
+            ConnectionAnswer::Credential(c) => Some((**c).clone()),
             _ => None,
         })
         .collect();
@@ -1178,6 +1228,7 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
     let danger = Danger {
         can_disable: on && !read_only && !always,
         effect: effect(f, name, decl.as_ref(), &also),
+        also_remove_fields: also.iter().map(|d| catalogue::field_of(d)).collect(),
         also_removes: also,
     };
     let save = (!read_only)
@@ -1214,6 +1265,12 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
         about: about(name),
         declared: decl.is_some(),
         on,
+        on_kind,
+        enable: match on_kind {
+            On::State => json!({ "state": "enabled" }),
+            On::Entry => json!({}),
+            On::NonEmpty => Value::Null,
+        },
         read_only,
         version: record.version,
         field,
@@ -1385,6 +1442,7 @@ mod io {
                             .map(|id| ChoiceAnswer {
                                 value: id.to_string(),
                                 label: id.to_string(),
+                                json: json!(id),
                                 change: None,
                             })
                             .collect()
@@ -1406,6 +1464,7 @@ mod io {
                             Some(ChoiceAnswer {
                                 value: id.to_string(),
                                 label: m["name"].as_str().unwrap_or(id).to_string(),
+                                json: json!(id),
                                 change: None,
                             })
                         })

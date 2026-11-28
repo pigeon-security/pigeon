@@ -795,6 +795,22 @@ fn resolved_answers_have_the_fixtures_fields() {
     let d = drawer(&facts(&r), "redirects").unwrap();
     assert_eq!(d.settings[0].key.as_deref(), Some("host"));
     assert_eq!(d.settings[0].value.as_array().unwrap().len(), 2);
+    // A choice's `json` is what the record stores; a row's choice is in its display form.
+    let status = &d.settings[0].columns[2];
+    assert_eq!(status.choices[1].value, "302");
+    assert_eq!(status.choices[1].json, json!(302));
+    assert_eq!(d.settings[0].value[1]["status"], "302");
+    assert_eq!((d.on_kind, &d.enable), (On::NonEmpty, &Value::Null));
+    let d = drawer(&facts(&r), "source").unwrap();
+    assert_eq!(
+        (d.on_kind, &d.enable),
+        (On::State, &json!({ "state": "enabled" }))
+    );
+    let d = drawer(&facts(&r), "digitalocean").unwrap();
+    assert_eq!((d.on_kind, &d.enable), (On::Entry, &json!({})));
+    let d = drawer(&facts(&r), "cloud").unwrap();
+    assert_eq!(d.danger.also_removes, ["digitalocean"]);
+    assert_eq!(d.danger.also_remove_fields, ["cloud.digitalocean"]);
     let row = list(&facts(&r))
         .capabilities
         .into_iter()
