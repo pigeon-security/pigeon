@@ -23,6 +23,24 @@
       ]
     },
     {
+      "name": "site_passkeys",
+      "title": "Site passkeys",
+      "about": "Gate a site’s platform subdomains behind visitor passkeys",
+      "adds": [
+        "Site › Visitors"
+      ],
+      "enablement": "on",
+      "on": true,
+      "declared": true,
+      "read_only": false,
+      "summary": "staging: site",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": []
+    },
+    {
       "name": "source",
       "title": "Source",
       "about": "Mirror the instance's repository and read its files",
@@ -140,7 +158,7 @@
       "adds": [],
       "enablement": "opt_in",
       "on": false,
-      "declared": false,
+      "declared": true,
       "read_only": false,
       "summary": "",
       "attention": null,

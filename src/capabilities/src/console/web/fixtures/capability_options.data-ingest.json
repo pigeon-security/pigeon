@@ -180,7 +180,7 @@
                 "op": "data_ingest_connection_verify",
                 "args": {
                   "instance": "docs",
-                  "name": "archive"
+                  "connection": "archive"
                 }
               },
               "why": null
@@ -240,7 +240,7 @@
                 "op": "data_ingest_connection_verify",
                 "args": {
                   "instance": "docs",
-                  "name": "photos"
+                  "connection": "photos"
                 }
               },
               "why": null

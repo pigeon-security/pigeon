@@ -1,0 +1,110 @@
+{
+  "instance": "docs",
+  "capability": "data-email",
+  "title": "Email",
+  "about": "Receive the zone's mail into the data store",
+  "declared": true,
+  "on": false,
+  "read_only": false,
+  "version": 4,
+  "field": "data.email",
+  "facts": [
+    [
+      "Zone",
+      "docs.example.org"
+    ],
+    [
+      "Needs",
+      "data"
+    ]
+  ],
+  "attention": null,
+  "settings": [
+    {
+      "path": "forward.to",
+      "record_path": "data.email.forward.to",
+      "label": "Forward to",
+      "hint": "An address outside the zone; leave blank to keep mail only in the data store.",
+      "kind": "text",
+      "mono": true,
+      "pattern": "^[^@\\s]+@[^@\\s]+\\.[a-z]{2,}$",
+      "max": 254,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": null,
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "forward.keep",
+      "record_path": "data.email.forward.keep",
+      "label": "Keep a copy",
+      "hint": "Store each forwarded message in the data store too.",
+      "kind": "toggle",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": true,
+      "shown_if": "forward.to",
+      "shown": false,
+      "value": false,
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "placement",
+      "record_path": "data.email.placement",
+      "label": "Worker placement",
+      "hint": "",
+      "kind": "placement",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "inline",
+      "choices": [
+        {
+          "value": "inline",
+          "label": "Inline",
+          "json": "inline"
+        },
+        {
+          "value": "own_worker",
+          "label": "Separate Worker",
+          "json": "own_worker"
+        }
+      ],
+      "key": null,
+      "map": false,
+      "columns": []
+    }
+  ],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": false,
+    "effect": "Stops receiving the zone's mail; stored messages stay in the data store.",
+    "also_removes": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}

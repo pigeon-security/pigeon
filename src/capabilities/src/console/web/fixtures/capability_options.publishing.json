@@ -1,0 +1,42 @@
+{
+  "instance": "docs",
+  "capability": "publishing",
+  "title": "Publishing",
+  "about": "Publish the instance's site from its repository",
+  "declared": false,
+  "on": true,
+  "read_only": false,
+  "version": 4,
+  "field": "site.publishing",
+  "facts": [
+    [
+      "Site",
+      "docs"
+    ]
+  ],
+  "attention": null,
+  "settings": [],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Stops publishing the site; its last deployment keeps serving.",
+    "also_removes": [
+      "site_passkeys"
+    ]
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}
