@@ -138,6 +138,28 @@ impl Publisher {
     }
 }
 
+/// Why the completion request got no answer from R2, safe to show: cut at the first URL or
+/// query (which would carry the upload ID), limited to printable ASCII and 160 characters.
+fn transport_detail(error: &Error) -> String {
+    let text = error.to_string();
+    let cut = ["http://", "https://", "?"]
+        .iter()
+        .filter_map(|m| text.find(m))
+        .min()
+        .unwrap_or(text.len());
+    let detail: String = text[..cut]
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(160)
+        .collect();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        "transport error".into()
+    } else {
+        detail.into()
+    }
+}
+
 fn fail(message: &str) -> Error {
     Error::RustError(message.into())
 }
@@ -377,10 +399,10 @@ async fn complete(
         return reply(409, "upload is not ready");
     };
     // A transport failure is as ambiguous as a 5xx: only the object's metadata can tell.
-    let receipt = publisher
-        .complete(&checkpoint.write.key(), &id, &xml)
-        .await
-        .ok();
+    let (receipt, failure) = match publisher.complete(&checkpoint.write.key(), &id, &xml).await {
+        Ok(answer) => (Some(answer), None),
+        Err(e) => (None, Some(transport_detail(&e))),
+    };
     let definitive = receipt.as_ref().is_some_and(Completion::definitive);
     match head(bucket, &checkpoint.write).await? {
         Reconciliation::Ours => {
@@ -441,7 +463,10 @@ async fn complete(
             ),
             None => reply(
                 503,
-                "completion unresolved (no answer from R2), retry the same upload",
+                &format!(
+                    "completion unresolved (no answer from R2: {}), retry the same upload",
+                    failure.as_deref().unwrap_or("unknown")
+                ),
             ),
         },
     }
@@ -694,7 +719,10 @@ async fn canary_create_only(
     let _ = upload.abort().await;
     let (ok, detail) = match answer {
         Ok(answer) => (answer == Completion::PreconditionFailed, answer.detail()),
-        Err(_) => (false, "no answer from R2".to_string()),
+        Err(e) => (
+            false,
+            format!("no answer from R2: {}", transport_detail(&e)),
+        ),
     };
     check(
         checks,
