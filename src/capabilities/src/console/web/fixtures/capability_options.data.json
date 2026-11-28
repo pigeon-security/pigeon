@@ -1,0 +1,47 @@
+{
+  "instance": "docs",
+  "capability": "data",
+  "title": "Data",
+  "about": "The instance's data store, and reading external storage",
+  "declared": false,
+  "on": true,
+  "read_only": false,
+  "version": 4,
+  "field": "data",
+  "facts": [
+    [
+      "Placement",
+      "own_worker"
+    ],
+    [
+      "Worker",
+      "docs-data"
+    ]
+  ],
+  "attention": null,
+  "settings": [],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Removes the data store from the record; its bucket and database stay in the account.",
+    "also_removes": [
+      "data-ingest",
+      "data-email"
+    ]
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}

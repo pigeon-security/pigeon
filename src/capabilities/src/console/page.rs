@@ -48,6 +48,11 @@ pub const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("web/views/site.js"),
     ),
     (
+        "/app/views/options.js",
+        "text/javascript; charset=utf-8",
+        include_str!("web/views/options.js"),
+    ),
+    (
         "/app/views/capabilities.js",
         "text/javascript; charset=utf-8",
         include_str!("web/views/capabilities.js"),

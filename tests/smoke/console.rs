@@ -2658,6 +2658,109 @@ fn js_array(src: &str, decl: &str) -> Vec<String> {
         .collect()
 }
 
+/// The reads of capability options (docs/plans/capability-options.md).
+const OPTIONS_READS: &[&str] = &["capability_options", "capabilities_options"];
+
+/// The recorded capability options: every capability the recorded list answers has its recorded
+/// drawer, of the same instance; and every drawer's `reads` and `writes` are real names (in
+/// `/app/op`'s READS and `write::ACTIONS`), covering every read and write inside it.
+#[test]
+fn console_options_fixtures() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/console/web/fixtures");
+    let read = |file: &str| -> Value {
+        let body = std::fs::read_to_string(format!("{dir}/{file}"))
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+    let list = read("capabilities_options.json");
+    let rows = list["capabilities"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let drawer = read(&format!("capability_options.{name}.json"));
+        assert_eq!(drawer["capability"], name, "{name}");
+        assert_eq!(drawer["instance"], list["instance"], "{name}");
+        assert_eq!(drawer["declared"], row["declared"], "{name}: declared");
+        assert_eq!(drawer["on"], row["on"], "{name}: on");
+    }
+
+    // Every Read ({op, args}) and Write ({action, target, change}) in an answer.
+    fn walk<'a>(v: &'a Value, ops: &mut Vec<&'a Value>, acts: &mut Vec<&'a str>) {
+        match v {
+            Value::Object(m) => {
+                if let (Some(Value::String(_)), Some(Value::Object(_))) =
+                    (m.get("op"), m.get("args"))
+                {
+                    ops.push(v);
+                }
+                if let (Some(Value::String(a)), true) = (m.get("action"), m.contains_key("target"))
+                {
+                    acts.push(a);
+                }
+                for x in m.values() {
+                    walk(x, ops, acts);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, ops, acts)),
+            _ => {}
+        }
+    }
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !(file.starts_with("capability_options.") && file.ends_with(".json")) {
+            continue;
+        }
+        seen += 1;
+        let drawer = read(&file);
+        let names = |key: &str| -> Vec<String> {
+            drawer[key]
+                .as_array()
+                .unwrap_or_else(|| panic!("{file}: {key}"))
+                .iter()
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect()
+        };
+        let (reads, writes) = (names("reads"), names("writes"));
+        assert!(reads.iter().any(|r| r == "capability_options"), "{file}");
+        for name in &reads {
+            if OPTIONS_READS.contains(&name.as_str()) {
+                continue;
+            }
+            assert!(read_keys(name).is_some(), "{file}: {name} is not in READS");
+        }
+        for name in &writes {
+            assert!(
+                action(name).is_some(),
+                "{file}: {name} is not a write action"
+            );
+        }
+        let (mut ops, mut acts) = (Vec::new(), Vec::new());
+        walk(&drawer, &mut ops, &mut acts);
+        for read in ops {
+            let op = read["op"].as_str().unwrap();
+            assert!(
+                reads.iter().any(|r| r == op),
+                "{file}: {op} is not in its reads"
+            );
+            let keys = read_keys(op).unwrap_or(&[]);
+            for key in read["args"].as_object().unwrap().keys() {
+                assert!(keys.contains(&key.as_str()), "{file}: {op} takes no {key}");
+            }
+        }
+        for name in acts {
+            assert!(
+                writes.iter().any(|w| w == name),
+                "{file}: {name} is not in its writes"
+            );
+        }
+        if !drawer["read_only"].as_bool().unwrap() {
+            assert_eq!(drawer["save"]["action"], "instance-put", "{file}: save");
+        }
+    }
+    assert!(seen >= rows.len());
+}
+
 /// P15, the console contract: every area and view `console_manifest` can send has a renderer in
 /// the shell, and the shell registers
 /// none it cannot send; every op the shell reads is in `/app/op`'s `READS`; every write it makes
@@ -2798,9 +2901,69 @@ fn console_shell_contract() {
         );
     }
     for name in &reads {
+        // The two capability-options reads come with the server track's ops.rs
+        // (docs/plans/capability-options.md); the shell names them first.
+        if OPTIONS_READS.contains(&name.as_str()) && read_keys(name).is_none() {
+            continue;
+        }
         assert!(
             read_keys(name).is_some(),
             "{name} is read by the shell but not allowed by /app/op"
+        );
+    }
+
+    // Capability options: the shell reads both answers, and allows a read or write outside its
+    // static lists only when the open drawer's answer (one op("capability_options") returned)
+    // lists it. views/options.js names no capability, op or action: all arrive resolved.
+    for name in OPTIONS_READS {
+        assert!(reads.iter().any(|r| r == name), "the shell reads {name}");
+    }
+    assert_eq!(
+        shell.matches("READS.includes(").count(),
+        1,
+        "one read check"
+    );
+    assert_eq!(
+        shell.matches("WRITES.includes(").count(),
+        1,
+        "one write check"
+    );
+    assert!(
+        shell.contains("const reads = (name) => READS.includes(name) || declared.reads.has(name);")
+    );
+    assert!(
+        shell.contains(
+            "const writes = (name) => WRITES.includes(name) || declared.writes.has(name);"
+        )
+    );
+    assert!(shell.contains("if (!reads(name))"), "op checks reads()");
+    assert_eq!(
+        shell.matches("if (!writes(action))").count(),
+        2,
+        "confirm and write check writes()"
+    );
+    assert!(
+        shell.contains("if (!served.has(answer))")
+            && shell.contains("if (name === \"capability_options\" && data && typeof data === \"object\") served.add(data);"),
+        "only a capability_options answer declares names"
+    );
+    let options = scripts
+        .iter()
+        .find(|(path, _)| path.ends_with("/views/options.js"))
+        .expect("the shell loads views/options.js")
+        .1;
+    let named: BTreeSet<&str> = catalogue::CATALOGUE
+        .iter()
+        .map(|e| e.name)
+        .chain(hosted.iter().copied())
+        .chain(READS.iter().map(|(n, _)| *n))
+        .chain(ACTIONS.iter().map(|a| a.id))
+        .filter(|n| !OPTIONS_READS.contains(n))
+        .collect();
+    for (lit, _) in js_literals(options) {
+        assert!(
+            !named.contains(lit.as_str()),
+            "views/options.js names {lit}: a drawer's names arrive in its answer"
         );
     }
 

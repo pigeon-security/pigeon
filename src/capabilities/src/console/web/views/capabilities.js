@@ -81,15 +81,18 @@
       ...list.flatMap((c) => [c.from !== null && { op: "del", text: `${c.path}: ${show(c.from)}` },
         c.to !== null && { op: "add", text: `${c.path}: ${show(c.to)}` }].filter(Boolean))];
   }
-  // One record write: the exact diff, then the passkey, through instance-put.
-  function putRecord(ctx, { record, next, title, target = [], effect, danger = false, confirmLabel, jobsAudit, onDone = ctx.refresh }) {
+  // One record write: the exact diff, then the passkey, through instance-put. `write` is a
+  // drawer's resolved `save` ({action, target}), and `extra` what its chosen options add to the
+  // change (views/options.js).
+  function putRecord(ctx, { record, next, title, target = [], effect, danger = false, confirmLabel, jobsAudit, write, extra, onDone = ctx.refresh }) {
     const list = changes(record, next);
     if (!list.length) return toast("Nothing changes.", "info");
     confirm({
       title, danger, confirmLabel,
       target: [["Instance", code(record.id)], ...target],
       diff: diffLines(record, list), effect,
-      action: "instance-put", id: record.id, change: { record: JSON.stringify(next), ...(jobsAudit ? { jobs_audit: jobsAudit } : {}) },
+      action: write?.action || "instance-put", id: write ? write.target : record.id,
+      change: { record: JSON.stringify(next), ...(jobsAudit ? { jobs_audit: jobsAudit } : {}), ...(extra || {}) },
       onDone: () => setTimeout(onDone, 0),
     });
   }
@@ -914,6 +917,7 @@ function configureFederation(ctx, record, editing) {
       empty: "This instance has no record to change.",
       columns: [
         { label: "Capability", cell: (row) => [el("strong", { class: "mono", text: row.cap }), el("span", { class: "sub", text: row.what })] },
+        { label: "Options", cell: (row) => (row.listed && options ? options.optionsRow(row.listed) : el("span", { class: "muted", text: "—" })) },
         { label: "Adds to the console", cell: (row) => (row.adds?.length ? row.adds.map((t) => tag(t)) : el("span", { class: "muted", text: "—" })) },
         { label: "Runs", cell: (row) => row.runs || el("span", { class: "muted", text: "—" }) },
         { label: "Record field", cls: "mono", cell: (row) => row.field || "—" },
@@ -927,18 +931,43 @@ function configureFederation(ctx, record, editing) {
           redraw = false;
           return rows(state);
         }
-        const [record, versions, plan] = await Promise.all([
+        const [record, versions, plan, list] = await Promise.all([
           recordOf(ctx),
           ctx.op("capabilities_versions", { instance: inst.id }).catch(() => null),
           ctx.op("capabilities_upgrade_plan", { instance: inst.id }).catch(() => null),
+          ctx.op("capabilities_options", { instance: inst.id }).catch(() => null),
         ]);
         if (!record) return [];
-        state = { record, versions, plan };
+        // Each capability's row as capabilities_options answers it, by name.
+        const listed = new Map((list?.capabilities || []).map((r) => [r.name, r]));
+        state = { record, versions, plan, listed };
+        options?.reload();
         return rows(state);
       },
     });
 
-    function rows({ record, versions, plan }) {
+    // The drawer (views/options.js): every capability capabilities_options lists has one Manage
+    // button that opens it; Enable opens it too. Its Disable and Enable are this view's own, on
+    // the record as it is now.
+    const options = window.pigeonOptions;
+    const edits = {
+      load: async () => {
+        const list = await shell.op("instances_list");
+        return (Array.isArray(list) ? list : []).find((r) => r.id === inst.id) || null;
+      },
+      getAt, setAt, delAt, changes, diffLines,
+      put: (o) => putRecord(ctx, o),
+    };
+    function manage(c) {
+      options.drawer({
+        instance: inst.id, capability: c.cap, edits,
+        onChanged: () => ctx.refresh(),
+        onDisable: async () => { state.record = (await edits.load()) || state.record; disable(c); },
+        onEnable: async () => { state.record = (await edits.load()) || state.record; configure(c, false); },
+      });
+    }
+
+    function rows({ record, versions, plan, listed }) {
       const comps = new Map((versions?.components || []).map((c) => [c.name, c]));
       // Where each catalogue capability runs here (catalogue::placements, M3): on home what is
       // deployed, read-only; on a linked instance inline, in the instance's own Worker.
@@ -959,6 +988,8 @@ function configureFederation(ctx, record, editing) {
         const step = steps.get(c.component);
         const view = gated.get(c.cap);
         const sm = { size: "sm" };
+        const listedRow = options ? listed?.get(c.cap) : null;
+        const manageButton = listedRow ? button("Manage", () => manage(c), sm) : null;
         let status;
         let acts;
         if (enabled) {
@@ -967,22 +998,27 @@ function configureFederation(ctx, record, editing) {
             : pin?.state === "held" ? pill("Held by its pin", "bad")
               : step ? pill(major(step.to) > major(step.from) ? "Major upgrade" : "Update available", "info") : pill("Current", "ok");
           status = c.status?.(record) || status;
+          // A declared capability is managed in its drawer alone; the others keep their own
+          // buttons beside Manage until their phase declares them.
           acts = [
             step ? button("Upgrade", () => upgrade(c, step), { ...sm, variant: view ? "primary" : undefined }) : null,
-            c.fields(record).length || c.configureLabel
-              ? button(c.configureLabel || "Configure", () => configure(c, true), { ...sm, variant: "ghost" }) : null,
-            ...(c.acts?.(ctx, record, { configure: (editing) => configure(c, editing) }) || []),
-            button("Disable", () => disable(c), { ...sm, variant: "danger" }),
+            ...(listedRow?.declared ? [] : [
+              c.fields(record).length || c.configureLabel
+                ? button(c.configureLabel || "Configure", () => configure(c, true), { ...sm, variant: "ghost" }) : null,
+              ...(c.acts?.(ctx, record, { configure: (editing) => configure(c, editing) }) || []),
+              button("Disable", () => disable(c), { ...sm, variant: "danger" }),
+            ]),
+            manageButton,
           ];
         } else {
           const need = c.needs?.(record);
           status = pill(record[c.field]?.state === "disabled" ? "Disabled" : "Off", "plain");
-          acts = need ? el("span", { class: "muted", text: `Needs ${need}` }) : button("Enable", () => configure(c, false), sm);
+          acts = need ? el("span", { class: "muted", text: `Needs ${need}` }) : button("Enable", () => (listedRow ? manage(c) : configure(c, false)), sm);
         }
         const pinText = !enabled ? el("span", { class: "muted", text: "—" })
           : pin ? [code(pin.requirement), " → ", code(pin.selected || "none")]
             : [el("span", { class: "muted", text: "unpinned → " }), code(latest || "newest")];
-        return { ...c, enabled, latest, status, acts, pinText, runs: enabled ? runs(c.cap) : null };
+        return { ...c, enabled, latest, status, acts, pinText, listed: listedRow, runs: enabled ? runs(c.cap) : null };
       };
       const offered = [...CAPS, ...catalogueCaps(versions, inst.home)];
       const all = offered.map(row);
