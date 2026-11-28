@@ -81,6 +81,7 @@ pub fn capability() -> CapabilityManifest {
         secrets: secrets(),
         wants: Vec::new(),
         versions: versions(),
+        options: None,
     }
 }
 

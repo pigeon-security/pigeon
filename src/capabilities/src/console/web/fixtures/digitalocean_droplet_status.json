@@ -1,0 +1,7 @@
+{
+  "instance": "docs",
+  "credential": "missing",
+  "can_start": false,
+  "plan": { "region": "tor1", "size": "s-1vcpu-512mb-10gb", "image": "ubuntu-24-04-x64", "commit": "9de99a71c0", "max_minutes": 15, "estimated_usd": "0.01", "fingerprint": null },
+  "run": null
+}

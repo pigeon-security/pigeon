@@ -39,6 +39,13 @@ pub const READS: &[(&str, &[&str])] = &[
     (crate::digitalocean::health::JOB, &["instance", "id"]),
     ("capabilities_versions", &["instance", "changelog"]),
     ("capabilities_upgrade_plan", &["instance"]),
+    // Capability options (docs/plans/capability-options.md): one capability's drawer, and every
+    // capability's row.
+    (
+        crate::console::options_read::DRAWER,
+        &["instance", "capability"],
+    ),
+    (crate::console::options_read::LIST, &["instance"]),
     // Site: deployments (immutable releases and the live pointer) and visitors.
     ("site_releases", &["instance", "limit"]),
     ("app_site_hosts", &["instance"]),

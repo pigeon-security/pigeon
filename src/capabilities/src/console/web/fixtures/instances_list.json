@@ -108,14 +108,55 @@
       ],
       "state": "enabled"
     },
+    "cloud": {
+      "gateway": {},
+      "digitalocean": {
+        "team_id": "team-7f3a2c",
+        "spaces": {
+          "region": "ams3",
+          "bucket": "docs-archive"
+        },
+        "droplet_health": true
+      }
+    },
     "data": {
       "read": {
         "bucket": "docs-assets",
         "state": "enabled",
         "store": "scaleway:archive"
+      },
+      "ingest": {
+        "connections": {
+          "archive": {
+            "provider": "backblaze",
+            "region": "eu-central-003",
+            "bucket": "docs-archive",
+            "prefix": "2024/",
+            "name": "archive"
+          },
+          "photos": {
+            "provider": "digitalocean",
+            "region": "ams3",
+            "bucket": "docs-photos"
+          }
+        }
       }
     },
     "id": "docs",
+    "network": {
+      "redirects": [
+        {
+          "host": "www.docs.example.org",
+          "to": "https://docs.example.org/"
+        },
+        {
+          "host": "old.docs.example.org",
+          "to": "https://docs.example.org/archive/",
+          "status": 302,
+          "keep_path": false
+        }
+      ]
+    },
     "observability": {
       "state": "enabled"
     },
@@ -126,7 +167,10 @@
     "repo": {
       "full_name": "example-org/docs",
       "installation": 4242,
-      "kind": "github"
+      "kind": "github",
+      "source": {
+        "state": "enabled"
+      }
     },
     "site": {
       "passkeys": {

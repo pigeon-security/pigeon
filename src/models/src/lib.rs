@@ -1838,6 +1838,7 @@ impl Models {
             secrets: self.secrets(),
             wants: Vec::new(),
             versions: versions(),
+            options: None,
         }
     }
 

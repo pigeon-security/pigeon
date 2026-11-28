@@ -1,0 +1,169 @@
+{
+  "instance": "docs",
+  "capability": "redirects",
+  "title": "Redirects",
+  "about": "Redirect hosts to other addresses",
+  "declared": true,
+  "on": true,
+  "on_kind": "non_empty",
+  "enable": null,
+  "read_only": false,
+  "version": 4,
+  "field": "network.redirects",
+  "facts": [
+    [
+      "Served by",
+      "docs-site"
+    ]
+  ],
+  "attention": null,
+  "settings": [
+    {
+      "path": "",
+      "record_path": "network.redirects",
+      "label": "Redirects",
+      "hint": "",
+      "kind": "rows",
+      "mono": false,
+      "pattern": null,
+      "max": 20,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": [
+        {
+          "host": "www.docs.example.org",
+          "to": "https://docs.example.org/",
+          "status": "301",
+          "keep_path": true
+        },
+        {
+          "host": "old.docs.example.org",
+          "to": "https://docs.example.org/archive/",
+          "status": "302",
+          "keep_path": false
+        }
+      ],
+      "choices": [],
+      "key": "host",
+      "map": false,
+      "columns": [
+        {
+          "path": "host",
+          "record_path": "host",
+          "label": "Host",
+          "hint": "A hostname in the instance’s zones.",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "to",
+          "record_path": "to",
+          "label": "Redirect to",
+          "hint": "An https:// URL, with no query or fragment.",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^https://[^?#\\s]+$",
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "status",
+          "record_path": "status",
+          "label": "Status",
+          "hint": "",
+          "kind": "choice",
+          "mono": false,
+          "pattern": null,
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [
+            {
+              "value": "301",
+              "label": "301",
+              "json": 301
+            },
+            {
+              "value": "302",
+              "label": "302",
+              "json": 302
+            },
+            {
+              "value": "307",
+              "label": "307",
+              "json": 307
+            },
+            {
+              "value": "308",
+              "label": "308",
+              "json": 308
+            }
+          ],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "keep_path",
+          "record_path": "keep_path",
+          "label": "Keep path",
+          "hint": "",
+          "kind": "toggle",
+          "mono": false,
+          "pattern": null,
+          "max": 0,
+          "optional": true,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        }
+      ]
+    }
+  ],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Removes every redirect; those hosts stop answering.",
+    "also_removes": [],
+    "also_remove_fields": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}

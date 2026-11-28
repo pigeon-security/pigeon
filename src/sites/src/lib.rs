@@ -211,6 +211,7 @@ impl Service for Sites {
                     },
                 ],
                 versions: versions::declared(),
+                options: None,
                 ..CapabilityManifest::default()
             }],
         }

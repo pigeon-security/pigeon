@@ -1,0 +1,35 @@
+{
+  "instance": "docs",
+  "capability": "jobs",
+  "title": "Jobs",
+  "about": "Read the history of jobs run for the instance",
+  "declared": false,
+  "on": false,
+  "read_only": false,
+  "version": 4,
+  "field": "jobs",
+  "facts": [],
+  "attention": null,
+  "settings": [],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": false,
+    "effect": "Hides the instance's job history.",
+    "also_removes": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}

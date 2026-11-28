@@ -12,7 +12,11 @@
  *   without the current area opens its Overview and says why in a toast (M5). A view newer
  *   than the instance's selected capability version opens on an upgrade notice (M4).
  * - The read path (op → POST /app/op) and the write path (write → /console/write/<action>/
- *   {begin,finish}, only through ConfirmDialog). Both refuse names outside READS and WRITES.
+ *   {begin,finish}, only through ConfirmDialog). Both refuse names outside READS and WRITES,
+ *   but for those the open capability drawer's answer lists (docs/plans/capability-options.md):
+ *   allowDeclared(answer) takes only an answer this shell's op("capability_options") returned,
+ *   and allows exactly its `reads` and `writes` until the next call (null: none). The platform
+ *   still checks every read and write.
  * - The keyboard map: o instance switcher, g then a letter for an area, / filter, ? help.
  * - Fixture mode (P14): only on a page that carries data-fixtures (the harness, fixtures.html,
  *   which the Worker never serves) and only with ?fixtures=1. Every read then comes from the
@@ -38,6 +42,8 @@
     "digitalocean_spaces_status", "digitalocean_spaces_verify", "digitalocean_droplet_status",
     "ai_agents_status", "ai_agents_compare", "cost_daily", "land_list",
     "site_releases", "app_site_hosts", "app_site_visitors", "capabilities_versions", "capabilities_upgrade_plan",
+    // Capability options: the drawer and the list (views/options.js).
+    "capability_options", "capabilities_options",
     // Access and Platform.
     "secrets_list", "credentials_expiry", "app_proxy_tokens", "app_people", "architecture_describe", "architecture_draw",
     "ai_agents_models", "ai_agents_config"]);
@@ -47,6 +53,18 @@
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",
     "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set", "digitalocean-droplet-start", "digitalocean-droplet-cancel",
     "data-ingest-plan"]);
+
+  // The open drawer's declared names: only from an answer op("capability_options") returned.
+  const served = new WeakSet();
+  let declared = { reads: new Set(), writes: new Set() };
+  function allowDeclared(answer) {
+    if (answer == null) { declared = { reads: new Set(), writes: new Set() }; return; }
+    if (!served.has(answer)) throw new Error("Only a capability_options answer declares reads and writes.");
+    const names = (list) => new Set((Array.isArray(list) ? list : []).filter((n) => typeof n === "string"));
+    declared = { reads: names(answer.reads), writes: names(answer.writes) };
+  }
+  const reads = (name) => READS.includes(name) || declared.reads.has(name);
+  const writes = (name) => WRITES.includes(name) || declared.writes.has(name);
 
   // ---- Fixture mode (P14) and routing base.
   const query = new URLSearchParams(location.search);
@@ -277,7 +295,7 @@
   // answers { id, change, begin } for this write (`begin`: the change sent to begin, such as a
   // secret's digest, when it differs), or throws an Error whose message the dialog shows.
   function confirm({ title, target = [], diff, effect, form, prepare, action, id, change, danger = false, confirmLabel, onDone }) {
-    if (!WRITES.includes(action)) throw new Error(`Unknown write: ${action}`);
+    if (!writes(action)) throw new Error(`Unknown write: ${action}`);
     const summary = el("div", { class: "section", hidden: true });
     const body = [
       target.length ? el("div", { class: "changes" }, facts(target)) : null,
@@ -434,8 +452,12 @@
 
   // ---- The read path (P11): POST /app/op, or the recorded fixtures.
   async function op(name, args = {}, signal, forView = false) {
-    if (!READS.includes(name)) throw new Error(`The console does not read ${name}.`);
-    if (FIXTURES) return fixture(name, args, signal, forView);
+    if (!reads(name)) throw new Error(`The console does not read ${name}.`);
+    const data = await (FIXTURES ? fixture(name, args, signal, forView) : servedOp(name, args, signal));
+    if (name === "capability_options" && data && typeof data === "object") served.add(data);
+    return data;
+  }
+  async function servedOp(name, args, signal) {
     const res = await fetch("/app/op", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, args }), signal,
@@ -492,7 +514,7 @@
   const REVEALS = new Set(["token-issue", "invite", "visitor-invite"]);
   // `begin`, when given, is the change sent to begin instead (a secret's digest for its value).
   async function write(action, { target, change, begin: beginChange }, { onSummary } = {}) {
-    if (!WRITES.includes(action)) throw new Error(`Unknown write: ${action}`);
+    if (!writes(action)) throw new Error(`Unknown write: ${action}`);
     const body = { target, change: change ?? null };
     if (FIXTURES) {
       const on = typeof target === "string" ? target : Object.values(target || {}).join(" / ");
@@ -991,7 +1013,7 @@
   window.pigeonShell = Object.freeze({
     register, op: (name, args) => op(name, args), el, icon, pill, tag, code, button, facts, segmented, input, field,
     panel, strip, bar, meter, diffBlock, dataTable, toast, dialog, confirm, sha256, showOnce, copyField, href,
-    mailFrame, saveFile,
+    mailFrame, saveFile, allowDeclared,
     get fixtures() { return Boolean(FIXTURES); },
   });
 

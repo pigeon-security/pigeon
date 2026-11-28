@@ -1,0 +1,42 @@
+{
+  "instance": "docs",
+  "capability": "cloud",
+  "title": "Cloud Gateway",
+  "about": "Reach cloud providers through the Cloud Gateway",
+  "declared": false,
+  "on": true,
+  "read_only": false,
+  "version": 4,
+  "field": "cloud.gateway",
+  "facts": [
+    [
+      "Placement",
+      "inline"
+    ]
+  ],
+  "attention": null,
+  "settings": [],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Removes the Cloud Gateway from the instance's MCP endpoint.",
+    "also_removes": [
+      "digitalocean"
+    ]
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}

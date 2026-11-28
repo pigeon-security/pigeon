@@ -1,0 +1,290 @@
+{
+  "instance": "docs",
+  "capability": "data-ingest",
+  "title": "Data ingest",
+  "about": "Import external storage into the data store",
+  "declared": true,
+  "on": true,
+  "on_kind": "entry",
+  "enable": {},
+  "read_only": false,
+  "version": 4,
+  "field": "data.ingest",
+  "facts": [
+    [
+      "Placement",
+      "inline"
+    ],
+    [
+      "Worker",
+      "pigeon-platform"
+    ],
+    [
+      "Needs",
+      "data"
+    ]
+  ],
+  "attention": {
+    "tone": "warn",
+    "text": "1 key to replace"
+  },
+  "settings": [],
+  "connections": [
+    {
+      "kind": "collection",
+      "id": "connections",
+      "path": "connections",
+      "record_path": "data.ingest.connections",
+      "noun": "bucket connection",
+      "item": [
+        {
+          "path": "provider",
+          "record_path": "provider",
+          "label": "Provider",
+          "hint": "",
+          "kind": "choice",
+          "mono": false,
+          "pattern": null,
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [
+            {
+              "value": "digitalocean",
+              "label": "DigitalOcean Spaces",
+              "json": "digitalocean"
+            },
+            {
+              "value": "backblaze",
+              "label": "Backblaze B2",
+              "json": "backblaze"
+            },
+            {
+              "value": "scaleway",
+              "label": "Scaleway",
+              "json": "scaleway"
+            }
+          ],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "region",
+          "record_path": "region",
+          "label": "Region",
+          "hint": "",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^[a-z0-9-]{2,32}$",
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "bucket",
+          "record_path": "bucket",
+          "label": "Bucket",
+          "hint": "",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$",
+          "max": 0,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "prefix",
+          "record_path": "prefix",
+          "label": "Prefix",
+          "hint": "",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^[^\\s]*$",
+          "max": 0,
+          "optional": true,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        }
+      ],
+      "items": [
+        {
+          "key": "archive",
+          "facts": [
+            [
+              "Provider",
+              "Backblaze B2"
+            ],
+            [
+              "Bucket",
+              "docs-archive"
+            ],
+            [
+              "Region",
+              "eu-central-003"
+            ]
+          ],
+          "values": {
+            "provider": "backblaze",
+            "region": "eu-central-003",
+            "bucket": "docs-archive",
+            "prefix": "2024/"
+          },
+          "credentials": [
+            {
+              "id": "key",
+              "label": "Read key",
+              "scope": "read-only, this source",
+              "input": {
+                "kind": "pair",
+                "sep": ":",
+                "first": "Key ID",
+                "second": "Secret"
+              },
+              "shown": true,
+              "state": "saved",
+              "action": null,
+              "expires_ms": null,
+              "set": {
+                "action": "data-ingest-connection-key-set",
+                "title": "Set a bucket connection credential",
+                "destructive": false,
+                "target": {
+                  "instance": "docs",
+                  "name": "archive",
+                  "version": 4,
+                  "generation": "g2"
+                },
+                "change": null
+              },
+              "verify": {
+                "op": "data_ingest_connection_verify",
+                "args": {
+                  "instance": "docs",
+                  "connection": "archive"
+                }
+              },
+              "why": null
+            }
+          ]
+        },
+        {
+          "key": "photos",
+          "facts": [
+            [
+              "Provider",
+              "DigitalOcean Spaces"
+            ],
+            [
+              "Bucket",
+              "docs-photos"
+            ],
+            [
+              "Region",
+              "ams3"
+            ]
+          ],
+          "values": {
+            "provider": "digitalocean",
+            "region": "ams3",
+            "bucket": "docs-photos",
+            "prefix": null
+          },
+          "credentials": [
+            {
+              "id": "key",
+              "label": "Read key",
+              "scope": "read-only, this source",
+              "input": {
+                "kind": "pair",
+                "sep": ":",
+                "first": "Key ID",
+                "second": "Secret"
+              },
+              "shown": true,
+              "state": "needs_action",
+              "action": "Scope changed. Replace the key.",
+              "expires_ms": null,
+              "set": {
+                "action": "data-ingest-connection-key-set",
+                "title": "Set a bucket connection credential",
+                "destructive": false,
+                "target": {
+                  "instance": "docs",
+                  "name": "photos",
+                  "version": 4,
+                  "generation": "g1"
+                },
+                "change": null
+              },
+              "verify": {
+                "op": "data_ingest_connection_verify",
+                "args": {
+                  "instance": "docs",
+                  "connection": "photos"
+                }
+              },
+              "why": null
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "kind": "read",
+      "id": "runs",
+      "label": "Last ingest run",
+      "read": {
+        "op": "jobs_list",
+        "args": {
+          "instance": "docs"
+        }
+      }
+    }
+  ],
+  "danger": {
+    "can_disable": true,
+    "effect": "Removes every bucket connection; their stored keys are no longer used.",
+    "also_removes": [],
+    "also_remove_fields": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options",
+    "data_ingest_connections",
+    "data_ingest_connection_verify",
+    "jobs_list"
+  ],
+  "writes": [
+    "instance-put",
+    "data-ingest-connection-key-set"
+  ]
+}

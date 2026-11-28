@@ -98,6 +98,12 @@ pub struct CapabilityManifest {
     /// (docs/plans/versioning.md). Empty from a Worker built before versions began.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<pigeon_core::versions::Component>,
+    /// Its capability options declaration (docs/plans/capability-options.md): the serialized
+    /// `console::options::Options`, without its rules. Core checks it as it reads it and drops
+    /// any credential or check naming a read or write it does not know. Absent from a Worker
+    /// built before options began, and when it declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
 }
 
 /// An MCP tool a capability offers.
