@@ -29,9 +29,24 @@ pub enum Stage {
     CoordinatorWait,
     /// The coordinator waiting with its in-flight window full.
     WindowFull,
+    /// The coordinator waiting with its backlog full: every object listed behind the oldest
+    /// unfinished one is decided and waits to be recorded in order
+    /// (docs/plans/ingest-head-of-line.md).
+    HeadBlocked,
 }
 
-const STAGES: usize = 10;
+const STAGES: usize = 11;
+
+/// A high-water mark of a run (docs/plans/ingest-head-of-line.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peak {
+    /// Large objects (over one multipart part) staged or uploading at once.
+    LargeInFlight,
+    /// Objects held between listing and recording (the backlog).
+    Backlog,
+}
+
+const PEAKS: usize = 2;
 
 impl Stage {
     fn index(self) -> usize {
@@ -61,6 +76,7 @@ pub struct Stages {
     us: [AtomicU64; STAGES],
     bytes: [AtomicU64; STAGES],
     histogram: [[AtomicU64; BUCKETS]; 3],
+    peaks: [AtomicU64; PEAKS],
 }
 
 impl Default for Stages {
@@ -76,7 +92,13 @@ impl Stages {
             us: std::array::from_fn(|_| AtomicU64::new(0)),
             bytes: std::array::from_fn(|_| AtomicU64::new(0)),
             histogram: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            peaks: std::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+
+    /// Raises `peak` to `value` if it is higher.
+    pub fn peak(&self, peak: Peak, value: u64) {
+        self.peaks[peak as usize].fetch_max(value, Ordering::Relaxed);
     }
 
     /// Records one pass of `stage` that took `us` microseconds over `bytes` bytes.
@@ -136,6 +158,10 @@ impl Stages {
             control: self.time(Stage::Control),
             coordinator_wait: self.time(Stage::CoordinatorWait),
             window_full: self.time(Stage::WindowFull),
+            head_blocked: self.time(Stage::HeadBlocked),
+            large_in_flight_max: self.peaks[Peak::LargeInFlight as usize].load(Ordering::Relaxed),
+            backlog_max: self.peaks[Peak::Backlog as usize].load(Ordering::Relaxed),
+            parts_in_flight_max: 0,
             worker_busy_share: 0.0,
             bottleneck: String::new(),
         };
@@ -236,6 +262,18 @@ pub struct Timings {
     pub control: StageTime,
     pub coordinator_wait: StageTime,
     pub window_full: StageTime,
+    /// The coordinator waiting with its backlog full behind the oldest unfinished object.
+    #[serde(default)]
+    pub head_blocked: StageTime,
+    /// The most large objects (over one multipart part) staged or uploading at once.
+    #[serde(default)]
+    pub large_in_flight_max: u64,
+    /// The most objects held between listing and recording at once.
+    #[serde(default)]
+    pub backlog_max: u64,
+    /// The most multipart parts uploading at once, as the destination counts them.
+    #[serde(default)]
+    pub parts_in_flight_max: u64,
     /// The worker stages' summed time over `threads × elapsed_ms`.
     pub worker_busy_share: f64,
     /// The worker stage that took the most time, if any.
@@ -259,9 +297,14 @@ impl Timings {
             (&mut self.control, &other.control),
             (&mut self.coordinator_wait, &other.coordinator_wait),
             (&mut self.window_full, &other.window_full),
+            (&mut self.head_blocked, &other.head_blocked),
         ] {
             a.merge(b);
         }
+        // Shards run at once: their peaks add up.
+        self.large_in_flight_max += other.large_in_flight_max;
+        self.backlog_max += other.backlog_max;
+        self.parts_in_flight_max += other.parts_in_flight_max;
         if self.bottleneck.is_empty() {
             self.bottleneck = other.bottleneck.clone();
         }

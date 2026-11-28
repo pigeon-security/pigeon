@@ -2466,3 +2466,290 @@ fn ingest_unchanged_rule_needs_etag_and_size() {
     };
     assert!(!same(&not_a_hash, Some("\"abc\""), 10));
 }
+
+// ---- head-of-line blocking (docs/plans/ingest-head-of-line.md) ----
+
+/// R2 in memory whose upload of one slow blob waits until the objects listed after it have
+/// made progress (or a timeout), with an index that knows the `u/` objects unchanged. It checks
+/// every checkpoint written while the slow upload is unfinished.
+struct Gated {
+    dest: MemDest,
+    slow: String,
+    /// Uploads of other blobs the slow one waits for; 0 does not wait.
+    wait_for: u64,
+    others: AtomicU64,
+    slow_done: AtomicBool,
+    /// Whether the slow upload was let go by progress behind it, not by the timeout.
+    released: AtomicBool,
+    /// Checkpoints written while the slow upload was unfinished that passed its key.
+    passed: Mutex<Vec<String>>,
+    known: HashMap<String, pigeon_ingest::unchanged::Known>,
+}
+
+impl Dest for Gated {
+    fn head(&self, key: &str) -> Result<Option<Head>, Error> {
+        self.dest.head(key)
+    }
+    fn put_blob(
+        &self,
+        key: &str,
+        body: &mut dyn Read,
+        size: u64,
+        m: &Metrics,
+    ) -> Result<(), Error> {
+        if key == self.slow {
+            if self.wait_for > 0 {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while std::time::Instant::now() < until {
+                    if self.others.load(Ordering::SeqCst) >= self.wait_for {
+                        self.released.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let out = self.dest.put_blob(key, body, size, m);
+            self.slow_done.store(true, Ordering::SeqCst);
+            return out;
+        }
+        let out = self.dest.put_blob(key, body, size, m);
+        self.others.fetch_add(1, Ordering::SeqCst);
+        out
+    }
+    fn head_many(&self, keys: &[String]) -> Result<Vec<Option<Head>>, Error> {
+        self.dest.head_many(keys)
+    }
+    fn known_sources(
+        &self,
+        _: &str,
+        _: &str,
+        keys: &[String],
+    ) -> Result<Vec<Option<pigeon_ingest::unchanged::Known>>, Error> {
+        Ok(keys.iter().map(|k| self.known.get(k).cloned()).collect())
+    }
+    fn put_object(&self, key: &str, body: &[u8], t: &str) -> Result<(), Error> {
+        if key == checkpoint_key("hol") && !self.slow_done.load(Ordering::SeqCst) {
+            let cp: Checkpoint = serde_json::from_slice(body).unwrap();
+            if let Some(after) = cp.after_key {
+                self.passed.lock().unwrap().push(after);
+            }
+        }
+        self.dest.put_object(key, body, t)
+    }
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.dest.get_object(key)
+    }
+}
+
+/// A source with an ETag per key that raises `stop` when `stop_at` is opened.
+struct TaggedStop<'a> {
+    inner: &'a MemSource,
+    stop_at: Option<(String, Arc<AtomicBool>)>,
+    opened: Mutex<Vec<String>>,
+}
+
+impl Source for TaggedStop<'_> {
+    fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error> {
+        let mut page = self.inner.list(after, token)?;
+        for o in &mut page.objects {
+            o.etag = Some(format!("\"{}\"", o.key));
+        }
+        Ok(page)
+    }
+    fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+        if let Some((at, flag)) = &self.stop_at
+            && at == key
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.opened.lock().unwrap().push(key.to_string());
+        self.inner.open(key)
+    }
+}
+
+/// A large slow object first in listing order, then 3,000 objects the index knows unchanged,
+/// then 120 small new ones and a second large object.
+fn head_of_line(wait_for: u64) -> (MemSource, Gated) {
+    let big = |seed: u8| {
+        let mut b = vec![seed; pigeon_ingest::engine::LARGE_BYTES as usize + 1];
+        b[0] = b'!';
+        b
+    };
+    let mut objs = BTreeMap::new();
+    objs.insert("a/big-1".to_string(), big(1));
+    for i in 0..3_000 {
+        objs.insert(format!("u/{i:04}"), format!("unchanged {i}\n").into_bytes());
+    }
+    for i in 0..120 {
+        objs.insert(format!("w/{i:03}"), format!("new {i}\n").into_bytes());
+    }
+    objs.insert("z/big-2".to_string(), big(2));
+    let known = objs
+        .iter()
+        .filter(|(k, _)| k.starts_with("u/"))
+        .map(|(k, v)| {
+            let m = metrics(v);
+            (
+                k.clone(),
+                pigeon_ingest::unchanged::Known {
+                    etag: Some(format!("\"{k}\"")),
+                    size: v.len() as u64,
+                    sha256: m.sha256,
+                    blake3: m.blake3,
+                    mime: m.mime,
+                    kind: m.kind,
+                },
+            )
+        })
+        .collect();
+    let slow = blob_key(&metrics(&objs["a/big-1"]).sha256);
+    (
+        MemSource {
+            objs,
+            page: 500,
+            jitter_us: 0,
+        },
+        Gated {
+            dest: MemDest::default(),
+            slow,
+            wait_for,
+            others: AtomicU64::new(0),
+            slow_done: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            passed: Mutex::new(Vec::new()),
+            known,
+        },
+    )
+}
+
+fn go_gated(job: &JobSpec, source: &dyn Source, dest: &Gated, stop: &AtomicBool) -> Report {
+    run(&Run {
+        job,
+        source,
+        dest,
+        spool: &MemSpool,
+        clock: &Fixed,
+        stop,
+    })
+    .unwrap()
+}
+
+/// A slow large upload at the head of the listing no longer stalls the run: thousands of
+/// unchanged objects and every new one behind it are decided (and the new ones uploaded) while
+/// it uploads, far past the in-flight window; the checkpoint never passes the unfinished
+/// object; large objects in flight stay bounded; and the decisions, lines, parts and report are
+/// the serial engine's.
+#[test]
+fn ingest_slow_head_does_not_stall_the_objects_behind_it() {
+    let threads = 16;
+    let (inner, serial_dest) = head_of_line(0);
+    let source = TaggedStop {
+        inner: &inner,
+        stop_at: None,
+        opened: Mutex::new(Vec::new()),
+    };
+    let mut serial = go_gated(
+        &job("hol", false, 1),
+        &source,
+        &serial_dest,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(serial.counters.unchanged, 3_000);
+    serial.timings = None;
+
+    // The head's upload waits for every other upload behind it (120 small ones and the second
+    // large one), which the old window (64 objects in flight or waiting in order) never let
+    // through.
+    let (inner, gated) = head_of_line(121);
+    let source = TaggedStop {
+        inner: &inner,
+        stop_at: None,
+        opened: Mutex::new(Vec::new()),
+    };
+    let mut parallel = go_gated(
+        &job("hol", false, threads),
+        &source,
+        &gated,
+        &AtomicBool::new(false),
+    );
+    assert!(
+        gated.released.load(Ordering::SeqCst),
+        "the objects behind the slow head made progress while it uploaded"
+    );
+    assert!(
+        gated.passed.lock().unwrap().is_empty(),
+        "no checkpoint passed the unfinished head"
+    );
+    let t = parallel.timings.take().unwrap();
+    assert!(t.backlog_max > 3_000, "backlog {}", t.backlog_max);
+    assert!(
+        (1..=u64::from(threads / 4)).contains(&t.large_in_flight_max),
+        "large in flight {}",
+        t.large_in_flight_max
+    );
+    assert_eq!(serial, parallel);
+    assert_eq!(serial_dest.dest.lines("hol"), gated.dest.lines("hol"));
+    assert_eq!(
+        serial_dest.dest.get(&checkpoint_key("hol")),
+        gated.dest.get(&checkpoint_key("hol"))
+    );
+    assert_eq!(
+        stored(&serial_dest.dest, "blobs/"),
+        stored(&gated.dest, "blobs/")
+    );
+    let lines = gated.dest.lines("hol");
+    assert_eq!(lines[0].origin.key, "a/big-1");
+    assert_eq!(lines[0].verdict, Verdict::Upload);
+    assert_eq!(lines.last().unwrap().origin.key, "z/big-2");
+    assert!(
+        source
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|k| !k.starts_with("u/")),
+        "unchanged objects are never read"
+    );
+}
+
+/// A stop while a slow head uploads: the checkpoint written at once does not pass the head, and
+/// a continuation of the same run finishes the rest with every object recorded exactly once, in
+/// listing order.
+#[test]
+fn ingest_stop_behind_a_slow_head_loses_and_repeats_nothing() {
+    let (inner, gated) = head_of_line(40);
+    let flag = Arc::new(AtomicBool::new(false));
+    let source = TaggedStop {
+        inner: &inner,
+        stop_at: Some(("w/010".into(), Arc::clone(&flag))),
+        opened: Mutex::new(Vec::new()),
+    };
+    let first = go_gated(&job("hol", false, 16), &source, &gated, &flag);
+    assert_eq!(first.state, pigeon_ingest::manifest::RunState::Stopped);
+    assert!(
+        gated.passed.lock().unwrap().is_empty(),
+        "no checkpoint passed the unfinished head"
+    );
+    let source = TaggedStop {
+        inner: &inner,
+        stop_at: None,
+        opened: Mutex::new(Vec::new()),
+    };
+    let again = go_gated(
+        &job("hol", false, 16),
+        &source,
+        &gated,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(again.state, pigeon_ingest::manifest::RunState::Done);
+    let keys: Vec<String> = gated
+        .dest
+        .lines("hol")
+        .into_iter()
+        .map(|l| l.origin.key)
+        .collect();
+    let want: Vec<String> = inner.objs.keys().cloned().collect();
+    assert_eq!(keys, want, "every object once, in listing order");
+    assert_eq!(again.counters.listed, want.len() as u64);
+    assert_eq!(again.counters.failed, 0);
+}

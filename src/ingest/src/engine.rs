@@ -22,7 +22,7 @@ use crate::manifest::{
     report_key, status_key,
 };
 use crate::metrics::{Hasher, Kind, Metrics, hamming, normalise};
-use crate::timing::{Stage, Stages};
+use crate::timing::{Peak, Stage, Stages};
 use crate::unchanged::Known;
 use crate::{Error, blob_key};
 
@@ -218,8 +218,21 @@ const BUF: usize = 64 * 1024;
 /// Files up to this size are staged in memory rather than in the spool, unless the spool says
 /// otherwise ([`Spool::memory_limit`]).
 pub const MEMORY_BYTES: u64 = 1024 * 1024;
-/// Objects in flight (read, waiting in order, or uploading) per worker thread.
+/// Objects holding a worker's resources (being read, read and waiting for their decision, or
+/// uploading) per worker thread: the in-flight window.
 const WINDOW_PER_THREAD: usize = 4;
+/// Objects held between listing and recording (the backlog) per worker thread. Most of them are
+/// decided and only wait to be recorded in listing order behind a slow upload, which costs a
+/// few hundred bytes each, so the backlog is far wider than the window
+/// (docs/plans/ingest-head-of-line.md).
+const BACKLOG_PER_THREAD: usize = 256;
+/// Most objects in the backlog.
+const MAX_BACKLOG: usize = 65_536;
+/// Objects over this size are large: they go multipart, take long to upload, and hold a spool
+/// file and part buffers while they do.
+pub const LARGE_BYTES: u64 = crate::immutable_multipart::PART_BYTES;
+/// Most large objects staged or uploading at once.
+const MAX_LARGE: usize = 8;
 /// Most worker threads.
 const MAX_THREADS: usize = 256;
 /// Most blob keys in one batched existence check.
@@ -741,6 +754,24 @@ type Listed = Result<(Page, HashMap<String, Known>), Error>;
 /// Objects handed to the pool to read, by sequence number, with their result once read, and
 /// what the index knows of an unchanged one (not read).
 type Reading = BTreeMap<u64, (Object, Option<Result<Staged, Error>>, Option<Known>)>;
+
+/// The objects holding a worker's resources (docs/plans/ingest-head-of-line.md): sent to be
+/// read, read and waiting for their decision (bytes in memory or the spool), or uploading.
+/// Objects decided and only waiting to be recorded in order hold none.
+#[derive(Default)]
+struct Slots {
+    active: HashSet<u64>,
+    /// The large ones among them.
+    large: HashSet<u64>,
+}
+
+impl Slots {
+    /// The object `seq` holds nothing any more.
+    fn release(&mut self, seq: u64) {
+        self.active.remove(&seq);
+        self.large.remove(&seq);
+    }
+}
 
 /// The coordinator's side of the existence-check pool.
 struct Lookups {
@@ -1429,12 +1460,16 @@ impl<'r, 'a> Engine<'r, 'a> {
         &mut self,
         pending: &mut VecDeque<Pending>,
         uploading: &mut HashMap<String, u64>,
+        slots: &mut Slots,
         seq: u64,
         result: Result<(), Error>,
     ) {
-        let Some(p) = pending.iter_mut().find(|p| p.seq == seq) else {
+        slots.release(seq);
+        // Pending objects are in sequence order.
+        let Ok(at) = pending.binary_search_by_key(&seq, |p| p.seq) else {
             return;
         };
+        let p = &mut pending[at];
         let Outcome::Decided {
             metrics,
             verdict,
@@ -1573,6 +1608,7 @@ impl<'r, 'a> Engine<'r, 'a> {
     }
 
     /// Decides every object read so far that is next in listing order.
+    #[allow(clippy::too_many_arguments)]
     fn decide_ready(
         &mut self,
         reading: &mut Reading,
@@ -1581,6 +1617,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         hints: &mut HashMap<String, Answer>,
         tasks: &mpsc::Sender<Task>,
         lookups: &mut Lookups,
+        slots: &mut Slots,
     ) -> Result<(), Error> {
         self.request_lookups(reading, hints, uploading, lookups);
         while !self.exhausted
@@ -1648,6 +1685,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             }
             if zip {
                 self.object_staged(&obj, staged);
+                slots.release(seq);
                 self.after_object()?;
                 continue;
             }
@@ -1661,6 +1699,10 @@ impl<'r, 'a> Engine<'r, 'a> {
                     upload: Upload::None,
                 },
             };
+            // Decided: only an upload still holds the worker's resources.
+            if !matches!(p.upload, Upload::InFlight) {
+                slots.release(seq);
+            }
             pending.push_back(p);
             self.drain(pending)?;
         }
@@ -1671,9 +1713,21 @@ impl<'r, 'a> Engine<'r, 'a> {
 
     /// The coordinator of the parallel engine: lists ahead, hands reads and uploads to the
     /// pool, and decides and records in listing order. Answers whether a stop ended it.
+    ///
+    /// Two bounds (docs/plans/ingest-head-of-line.md): `window` objects at most hold a worker's
+    /// resources (read, waiting for their decision, or uploading), `large` of them at most large
+    /// ones; and `backlog` objects at most are held between listing and recording. An object
+    /// decided while an earlier one still uploads holds no resources, so a slow upload at the
+    /// head of the order no longer stops the objects behind it from being read and decided;
+    /// they wait only to be recorded, and the checkpoint never passes an unrecorded object.
+    /// Objects are sent to be read in listing order, so the oldest unfinished object always
+    /// holds, or is next for, a slot.
+    #[allow(clippy::too_many_arguments)]
     fn coordinate(
         &mut self,
         window: usize,
+        large: usize,
+        backlog: usize,
         tasks: mpsc::Sender<Task>,
         done: mpsc::Receiver<Done>,
         pages: mpsc::Receiver<Listed>,
@@ -1692,10 +1746,19 @@ impl<'r, 'a> Engine<'r, 'a> {
         let mut pending: VecDeque<Pending> = VecDeque::new();
         let mut uploading: HashMap<String, u64> = HashMap::new();
         let mut hints: HashMap<String, Answer> = HashMap::new();
+        // Objects in the backlog still to be sent to be read, in listing order.
+        let mut unsent: VecDeque<u64> = VecDeque::new();
+        let mut slots = Slots::default();
         loop {
             if !stopping && r.stop.load(Ordering::SeqCst) {
                 stopping = true;
                 queue.clear();
+                // Objects not yet sent to be read are left for a continuation, with everything
+                // listed after them: the checkpoint never passes them.
+                if let Some(&first_unsent) = unsent.front() {
+                    reading.split_off(&first_unsent);
+                    unsent.clear();
+                }
                 // Record the finished watermark at once: a host that stops the container soon
                 // after SIGTERM leaves a checkpoint and a `stopped` status to continue from, not
                 // the last part boundary and a `running` status (docs/plans/ingest-bytes.md).
@@ -1739,36 +1802,52 @@ impl<'r, 'a> Engine<'r, 'a> {
                     Err(TryRecvError::Disconnected) => listing = false,
                 }
             }
-            while !stopping && reading.len() + pending.len() < window {
+            // Into the backlog: an unchanged or too-large object needs no read.
+            while !stopping && reading.len() + pending.len() < backlog {
                 let Some((obj, known)) = queue.pop_front() else {
                     break;
                 };
-                if known.is_some() {
+                let cheap = known.is_some() || too_large(r, obj.size);
+                if cheap {
                     reading.insert(
                         next_seq,
                         (obj, Some(Err(Error::Io("not read".into()))), known),
                     );
-                    next_seq += 1;
-                    continue;
+                } else {
+                    reading.insert(next_seq, (obj, None, None));
+                    unsent.push_back(next_seq);
                 }
-                if too_large(r, obj.size) {
-                    reading.insert(
-                        next_seq,
-                        (obj, Some(Err(Error::Io("not read".into()))), None),
-                    );
-                    next_seq += 1;
+                next_seq += 1;
+            }
+            // To the pool, in listing order, while the window (and, for a large object, the
+            // large-object bound) has room.
+            while let Some(&seq) = unsent.front() {
+                if slots.active.len() >= window {
+                    break;
+                }
+                let Some((obj, _, _)) = reading.get(&seq) else {
+                    unsent.pop_front();
                     continue;
+                };
+                let is_large = obj.size > LARGE_BYTES;
+                if is_large && slots.large.len() >= large {
+                    break;
                 }
                 tasks
                     .send(Task::Stage {
-                        seq: next_seq,
+                        seq,
                         key: obj.key.clone(),
                         size: obj.size,
                     })
                     .map_err(|_| Error::Io("the worker pool ended".into()))?;
-                reading.insert(next_seq, (obj, None, None));
-                next_seq += 1;
+                slots.active.insert(seq);
+                if is_large {
+                    slots.large.insert(seq);
+                }
+                unsent.pop_front();
             }
+            stages.peak(Peak::LargeInFlight, slots.large.len() as u64);
+            stages.peak(Peak::Backlog, (reading.len() + pending.len()) as u64);
             self.decide_ready(
                 &mut reading,
                 &mut pending,
@@ -1776,6 +1855,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 &mut hints,
                 &tasks,
                 &mut lookups,
+                &mut slots,
             )?;
             self.drain(&mut pending)?;
             if self.exhausted {
@@ -1790,17 +1870,16 @@ impl<'r, 'a> Engine<'r, 'a> {
                 }
                 continue;
             }
-            let full = reading.len() + pending.len() >= window;
+            let waiting = if reading.len() + pending.len() >= backlog {
+                Stage::HeadBlocked
+            } else if slots.active.len() >= window || !unsent.is_empty() {
+                Stage::WindowFull
+            } else {
+                Stage::CoordinatorWait
+            };
             let at = r.clock.now_us();
             let got = done.recv_timeout(Duration::from_millis(200));
-            stages.wait(
-                if full {
-                    Stage::WindowFull
-                } else {
-                    Stage::CoordinatorWait
-                },
-                r.clock.now_us().saturating_sub(at),
-            );
+            stages.wait(waiting, r.clock.now_us().saturating_sub(at));
             let mut next = match got {
                 Ok(d) => Some(d),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1816,7 +1895,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                         }
                     }
                     Done::Put { seq, result } => {
-                        self.put_done(&mut pending, &mut uploading, seq, result)
+                        self.put_done(&mut pending, &mut uploading, &mut slots, seq, result)
                     }
                     Done::Looked { answers } => {
                         lookups.in_flight = lookups.in_flight.saturating_sub(1);
@@ -1903,6 +1982,8 @@ impl<'r, 'a> Engine<'r, 'a> {
             };
             let ended = self.coordinate(
                 threads * WINDOW_PER_THREAD,
+                (threads / 4).clamp(1, MAX_LARGE),
+                (threads * BACKLOG_PER_THREAD).min(MAX_BACKLOG),
                 task_tx,
                 done_rx,
                 page_rx,

@@ -621,6 +621,9 @@ pub fn stages(t: &Timings, source: &str) -> Value {
     json!({
         "workers": t.threads, "busy_share": t.worker_busy_share, "elapsed_ms": t.elapsed_ms,
         "bottleneck": t.bottleneck, "stages": list,
+        "head_blocked_ms": t.head_blocked.ms, "window_full_ms": t.window_full.ms,
+        "large_in_flight_max": t.large_in_flight_max, "parts_in_flight_max": t.parts_in_flight_max,
+        "backlog_max": t.backlog_max,
     })
 }
 
