@@ -12,6 +12,7 @@
 
 #[path = "console/web/ops.rs"]
 pub mod ops;
+pub mod options;
 pub mod page;
 pub mod sections;
 pub mod session;

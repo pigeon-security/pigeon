@@ -1,0 +1,174 @@
+{
+  "instance": "docs",
+  "version": 4,
+  "capabilities": [
+    {
+      "name": "publishing",
+      "title": "Publishing",
+      "about": "Publish the instance's site from its repository",
+      "adds": [
+        "Site › Deployments"
+      ],
+      "enablement": "on",
+      "on": true,
+      "declared": false,
+      "read_only": false,
+      "summary": "docs",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": [
+        "site_passkeys"
+      ]
+    },
+    {
+      "name": "source",
+      "title": "Source",
+      "about": "Mirror the instance's repository and read its files",
+      "adds": [],
+      "enablement": "on",
+      "on": true,
+      "declared": false,
+      "read_only": false,
+      "summary": "example-org/docs",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": []
+    },
+    {
+      "name": "redirects",
+      "title": "Redirects",
+      "about": "Redirect hosts to other addresses",
+      "adds": [],
+      "enablement": "on",
+      "on": true,
+      "declared": true,
+      "read_only": false,
+      "summary": "www.docs.example.org → https://docs.example.org/ · +1 more",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": []
+    },
+    {
+      "name": "cloud-gateway",
+      "title": "Cloud Gateway",
+      "about": "Reach cloud providers through the Cloud Gateway",
+      "adds": [],
+      "enablement": "opt_in",
+      "on": true,
+      "declared": false,
+      "read_only": false,
+      "summary": "",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": [
+        "digitalocean"
+      ]
+    },
+    {
+      "name": "digitalocean",
+      "title": "DigitalOcean",
+      "about": "Connect a DigitalOcean team: Droplets and Spaces",
+      "adds": [],
+      "enablement": "opt_in",
+      "on": true,
+      "declared": true,
+      "read_only": false,
+      "summary": "team-7f3a2c · ams3",
+      "attention": {
+        "tone": "warn",
+        "text": "Compute token missing"
+      },
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": []
+    },
+    {
+      "name": "data",
+      "title": "Data",
+      "about": "The instance's data store, and reading external storage",
+      "adds": [
+        "Data › Browse"
+      ],
+      "enablement": "opt_in",
+      "on": true,
+      "declared": false,
+      "read_only": false,
+      "summary": "own_worker",
+      "attention": null,
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": [
+        "data-ingest",
+        "data-email"
+      ]
+    },
+    {
+      "name": "data-ingest",
+      "title": "Data ingest",
+      "about": "Import external storage into the data store",
+      "adds": [
+        "Jobs › Runs"
+      ],
+      "enablement": "opt_in",
+      "on": true,
+      "declared": true,
+      "read_only": false,
+      "summary": "2 bucket connections",
+      "attention": {
+        "tone": "warn",
+        "text": "1 key to replace"
+      },
+      "needs": [],
+      "can_enable": false,
+      "can_disable": true,
+      "also_removes": []
+    },
+    {
+      "name": "data-email",
+      "title": "Email",
+      "about": "Receive the zone's mail into the data store",
+      "adds": [],
+      "enablement": "opt_in",
+      "on": false,
+      "declared": false,
+      "read_only": false,
+      "summary": "",
+      "attention": null,
+      "needs": [],
+      "can_enable": true,
+      "can_disable": false,
+      "also_removes": []
+    },
+    {
+      "name": "jobs",
+      "title": "Jobs",
+      "about": "Read the history of jobs run for the instance",
+      "adds": [],
+      "enablement": "opt_in",
+      "on": false,
+      "declared": false,
+      "read_only": false,
+      "summary": "",
+      "attention": null,
+      "needs": [
+        {
+          "capability": null,
+          "why": "A linked account with an audit bucket."
+        }
+      ],
+      "can_enable": true,
+      "can_disable": false,
+      "also_removes": []
+    }
+  ]
+}

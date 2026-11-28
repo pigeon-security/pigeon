@@ -1,0 +1,278 @@
+{
+  "instance": "docs",
+  "capability": "digitalocean",
+  "title": "DigitalOcean",
+  "about": "Connect a DigitalOcean team: Droplets and Spaces",
+  "declared": true,
+  "on": true,
+  "read_only": false,
+  "version": 4,
+  "field": "cloud.digitalocean",
+  "facts": [
+    [
+      "Placement",
+      "inline"
+    ],
+    [
+      "Worker",
+      "pigeon-platform"
+    ],
+    [
+      "Needs",
+      "cloud-gateway"
+    ]
+  ],
+  "attention": {
+    "tone": "warn",
+    "text": "Compute token missing"
+  },
+  "settings": [
+    {
+      "path": "team_id",
+      "record_path": "cloud.digitalocean.team_id",
+      "label": "DigitalOcean team ID",
+      "hint": "",
+      "kind": "text",
+      "mono": true,
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "max": 128,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "team-7f3a2c",
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "spaces.region",
+      "record_path": "cloud.digitalocean.spaces.region",
+      "label": "Spaces region",
+      "hint": "",
+      "kind": "text",
+      "mono": true,
+      "pattern": "^[a-z]{3}[0-9]$",
+      "max": 0,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": "ams3",
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "spaces.bucket",
+      "record_path": "cloud.digitalocean.spaces.bucket",
+      "label": "Spaces bucket",
+      "hint": "",
+      "kind": "text",
+      "mono": true,
+      "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+      "max": 0,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": "docs-archive",
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "spaces.prefix",
+      "record_path": "cloud.digitalocean.spaces.prefix",
+      "label": "Spaces prefix",
+      "hint": "",
+      "kind": "text",
+      "mono": true,
+      "pattern": "^[^\\s]*$",
+      "max": 0,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": null,
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "droplet_health",
+      "record_path": "cloud.digitalocean.droplet_health",
+      "label": "Droplet runner checks",
+      "hint": "",
+      "kind": "toggle",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": true,
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    }
+  ],
+  "connections": [
+    {
+      "kind": "credential",
+      "id": "token",
+      "label": "API token",
+      "scope": "account:read",
+      "input": {
+        "kind": "single"
+      },
+      "shown": true,
+      "state": "verified",
+      "action": null,
+      "expires_ms": 1803513600000,
+      "set": {
+        "action": "digitalocean-token-set",
+        "title": "Set a DigitalOcean token",
+        "destructive": false,
+        "target": {
+          "instance": "docs",
+          "team_id": "team-7f3a2c",
+          "version": 4
+        },
+        "change": null
+      },
+      "verify": {
+        "op": "digitalocean_verify",
+        "args": {
+          "instance": "docs"
+        }
+      },
+      "why": null
+    },
+    {
+      "kind": "credential",
+      "id": "spaces",
+      "label": "Spaces key",
+      "scope": "read-only, this bucket",
+      "input": {
+        "kind": "pair",
+        "sep": ":",
+        "first": "Access key",
+        "second": "Secret key"
+      },
+      "shown": true,
+      "state": "saved",
+      "action": null,
+      "expires_ms": null,
+      "set": {
+        "action": "digitalocean-spaces-key-set",
+        "title": "Set a DigitalOcean Spaces key",
+        "destructive": false,
+        "target": {
+          "instance": "docs",
+          "team_id": "team-7f3a2c",
+          "version": 4
+        },
+        "change": null
+      },
+      "verify": {
+        "op": "digitalocean_spaces_verify",
+        "args": {
+          "instance": "docs"
+        }
+      },
+      "why": null
+    },
+    {
+      "kind": "credential",
+      "id": "compute",
+      "label": "Compute token",
+      "scope": "droplet create, read, delete; tag create",
+      "input": {
+        "kind": "single"
+      },
+      "shown": true,
+      "state": "missing",
+      "action": null,
+      "expires_ms": null,
+      "set": {
+        "action": "digitalocean-droplet-token-set",
+        "title": "Set a Droplet provisioning token",
+        "destructive": false,
+        "target": {
+          "instance": "docs",
+          "team_id": "team-7f3a2c",
+          "version": 4
+        },
+        "change": null
+      },
+      "verify": null,
+      "why": null
+    }
+  ],
+  "checks": [
+    {
+      "kind": "planned",
+      "id": "runner",
+      "label": "Runner check",
+      "state": "unavailable",
+      "note": "Set the compute token first.",
+      "facts": [
+        [
+          "Region",
+          "tor1"
+        ],
+        [
+          "Size",
+          "s-1vcpu-512mb-10gb"
+        ],
+        [
+          "Runtime limit",
+          "15"
+        ],
+        [
+          "Estimated cost",
+          "$0.01"
+        ]
+      ],
+      "status": {
+        "op": "digitalocean_droplet_status",
+        "args": {
+          "instance": "docs"
+        }
+      },
+      "start": null,
+      "cancel": null
+    }
+  ],
+  "danger": {
+    "can_disable": true,
+    "effect": "Removes the DigitalOcean settings; stored tokens and keys stay until removed in Access › Secrets.",
+    "also_removes": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options",
+    "digitalocean_status",
+    "digitalocean_verify",
+    "digitalocean_spaces_status",
+    "digitalocean_spaces_verify",
+    "digitalocean_droplet_status"
+  ],
+  "writes": [
+    "instance-put",
+    "digitalocean-token-set",
+    "digitalocean-spaces-key-set",
+    "digitalocean-droplet-token-set",
+    "digitalocean-droplet-start",
+    "digitalocean-droplet-cancel"
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "instance": "docs",
+  "capability": "source",
+  "title": "Source",
+  "about": "Mirror the instance's repository and read its files",
+  "declared": false,
+  "on": true,
+  "read_only": false,
+  "version": 4,
+  "field": "repo.source",
+  "facts": [
+    [
+      "Repository",
+      "example-org/docs"
+    ]
+  ],
+  "attention": null,
+  "settings": [],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Stops reading the repository's files.",
+    "also_removes": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}
