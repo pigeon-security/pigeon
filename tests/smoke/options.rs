@@ -738,7 +738,7 @@ fn fixture(name: &str) -> Value {
 fn resolved_answers_have_the_fixtures_fields() {
     let r = recorded();
     let f = facts(&r);
-    for name in [
+    let checked = [
         "digitalocean",
         "redirects",
         "source",
@@ -751,7 +751,19 @@ fn resolved_answers_have_the_fixtures_fields() {
         "jobs",
         "mcp-federation",
         "data-email",
-    ] {
+    ];
+    // Every recorded drawer is checked: each has exactly the Drawer's fields.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/console/web/fixtures");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if let Some(name) = file
+            .strip_prefix("capability_options.")
+            .and_then(|n| n.strip_suffix(".json"))
+        {
+            assert!(checked.contains(&name), "{file} is not checked");
+        }
+    }
+    for name in checked {
         let ours = serde_json::to_value(drawer(&f, name).unwrap()).unwrap();
         let mut out = Vec::new();
         same_shape(
