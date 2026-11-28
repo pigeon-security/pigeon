@@ -7,7 +7,9 @@ through `/console/write/<action>/{begin,finish}` with its OAuth bearer (`Console
 approved with the person's passkey in one confirm sheet. The tabs are the areas of the selected
 instance's `console_manifest`: up to three in the app's own tab bar and the rest in More, with a
 layout the person edits per instance (More › Edit). The switcher pinned at the leading edge of the
-bar is the only instance picker and opens one sheet for the instance and the account. Areas not yet ported
+bar is the only instance picker and opens one sheet for the instance and the account. Capabilities is drawn from `capabilities_options`, and each capability's Manage
+screen from `capability_options` (`Screens/Options/`), with no capability names in the drawing
+code. Areas not yet ported
 show a placeholder that links to the same page on the web console. Colours are the console's tokens
 (`Assets.xcassets/Theme`, from `shell.css`, through `Theme`).
 
@@ -20,7 +22,11 @@ screens use `Theme` instead; `Tokens.swift` goes with its check at the redesign'
 
 ## Tests
 
-`PigeonTests` covers the tab layout (`TabLayout`, `TabLayoutStore`). Run it with Product › Test in
+`PigeonTests` covers the tab layout (`TabLayout`, `TabLayoutStore`) and the capability options: the
+answers of `capability_options` and `capabilities_options` decoded from the console's recorded
+fixtures (read from `src/capabilities/src/console/web/fixtures/`, so they cannot drift), and the
+record edits the Manage screen makes (`OptionsEdit`). `ci/check.sh` compiles them and runs them
+when the agent has an iPhone simulator. Run it with Product › Test in
 Xcode, or `xcodebuild test -project Pigeon.xcodeproj -scheme Pigeon -destination 'platform=iOS
 Simulator,name=iPhone 17'` after `xcodegen generate`.
 

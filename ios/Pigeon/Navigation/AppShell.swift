@@ -20,6 +20,9 @@ final class ShellState {
     var sheet: Sheet?
     /// What the More tab has pushed (`MoreRoute`s, then whatever those screens push).
     var morePath = NavigationPath()
+    /// Hides the app's bar while a screen shows its own bar in that place (a pending record
+    /// diff on a capability's Manage screen).
+    var barHidden = false
 }
 
 /// The signed-in app: the selected instance's `console_manifest` areas split by that instance's
@@ -109,7 +112,9 @@ struct AppShell: View {
                         .modifier(ShellTabChrome())
                 }
             }
-            .overlay(alignment: .bottom) { ShellBar(pinned: pinned) }
+            .overlay(alignment: .bottom) {
+                if !shell.barHidden { ShellBar(pinned: pinned) }
+            }
         } else {
             NavigationStack {
                 Group {

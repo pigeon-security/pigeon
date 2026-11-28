@@ -38,6 +38,8 @@ struct WriteRequest: Identifiable {
     var destructive = false
     /// The button's text; "Approve with passkey" when nil.
     var confirmLabel: String?
+    /// The change is a typed secret `{value}`: begin gets only its digest (`ConsoleAPI.write`).
+    var secret = false
     /// Called with the finished write, before the sheet closes (or shows a reveal).
     var onDone: @MainActor (WriteResult) -> Void = { _ in }
 }
@@ -176,7 +178,8 @@ struct ConfirmSheet<Form: View>: View {
             defer { working = false }
             do {
                 let result = try await api.write(
-                    action: request.action, target: request.target, change: change
+                    action: request.action, target: request.target, change: change,
+                    secret: request.secret
                 ) { s in
                     summary = s
                     status = "Waiting for your passkey…"

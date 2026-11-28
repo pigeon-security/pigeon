@@ -179,14 +179,15 @@ final class ConsoleAPI {
     /// the passkey, then finish. `onSummary` gets what the platform says it will do, before
     /// the passkey sheet. `beginChange` is sent to begin instead of `change` when they differ.
     ///
-    /// A `secret-set` change is `{value}`: begin gets only the value's digest, the value is
+    /// A `secret-set` change, or any change sent with `secret` (a credential's set from
+    /// `capability_options`), is `{value}`: begin gets only the value's digest, the value is
     /// sent once, at finish, over a session that never follows a redirect, and no error
     /// carries the platform's text, which could echo it.
     func write(
         action: String, target: JSON, change: JSON = .null, beginChange: JSON? = nil,
-        onSummary: (WriteSummary) -> Void = { _ in }
+        secret: Bool = false, onSummary: (WriteSummary) -> Void = { _ in }
     ) async throws -> WriteResult {
-        let secret = action == "secret-set"
+        let secret = secret || action == "secret-set"
         var change = change
         var beginChange = beginChange
         var session = URLSession.shared
