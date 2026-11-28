@@ -127,7 +127,7 @@ pub async fn verify_backblaze_read_key(
     let mut init = RequestInit::new();
     init.with_method(Method::Get)
         .with_headers(headers)
-        .with_redirect(RequestRedirect::Error);
+        .with_redirect(RequestRedirect::Manual);
     let request = Request::new_with_init(
         "https://api.backblazeb2.com/b2api/v4/b2_authorize_account",
         &init,

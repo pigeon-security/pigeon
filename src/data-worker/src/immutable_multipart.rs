@@ -119,7 +119,7 @@ impl Publisher {
         }
         let mut init = RequestInit::new();
         init.with_method(Method::Post)
-            .with_redirect(RequestRedirect::Error)
+            .with_redirect(RequestRedirect::Manual)
             .with_headers(headers)
             .with_body(Some(
                 worker::js_sys::Uint8Array::from(xml.as_bytes()).into(),

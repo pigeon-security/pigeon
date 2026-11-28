@@ -100,7 +100,7 @@ impl Target {
         let mut req = RequestInit::new();
         req.with_method(method)
             .with_headers(headers)
-            .with_redirect(RequestRedirect::Error);
+            .with_redirect(RequestRedirect::Manual);
         if let Some(body) = body {
             req.with_body(Some(worker::js_sys::Uint8Array::from(body).into()));
         }
@@ -138,7 +138,7 @@ impl Target {
         let mut init = RequestInit::new();
         init.with_method(Method::Get)
             .with_headers(headers)
-            .with_redirect(RequestRedirect::Error);
+            .with_redirect(RequestRedirect::Manual);
         let mut res = Fetch::Request(Request::new_with_init(
             "https://api.backblazeb2.com/b2api/v4/b2_authorize_account",
             &init,
