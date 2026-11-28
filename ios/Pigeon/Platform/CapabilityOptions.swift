@@ -174,12 +174,17 @@ struct OptionsSetting: Decodable, Equatable, Hashable, Identifiable {
     let key: String?
     let map: Bool
     let columns: [OptionsSetting]
+    /// For `modes`: the record paths this setting's modes write, so a problem on any of them
+    /// is shown here.
+    let fields: [String]?
+    /// Why the setting cannot be set here now; shown instead of a control.
+    let unavailable: String?
 
     var id: String { recordPath + "|" + path }
 
     enum CodingKeys: String, CodingKey {
         case path, label, hint, kind, mono, pattern, max, optional, shown, value, choices, key, map
-        case columns
+        case columns, fields, unavailable
         case recordPath = "record_path"
         case shownIf = "shown_if"
     }
@@ -194,6 +199,14 @@ struct OptionsChoice: Decodable, Equatable, Hashable, Identifiable {
     let json: JSON?
     /// Merged into the `instance-put` change when this is chosen.
     let change: JSON?
+    /// One line under the choice (a mode).
+    let hint: String?
+    /// For a mode: every record field it writes (`json` null removes the field).
+    let writes: [OptionsModeWrite]?
+    /// For a mode: the connection credentials shown while it is chosen.
+    let credentials: [String]?
+    /// Why the mode cannot be chosen yet; nil when it can.
+    let why: String?
 
     var id: String { value }
 
@@ -210,14 +223,21 @@ struct OptionsChoice: Decodable, Equatable, Hashable, Identifiable {
         return v.text == value
     }
 
-    init(value: String, label: String, json: JSON? = nil, change: JSON? = nil) {
+    init(
+        value: String, label: String, json: JSON? = nil, change: JSON? = nil, hint: String? = nil,
+        writes: [OptionsModeWrite]? = nil, credentials: [String]? = nil, why: String? = nil
+    ) {
         self.value = value
         self.label = label
         self.json = json
         self.change = change
+        self.hint = hint
+        self.writes = writes
+        self.credentials = credentials
+        self.why = why
     }
 
-    private enum Keys: String, CodingKey { case value, label, json, change }
+    private enum Keys: String, CodingKey { case value, label, json, change, hint, writes, credentials, why }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -230,6 +250,40 @@ struct OptionsChoice: Decodable, Equatable, Hashable, Identifiable {
             json = Optional<JSON>.none
         }
         change = try c.decodeIfPresent(JSON.self, forKey: .change)
+        hint = try c.decodeIfPresent(String.self, forKey: .hint)
+        writes = try c.decodeIfPresent([OptionsModeWrite].self, forKey: .writes)
+        credentials = try c.decodeIfPresent([String].self, forKey: .credentials)
+        why = try c.decodeIfPresent(String.self, forKey: .why)
+    }
+}
+
+/// One record field a mode writes.
+struct OptionsModeWrite: Decodable, Equatable, Hashable {
+    let path: String
+    let recordPath: String
+    /// The value to write; null removes the field.
+    let json: JSON
+
+    init(path: String, recordPath: String, json: JSON) {
+        self.path = path
+        self.recordPath = recordPath
+        self.json = json
+    }
+
+    private enum Keys: String, CodingKey {
+        case path, json
+        case recordPath = "record_path"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        recordPath = try c.decode(String.self, forKey: .recordPath)
+        if c.contains(.json) {
+            json = try c.decode(JSON.self, forKey: .json)
+        } else {
+            json = JSON.null
+        }
     }
 }
 
@@ -324,19 +378,20 @@ enum OptionsConnection: Decodable, Equatable, Hashable, Identifiable {
 
 /// A check: a read the row shows, or a planned run.
 enum OptionsCheck: Decodable, Equatable, Hashable, Identifiable {
-    case read(id: String, label: String, read: OptionsRead)
+    /// `auto`: run as the screen opens.
+    case read(id: String, label: String, read: OptionsRead, auto: Bool)
     case planned(OptionsPlanned)
     case unknown(String)
 
     var id: String {
         switch self {
-        case .read(let id, _, _): return "read:" + id
+        case .read(let id, _, _, _): return "read:" + id
         case .planned(let p): return "planned:" + p.id
         case .unknown(let k): return "unknown:" + k
         }
     }
 
-    private enum Keys: String, CodingKey { case kind, id, label, read }
+    private enum Keys: String, CodingKey { case kind, id, label, read, auto }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -346,7 +401,8 @@ enum OptionsCheck: Decodable, Equatable, Hashable, Identifiable {
             self = .read(
                 id: try c.decode(String.self, forKey: .id),
                 label: try c.decode(String.self, forKey: .label),
-                read: try c.decode(OptionsRead.self, forKey: .read))
+                read: try c.decode(OptionsRead.self, forKey: .read),
+                auto: try c.decodeIfPresent(Bool.self, forKey: .auto) ?? false)
         case "planned": self = .planned(try OptionsPlanned(from: decoder))
         default: self = .unknown(kind)
         }

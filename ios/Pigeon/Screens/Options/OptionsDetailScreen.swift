@@ -111,7 +111,12 @@ struct OptionsDetailScreen: View {
                 let binding = Binding<JSON>(
                     get: { model.value(s.recordPath) },
                     set: { model.set(s.recordPath, $0.present) })
-                if s.kind == "rows" {
+                if s.kind == "modes" {
+                    ModesField(
+                        setting: s, selected: model.mode(s), disabled: !model.editable,
+                        problem: model.problems[s.recordPath],
+                        onChoose: { model.choose($0, for: s) })
+                } else if s.kind == "rows" {
                     RowsField(
                         setting: s, value: binding,
                         approved: OptionsEdit.value(model.base, s.recordPath),
@@ -141,7 +146,7 @@ struct OptionsDetailScreen: View {
     @ViewBuilder
     private func connections(_ d: OptionsDrawer) -> some View {
         let shown = d.connections.filter {
-            if case .credential(let c) = $0 { return c.shown }
+            if case .credential(let c) = $0 { return model.shows(c) }
             if case .unknown = $0 { return false }
             return true
         }

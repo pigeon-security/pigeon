@@ -26,17 +26,18 @@ final class CapabilityOptionsTests: XCTestCase {
         let list: OptionsList = try fixture("capabilities_options.json")
         XCTAssertEqual(list.instance, "docs")
         XCTAssertEqual(list.version, 4)
-        XCTAssertEqual(list.capabilities.count, 10)
+        XCTAssertEqual(list.capabilities.count, 12)
         let digitalocean = try XCTUnwrap(list.capabilities.first { $0.name == "digitalocean" })
         XCTAssertEqual(digitalocean.summary, "team-7f3a2c · ams3")
-        XCTAssertEqual(digitalocean.attention, OptionsAttention(tone: "warn", text: "Compute token missing"))
+        XCTAssertEqual(digitalocean.attention?.tone, "warn")
+        XCTAssertEqual(digitalocean.attention?.text, "The Spaces source changed. Replace the Spaces key.")
         let data = try XCTUnwrap(list.capabilities.first { $0.name == "data" })
-        XCTAssertEqual(data.alsoRemoves, ["data-ingest"])
-        let jobs = try XCTUnwrap(list.capabilities.first { $0.name == "jobs" })
-        XCTAssertFalse(jobs.on)
-        XCTAssertTrue(jobs.canEnable)
-        XCTAssertNil(jobs.needs.first?.capability)
-        XCTAssertEqual(jobs.needs.first?.why, "A linked account with an audit bucket.")
+        XCTAssertEqual(data.alsoRemoves, ["data-email"])
+        let ci = try XCTUnwrap(list.capabilities.first { $0.name == "ci" })
+        XCTAssertFalse(ci.on)
+        XCTAssertFalse(ci.canEnable)
+        XCTAssertNil(ci.needs.first?.capability)
+        XCTAssertEqual(ci.needs.first?.why, "Needs a home-account Artifacts repository.")
     }
 
     func testRedirectsDecodes() throws {
@@ -53,8 +54,12 @@ final class CapabilityOptionsTests: XCTestCase {
         XCTAssertEqual(rows.max, 20)
         XCTAssertEqual(rows.columns.map(\.path), ["host", "to", "status", "keep_path"])
         XCTAssertEqual(rows.columns[2].choices.map(\.value), ["301", "302", "307", "308"])
-        XCTAssertEqual(rows.columns[2].choices.map(\.json), [301, 302, 307, 308])
+        // 301 is the record's default, written as absent.
+        XCTAssertEqual(rows.columns[2].choices.map(\.json), [.null, 302, 307, 308])
+        XCTAssertNil(rows.columns[2].choices[0].recordValue)
         XCTAssertTrue(rows.columns[2].choices[0].matches(rows.value[0]["status"]))
+        XCTAssertTrue(rows.columns[2].choices[0].matches(.null))
+        XCTAssertTrue(rows.columns[2].choices[1].matches(rows.value[1]["status"]))
         XCTAssertEqual(rows.value.items.count, 2)
         XCTAssertTrue(d.danger.canDisable)
         XCTAssertEqual(d.onKind, "non_empty")
@@ -73,18 +78,18 @@ final class CapabilityOptionsTests: XCTestCase {
             if case .credential(let x) = c { return x }
             return nil
         }
-        XCTAssertEqual(creds.map(\.state), ["verified", "saved", "missing"])
-        XCTAssertEqual(creds[0].expiresMs, 1_803_513_600_000)
+        XCTAssertEqual(creds.map(\.state), ["verified", "needs_action", "missing"])
+        XCTAssertNil(creds[0].expiresMs)
         XCTAssertEqual(creds[0].set?.target["team_id"], "team-7f3a2c")
         XCTAssertEqual(creds[0].set?.change, .null)
         XCTAssertEqual(creds[0].verify?.op, "digitalocean_verify")
-        XCTAssertEqual(creds[1].input, OptionsInput(kind: "pair", sep: ":", first: "Access key", second: "Secret key"))
+        XCTAssertEqual(creds[1].input, OptionsInput(kind: "pair", sep: ":", first: "Access key ID", second: "Secret access key"))
         XCTAssertNil(creds[2].verify)
         guard case .planned(let p) = try XCTUnwrap(d.checks.first) else { return XCTFail("not planned") }
         XCTAssertEqual(p.state, "unavailable")
         XCTAssertEqual(p.note, "Set the compute token first.")
         XCTAssertNil(p.start)
-        XCTAssertEqual(p.facts.pairs.count, 4)
+        XCTAssertEqual(p.facts.pairs.first?.0, "Region")
         XCTAssertEqual(p.status.op, "digitalocean_droplet_status")
     }
 
@@ -93,14 +98,18 @@ final class CapabilityOptionsTests: XCTestCase {
         guard case .collection(let c) = try XCTUnwrap(d.connections.first) else { return XCTFail("not a collection") }
         XCTAssertEqual(c.recordPath, "data.ingest.connections")
         XCTAssertEqual(c.noun, "bucket connection")
-        XCTAssertEqual(c.item.map(\.path), ["provider", "region", "bucket", "prefix"])
-        XCTAssertEqual(c.items.map(\.key), ["archive", "photos"])
-        XCTAssertEqual(c.items[1].credentials.first?.state, "needs_action")
-        XCTAssertEqual(c.items[1].credentials.first?.action, "Scope changed. Replace the key.")
-        XCTAssertEqual(c.items[0].credentials.first?.set?.target["generation"], "g2")
-        guard case .read(let id, _, let read) = try XCTUnwrap(d.checks.first) else { return XCTFail("not a read") }
+        XCTAssertEqual(Array(c.item.map(\.path).prefix(4)), ["provider", "region", "bucket", "prefix"])
+        let photos = try XCTUnwrap(c.items.first { $0.key == "photos" })
+        XCTAssertEqual(photos.credentials.first?.state, "needs_action")
+        XCTAssertEqual(photos.credentials.first?.action, "Scope changed. Replace the key.")
+        let archive = try XCTUnwrap(c.items.first { $0.key == "archive" })
+        XCTAssertEqual(archive.credentials.first?.set?.target["generation"], "g2")
+        // A credential that cannot be set yet has no write.
+        XCTAssertNil(archive.credentials.last?.set)
+        guard case .read(let id, _, let read, let auto) = try XCTUnwrap(d.checks.first) else { return XCTFail("not a read") }
         XCTAssertEqual(id, "runs")
         XCTAssertEqual(read.op, "jobs_list")
+        XCTAssertFalse(auto)
         XCTAssertEqual(read.args, ["instance": "docs"])
     }
 
@@ -239,11 +248,100 @@ final class CapabilityOptionsTests: XCTestCase {
     }
 
     func testADrawerWithoutTheNewFieldsStillDecodes() throws {
-        // `data` is recorded without on_kind, enable or also_remove_fields: the app falls back.
-        let d = try drawer("data")
+        // An older server sends no on_kind, enable or also_remove_fields: the app falls back.
+        let data = try Data(contentsOf: Self.fixtures.appendingPathComponent("capability_options.data.json"))
+        guard var o = try JSONDecoder().decode(JSON.self, from: data).object else { return XCTFail("not an object") }
+        o.removeValue(forKey: "on_kind")
+        o.removeValue(forKey: "enable")
+        if var danger = o["danger"]?.object {
+            danger.removeValue(forKey: "also_remove_fields")
+            o["danger"] = .object(danger)
+        }
+        let d = try JSON.object(o).decode(OptionsDrawer.self)
         XCTAssertNil(d.onKind)
         XCTAssertNil(d.enable)
         XCTAssertNil(d.danger.alsoRemoveFields)
-        XCTAssertEqual(d.danger.alsoRemoves, ["data-ingest", "data-email"])
+        XCTAssertFalse(d.danger.alsoRemoves.isEmpty)
+        // With the fields, Disable gets one record field per capability it also removes.
+        let full = try drawer("data")
+        XCTAssertEqual(full.danger.alsoRemoveFields?.count, full.danger.alsoRemoves.count)
+    }
+
+    // MARK: Follow-up kinds (modes, multi, auto reads, unavailable)
+
+    private func modes(_ d: OptionsDrawer) throws -> OptionsSetting {
+        try XCTUnwrap(d.settings.first { $0.kind == "modes" })
+    }
+
+    func testModesDecode() throws {
+        let d = try drawer("data")
+        let s = try modes(d)
+        XCTAssertEqual(s.value, "mint")
+        XCTAssertEqual(s.fields, ["multipart_mint", "multipart_publisher"])
+        XCTAssertEqual(s.choices.map(\.value), ["off", "mint", "own"])
+        XCTAssertEqual(s.choices.map(\.json), [.null, .null, .null])
+        XCTAssertNotNil(s.choices[0].hint)
+        XCTAssertEqual(s.choices[1].writes?.map(\.json), [true, .null])
+        XCTAssertEqual(s.choices[2].writes?.map(\.recordPath), ["data.multipart_mint", "data.multipart_publisher"])
+        XCTAssertEqual(s.choices[2].credentials, ["multipart"])
+        XCTAssertNil(s.choices[1].credentials)
+        XCTAssertNil(s.choices[2].why)
+        XCTAssertEqual(OptionsEdit.modeCredentials(d.settings), ["multipart"])
+    }
+
+    func testChoosingAModeWritesEveryField() throws {
+        let d = try drawer("data")
+        let s = try modes(d)
+        let minted: JSON = ["id": "docs", "data": ["placement": "inline", "multipart_mint": true]]
+        XCTAssertEqual(OptionsEdit.mode(s, in: minted)?.value, "mint")
+        let own = OptionsEdit.choosing(s.choices[2], in: minted, keep: d.field)
+        XCTAssertEqual(own["data"]["multipart_mint"], .null)
+        XCTAssertEqual(own["data"]["multipart_publisher"], s.choices[2].writes?[1].json)
+        XCTAssertEqual(own["data"]["placement"], "inline")
+        XCTAssertEqual(OptionsEdit.mode(s, in: own)?.value, "own")
+        let off = OptionsEdit.choosing(s.choices[0], in: own, keep: d.field)
+        XCTAssertEqual(off, ["id": "docs", "data": ["placement": "inline"]])
+        XCTAssertEqual(OptionsEdit.mode(s, in: off)?.value, "off")
+    }
+
+    func testMultiChoosesAndWritesAnArray() throws {
+        let d = try drawer("mcp-federation")
+        let tools = try XCTUnwrap(d.settings.first?.columns.first { $0.kind == "multi" })
+        let row = try XCTUnwrap(d.settings.first?.value[0])
+        XCTAssertEqual(OptionsEdit.chosen(tools, row["tools"]), ["digitalocean_droplet_status"])
+        XCTAssertEqual(
+            OptionsEdit.multiValue(tools, ["digitalocean_droplet_jobs", "digitalocean_droplet_status"]),
+            ["digitalocean_droplet_status", "digitalocean_droplet_jobs"])
+        XCTAssertNil(OptionsEdit.multiValue(tools, []))
+        XCTAssertNil(OptionsEdit.problem(tools, row["tools"]))
+    }
+
+    func testAnAutoReadCheckDecodes() throws {
+        let d = try drawer("site_passkeys")
+        guard case .read(let id, let label, let read, let auto) = try XCTUnwrap(d.checks.first) else {
+            return XCTFail("not a read")
+        }
+        XCTAssertEqual(id, "visitors:docs:docs.example.dev")
+        XCTAssertEqual(label, "Visitors of docs.example.dev")
+        XCTAssertEqual(read.op, "app_site_visitors")
+        XCTAssertEqual(read.args["host"], "docs.example.dev")
+        XCTAssertTrue(auto)
+        let answer: JSON = ["visitors": [["id": "v1", "name": "Ann", "enrolled": true]], "can_invite": true]
+        XCTAssertEqual(OptionsEdit.summary(answer), "1 visitor: Ann")
+    }
+
+    func testAnUnavailableSettingDecodesAndIsNotChecked() throws {
+        let text = #"{"path":"audit_bucket","record_path":"jobs.audit_bucket","label":"Audit bucket","hint":"","kind":"choice","mono":false,"pattern":null,"max":0,"optional":false,"shown_if":null,"shown":true,"value":null,"choices":[],"key":null,"map":false,"columns":[],"unavailable":"Only an operator may choose."}"#
+        let s = try JSONDecoder().decode(OptionsSetting.self, from: Data(text.utf8))
+        XCTAssertEqual(s.unavailable, "Only an operator may choose.")
+        XCTAssertNil(s.fields)
+        XCTAssertTrue(OptionsEdit.problems([s], field: "jobs", in: ["id": "docs"]).isEmpty)
+    }
+
+    func testAnUnknownKindIsNeverChecked() throws {
+        let text = #"{"path":"x","record_path":"data.x","label":"X","hint":"","kind":"future","mono":false,"pattern":null,"max":0,"optional":false,"shown_if":null,"shown":true,"value":null,"choices":[],"key":null,"map":false,"columns":[]}"#
+        let s = try JSONDecoder().decode(OptionsSetting.self, from: Data(text.utf8))
+        XCTAssertNil(OptionsEdit.problem(s, .null))
+        XCTAssertTrue(OptionsEdit.problems([s], field: "data", in: ["data": [:]]).isEmpty)
     }
 }

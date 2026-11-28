@@ -19,6 +19,9 @@ final class OptionsModel {
     var record: JSON = .null
     /// The `change` of each chosen choice that adds to the write, by record path.
     var choiceChanges: [String: JSON] = [:]
+    /// The mode the person chose for each `modes` setting, by its record path. Kept through a
+    /// reload (a credential set), whose answer may carry new writes for it.
+    private(set) var modes: [String: String] = [:]
     private(set) var failure: String?
     /// Set when the record has moved on since the drawer was resolved.
     private(set) var stale = false
@@ -55,10 +58,19 @@ final class OptionsModel {
                 base = record
                 self.record = record
                 choiceChanges = [:]
+                modes = [:]
                 if enabling, !drawer.on, editable {
                     self.record = OptionsEdit.enabling(
                         record, field: drawer.field, settings: drawer.settings,
                         onKind: drawer.onKind, enable: drawer.enable)
+                }
+            } else {
+                // The same record: the chosen modes again, with the reloaded writes (a key
+                // just saved adds its fingerprint).
+                for s in drawer.settings where s.kind == "modes" {
+                    if let v = modes[s.recordPath], let m = s.choices.first(where: { $0.value == v }), m.why == nil {
+                        self.record = OptionsEdit.choosing(m, in: self.record, keep: drawer.field)
+                    }
                 }
             }
         } catch is CancellationError {
@@ -76,6 +88,39 @@ final class OptionsModel {
     func discard() {
         record = base
         choiceChanges = [:]
+        modes = [:]
+    }
+
+    // MARK: Modes
+
+    /// The chosen mode of a `modes` setting: the person's choice, else what the draft holds,
+    /// else what the server says the record holds.
+    func mode(_ setting: OptionsSetting) -> String? {
+        if let v = modes[setting.recordPath] { return v }
+        if record != base, let m = OptionsEdit.mode(setting, in: record) { return m.value }
+        return setting.value.text
+    }
+
+    /// Chooses `mode`: every one of its writes goes into the draft. A mode with a `why` cannot
+    /// be chosen yet.
+    func choose(_ mode: OptionsChoice, for setting: OptionsSetting) {
+        guard mode.why == nil else { return }
+        modes[setting.recordPath] = mode.value
+        record = OptionsEdit.choosing(mode, in: record, keep: field)
+        choiceChanges[setting.recordPath] = mode.change
+    }
+
+    /// Whether a credential is shown: one a mode lists, only while a mode listing it is chosen
+    /// (the server's `shown` until the person chooses); any other, as the server says.
+    func shows(_ credential: OptionsCredential) -> Bool {
+        guard let drawer, OptionsEdit.modeCredentials(drawer.settings).contains(credential.id) else {
+            return credential.shown
+        }
+        let settings = drawer.settings.filter { $0.kind == "modes" && modes[$0.recordPath] != nil }
+        if settings.isEmpty { return credential.shown }
+        return settings.contains { s in
+            s.choices.first { $0.value == modes[s.recordPath] }?.credentials?.contains(credential.id) == true
+        }
     }
 
     /// The value at `path` in the draft.
@@ -94,13 +139,27 @@ final class OptionsModel {
     /// What is wrong with the draft's settings, by record path, while the capability is on in it.
     var problems: [String: String] {
         guard let drawer, pending else { return [:] }
-        return OptionsEdit.problems(drawer.settings, field: field, in: record)
+        var out = OptionsEdit.problems(drawer.settings, field: field, in: record)
+        for s in drawer.settings where s.kind == "modes" && s.unavailable == nil && shown(s) {
+            let chosen = s.choices.first { $0.value == mode(s) }
+            if let why = chosen?.why {
+                out[s.recordPath] = why
+            } else if chosen == nil, !s.optional {
+                out[s.recordPath] = "Choose \(s.label.lowercased())."
+            }
+        }
+        return out
     }
 
     /// The server's problems with the approved record on `path`.
     func serverProblems(_ setting: OptionsSetting) -> [String] {
-        (drawer?.problems ?? []).filter {
-            $0.path == setting.path || $0.path.hasPrefix(setting.path.isEmpty ? "" : setting.path + ".")
+        // `fields` may name paths under the capability's field or whole record paths.
+        let own = Set(setting.fields ?? [])
+        let field = self.field
+        return (drawer?.problems ?? []).filter {
+            own.contains($0.path) || own.contains(field.isEmpty ? $0.path : "\(field).\($0.path)")
+                || $0.path == setting.path
+                || $0.path.hasPrefix(setting.path.isEmpty ? "" : setting.path + ".")
         }.map(\.message)
     }
 

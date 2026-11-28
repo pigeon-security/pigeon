@@ -33,10 +33,29 @@ struct SettingField: View {
 
     @ViewBuilder
     private var control: some View {
+        if let why = setting.unavailable {
+            VStack(alignment: .leading, spacing: 4) {
+                label
+                Text(why).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            editor
+        }
+    }
+
+    @ViewBuilder
+    private var editor: some View {
         switch setting.kind {
+        case "multi":
+            VStack(alignment: .leading, spacing: 4) {
+                label
+                MultiField(setting: setting, value: $value)
+            }
         case "toggle":
             Toggle(isOn: Binding(
-                get: { value.bool == true },
+                // A row's toggle may come back as the text "true".
+                get: { value.bool == true || value.string == "true" },
                 set: { value = OptionsEdit.toggle($0) ?? .null })
             ) { label }
         case "choice", "placement":
@@ -46,7 +65,7 @@ struct SettingField: View {
                 label
                 ListField(setting: setting, value: $value)
             }
-        default:
+        case "text":
             VStack(alignment: .leading, spacing: 4) {
                 label
                 TextField(setting.optional ? "Optional" : setting.label, text: Binding(
@@ -56,6 +75,15 @@ struct SettingField: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .foregroundStyle(changed ? Theme.accent : Theme.ink)
+            }
+        default:
+            // A kind this app does not know yet: its value, read-only, never an editor.
+            VStack(alignment: .leading, spacing: 4) {
+                label
+                Text(value.isNull ? "Not set" : (value.text ?? value.compactText))
+                    .font(Theme.Fonts.id).foregroundStyle(Theme.ink2)
+                    .lineLimit(3).textSelection(.enabled)
+                Text("Change this in the web console.").font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
             }
         }
     }
@@ -198,5 +226,98 @@ struct RowsField: View {
 
     private func write(_ list: [JSON]) {
         value = OptionsEdit.rowsValue(list, map: setting.map, key: setting.key) ?? .null
+    }
+}
+
+/// A `multi` setting: several choices, each on or off; the record holds the chosen choices'
+/// values as an array (absent when none).
+private struct MultiField: View {
+    let setting: OptionsSetting
+    @Binding var value: JSON
+
+    var body: some View {
+        let chosen = OptionsEdit.chosen(setting, value)
+        Menu {
+            ForEach(setting.choices) { c in
+                Toggle(c.label, isOn: Binding(
+                    get: { chosen.contains(c.value) },
+                    set: { on in
+                        var next = chosen
+                        if on { next.insert(c.value) } else { next.remove(c.value) }
+                        value = OptionsEdit.multiValue(setting, next) ?? .null
+                    }))
+            }
+        } label: {
+            HStack {
+                Text(summary(chosen))
+                    .font(Theme.Fonts.body)
+                    .foregroundStyle(chosen.isEmpty ? Theme.muted : Theme.ink)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down").font(.footnote).foregroundStyle(Theme.muted)
+            }
+        }
+    }
+
+    private func summary(_ chosen: Set<String>) -> String {
+        let labels = setting.choices.filter { chosen.contains($0.value) }.map(\.label)
+        return labels.isEmpty ? (setting.optional ? "None" : "Choose") : labels.joined(separator: ", ")
+    }
+}
+
+/// A `modes` setting: one choice whose options each write several record fields. Each mode
+/// shows its hint; one that cannot be chosen yet shows why and stays disabled.
+struct ModesField: View {
+    let setting: OptionsSetting
+    /// The chosen mode's value.
+    let selected: String?
+    var disabled = false
+    var problem: String?
+    let onChoose: (OptionsChoice) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(setting.label).font(Theme.Fonts.body).foregroundStyle(Theme.ink)
+            if let why = setting.unavailable {
+                Text(why).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(setting.choices) { mode in
+                    Button {
+                        onChoose(mode)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Image(systemName: mode.value == selected ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(mode.value == selected ? Theme.accent : Theme.muted)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.label).font(Theme.Fonts.body).foregroundStyle(Theme.ink)
+                                if let hint = mode.hint, !hint.isEmpty {
+                                    Text(hint).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                if let why = mode.why {
+                                    Text(why).font(Theme.Fonts.meta).foregroundStyle(Theme.warn)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled || mode.why != nil)
+                    .accessibilityAddTraits(mode.value == selected ? .isSelected : [])
+                }
+            }
+            if let problem {
+                Text(problem).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !setting.hint.isEmpty {
+                Text(setting.hint).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }

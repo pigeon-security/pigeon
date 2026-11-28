@@ -80,6 +80,46 @@ enum OptionsEdit {
         RecordDiff.setting(row.object == nil ? .object([:]) : row, path: column, value)
     }
 
+    // MARK: Modes and multi
+
+    /// The mode of a `modes` setting that `record` holds: the first whose every write matches
+    /// (a null write matching an absent field). Nil when none does.
+    static func mode(_ setting: OptionsSetting, in record: JSON) -> OptionsChoice? {
+        setting.choices.first { choice in
+            guard let writes = choice.writes, !writes.isEmpty else { return false }
+            return writes.allSatisfy { w in
+                let now = value(record, w.recordPath)
+                return RecordDiff.isNone(w.json) ? RecordDiff.isNone(now) : now == w.json
+            }
+        }
+    }
+
+    /// `record` with every write of `mode` made (a null write removes its field), each under
+    /// `keep` as `setting` prunes.
+    static func choosing(_ mode: OptionsChoice, in record: JSON, keep: String) -> JSON {
+        (mode.writes ?? []).reduce(record) { r, w in
+            setting(r, w.recordPath, w.json.present, keep: keep)
+        }
+    }
+
+    /// The credential ids some mode of `settings` lists: shown only while such a mode is chosen.
+    static func modeCredentials(_ settings: [OptionsSetting]) -> Set<String> {
+        Set(settings.filter { $0.kind == "modes" }.flatMap { $0.choices.flatMap { $0.credentials ?? [] } })
+    }
+
+    /// The values of a `multi` setting's choices that `value` (an array in the record) holds.
+    static func chosen(_ setting: OptionsSetting, _ value: JSON) -> Set<String> {
+        Set(value.items.compactMap { item in setting.choices.first { $0.matches(item) }?.value })
+    }
+
+    /// A `multi` setting's record value for `chosen`: the chosen choices' record values, in the
+    /// choices' order; nil (absent) when none is chosen.
+    static func multiValue(_ setting: OptionsSetting, _ chosen: Set<String>) -> JSON? {
+        let items = setting.choices.filter { chosen.contains($0.value) }.compactMap(\.recordValue)
+        if items.isEmpty { return JSON?.none }
+        return JSON.array(items).present
+    }
+
     // MARK: Collections
 
     /// The items of a collection's record value: a map by name, or a list whose items carry a
@@ -168,14 +208,24 @@ enum OptionsEdit {
         return !RecordDiff.isNone(value(record, full))
     }
 
+    /// The setting kinds this app draws and edits; any other is shown read-only and never
+    /// checked, so a newer server's kind cannot block a save.
+    static let knownKinds: Set<String> = ["text", "choice", "toggle", "list", "rows", "placement", "modes", "multi"]
+
     /// What is wrong with `value` for `setting`, or nil: a required value missing, a value not
     /// matching its pattern, one too long, or too many rows.
     static func problem(_ setting: OptionsSetting, _ v: JSON) -> String? {
+        guard knownKinds.contains(setting.kind) else { return nil }
         if RecordDiff.isNone(v) || v == "" {
+            // A choice the record stores as absent (`json: null`) is a value too.
+            if setting.choices.contains(where: { $0.json == .null }) { return nil }
             return setting.optional || setting.kind == "toggle" ? nil : "Fill in \(setting.label.lowercased())."
         }
         switch setting.kind {
         case "text", "choice", "placement":
+            if setting.kind != "text", !setting.choices.isEmpty, !setting.choices.contains(where: { $0.matches(v) }) {
+                return "Choose a \(setting.label.lowercased()) from the list."
+            }
             let s = v.text ?? ""
             if setting.max > 0, s.count > setting.max {
                 return "\(setting.label): at most \(setting.max) characters."
@@ -214,7 +264,11 @@ enum OptionsEdit {
     /// The problems with the drawer's shown settings in `record`, by record path.
     static func problems(_ settings: [OptionsSetting], field: String, in record: JSON) -> [String: String] {
         var out: [String: String] = [:]
-        for s in settings where shown(s, field: field, in: record) {
+        for s in settings where shown(s, field: field, in: record) && s.unavailable == nil {
+            if s.kind == "modes" {
+                // A mode is checked as chosen (`OptionsModel.problems`), not by its own path.
+                continue
+            }
             if let p = problem(s, value(record, s.recordPath)) { out[s.recordPath] = p }
         }
         return out
@@ -243,15 +297,23 @@ enum OptionsEdit {
         return ["value": .string(a + (input.sep ?? ":") + b)]
     }
 
+    /// "2 visitors: Ann, Bo": a list's length, and its first names when its items have one.
+    private static func count(_ list: [JSON], _ noun: String) -> String {
+        let head = list.count == 1 && noun.hasSuffix("s") ? "1 \(noun.dropLast())" : "\(list.count) \(noun)"
+        let names = list.prefix(3).compactMap { $0["name"].string ?? $0["id"].string }
+        guard !names.isEmpty else { return head }
+        return head + ": " + names.joined(separator: ", ") + (list.count > 3 ? ", …" : "")
+    }
+
     /// A read's answer in one line, for a check row.
     static func summary(_ answer: JSON) -> String {
         for k in ["message", "summary", "state", "status"] {
             if let s = answer[k].text, !s.isEmpty { return s }
         }
-        if let list = answer.array { return list.count == 1 ? "1 item" : "\(list.count) items" }
+        if let list = answer.array { return count(list, "items") }
         if let o = answer.object {
             for (k, v) in o.sorted(by: { $0.key < $1.key }) {
-                if let list = v.array { return "\(list.count) \(ConsoleFormat.words(k))" }
+                if let list = v.array { return count(list, ConsoleFormat.words(k)) }
             }
         }
         let text = answer.compactText

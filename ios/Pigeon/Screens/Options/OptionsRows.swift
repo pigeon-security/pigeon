@@ -114,21 +114,21 @@ struct CheckRow: View {
 
     var body: some View {
         switch check {
-        case .read(_, let label, let read):
+        case .read(_, let label, let read, let auto):
             VStack(alignment: .leading, spacing: 6) {
                 ListRow(title: label, subtitle: result) {
                     Button {
-                        Task {
-                            running = true
-                            result = await onRead(read)
-                            running = false
-                        }
+                        Task { await run(read) }
                     } label: {
-                        if running { ProgressView() } else { Text("Check") }
+                        if running { ProgressView() } else { Text(auto ? "Refresh" : "Check") }
                     }
                     .buttonStyle(RowButtonStyle(.quiet))
                     .disabled(running)
                 }
+            }
+            // A read marked `auto` runs as the screen opens (a gated host's visitors).
+            .task(id: read) {
+                if auto, result == nil { await run(read) }
             }
         case .planned(let p):
             VStack(alignment: .leading, spacing: 8) {
@@ -163,6 +163,12 @@ struct CheckRow: View {
         case .unknown:
             EmptyView()
         }
+    }
+
+    private func run(_ read: OptionsRead) async {
+        running = true
+        result = await onRead(read)
+        running = false
     }
 
     private func stateText(_ s: String) -> String {
