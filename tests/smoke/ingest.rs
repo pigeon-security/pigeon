@@ -3020,3 +3020,252 @@ fn ingest_multipart_chain_refuses_parts_that_do_not_follow() {
     }
     assert!(old.completion_xml().is_some());
 }
+
+// ---- archives (docs/plans/ingest-archives.md) ----
+
+/// A zip holding `files`, each stored (not deflated) when its flag is false.
+fn zip_with(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data, deflate) in files {
+        let method = if *deflate {
+            zip::CompressionMethod::Deflated
+        } else {
+            zip::CompressionMethod::Stored
+        };
+        w.start_file(
+            *name,
+            SimpleFileOptions::default().compression_method(method),
+        )
+        .unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// A minimal Office Open XML file: `[Content_Types].xml` and the main part `main`.
+fn office(main: &str, text: &str) -> Vec<u8> {
+    zip_with(&[
+        ("[Content_Types].xml", b"<Types/>", true),
+        ("_rels/.rels", b"<Relationships/>", true),
+        (main, text.as_bytes(), true),
+    ])
+}
+
+/// A minimal OpenDocument or EPUB file: a first, stored member `mimetype`.
+fn mimetyped(mime: &str, text: &str) -> Vec<u8> {
+    zip_with(&[
+        ("mimetype", mime.as_bytes(), false),
+        ("META-INF/container.xml", b"<container/>", true),
+        ("content.xml", text.as_bytes(), true),
+    ])
+}
+
+/// Document and package formats are recognised by content, with weak signatures needing the
+/// format's extension; a name alone is never enough.
+#[test]
+fn ingest_classifies_document_containers_by_content_and_name() {
+    use pigeon_ingest::archive::{Container, classify};
+    let c = |bytes: &[u8], name: &str| classify(Cursor::new(bytes.to_vec()), name);
+    let docx = office("word/document.xml", "hello");
+    let got = c(&docx, "a/Report.DOCX").unwrap();
+    assert_eq!(got.container, Container::Office);
+    assert!(got.document);
+    assert_eq!(
+        got.mime.as_deref(),
+        Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    );
+    // Misnamed: still an Office document, its type from the main part.
+    let got = c(&office("xl/workbook.xml", "1"), "export.zip").unwrap();
+    assert_eq!(
+        got.mime.as_deref(),
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    );
+    assert_eq!(
+        c(&docx, "t.dotm").unwrap().mime.as_deref(),
+        Some("application/vnd.ms-word.template.macroenabled.12")
+    );
+    let nupkg = c(&office("x.nuspec", "<package/>"), "lib.nupkg").unwrap();
+    assert_eq!(nupkg.container, Container::Office);
+    assert!(!nupkg.document, "a package, not a document");
+    for (mime, name) in [
+        ("application/epub+zip", "book.epub"),
+        ("application/vnd.oasis.opendocument.text", "letter.odt"),
+        (
+            "application/vnd.oasis.opendocument.spreadsheet",
+            "misnamed.zip",
+        ),
+    ] {
+        let got = c(&mimetyped(mime, "x"), name).unwrap();
+        assert_eq!(got.container, Container::OpenDocument, "{name}");
+        assert_eq!(got.mime.as_deref(), Some(mime));
+    }
+    // A first member `mimetype` that holds no media type is an ordinary zip.
+    assert!(c(&mimetyped("hello world", "x"), "a.zip").is_none());
+    let pages = zip_with(&[("Index/Document.iwa", b"iwa", true)]);
+    assert_eq!(c(&pages, "a.zip").unwrap().container, Container::Iwork);
+    let jar = zip_with(&[
+        ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n", true),
+        ("a/B.class", b"\xca\xfe\xba\xbe", true),
+    ]);
+    assert_eq!(c(&jar, "x.jar").unwrap().container, Container::Java);
+    assert_eq!(c(&jar, "x.war").unwrap().container, Container::Java);
+    assert!(
+        c(&jar, "x.zip").is_none(),
+        "a weak signature needs its name"
+    );
+    let apk = zip_with(&[("AndroidManifest.xml", b"\x03\x00", true)]);
+    assert_eq!(c(&apk, "app.apk").unwrap().container, Container::Android);
+    assert!(c(&apk, "app.zip").is_none());
+    let ipa = zip_with(&[("Payload/App.app/Info.plist", b"<plist/>", true)]);
+    assert_eq!(c(&ipa, "App.ipa").unwrap().container, Container::Ios);
+    let whl = zip_with(&[("pkg-1.0.dist-info/WHEEL", b"Wheel-Version: 1.0", true)]);
+    assert_eq!(
+        c(&whl, "pkg-1.0-py3-none-any.whl").unwrap().container,
+        Container::Wheel
+    );
+    let xpi = zip_with(&[("manifest.json", b"{}", true)]);
+    assert_eq!(c(&xpi, "ext.xpi").unwrap().container, Container::Browser);
+    assert!(c(&xpi, "site.zip").is_none());
+    // A real zip renamed as a document is an ordinary zip, to be opened.
+    let plain = zip_with(&[("photo.jpg", b"\xff\xd8\xff jpeg", true)]);
+    for name in [
+        "a.docx", "a.xlsx", "a.epub", "a.jar", "a.pages", "a.apk", "a.zip",
+    ] {
+        assert!(c(&plain, name).is_none(), "{name}");
+    }
+    // An unreadable directory is no container: the engine finds it unreadable as before.
+    assert!(c(b"PK\x03\x04 not really", "a.docx").is_none());
+}
+
+/// Office, OpenDocument and EPUB files and other document containers are stored whole and never
+/// opened, with flag `not_opened` and a `document_container` note, and are not counted as
+/// archives left unopened; a misnamed document is kept whole and a real zip renamed `.docx` is
+/// opened, at the top level and inside an archive; both engines agree.
+#[test]
+fn ingest_keeps_document_containers_whole() {
+    use pigeon_ingest::archive::{Container, Flag, NotOpenedReason};
+    use pigeon_ingest::metrics::Kind;
+    let docx = office("word/document.xml", "the report");
+    let xlsx = office("xl/workbook.xml", "the sheet");
+    let epub = mimetyped("application/epub+zip", "the book");
+    let misnamed = office("ppt/presentation.xml", "the slides");
+    let renamed = zip_with(&[("inside-renamed.txt", b"renamed member\n", true)]);
+    let jar = zip_with(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n", true)]);
+    let nested_doc = office("word/document.xml", "nested report");
+    let backup = zip_with(&[
+        ("docs/nested.docx", &nested_doc, false),
+        ("docs/photo.txt", b"backup member\n", true),
+    ]);
+    let mut objs = BTreeMap::new();
+    objs.insert("a/report.docx".to_string(), docx.clone());
+    objs.insert("b/sheet.xlsx".to_string(), xlsx.clone());
+    objs.insert("c/book.epub".to_string(), epub.clone());
+    objs.insert("d/slides-misnamed.zip".to_string(), misnamed.clone());
+    objs.insert("e/renamed.docx".to_string(), renamed.clone());
+    objs.insert("f/tool.jar".to_string(), jar.clone());
+    objs.insert("g/backup.zip".to_string(), backup.clone());
+    objs.insert("h/again.docx".to_string(), docx.clone());
+    let source = MemSource {
+        objs,
+        page: 3,
+        jitter_us: 50,
+    };
+    let mut first: Option<(Report, Vec<ManifestLine>)> = None;
+    for threads in [1, 16] {
+        let dest = MemDest::default();
+        let report = go(&job("docs", false, threads), &source, &dest);
+        let lines = dest.lines("docs");
+        let top = |k: &str| {
+            lines
+                .iter()
+                .find(|l| l.origin.key == k && l.member.is_none())
+                .unwrap()
+                .clone()
+        };
+        let kept = |l: &ManifestLine, format: Container| {
+            assert_eq!(l.flags, vec![Flag::NotOpened], "{}", l.origin.key);
+            let note = l.not_opened.expect("a document container note");
+            assert_eq!(note.reason, NotOpenedReason::DocumentContainer);
+            assert_eq!(note.format, format);
+            assert!(
+                lines
+                    .iter()
+                    .all(|m| m.member.as_ref().map(|m| &m.parent_sha256) != Some(&l.sha256)),
+                "{} is not opened",
+                l.origin.key
+            );
+        };
+        for (key, bytes, format) in [
+            ("a/report.docx", &docx, Container::Office),
+            ("b/sheet.xlsx", &xlsx, Container::Office),
+            ("c/book.epub", &epub, Container::OpenDocument),
+            ("d/slides-misnamed.zip", &misnamed, Container::Office),
+            ("f/tool.jar", &jar, Container::Java),
+        ] {
+            let l = top(key);
+            kept(&l, format);
+            assert_eq!(l.verdict, Verdict::Upload, "{key}");
+            // Stored whole: the exact bytes at the blob key.
+            assert_eq!(
+                dest.get(&blob_key(&l.sha256)).as_ref(),
+                Some(bytes),
+                "{key}"
+            );
+        }
+        let d = top("a/report.docx");
+        assert_eq!(d.kind, Kind::Document);
+        assert_eq!(
+            d.mime,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(top("c/book.epub").mime, "application/epub+zip");
+        assert_eq!(top("f/tool.jar").kind, Kind::Archive);
+        // A duplicate of a document container is still marked.
+        let again = top("h/again.docx");
+        assert_eq!(again.verdict, Verdict::Duplicate);
+        kept(&again, Container::Office);
+        // A real zip renamed `.docx` is opened.
+        let r = top("e/renamed.docx");
+        assert!(r.flags.is_empty() && r.not_opened.is_none());
+        assert!(lines.iter().any(|l| {
+            l.member
+                .as_ref()
+                .is_some_and(|m| m.path == "inside-renamed.txt" && m.parent_sha256 == r.sha256)
+        }));
+        // Inside an archive: the nested document is a member, kept whole.
+        let nested = lines
+            .iter()
+            .find(|l| {
+                l.member
+                    .as_ref()
+                    .is_some_and(|m| m.path == "docs/nested.docx")
+            })
+            .unwrap();
+        kept(nested, Container::Office);
+        assert_eq!(nested.verdict, Verdict::Upload);
+        assert_eq!(
+            dest.get(&blob_key(&nested.sha256)),
+            Some(nested_doc.clone())
+        );
+        assert!(lines.iter().any(|l| {
+            l.member
+                .as_ref()
+                .is_some_and(|m| m.path == "docs/photo.txt")
+        }));
+        let c = &report.counters;
+        assert_eq!(c.archives_opened, 2, "the renamed zip and the backup");
+        assert_eq!(c.containers_kept, 7);
+        assert_eq!(c.archives_not_opened, 0, "documents are not a problem");
+        assert!(report.not_opened.is_empty());
+        assert_eq!(c.failed, 0);
+        match &first {
+            None => first = Some((report, lines)),
+            Some((r0, l0)) => {
+                assert_eq!(r0, &report, "the engines agree");
+                assert_eq!(l0, &lines);
+            }
+        }
+    }
+}

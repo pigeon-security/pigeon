@@ -239,6 +239,11 @@ pub struct ManifestLine {
     pub r2_key: Option<String>,
     pub error: Option<String>,
     pub at_ms: i64,
+    /// Why a zip was kept whole rather than opened, beside flag `not_opened`, when it is a
+    /// document or package format such as a `.docx` (docs/plans/ingest-archives.md). Absent
+    /// otherwise, and in older runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_opened: Option<crate::archive::NotOpened>,
 }
 
 /// Counters of a run, in the status, checkpoint and report.
@@ -266,6 +271,11 @@ pub struct Counters {
     pub unchanged: u64,
     #[serde(default)]
     pub unchanged_bytes: u64,
+    /// Zips kept whole as document or package formats (`.docx`, `.epub`, `.jar`), not opened
+    /// and not counted in `archives_not_opened` (docs/plans/ingest-archives.md). Absent in
+    /// older runs.
+    #[serde(default)]
+    pub containers_kept: u64,
 }
 
 /// Where a run can resume from.

@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::archive::{Budget, Flag, Zip, is_zip};
+use crate::archive::{Budget, Container, Flag, NotOpened, NotOpenedReason, Zip, classify};
 use crate::decide::{Head, Lookup, Reason, Verdict, decide};
 use crate::manifest::{
     Checkpoint, Counters, Hint, JobSpec, ManifestLine, Member, Origin, PART_BYTES, PART_LINES,
@@ -373,6 +373,90 @@ struct Staged {
     /// Rewound to the start; none when the object was too big to spool.
     file: Option<Box<dyn SpoolFile>>,
     over_spool: bool,
+    /// A zip to open: spooled, and not a document or package format.
+    zip: bool,
+    /// The document or package format of a zip kept whole (docs/plans/ingest-archives.md).
+    container: Option<Container>,
+}
+
+/// Classifies a staged file named `name` that sniffed as a zip (docs/plans/ingest-archives.md):
+/// a document or package format takes its media type and kind and is kept whole; any other zip
+/// is one to open. Answers `(zip, container)`; leaves the file rewound.
+fn refine(
+    metrics: &mut Metrics,
+    file: &mut Option<Box<dyn SpoolFile>>,
+    name: &str,
+) -> (bool, Option<Container>) {
+    let Some(f) = file.as_mut() else {
+        return (false, None);
+    };
+    if metrics.mime != "application/zip" {
+        return (false, None);
+    }
+    let found = match f.seek(SeekFrom::Start(0)) {
+        Ok(_) => classify(f.as_mut(), name),
+        Err(_) => None,
+    };
+    let _ = f.seek(SeekFrom::Start(0));
+    match found {
+        Some(c) => {
+            if let Some(mime) = c.mime {
+                metrics.mime = mime;
+            }
+            metrics.kind = if c.document {
+                Kind::Document
+            } else {
+                Kind::Archive
+            };
+            (false, Some(c.container))
+        }
+        None => (true, None),
+    }
+}
+
+/// What a decided file's type adds to its line (docs/plans/ingest-archives.md).
+struct Fate {
+    flags: Vec<Flag>,
+    /// It counts as an archive not opened (`archives_not_opened`, the report's list).
+    not_opened: bool,
+    /// It is a zip to open now.
+    open: bool,
+    /// It is a document or package format, kept whole.
+    note: Option<NotOpened>,
+}
+
+/// The [`Fate`] of a file at `depth` with these facts, decided `verdict`: a document or package
+/// format is kept whole (flag `not_opened`, not counted as a problem); a zip not already held
+/// is opened, unless nested deeper than `max_depth`; another archive is kept unopened.
+fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32) -> Fate {
+    let mut f = Fate {
+        flags: Vec::new(),
+        not_opened: false,
+        open: false,
+        note: None,
+    };
+    if let Some(format) = staged.container {
+        f.flags.push(Flag::NotOpened);
+        f.note = Some(NotOpened {
+            reason: NotOpenedReason::DocumentContainer,
+            format,
+        });
+    } else if staged.zip {
+        if verdict == Verdict::Duplicate {
+            // R2 holds it, so it was opened when it was stored.
+        } else if depth > max_depth {
+            f.flags.push(Flag::DepthLimit);
+            f.not_opened = true;
+        } else {
+            f.open = true;
+        }
+    } else if staged.metrics.kind == Kind::Archive {
+        if !staged.over_spool {
+            f.flags.push(Flag::NotOpened);
+        }
+        f.not_opened = true;
+    }
+    f
 }
 
 /// What is known of the file or member being handled, before its bytes are read.
@@ -514,23 +598,6 @@ fn top_item<'x>(origin: &'x Origin, obj: &'x Object) -> Item<'x> {
     }
 }
 
-/// Whether `f` starts like a zip. Leaves `f` rewound.
-fn file_is_zip(f: &mut dyn SpoolFile) -> bool {
-    let mut head = [0u8; 4];
-    let mut got = 0;
-    if f.seek(SeekFrom::Start(0)).is_err() {
-        return false;
-    }
-    while got < head.len() {
-        match f.read(&mut head[got..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => got += n,
-        }
-    }
-    let _ = f.seek(SeekFrom::Start(0));
-    is_zip(&head[..got])
-}
-
 /// Hashes a spool file from its start. Leaves it rewound.
 fn hash_file(f: &mut dyn SpoolFile, fingerprint: bool) -> Result<Metrics, Error> {
     f.seek(SeekFrom::Start(0))?;
@@ -602,10 +669,14 @@ fn stage(r: &Run<'_>, sh: &Shared, key: &str, size: u64) -> Result<Staged, Error
     if on_disk {
         sh.stages.add(Stage::SpoolWrite, write_us, total);
     }
+    let mut metrics = metrics;
+    let (zip, container) = refine(&mut metrics, &mut spool_file, key);
     Ok(Staged {
         metrics,
         over_spool: spool_file.is_none(),
         file: spool_file,
+        zip,
+        container,
     })
 }
 
@@ -822,6 +893,8 @@ enum Outcome {
         r2_key: Option<String>,
         first_time: bool,
         not_opened: bool,
+        /// A document or package format, kept whole.
+        note: Option<NotOpened>,
     },
 }
 
@@ -864,6 +937,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             r2_key,
             error,
             at_ms: self.r.clock.now_ms(),
+            not_opened: None,
         }
     }
 
@@ -930,6 +1004,9 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
         if not_opened {
             self.note_not_opened(&line);
+        }
+        if line.not_opened.is_some() {
+            self.counters.containers_kept += 1;
         }
         self.part_bytes += serde_json::to_string(&line).map_or(0, |s| s.len() + 1);
         self.lines.push(line);
@@ -1034,15 +1111,12 @@ impl<'r, 'a> Engine<'r, 'a> {
     fn finish_file(&mut self, item: &Item<'_>, staged: Staged, budget: Option<&mut Budget>) {
         let r = self.r;
         let dry = self.dry();
-        let Staged {
-            metrics,
-            mut file,
-            over_spool,
-        } = staged;
+        let mut staged = staged;
+        let metrics = staged.metrics.clone();
         let sha = metrics.sha256.clone();
         let first_time = !self.seen.contains(&sha);
         let mut flags = item.flags.clone();
-        if over_spool {
+        if staged.over_spool {
             flags.push(Flag::OverSpool);
         }
         let lookup = if first_time {
@@ -1072,7 +1146,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
         let mut d = d;
         if writes && let Some(key) = &r2_key {
-            match put(r, self.sh, key, &mut file, &metrics, item.reopen) {
+            match put(r, self.sh, key, &mut staged.file, &metrics, item.reopen) {
                 Ok(()) => {}
                 // A listed object is left for a continuation; a member fails.
                 Err(Error::Exhausted) if item.depth == 0 => {
@@ -1102,24 +1176,9 @@ impl<'r, 'a> Engine<'r, 'a> {
             Vec::new()
         };
 
-        let zip = file.as_mut().is_some_and(|f| file_is_zip(f.as_mut()));
-        let max_depth = r.job.limits.max_depth;
-        let mut open = false;
-        let mut not_opened = false;
-        if zip && d.verdict != Verdict::Duplicate {
-            if item.depth > max_depth {
-                flags.push(Flag::DepthLimit);
-                not_opened = true;
-            } else {
-                open = true;
-            }
-        } else if metrics.kind == Kind::Archive && (file.is_none() || !zip) {
-            if !over_spool {
-                flags.push(Flag::NotOpened);
-            }
-            not_opened = true;
-        }
-        let line = self.make_line(
+        let fate = fate(&staged, d.verdict, item.depth, r.job.limits.max_depth);
+        flags.extend(fate.flags);
+        let mut line = self.make_line(
             item,
             Some(&metrics),
             d.verdict,
@@ -1129,8 +1188,11 @@ impl<'r, 'a> Engine<'r, 'a> {
             r2_key,
             None,
         );
-        let idx = self.push_line(line, not_opened);
-        if open && let Some(f) = file {
+        line.not_opened = fate.note;
+        let idx = self.push_line(line, fate.not_opened);
+        if fate.open
+            && let Some(f) = staged.file
+        {
             self.open_zip(f, item, &sha, idx, budget);
         }
     }
@@ -1225,11 +1287,15 @@ impl<'r, 'a> Engine<'r, 'a> {
             }
             let fingerprint = r.job.fingerprints;
             match retry(|| hash_file(out.as_mut(), fingerprint)) {
-                Ok(metrics) => {
+                Ok(mut metrics) => {
+                    let mut file = Some(out);
+                    let (zip, container) = refine(&mut metrics, &mut file, &entry.path);
                     let staged = Staged {
                         metrics,
-                        file: Some(out),
+                        file,
                         over_spool: false,
+                        zip,
+                        container,
                     };
                     self.finish_file(&child, staged, Some(&mut *budget));
                 }
@@ -1352,10 +1418,14 @@ impl<'r, 'a> Engine<'r, 'a> {
         uploading: &mut HashMap<String, u64>,
     ) -> Pending {
         let r = self.r;
+        // Not a zip to open here: a document or package format is kept whole, another
+        // archive unopened.
+        let fate = fate(&staged, Verdict::Upload, 0, r.job.limits.max_depth);
         let Staged {
             metrics,
             file,
             over_spool,
+            ..
         } = staged;
         let bytes_read = metrics.size;
         let sha = metrics.sha256.clone();
@@ -1407,14 +1477,8 @@ impl<'r, 'a> Engine<'r, 'a> {
                 upload: Upload::None,
             };
         }
-        // Not a zip here, so an archive is kept unopened.
-        let mut not_opened = false;
-        if metrics.kind == Kind::Archive {
-            if !over_spool {
-                flags.push(Flag::NotOpened);
-            }
-            not_opened = true;
-        }
+        flags.extend(fate.flags);
+        let not_opened = fate.not_opened;
         // Remembered now, so a later sighting is a duplicate; forgotten again if the upload
         // fails (a later sighting of an uploading blob waits for its result).
         if d.verdict != Verdict::Conflict {
@@ -1455,6 +1519,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 r2_key,
                 first_time,
                 not_opened,
+                note: fate.note,
             },
             upload,
         }
@@ -1540,6 +1605,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                     r2_key,
                     first_time,
                     not_opened,
+                    note,
                 } => match p.upload {
                     Upload::Finished(Err(e)) => self.fail(&item, Some(&metrics), flags, e),
                     _ => {
@@ -1548,7 +1614,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                         } else {
                             Vec::new()
                         };
-                        let line = self.make_line(
+                        let mut line = self.make_line(
                             &item,
                             Some(&metrics),
                             verdict,
@@ -1558,6 +1624,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                             r2_key,
                             None,
                         );
+                        line.not_opened = note;
                         self.push_line(line, not_opened);
                     }
                 },
@@ -1654,10 +1721,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 Some(Ok(staged)) => {
                     let sha = &staged.metrics.sha256;
                     (
-                        staged
-                            .file
-                            .as_mut()
-                            .is_some_and(|f| file_is_zip(f.as_mut())),
+                        staged.zip,
                         uploading.contains_key(sha),
                         !self.seen.contains(sha) && !hints.contains_key(sha),
                     )
