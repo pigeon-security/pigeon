@@ -29,6 +29,8 @@ pub struct ManagedDest {
     target: String,
     grant: String,
     agent: ureq::Agent,
+    /// Multipart parts uploading now and at most (docs/plans/ingest-head-of-line.md).
+    parts: pigeon_ingest::immutable_multipart::PartGauge,
 }
 
 impl ManagedDest {
@@ -46,6 +48,7 @@ impl ManagedDest {
                 .max_idle_connections(256)
                 .max_idle_connections_per_host(128)
                 .build(),
+            parts: Default::default(),
         })
     }
 
@@ -77,11 +80,29 @@ impl ManagedDest {
         sha: &str,
         field: Option<(&str, &str)>,
         bytes: &[u8],
-    ) -> Result<String, Error> {
+    ) -> Result<serde_json::Value, Error> {
+        self.stage_request_with(op, key, sha, field, None, bytes)
+    }
+
+    /// [`ManagedDest::stage_request`] with a part's prefix state, when it has one. Answers the
+    /// receipt, which has a `state`.
+    fn stage_request_with(
+        &self,
+        op: &str,
+        key: &str,
+        sha: &str,
+        field: Option<(&str, &str)>,
+        prefix: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<serde_json::Value, Error> {
+        use pigeon_ingest::immutable_multipart::PREFIX_HEADER;
         for attempt in 0..3 {
             let mut request = self.request(op, key).set(wire::SHA256, sha);
             if let Some((name, value)) = field {
                 request = request.set(name, value);
+            }
+            if let Some(prefix) = prefix {
+                request = request.set(PREFIX_HEADER, prefix);
             }
             match request.send_bytes(bytes) {
                 Ok(response) if response.status() == 200 => {
@@ -89,10 +110,10 @@ impl ManagedDest {
                     let receipt: serde_json::Value =
                         serde_json::from_slice(&Self::read(response, 1024)?)
                             .map_err(|_| malformed())?;
-                    return receipt["state"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(malformed);
+                    if !receipt["state"].is_string() {
+                        return Err(malformed());
+                    }
+                    return Ok(receipt);
                 }
                 Err(ureq::Error::Status(409 | 503, _)) | Err(ureq::Error::Transport(_))
                     if attempt < 2 =>
@@ -117,38 +138,47 @@ impl ManagedDest {
         size: u64,
         sha: &str,
     ) -> Result<(), Error> {
-        use pigeon_ingest::immutable_multipart::{MAX_BYTES, PART_BYTES};
+        use pigeon_ingest::immutable_multipart::{MAX_BYTES, PARALLEL, send_parts};
 
         if size > MAX_BYTES || key != pigeon_ingest::blob_key(sha) {
             return Err(Error::Dest(
                 "payload is outside managed multipart limits".into(),
             ));
         }
-        let status = self.stage_request(
+        let receipt = self.stage_request(
             "multipart-start",
             key,
             sha,
             Some(("x-ingest-size", &size.to_string())),
             &[],
         )?;
-        if status == "published" {
+        if receipt["state"] == "published" {
             self.stage_request("multipart-complete", key, sha, None, &[])?;
             return Err(Error::Exists);
         }
-        let mut bytes = vec![0; PART_BYTES as usize];
-        for part_number in 1..=size.div_ceil(PART_BYTES) {
-            let length = (size - (part_number - 1) * PART_BYTES).min(PART_BYTES) as usize;
-            let part = &mut bytes[..length];
-            body.read_exact(part)
-                .map_err(|_| Error::Dest("could not read a managed multipart payload".into()))?;
-            self.stage_request(
-                "multipart-part",
-                key,
-                sha,
-                Some(("x-ingest-part", &part_number.to_string())),
-                part,
-            )?;
-        }
+        // A Data Worker that verifies chained part states takes parts concurrently; an older
+        // one answers no `parallel` and takes them in order.
+        let parallel = receipt["parallel"]
+            .as_u64()
+            .unwrap_or(1)
+            .clamp(1, u64::from(PARALLEL)) as usize;
+        send_parts(
+            body,
+            size,
+            parallel,
+            &self.parts,
+            &|number, prefix, part| {
+                self.stage_request_with(
+                    "multipart-part",
+                    key,
+                    sha,
+                    Some(("x-ingest-part", &number.to_string())),
+                    prefix,
+                    part,
+                )
+                .map(|_| ())
+            },
+        )?;
         if body
             .read(&mut [0])
             .map_err(|_| Error::Dest("could not verify managed payload length".into()))?
@@ -274,6 +304,10 @@ impl Dest for ManagedDest {
             return Err(Error::Dest("invalid managed sightings reply".into()));
         }
         Ok(answer.known)
+    }
+
+    fn parts_in_flight_max(&self) -> u64 {
+        self.parts.max()
     }
 
     fn put_object(&self, key: &str, body: &[u8], _content_type: &str) -> Result<(), Error> {

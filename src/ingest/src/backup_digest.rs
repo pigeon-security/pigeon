@@ -6,7 +6,7 @@ const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupDigest {
     state: [u32; 8],
@@ -25,6 +25,32 @@ impl Default for BackupDigest {
 impl BackupDigest {
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// The chaining state as 64 lowercase hex characters (the `x-ingest-prefix` of a part).
+    pub fn state_hex(&self) -> String {
+        self.state
+            .iter()
+            .map(|word| format!("{word:08x}"))
+            .collect()
+    }
+
+    /// The state `hex` (from [`BackupDigest::state_hex`]) after `bytes` bytes, a whole number of
+    /// blocks. None when either is malformed.
+    pub fn from_state_hex(hex: &str, bytes: u64) -> Option<Self> {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !bytes.is_multiple_of(BLOCK_BYTES as u64)
+        {
+            return None;
+        }
+        let mut state = [0u32; 8];
+        for (i, word) in state.iter_mut().enumerate() {
+            *word = u32::from_str_radix(&hex[i * 8..i * 8 + 8], 16).ok()?;
+        }
+        Some(Self { state, bytes })
     }
 
     /// A nonterminal chunk must end at a block boundary so its state has no buffered bytes.

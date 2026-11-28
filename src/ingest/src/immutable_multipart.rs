@@ -157,13 +157,48 @@ struct Part {
     etag: String,
 }
 
+/// A part pinned or uploaded ahead of the verified prefix (docs/plans/ingest-head-of-line.md,
+/// slice b): its bytes' digest, the SHA-256 state its sender says comes before it, and the state
+/// after it computed here from its bytes (none for the last part, whose bytes finish the
+/// object's SHA-256 from that state).
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Ahead {
+    sha256: String,
+    prefix: BackupDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<BackupDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+}
+
+/// Most parts pinned ahead of the verified prefix, so the checkpoint row stays small.
+pub const AHEAD: u32 = 16;
+/// Parts of one upload a sender may have in flight at once, as `multipart-start` answers it.
+pub const PARALLEL: u32 = 4;
+/// The header that carries a part's prefix state ([`BackupDigest::state_hex`]).
+pub const PREFIX_HEADER: &str = "x-ingest-prefix";
+
+/// What part `number`'s bytes prove, worked out once per request ([`Checkpoint::prove`]): its
+/// digest and, when known, the state before it and the state after it.
+#[derive(Debug, Clone)]
+pub struct Proof {
+    number: u32,
+    sha256: String,
+    chain: Option<(BackupDigest, Option<BackupDigest>)>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Checkpoint {
     pub write: Write,
+    /// The SHA-256 state after `parts`, the verified prefix.
     digest: BackupDigest,
     parts: Vec<Part>,
+    /// A pin of the next part from an older Worker (one part at a time).
     pending: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    ahead: std::collections::BTreeMap<u32, Ahead>,
 }
 
 impl Checkpoint {
@@ -173,6 +208,7 @@ impl Checkpoint {
             digest: BackupDigest::default(),
             parts: Vec::new(),
             pending: None,
+            ahead: Default::default(),
         }
     }
 
@@ -182,52 +218,140 @@ impl Checkpoint {
         (remaining > 0).then_some(remaining.min(PART_BYTES))
     }
 
-    /// Persist this pin before the provider request. A delayed or retried request can then only
-    /// upload the same bytes for a part number, even if its Worker lease has expired.
-    pub fn pin(&mut self, number: u32, bytes: &[u8]) -> Option<PartAction> {
+    /// Works out what part `number` with `bytes` proves, from `prefix` (the state its sender
+    /// says comes before it) or, for the next part in order, the verified state. The state after
+    /// it is computed from the bytes; the last part must finish the object's SHA-256. None when
+    /// the bytes cannot be that part of this object. Costs a pass over the bytes, so a request
+    /// does it once and keeps the proof across checkpoint reloads.
+    pub fn prove(&self, number: u32, bytes: &[u8], prefix: Option<BackupDigest>) -> Option<Proof> {
         if self.part_bytes(number)? != bytes.len() as u64 {
             return None;
         }
         let index = number as usize - 1;
-        let digest = datastore::sha256_hex(bytes);
+        let sha256 = datastore::sha256_hex(bytes);
+        let prefix = match prefix {
+            Some(p) => Some(p),
+            None if index == self.parts.len() => Some(self.digest.clone()),
+            None => None,
+        };
+        let chain = match prefix {
+            Some(prefix) => {
+                if prefix.bytes() != u64::from(number - 1) * PART_BYTES {
+                    return None;
+                }
+                let after = if self.part_bytes(number + 1).is_some() {
+                    let mut after = prefix.clone();
+                    after.update(bytes)?;
+                    Some(after)
+                } else {
+                    if prefix.clone().finish(bytes).as_deref() != Some(self.write.sha256.as_str()) {
+                        return None;
+                    }
+                    None
+                };
+                Some((prefix, after))
+            }
+            None => None,
+        };
+        Some(Proof {
+            number,
+            sha256,
+            chain,
+        })
+    }
+
+    /// Persist this pin before the provider request. A delayed or retried request can then only
+    /// upload the same bytes for a part number, even if its Worker lease has expired.
+    pub fn pin_proof(&mut self, proof: &Proof) -> Option<PartAction> {
+        let number = proof.number;
+        let index = number as usize - 1;
         if let Some(part) = self.parts.get(index) {
-            return (part.sha256 == digest).then_some(PartAction::Replay);
+            return (part.sha256 == proof.sha256).then_some(PartAction::Replay);
         }
-        if index != self.parts.len() {
-            return None;
+        if let Some(a) = self.ahead.get(&number) {
+            if a.sha256 != proof.sha256 || proof.chain.as_ref().is_some_and(|(p, _)| *p != a.prefix)
+            {
+                return None;
+            }
+            return Some(if a.etag.is_some() {
+                PartAction::Replay
+            } else {
+                PartAction::Upload
+            });
         }
-        if let Some(pinned) = &self.pending
-            && pinned != &digest
+        if index == self.parts.len()
+            && let Some(pinned) = &self.pending
+        {
+            if *pinned != proof.sha256 {
+                return None;
+            }
+            self.pending = None;
+        }
+        let (prefix, after) = proof.chain.clone()?;
+        // The next part must follow the verified prefix; a later one is checked when the
+        // prefix reaches it.
+        if (index == self.parts.len() && prefix != self.digest)
+            || number as usize > self.parts.len() + AHEAD as usize
         {
             return None;
         }
-        if self.part_bytes(number + 1).is_none()
-            && self.digest.clone().finish(bytes).as_deref() != Some(self.write.sha256.as_str())
-        {
-            return None;
-        }
-        self.pending = Some(digest);
+        self.ahead.insert(
+            number,
+            Ahead {
+                sha256: proof.sha256.clone(),
+                prefix,
+                after,
+                etag: None,
+            },
+        );
         Some(PartAction::Upload)
     }
 
-    pub fn confirm(&mut self, number: u32, bytes: &[u8], etag: &str) -> Option<()> {
+    /// Records R2's receipt for a pinned part, then advances the verified prefix over every
+    /// uploaded part whose stated prefix is the verified state before it.
+    pub fn confirm_proof(&mut self, proof: &Proof, etag: &str) -> Option<()> {
         let etag = etag.trim_matches('"');
-        if !valid_etag(etag) || self.pin(number, bytes)? != PartAction::Upload {
+        if !valid_etag(etag) {
             return None;
         }
-        if self.part_bytes(number + 1).is_some() {
-            self.digest.update(bytes)?;
+        match self.pin_proof(proof)? {
+            PartAction::Replay if (proof.number as usize) <= self.parts.len() => return Some(()),
+            _ => {}
         }
-        self.parts.push(Part {
-            sha256: self.pending.take()?,
-            etag: etag.to_string(),
-        });
+        self.ahead.get_mut(&proof.number)?.etag = Some(etag.to_string());
+        while let Some(next) = self.ahead.get(&(self.parts.len() as u32 + 1)) {
+            if next.etag.is_none() || next.prefix != self.digest {
+                break;
+            }
+            let next = self.ahead.remove(&(self.parts.len() as u32 + 1))?;
+            if let Some(after) = next.after {
+                self.digest = after;
+            }
+            self.parts.push(Part {
+                sha256: next.sha256,
+                etag: next.etag?,
+            });
+        }
         Some(())
+    }
+
+    /// [`Checkpoint::pin_proof`] for the next part in order, as one part at a time sends it.
+    pub fn pin(&mut self, number: u32, bytes: &[u8]) -> Option<PartAction> {
+        let proof = self.prove(number, bytes, None)?;
+        self.pin_proof(&proof)
+    }
+
+    /// [`Checkpoint::confirm_proof`] for the next part in order.
+    pub fn confirm(&mut self, number: u32, bytes: &[u8], etag: &str) -> Option<()> {
+        let proof = self.prove(number, bytes, None)?;
+        self.confirm_proof(&proof, etag)
     }
 
     /// Only fully verified part lists can be encoded for create-only completion.
     pub fn completion_xml(&self) -> Option<String> {
-        if self.pending.is_some() || self.parts.len() as u64 != self.write.size.div_ceil(PART_BYTES)
+        if self.pending.is_some()
+            || !self.ahead.is_empty()
+            || self.parts.len() as u64 != self.write.size.div_ceil(PART_BYTES)
         {
             return None;
         }
@@ -330,4 +454,156 @@ fn error_code(body: &str) -> String {
         return String::new();
     }
     code.to_string()
+}
+
+/// Most multipart parts one runner uploads at once, over all its files: each is a 16 MiB
+/// request the Data Worker holds in memory while it writes it.
+pub const MAX_PARTS_IN_FLIGHT: u64 = 16;
+
+/// Parts in flight of one sender, now and at most, bounded by a limit across all its files.
+#[derive(Debug)]
+pub struct PartGauge {
+    now: std::sync::Mutex<u64>,
+    freed: std::sync::Condvar,
+    limit: u64,
+    max: std::sync::atomic::AtomicU64,
+}
+
+impl Default for PartGauge {
+    fn default() -> Self {
+        Self::new(MAX_PARTS_IN_FLIGHT)
+    }
+}
+
+impl PartGauge {
+    /// A gauge allowing `limit` parts in flight at once (at least one).
+    pub fn new(limit: u64) -> Self {
+        Self {
+            now: std::sync::Mutex::new(0),
+            freed: std::sync::Condvar::new(),
+            limit: limit.max(1),
+            max: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The most parts in flight at once so far.
+    pub fn max(&self) -> u64 {
+        self.max.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Waits for room, then counts one more part in flight.
+    fn up(&self) {
+        let Ok(mut now) = self.now.lock() else {
+            return;
+        };
+        while *now >= self.limit {
+            now = match self.freed.wait(now) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+        }
+        *now += 1;
+        self.max
+            .fetch_max(*now, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn down(&self) {
+        if let Ok(mut now) = self.now.lock() {
+            *now = now.saturating_sub(1);
+        }
+        self.freed.notify_one();
+    }
+}
+
+/// Sends one part: its number, its prefix state when sent concurrently, and its bytes.
+pub type SendPart<'a> = dyn Fn(u32, Option<&str>, &[u8]) -> Result<(), crate::Error> + Sync + 'a;
+
+/// Reads the `size` bytes of `body` in parts of [`PART_BYTES`], in order, and sends each with
+/// `send(number, prefix, bytes)`: one at a time with no prefix when `parallel` is 1 (a Worker
+/// that takes parts only in order), else up to `parallel` at once, each with the SHA-256 state
+/// before it ([`BackupDigest::state_hex`]) so the Worker can verify the chain
+/// (docs/plans/ingest-head-of-line.md, slice b). At most `parallel + 1` parts are held in
+/// memory. The first failure stops sending and is answered.
+pub fn send_parts(
+    body: &mut dyn std::io::Read,
+    size: u64,
+    parallel: usize,
+    gauge: &PartGauge,
+    send: &SendPart<'_>,
+) -> Result<(), crate::Error> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+
+    let unreadable = || crate::Error::Dest("could not read a managed multipart payload".into());
+    let count = u32::try_from(size.div_ceil(PART_BYTES))
+        .map_err(|_| crate::Error::Dest("payload is outside managed multipart limits".into()))?;
+    let length = |number: u32| (size - u64::from(number - 1) * PART_BYTES).min(PART_BYTES) as usize;
+    if parallel <= 1 {
+        let mut bytes = vec![0; PART_BYTES.min(size) as usize];
+        for number in 1..=count {
+            let part = &mut bytes[..length(number)];
+            body.read_exact(part).map_err(|_| unreadable())?;
+            gauge.up();
+            let sent = send(number, None, part);
+            gauge.down();
+            sent?;
+        }
+        return Ok(());
+    }
+    let failed: Mutex<Option<crate::Error>> = Mutex::new(None);
+    let stop = AtomicBool::new(false);
+    let (tx, rx) = mpsc::sync_channel::<(u32, String, Vec<u8>)>(0);
+    let rx = Mutex::new(rx);
+    let read = std::thread::scope(|scope| {
+        for _ in 0..parallel {
+            scope.spawn(|| {
+                loop {
+                    let job = match rx.lock() {
+                        Ok(rx) => rx.recv(),
+                        Err(_) => return,
+                    };
+                    let Ok((number, prefix, bytes)) = job else {
+                        return;
+                    };
+                    if stop.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    gauge.up();
+                    let sent = send(number, Some(&prefix), &bytes);
+                    gauge.down();
+                    if let Err(e) = sent {
+                        stop.store(true, Ordering::SeqCst);
+                        if let Ok(mut first) = failed.lock() {
+                            first.get_or_insert(e);
+                        }
+                    }
+                }
+            });
+        }
+        let tx = tx;
+        let mut state = BackupDigest::default();
+        for number in 1..=count {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut bytes = vec![0; length(number)];
+            if body.read_exact(&mut bytes).is_err() {
+                stop.store(true, Ordering::SeqCst);
+                return Err(unreadable());
+            }
+            let prefix = state.state_hex();
+            if number < count && state.update(&bytes).is_none() {
+                stop.store(true, Ordering::SeqCst);
+                return Err(unreadable());
+            }
+            if tx.send((number, prefix, bytes)).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
+    if let Some(e) = failed.into_inner().ok().flatten() {
+        return Err(e);
+    }
+    read
 }

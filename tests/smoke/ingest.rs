@@ -2753,3 +2753,270 @@ fn ingest_stop_behind_a_slow_head_loses_and_repeats_nothing() {
     assert_eq!(again.counters.listed, want.len() as u64);
     assert_eq!(again.counters.failed, 0);
 }
+
+/// An object of `parts` full multipart parts and a short tail, different in every part.
+fn multipart_object(parts: usize, tail: usize) -> Vec<u8> {
+    use pigeon_ingest::immutable_multipart::PART_BYTES;
+    let mut bytes = vec![0u8; parts * PART_BYTES as usize + tail];
+    for (i, chunk) in bytes.chunks_mut(4096).enumerate() {
+        chunk.fill((i % 251) as u8);
+    }
+    bytes
+}
+
+/// The Data Worker's part checkpoint, in memory: each part proves its bytes once, then pins,
+/// "uploads" (records its bytes) and confirms under a lock, as the Worker's compare-and-swap
+/// loop does, after a delay that makes parts finish out of order.
+struct FakeUpload {
+    checkpoint: Mutex<pigeon_ingest::immutable_multipart::Checkpoint>,
+    stored: Mutex<BTreeMap<u32, Vec<u8>>>,
+}
+
+impl FakeUpload {
+    /// An open upload of `size` bytes whose SHA-256 is `sha`.
+    fn new(sha: &str, size: u64) -> Self {
+        use pigeon_ingest::immutable_multipart::{Checkpoint, Write};
+        let write = Write::new(&blob_key(sha), size, "c".repeat(64)).unwrap();
+        Self {
+            checkpoint: Mutex::new(Checkpoint::new(write)),
+            stored: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn part(&self, number: u32, prefix: Option<&str>, bytes: &[u8]) -> Result<(), Error> {
+        use pigeon_ingest::backup_digest::BackupDigest;
+        use pigeon_ingest::immutable_multipart::{PART_BYTES, PartAction};
+        let prefix = prefix.map(|hex| {
+            BackupDigest::from_state_hex(hex, u64::from(number - 1) * PART_BYTES).unwrap()
+        });
+        let proof = self
+            .checkpoint
+            .lock()
+            .unwrap()
+            .prove(number, bytes, prefix)
+            .ok_or_else(|| Error::Dest("part does not match".into()))?;
+        match self.checkpoint.lock().unwrap().pin_proof(&proof) {
+            Some(PartAction::Upload) => {}
+            Some(PartAction::Replay) => return Ok(()),
+            None => return Err(Error::Dest("pin refused".into())),
+        }
+        // Earlier parts take longer, so later ones confirm first.
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(40 / number)));
+        self.stored.lock().unwrap().insert(number, bytes.to_vec());
+        let etag = format!("{number:032x}");
+        self.checkpoint
+            .lock()
+            .unwrap()
+            .confirm_proof(&proof, &etag)
+            .ok_or_else(|| Error::Dest("confirm refused".into()))
+    }
+
+    fn published(&self) -> Option<Vec<u8>> {
+        self.checkpoint.lock().unwrap().completion_xml()?;
+        Some(
+            self.stored
+                .lock()
+                .unwrap()
+                .values()
+                .flatten()
+                .copied()
+                .collect(),
+        )
+    }
+}
+
+/// docs/plans/ingest-head-of-line.md, slice b: a large file's parts go up concurrently, each
+/// with the SHA-256 state before it; the checkpoint advances only over a verified chain and
+/// publishes exactly the object's bytes. Serial sending (an older Worker) still works, and the
+/// parts in flight stay within the per-file and per-runner bounds.
+#[test]
+fn ingest_multipart_parts_upload_concurrently_and_publish_the_exact_bytes() {
+    use pigeon_ingest::immutable_multipart::{PARALLEL, PartGauge, send_parts};
+
+    let bytes = multipart_object(2, 1000);
+    let (sha, size) = (
+        pigeon_ingest::datastore::sha256_hex(&bytes),
+        bytes.len() as u64,
+    );
+    for parallel in [1, PARALLEL as usize] {
+        let upload = FakeUpload::new(&sha, size);
+        let gauge = PartGauge::default();
+        let mut body = Cursor::new(bytes.clone());
+        send_parts(
+            &mut body,
+            bytes.len() as u64,
+            parallel,
+            &gauge,
+            &|n, prefix, part| {
+                assert_eq!(prefix.is_some(), parallel > 1);
+                upload.part(n, prefix, part)
+            },
+        )
+        .unwrap();
+        assert_eq!(upload.published().as_deref(), Some(bytes.as_slice()));
+        if parallel == 1 {
+            assert_eq!(gauge.max(), 1);
+        } else {
+            // Three parts: all of them at once at most.
+            assert!((2..=3).contains(&gauge.max()), "{}", gauge.max());
+        }
+    }
+
+    // A runner-wide bound holds across files sent at once.
+    let gauge = PartGauge::new(2);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let upload = FakeUpload::new(&sha, size);
+                let mut body = Cursor::new(bytes.clone());
+                send_parts(&mut body, bytes.len() as u64, 4, &gauge, &|n, p, b| {
+                    upload.part(n, p, b)
+                })
+                .unwrap();
+                assert!(upload.published().is_some());
+            });
+        }
+    });
+    assert!(gauge.max() <= 2);
+
+    // A body that fails part way fails the send, and nothing can be published.
+    let upload = FakeUpload::new(&sha, size);
+    let mut short = Cursor::new(bytes[..bytes.len() - 10].to_vec());
+    assert!(
+        send_parts(
+            &mut short,
+            bytes.len() as u64,
+            4,
+            &PartGauge::default(),
+            &|n, p, b| upload.part(n, p, b)
+        )
+        .is_err()
+    );
+    assert!(upload.published().is_none());
+}
+
+/// The chain is checked: a part whose stated prefix is not the verified state before it never
+/// advances (so the upload cannot complete), other bytes for a pinned part are refused, a last
+/// part must finish the object's SHA-256, parts too far ahead are refused, a replay is a
+/// replay, and a checkpoint saved by the older Worker (no `ahead`) still reads and completes.
+#[test]
+fn ingest_multipart_chain_refuses_parts_that_do_not_follow() {
+    use pigeon_ingest::backup_digest::BackupDigest;
+    use pigeon_ingest::immutable_multipart::{AHEAD, Checkpoint, PART_BYTES, PartAction};
+
+    let bytes = multipart_object(3, 77);
+    let part = |n: u32| {
+        let start = (n as usize - 1) * PART_BYTES as usize;
+        &bytes[start..(start + PART_BYTES as usize).min(bytes.len())]
+    };
+    let prefixes: Vec<BackupDigest> = (1..=4u32)
+        .scan(BackupDigest::default(), |d, n| {
+            let before = d.clone();
+            if n < 4 {
+                d.update(part(n)).unwrap();
+            }
+            Some(before)
+        })
+        .collect();
+    let prefix_of = |n: u32| prefixes[n as usize - 1].clone();
+    let etag = |n: u32| format!("{n:032x}");
+    let sha = pigeon_ingest::datastore::sha256_hex(&bytes);
+    let fresh = || {
+        Checkpoint::new(
+            pigeon_ingest::immutable_multipart::Write::new(
+                &blob_key(&sha),
+                bytes.len() as u64,
+                "c".repeat(64),
+            )
+            .unwrap(),
+        )
+    };
+
+    // Out of order with true prefixes: completes only once every part is in.
+    let mut cp = fresh();
+    for n in [4, 2, 3] {
+        let proof = cp.prove(n, part(n), Some(prefix_of(n))).unwrap();
+        assert_eq!(cp.pin_proof(&proof), Some(PartAction::Upload));
+        cp.confirm_proof(&proof, &etag(n)).unwrap();
+        assert!(cp.completion_xml().is_none());
+    }
+    // It survives a save and load mid-way.
+    let mut cp: Checkpoint = serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap();
+    let proof = cp.prove(1, part(1), None).unwrap();
+    assert_eq!(cp.pin_proof(&proof), Some(PartAction::Upload));
+    cp.confirm_proof(&proof, &etag(1)).unwrap();
+    let xml = cp.completion_xml().unwrap();
+    assert!(xml.contains("<PartNumber>4</PartNumber>"));
+    assert_eq!(cp.pin(2, part(2)), Some(PartAction::Replay));
+
+    // A false prefix for part 3 (the state of other bytes) pins, uploads, and never advances.
+    let mut cp = fresh();
+    let mut other = BackupDigest::default();
+    other.update(&vec![9u8; 2 * PART_BYTES as usize]).unwrap();
+    let liar = cp.prove(3, part(3), Some(other)).unwrap();
+    assert_eq!(cp.pin_proof(&liar), Some(PartAction::Upload));
+    cp.confirm_proof(&liar, &etag(3)).unwrap();
+    for n in [1, 2, 4] {
+        let proof = cp.prove(n, part(n), Some(prefix_of(n))).unwrap();
+        cp.pin_proof(&proof).unwrap();
+        cp.confirm_proof(&proof, &etag(n)).unwrap();
+    }
+    assert!(
+        cp.completion_xml().is_none(),
+        "a broken chain never completes"
+    );
+    // The true prefix for the same bytes is refused: the pin holds its stated prefix.
+    let honest = cp.prove(3, part(3), Some(prefix_of(3))).unwrap();
+    assert_eq!(cp.pin_proof(&honest), None);
+
+    // Other bytes for a pinned part, a wrong last part, a prefix of the wrong length, and a
+    // part too far ahead are refused.
+    let mut cp = fresh();
+    let p2 = cp.prove(2, part(2), Some(prefix_of(2))).unwrap();
+    cp.pin_proof(&p2).unwrap();
+    let mut changed = part(2).to_vec();
+    changed[5] ^= 1;
+    let p2x = cp.prove(2, &changed, Some(prefix_of(2))).unwrap();
+    assert_eq!(cp.pin_proof(&p2x), None);
+    let mut last = part(4).to_vec();
+    last[0] ^= 1;
+    assert!(cp.prove(4, &last, Some(prefix_of(4))).is_none());
+    assert!(cp.prove(3, part(3), Some(prefix_of(2))).is_none());
+    let unchained = cp.prove(3, part(3), None).unwrap();
+    assert_eq!(
+        cp.pin_proof(&unchained),
+        None,
+        "only the next part may come without a prefix"
+    );
+    let far = AHEAD + 2;
+    let size = u64::from(far) * PART_BYTES + 1;
+    let mut big = Checkpoint::new(
+        pigeon_ingest::immutable_multipart::Write::new(
+            &blob_key(&"d".repeat(64)),
+            size,
+            "c".repeat(64),
+        )
+        .unwrap(),
+    );
+    let zeros = BackupDigest::from_state_hex(
+        &BackupDigest::default().state_hex(),
+        u64::from(far - 1) * PART_BYTES,
+    )
+    .unwrap();
+    let proof = big.prove(far, part(1), Some(zeros)).unwrap();
+    assert_eq!(big.pin_proof(&proof), None, "too far ahead");
+
+    // A checkpoint the older Worker saved, with a pin of its next part, reads and completes.
+    let mut cp = fresh();
+    cp.pin(1, part(1)).unwrap();
+    let mut saved: serde_json::Value = serde_json::to_value(&cp).unwrap();
+    let ahead = saved.as_object_mut().unwrap().remove("ahead");
+    assert!(ahead.is_some());
+    saved["pending"] = serde_json::json!(pigeon_ingest::datastore::sha256_hex(part(1)));
+    let mut old: Checkpoint = serde_json::from_value(saved).unwrap();
+    assert_eq!(old.pin(1, part(1)), Some(PartAction::Upload));
+    for n in 1..=4 {
+        old.confirm(n, part(n), &etag(n)).unwrap();
+    }
+    assert!(old.completion_xml().is_some());
+}

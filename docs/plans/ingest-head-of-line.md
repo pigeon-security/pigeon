@@ -9,8 +9,8 @@ Related: [ingest-throughput.md](ingest-throughput.md) (the ordered coordinator),
 
 | Slice | What | Needs | State |
 | --- | --- | --- | --- |
-| a | Coordinator: a backlog separate from the in-flight window, a bound on large objects in flight, `head_blocked` and peak metrics | runner image + pin | built, landing |
-| b | Concurrent parts of one large file: chained SHA-256 states on the Data Worker, up to 4 parts per file from the runner | Data Worker (instance plan) + runner image | planned |
+| a | Coordinator: a backlog separate from the in-flight window, a bound on large objects in flight, `head_blocked` and peak metrics | runner image + pin | landed (`mYujg_63qc7nDuOd`) |
+| b | Concurrent parts of one large file: chained SHA-256 states on the Data Worker, up to 4 parts per file and 16 per runner | Data Worker (instance plan) + runner image | built, landing |
 
 ## Why
 
@@ -119,8 +119,13 @@ older runner sends no prefix: the Worker uses its verified state for the next pa
 now. Checkpoints already open in D1 read as before (the new fields default to empty).
 
 **Runner.** `put_multipart` reads parts in order, computes each prefix state as it goes, and
-hands each part to up to `parallel` uploader threads; the first failure stops the rest and the
-file fails (retried as today). Parts in flight are counted for `parts_in_flight_max`.
+hands each part to up to `parallel` uploader threads (`immutable_multipart::send_parts`); the
+first failure stops the rest and the file fails (retried as today: confirmed parts replay). At
+most `parallel + 1` part buffers per file are held. Parts in flight are counted for
+`parts_in_flight_max` and bounded at 16 across all of a runner's files (`MAX_PARTS_IN_FLIGHT`),
+because each is a 16 MiB request the Data Worker holds in memory while it writes it: with 8
+large files in flight, 16 parts rather than 32, so a Worker isolate (128 MB) that happens to
+serve several of them at once stays well inside its memory.
 
 ## Rollout
 

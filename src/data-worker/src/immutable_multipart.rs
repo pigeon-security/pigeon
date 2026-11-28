@@ -8,10 +8,12 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use pigeon_core::{s3, webauthn};
+use pigeon_ingest::backup_digest::BackupDigest;
 use pigeon_ingest::datastore;
 use pigeon_ingest::immutable_multipart::{
-    CANARY_BYTES, CANARY_RESULT, Checkpoint, Completion, PartAction, Reconciliation, Write,
-    canary_part, canary_sha256, completion_headers, is_canary_key, reconcile,
+    CANARY_BYTES, CANARY_RESULT, Checkpoint, Completion, PARALLEL, PART_BYTES, PREFIX_HEADER,
+    PartAction, Reconciliation, Write, canary_part, canary_sha256, completion_headers,
+    is_canary_key, reconcile,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -233,7 +235,7 @@ where
             return reply(409, "different upload already reserved");
         }
         return match old {
-            Saved::Open { .. } => reply(200, "open"),
+            Saved::Open { .. } => open_reply(),
             Saved::Published { .. } => reply(200, "published"),
             Saved::Starting { .. } => reply(409, "upload initiation unresolved"),
             Saved::Closed { .. } => reply(409, "upload closed"),
@@ -294,8 +296,18 @@ where
         upload.abort().await?;
         return reply(409, "multipart initiation checkpoint changed");
     }
-    reply(200, "open")
+    open_reply()
 }
+
+/// An open upload's answer: it takes up to [`PARALLEL`] parts at once, each with its prefix
+/// state (docs/plans/ingest-head-of-line.md, slice b). An older runner ignores `parallel`.
+fn open_reply() -> Result<Response> {
+    Ok(Response::from_json(&json!({ "state": "open", "parallel": PARALLEL }))?.with_status(200))
+}
+
+/// Times a part request reloads its checkpoint and applies its change again after another
+/// part of the same upload changed it first.
+const CAS_TRIES: u32 = 8;
 
 async fn part(
     request: &mut Request,
@@ -312,6 +324,17 @@ async fn part(
         .headers()
         .get("content-length")?
         .and_then(|s| s.parse::<u64>().ok());
+    // The SHA-256 state before the part, from a sender that sends parts concurrently.
+    let prefix = match request.headers().get(PREFIX_HEADER)? {
+        None => None,
+        Some(hex) => match number
+            .checked_sub(1)
+            .and_then(|before| BackupDigest::from_state_hex(&hex, u64::from(before) * PART_BYTES))
+        {
+            Some(prefix) => Some(prefix),
+            None => return reply(400, "invalid part prefix state"),
+        },
+    };
     let Some((_, Saved::Open { checkpoint, .. })) = load(db, slot).await? else {
         return reply(404, "no open upload");
     };
@@ -332,47 +355,105 @@ async fn part(
         }
         bytes.extend_from_slice(&chunk);
     }
-    put_part(db, bucket, slot, number, bytes).await
+    put_part(db, bucket, slot, number, bytes, prefix).await
 }
 
-/// Pins, uploads and confirms part `number` of the open upload in `slot`.
+/// Pins, uploads and confirms part `number` of the open upload in `slot`. Parts of one upload
+/// may arrive concurrently: each proves its bytes once, and on a checkpoint changed by another
+/// part reloads it and applies its own change again, a few times, before asking for a retry.
 async fn put_part(
     db: &D1Database,
     bucket: &Bucket,
     slot: &str,
     number: u32,
     bytes: Vec<u8>,
+    prefix: Option<BackupDigest>,
 ) -> Result<Response> {
-    let Some((before, Saved::Open { id, mut checkpoint })) = load(db, slot).await? else {
+    let Some((
+        mut before,
+        Saved::Open {
+            mut id,
+            mut checkpoint,
+        },
+    )) = load(db, slot).await?
+    else {
         return reply(404, "no open upload");
     };
-    match checkpoint.pin(number, &bytes) {
-        Some(PartAction::Replay) => return reply(200, "confirmed"),
-        Some(PartAction::Upload) => {}
-        None => return reply(409, "part sequence, size or digest does not match"),
-    }
-    let pinned = Saved::Open { id, checkpoint };
-    let raw = encode(&pinned)?;
-    if raw != before && !replace(db, slot, &before, &pinned).await? {
-        return reply(409, "multipart checkpoint advanced, retry the same part");
-    }
-    let Saved::Open { id, mut checkpoint } = pinned else {
-        return Err(fail("invalid pinned checkpoint"));
+    let Some(proof) = checkpoint.prove(number, &bytes, prefix) else {
+        return reply(409, "part sequence, size or digest does not match");
     };
+    // Pin before the provider write.
+    let mut tries = 0;
+    loop {
+        match checkpoint.pin_proof(&proof) {
+            Some(PartAction::Replay) => return reply(200, "confirmed"),
+            Some(PartAction::Upload) => {}
+            None => return reply(409, "part sequence, size or digest does not match"),
+        }
+        let pinned = Saved::Open { id, checkpoint };
+        let raw = encode(&pinned)?;
+        let written = raw == before || replace(db, slot, &before, &pinned).await?;
+        let Saved::Open {
+            id: i,
+            checkpoint: c,
+        } = pinned
+        else {
+            return Err(fail("invalid pinned checkpoint"));
+        };
+        (id, checkpoint) = (i, c);
+        if written {
+            before = raw;
+            break;
+        }
+        tries += 1;
+        if tries >= CAS_TRIES {
+            return reply(409, "multipart checkpoint advanced, retry the same part");
+        }
+        let Some((
+            b,
+            Saved::Open {
+                id: i,
+                checkpoint: c,
+            },
+        )) = load(db, slot).await?
+        else {
+            return reply(404, "no open upload");
+        };
+        (before, id, checkpoint) = (b, i, c);
+    }
     let upload = bucket.resume_multipart_upload(checkpoint.write.key(), &id)?;
     let uploaded = upload
         .upload_part(
             u16::try_from(number).map_err(|_| fail("invalid part number"))?,
-            bytes.clone(),
+            bytes,
         )
         .await?;
-    checkpoint
-        .confirm(number, &bytes, &uploaded.etag())
-        .ok_or_else(|| fail("R2 returned an invalid part receipt"))?;
-    if !replace(db, slot, &raw, &Saved::Open { id, checkpoint }).await? {
-        return reply(409, "multipart checkpoint advanced, retry the same part");
+    let etag = uploaded.etag();
+    let mut tries = 0;
+    loop {
+        checkpoint
+            .confirm_proof(&proof, &etag)
+            .ok_or_else(|| fail("R2 returned an invalid part receipt"))?;
+        let confirmed = Saved::Open { id, checkpoint };
+        if replace(db, slot, &before, &confirmed).await? {
+            return reply(200, "confirmed");
+        }
+        tries += 1;
+        if tries >= CAS_TRIES {
+            return reply(409, "multipart checkpoint advanced, retry the same part");
+        }
+        let Some((
+            b,
+            Saved::Open {
+                id: i,
+                checkpoint: c,
+            },
+        )) = load(db, slot).await?
+        else {
+            return reply(404, "no open upload");
+        };
+        (before, id, checkpoint) = (b, i, c);
     }
-    reply(200, "confirmed")
 }
 
 async fn complete(
@@ -671,7 +752,7 @@ async fn canary_upload(
     }
     let mut number = 1;
     while let Some(bytes) = canary_part(nonce, number) {
-        let (status, state) = state_of(put_part(db, bucket, slot, number, bytes).await).await;
+        let (status, state) = state_of(put_part(db, bucket, slot, number, bytes, None).await).await;
         if !check(
             checks,
             &format!("part {number}"),

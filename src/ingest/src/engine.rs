@@ -85,6 +85,11 @@ pub trait Dest: Sync {
     ) -> Result<Vec<Option<Known>>, Error> {
         Ok(vec![None; keys.len()])
     }
+    /// The most multipart parts it has had uploading at once, for the run's timings. None
+    /// counted by default.
+    fn parts_in_flight_max(&self) -> u64 {
+        0
+    }
     /// Writes a small object (a manifest part, a checkpoint, the status, the report).
     fn put_object(&self, key: &str, body: &[u8], content_type: &str) -> Result<(), Error>;
     /// Reads a small object, or none.
@@ -2035,9 +2040,12 @@ impl<'r, 'a> Engine<'r, 'a> {
     fn timings(&self) -> crate::timing::Timings {
         let r = self.r;
         let elapsed = r.clock.now_us().saturating_sub(self.started_us) / 1000;
-        self.sh
+        let mut t = self
+            .sh
             .stages
-            .snapshot(r.job.threads.clamp(1, MAX_THREADS as u32), elapsed)
+            .snapshot(r.job.threads.clamp(1, MAX_THREADS as u32), elapsed);
+        t.parts_in_flight_max = r.dest.parts_in_flight_max();
+        t
     }
 
     /// Writes `status.json`. A failed write is noted, not fatal.
