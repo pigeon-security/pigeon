@@ -253,6 +253,8 @@ fn job(run_id: &str, dry: bool, threads: u32) -> JobSpec {
         skip_over: None,
         shard: None,
         only_over: None,
+        only_keys: None,
+        revalidate: false,
     }
 }
 
@@ -2007,4 +2009,460 @@ fn ingest_stop_records_a_checkpoint_at_once() {
         report.counters.files + report.counters.members
     );
     assert!(dest.part_keys("stop-now").len() >= 2);
+}
+
+// ---- picking up failed files and skipping unchanged ones (docs/plans/ingest-retry.md) ----
+
+/// The still-failed keys of `runs` (oldest first) in `dest`, as the plan reads them from the
+/// runs' manifest parts.
+fn failed_of(dest: &MemDest, runs: &[&str]) -> BTreeMap<String, u64> {
+    let mut tally = pigeon_ingest::pickup::Failed::new();
+    for run in runs {
+        for key in dest.part_keys(run) {
+            tally.part(&String::from_utf8(dest.get(&key).unwrap()).unwrap());
+        }
+        tally.end_run();
+    }
+    tally.keys().clone()
+}
+
+/// Makes the uploads of the blob of `body` fail for the next `n` tries.
+fn fail_blob(dest: &MemDest, body: &[u8], n: u32) {
+    dest.fail_first
+        .lock()
+        .unwrap()
+        .insert(blob_key(&metrics(body).sha256), n);
+}
+
+fn numbered(n: u32, page: usize) -> MemSource {
+    let mut objs = BTreeMap::new();
+    for i in 0..n {
+        objs.insert(format!("k/{i:03}"), format!("file {i}\n").into_bytes());
+    }
+    MemSource {
+        objs,
+        page,
+        jitter_us: 50,
+    }
+}
+
+/// `only: "failed"` reads a chain of runs back: a key failed in an earlier run and taken
+/// without failure by a later one is not picked up; one that failed again is. The pick-up
+/// (fenced, so an older runner does nothing) takes exactly those keys, serially and in parallel.
+#[test]
+fn ingest_failed_pickup_takes_exactly_the_failed_keys_of_a_chain() {
+    use pigeon_ingest::manifest::fenced;
+    for threads in [1, 64] {
+        let source = numbered(40, 6);
+        let dest = MemDest::default();
+        // Run A ends after its first 20 keys; k/003 and k/007 fail (four tries each).
+        let partial = MemSource {
+            objs: source
+                .objs
+                .iter()
+                .take(20)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            page: 6,
+            jitter_us: 50,
+        };
+        fail_blob(&dest, b"file 3\n", 4);
+        fail_blob(&dest, b"file 7\n", 4);
+        let a = go(&job("a", false, threads), &partial, &dest);
+        assert_eq!(a.counters.failed, 2);
+        // Run B continues A; k/025 and k/031 fail.
+        let cp: Checkpoint =
+            serde_json::from_slice(&dest.get(&checkpoint_key("a")).unwrap()).unwrap();
+        fail_blob(&dest, b"file 25\n", 4);
+        fail_blob(&dest, b"file 31\n", 4);
+        let mut b = job("b", false, threads);
+        b.resume = Some(Resume {
+            run: "a".into(),
+            checkpoint: cp,
+        });
+        go(&b, &source, &dest);
+        let failed = failed_of(&dest, &["a", "b"]);
+        assert_eq!(
+            failed.keys().cloned().collect::<Vec<_>>(),
+            vec!["k/003", "k/007", "k/025", "k/031"]
+        );
+        assert_eq!(failed["k/003"], 7, "with its listed size");
+
+        // Pick-up C retries those four; k/007 fails again.
+        fail_blob(&dest, b"file 7\n", 4);
+        let (keys, bytes) = pigeon_ingest::pickup::chosen(&failed);
+        assert_eq!(bytes, 7 + 7 + 8 + 8);
+        let mut c = job("c", false, threads);
+        c.only_keys = Some(keys.clone());
+        c.resume = Some(fenced("b"));
+        let picked = go(&c, &source, &dest);
+        assert_eq!(picked.counters.listed, 4);
+        assert_eq!(picked.counters.uploaded, 3);
+        assert_eq!(picked.counters.failed, 1);
+        let got: Vec<String> = dest.lines("c").into_iter().map(|l| l.origin.key).collect();
+        assert_eq!(got, keys, "exactly the failed keys, in order");
+        // Across the chain only k/007 is still failed.
+        let left = failed_of(&dest, &["a", "b", "c"]);
+        assert_eq!(left.keys().cloned().collect::<Vec<_>>(), vec!["k/007"]);
+        // An older runner reads the job without only_keys: its fenced resume lists nothing.
+        let mut old = c.clone();
+        old.run = "c-old".into();
+        old.only_keys = None;
+        assert_eq!(go(&old, &source, &MemDest::default()).counters.listed, 0);
+    }
+}
+
+/// The pick-up of a sharded run takes the union of its shards' failures in one unsharded run.
+#[test]
+fn ingest_failed_pickup_unites_a_sharded_runs_shards() {
+    use pigeon_ingest::manifest::fenced;
+    use pigeon_ingest::shard::jobs;
+    let source = numbered(60, 7);
+    let dest = MemDest::default();
+    for i in [2u32, 11, 23, 37, 41, 58] {
+        fail_blob(&dest, format!("file {i}\n").as_bytes(), 4);
+    }
+    let shards = jobs(&job("sh", false, 8), 3);
+    for j in &shards {
+        go(j, &source, &dest);
+    }
+    let runs: Vec<&str> = shards.iter().map(|j| j.run.as_str()).collect();
+    let failed = failed_of(&dest, &runs);
+    assert_eq!(
+        failed.keys().cloned().collect::<Vec<_>>(),
+        vec!["k/002", "k/011", "k/023", "k/037", "k/041", "k/058"]
+    );
+    let mut pick = job("sh-retry", false, 8);
+    pick.only_keys = Some(failed.keys().cloned().collect());
+    pick.resume = Some(fenced("sh"));
+    let report = go(&pick, &source, &dest);
+    assert_eq!(report.counters.listed, 6);
+    assert_eq!(report.counters.uploaded, 6);
+    let mut all = runs.clone();
+    all.push("sh-retry");
+    assert!(failed_of(&dest, &all).is_empty());
+}
+
+/// The `only` argument: "failed", "too_large", both in a list; nothing else.
+#[test]
+fn ingest_only_argument_names_failed_and_too_large() {
+    use pigeon_capabilities::ingest::throughput::only_arg;
+    use serde_json::json;
+    let only = |v| only_arg(&json!({ "only": v }));
+    assert!(!only_arg(&json!({})).unwrap().any());
+    let f = only(json!("failed")).unwrap();
+    assert!(f.failed && !f.too_large);
+    let t = only(json!("too_large")).unwrap();
+    assert!(!t.failed && t.too_large);
+    let both = only(json!(["failed", "too_large"])).unwrap();
+    assert!(both.failed && both.too_large && both.any());
+    assert!(only(json!("everything")).is_err());
+    assert!(only(json!([])).is_err());
+    assert!(only(json!(["failed", 3])).is_err());
+    assert!(only(json!(true)).is_err());
+}
+
+/// A source whose listing carries an ETag per key, counting the objects opened.
+struct Tagged<'a> {
+    inner: &'a MemSource,
+    etags: HashMap<String, String>,
+    opened: Mutex<Vec<String>>,
+}
+
+impl Source for Tagged<'_> {
+    fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error> {
+        let mut page = self.inner.list(after, token)?;
+        for o in &mut page.objects {
+            o.etag = self.etags.get(&o.key).cloned();
+        }
+        Ok(page)
+    }
+    fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+        self.opened.lock().unwrap().push(key.to_string());
+        self.inner.open(key)
+    }
+}
+
+/// R2 in memory with the D1 index beside it, answering `sightings-many` as the Data Worker does.
+struct Indexed {
+    dest: MemDest,
+    db: Mutex<rusqlite::Connection>,
+    /// Answer every index lookup with an error (an older Data Worker).
+    broken: bool,
+    asked: AtomicU64,
+}
+
+impl Dest for Indexed {
+    fn head(&self, key: &str) -> Result<Option<Head>, Error> {
+        self.dest.head(key)
+    }
+    fn put_blob(
+        &self,
+        key: &str,
+        body: &mut dyn Read,
+        size: u64,
+        m: &Metrics,
+    ) -> Result<(), Error> {
+        self.dest.put_blob(key, body, size, m)
+    }
+    fn head_many(&self, keys: &[String]) -> Result<Vec<Option<Head>>, Error> {
+        self.dest.head_many(keys)
+    }
+    fn known_sources(
+        &self,
+        account: &str,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<Option<pigeon_ingest::unchanged::Known>>, Error> {
+        use pigeon_ingest::unchanged::{SightingsMany, reply, statements, valid_request};
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.broken {
+            return Err(Error::Dest("managed destination refused HTTP 403".into()));
+        }
+        assert!(valid_request(&SightingsMany {
+            account: account.into(),
+            bucket: bucket.into(),
+            keys: keys.to_vec(),
+        }));
+        let db = self.db.lock().unwrap();
+        let mut rows = Vec::new();
+        for s in statements(account, bucket, keys) {
+            assert!(s.params.len() <= pigeon_ingest::index::MAX_PARAMS);
+            rows.extend(sql_rows(&db, &s));
+        }
+        Ok(reply(keys, &rows).known)
+    }
+    fn put_object(&self, key: &str, body: &[u8], t: &str) -> Result<(), Error> {
+        self.dest.put_object(key, body, t)
+    }
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.dest.get_object(key)
+    }
+}
+
+fn go_indexed(job: &JobSpec, source: &dyn Source, dest: &Indexed) -> Report {
+    let mut report = run(&Run {
+        job,
+        source,
+        dest,
+        spool: &MemSpool,
+        clock: &Fixed,
+        stop: &AtomicBool::new(false),
+    })
+    .unwrap();
+    report.timings = None;
+    report
+}
+
+/// A first live run over 1,200 tagged objects (k/003 failing), indexed; then the source changes:
+/// k/001 gets new bytes of the same size (a new ETag), k/002's listing a new size under its old
+/// ETag, k/004 becomes a copy of k/000's bytes (a new ETag), and k/1200 is new.
+fn unchanged_setup() -> (MemSource, HashMap<String, String>, Indexed) {
+    let first = numbered(1_200, 97);
+    let etags: HashMap<String, String> = first
+        .objs
+        .keys()
+        .map(|k| (k.clone(), format!("\"{k}-v1\"")))
+        .collect();
+    let dest = Indexed {
+        dest: MemDest::default(),
+        db: Mutex::new(index_db()),
+        broken: false,
+        asked: AtomicU64::new(0),
+    };
+    fail_blob(&dest.dest, b"file 3\n", 4);
+    let source = Tagged {
+        inner: &first,
+        etags: etags.clone(),
+        opened: Mutex::new(Vec::new()),
+    };
+    let report = go_indexed(&job("first", false, 8), &source, &dest);
+    assert_eq!(report.counters.unchanged, 0, "nothing is indexed yet");
+    assert_eq!(report.counters.failed, 1);
+    index_run(&dest.db.lock().unwrap(), &dest.dest, "first", false, false);
+
+    let mut objs = first.objs.clone();
+    objs.insert("k/001".into(), b"FILE 1\n".to_vec());
+    objs.insert("k/002".into(), b"file 2 grew\n".to_vec());
+    objs.insert("k/004".into(), b"file 0\n".to_vec());
+    objs.insert("k/1200".into(), b"file 1200\n".to_vec());
+    let mut etags = etags;
+    etags.insert("k/001".into(), "\"k/001-v2\"".into());
+    etags.insert("k/004".into(), "\"k/004-v2\"".into());
+    etags.insert("k/1200".into(), "\"k/1200-v1\"".into());
+    (
+        MemSource {
+            objs,
+            page: 97,
+            jitter_us: 50,
+        },
+        etags,
+        dest,
+    )
+}
+
+/// An object is recorded `unchanged`, unread, only for the exact key, ETag and size of a live
+/// sighting of a stored blob; a new ETag or size, a sighting of a failed write, or revalidate
+/// reads it again. Serial and parallel engines decide the same, the counters and report say so,
+/// and an unchanged line makes no sighting.
+#[test]
+fn ingest_skips_unchanged_objects_by_key_etag_and_size() {
+    let mut runs = Vec::new();
+    for threads in [1, 64] {
+        let (objs, etags, dest) = unchanged_setup();
+        let source = Tagged {
+            inner: &objs,
+            etags,
+            opened: Mutex::new(Vec::new()),
+        };
+        let sightings_before = sql_count(
+            &dest.db.lock().unwrap(),
+            "SELECT COUNT(*) FROM index_sightings",
+        );
+        let report = go_indexed(&job("second", false, threads), &source, &dest);
+        let c = &report.counters;
+        assert_eq!(c.listed, 1_201);
+        // Every first-run object but k/001, k/002 (changed), k/003 (failed) and k/004 (new
+        // ETag): 1,196 unchanged, none of them read.
+        assert_eq!(c.unchanged, 1_196);
+        assert_eq!(
+            c.unchanged_bytes,
+            report.counters.listed_bytes - (7 + 12 + 7 + 7 + 10)
+        );
+        let mut opened = source.opened.lock().unwrap().clone();
+        opened.sort();
+        assert_eq!(opened, vec!["k/001", "k/002", "k/003", "k/004", "k/1200"]);
+        assert_eq!(c.bytes_read, 7 + 12 + 7 + 7 + 10);
+        // One lookup a listing page, in each run.
+        assert_eq!(dest.asked.load(Ordering::SeqCst), 13 + 13);
+        let lines = dest.dest.lines("second");
+        let of = |k: &str| lines.iter().find(|l| l.origin.key == k).unwrap().clone();
+        let same = of("k/000");
+        assert_eq!(
+            (same.verdict, same.reason),
+            (Verdict::Unchanged, Reason::SameSource)
+        );
+        assert_eq!(same.sha256, metrics(b"file 0\n").sha256);
+        assert_eq!(same.r2_key, Some(blob_key(&same.sha256)));
+        assert_eq!(same.origin.etag.as_deref(), Some("\"k/000-v1\""));
+        assert_eq!(of("k/001").verdict, Verdict::Upload);
+        assert_eq!(of("k/002").verdict, Verdict::Upload);
+        assert_eq!(
+            of("k/003").verdict,
+            Verdict::Upload,
+            "a failed write is read again"
+        );
+        // A copy of an unchanged object's bytes is a duplicate seen in this run.
+        assert_eq!(
+            (of("k/004").verdict, of("k/004").reason),
+            (Verdict::Duplicate, Reason::SeenInRun)
+        );
+        // Unchanged lines add no sightings; only the new object does.
+        index_run(&dest.db.lock().unwrap(), &dest.dest, "second", false, false);
+        let db = dest.db.lock().unwrap();
+        assert_eq!(
+            sql_count(&db, "SELECT COUNT(*) FROM index_sightings"),
+            sightings_before + 1
+        );
+        assert_eq!(
+            sql_count(
+                &db,
+                "SELECT COUNT(*) FROM index_sightings WHERE decision = 'unchanged'"
+            ),
+            0
+        );
+        drop(db);
+        runs.push((report, lines));
+    }
+    assert_eq!(runs[0], runs[1], "serial and parallel decide the same");
+
+    // revalidate reads every object; a dry run uses the index but indexes nothing.
+    for threads in [1, 64] {
+        let (objs, etags, dest) = unchanged_setup();
+        let source = Tagged {
+            inner: &objs,
+            etags: etags.clone(),
+            opened: Mutex::new(Vec::new()),
+        };
+        let mut again = job("again", false, threads);
+        again.revalidate = true;
+        let report = go_indexed(&again, &source, &dest);
+        assert_eq!(report.counters.unchanged, 0);
+        assert_eq!(source.opened.lock().unwrap().len(), 1_201);
+        assert_eq!(
+            dest.asked.load(Ordering::SeqCst),
+            13,
+            "only the first run asked"
+        );
+
+        let (objs, etags, dest) = unchanged_setup();
+        let source = Tagged {
+            inner: &objs,
+            etags,
+            opened: Mutex::new(Vec::new()),
+        };
+        let dry = go_indexed(&job("dry", true, threads), &source, &dest);
+        assert_eq!(dry.counters.unchanged, 1_196);
+        let before = sql_count(
+            &dest.db.lock().unwrap(),
+            "SELECT COUNT(*) FROM index_sightings",
+        );
+        index_run(&dest.db.lock().unwrap(), &dest.dest, "dry", true, false);
+        assert_eq!(
+            sql_count(
+                &dest.db.lock().unwrap(),
+                "SELECT COUNT(*) FROM index_sightings"
+            ),
+            before
+        );
+    }
+
+    // An older Data Worker refuses the lookup: after three refusals the run stops asking and
+    // reads everything, as before.
+    let (objs, etags, mut dest) = unchanged_setup();
+    dest.broken = true;
+    dest.asked.store(0, Ordering::SeqCst);
+    let source = Tagged {
+        inner: &objs,
+        etags,
+        opened: Mutex::new(Vec::new()),
+    };
+    let report = go_indexed(&job("old", false, 64), &source, &dest);
+    assert_eq!(report.counters.unchanged, 0);
+    assert_eq!(report.counters.listed, 1_201);
+    assert_eq!(dest.asked.load(Ordering::SeqCst), 3);
+}
+
+/// The rule itself: a non-empty, equal ETag and an equal size, with a real SHA-256.
+#[test]
+fn ingest_unchanged_rule_needs_etag_and_size() {
+    use pigeon_ingest::metrics::Kind;
+    use pigeon_ingest::unchanged::{Known, same};
+    let k = Known {
+        etag: Some("\"abc\"".into()),
+        size: 10,
+        sha256: "a".repeat(64),
+        blake3: "b".repeat(64),
+        mime: "text/plain".into(),
+        kind: Kind::Text,
+    };
+    assert!(same(&k, Some("\"abc\""), 10));
+    assert!(!same(&k, Some("\"abd\""), 10));
+    assert!(!same(&k, Some("\"abc\""), 11));
+    assert!(!same(&k, None, 10));
+    let no_etag = Known {
+        etag: None,
+        ..k.clone()
+    };
+    assert!(!same(&no_etag, None, 10));
+    let empty = Known {
+        etag: Some(String::new()),
+        ..k.clone()
+    };
+    assert!(!same(&empty, Some(""), 10));
+    let not_a_hash = Known {
+        sha256: "x".into(),
+        ..k.clone()
+    };
+    assert!(!same(&not_a_hash, Some("\"abc\""), 10));
 }

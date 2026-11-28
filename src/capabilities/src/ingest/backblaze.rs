@@ -378,11 +378,12 @@ pub(crate) async fn plan(
                     | "dry_run"
                     | "fingerprints"
                     | "shards"
+                    | "revalidate"
             )
         })
     }) {
         return Err(bad(
-            "The Backblaze plan takes the approved source, prefix, size, object count, continue, only, dry-run, fingerprint and shards options.",
+            "The Backblaze plan takes the approved source, prefix, size, object count, continue, only, dry-run, fingerprint, shards and revalidate options.",
         ));
     }
     let shards = shards_arg(args)?;
@@ -393,15 +394,30 @@ pub(crate) async fn plan(
     let objects_arg = throughput::objects_arg(args)?;
     let linked = cap.checked_link(env, record).await?;
     let store = data_store::store_name(record);
-    let only_large = throughput::only_arg(args)?;
+    let only = throughput::only_arg(args)?;
+    let only_large = only.too_large;
+    let revalidate = throughput::revalidate_arg(args)?;
     let mut picked = None;
+    let mut retried: Option<throughput::FailedPick> = None;
     let continued = match args.get("continue").filter(|v| !v.is_null()) {
         Some(prior) => {
             let prior = prior
                 .as_str()
                 .filter(|run| container_job::valid_run(run))
                 .ok_or_else(|| bad("continue must be a Backblaze run id"))?;
-            if let Some(parts) = shard_runs(env, &record.id, prior).await? {
+            if only.any() && shards > 1 {
+                return Err(bad("a pick-up is one run; it is not split"));
+            }
+            if only.failed && !only_large {
+                // A new run from the beginning taking only the keys that failed in `prior`'s
+                // chain (a sharded run: in every shard's), behind a fenced resume
+                // (docs/plans/ingest-retry.md). It is never a shard and is not split.
+                let found = throughput::failed(env, &linked, &store, &record.id, prior).await?;
+                let mut job = found.job.clone();
+                job.shard = None;
+                retried = Some(found);
+                Some((job, pigeon_ingest::manifest::fenced(prior)))
+            } else if let Some(parts) = shard_runs(env, &record.id, prior).await? {
                 return Err(bad(if only_large {
                     format!(
                         "run `{prior}` was split into {} shards; name one shard ({}): the \
@@ -416,18 +432,19 @@ pub(crate) async fn plan(
                         parts.join(", ")
                     )
                 }));
-            }
-            if only_large {
+            } else if only_large {
                 // A new run from the beginning taking only what `prior` skipped as too large,
                 // behind a fenced resume (docs/plans/multipart-enable.md). It covers the whole
-                // prefix, so it is never a shard and is not split.
-                if shards > 1 {
-                    return Err(bad("a too-large pick-up is one run; it is not split"));
-                }
+                // prefix, so it is never a shard and is not split. With `failed` too, it also
+                // takes the keys that failed in `prior`'s chain.
                 let found = throughput::too_large(&linked, &store, &record.id, prior).await?;
                 let mut job = found.job.clone();
                 job.shard = None;
                 picked = Some(found);
+                if only.failed {
+                    retried =
+                        Some(throughput::failed(env, &linked, &store, &record.id, prior).await?);
+                }
                 Some((job, pigeon_ingest::manifest::fenced(prior)))
             } else {
                 let continued =
@@ -440,9 +457,9 @@ pub(crate) async fn plan(
                 Some(continued)
             }
         }
-        None if only_large => {
+        None if only.any() => {
             return Err(bad(
-                "only \"too_large\" picks up a run's skipped files: pass continue: <that run>",
+                "only picks up a run's failed or skipped files: pass continue: <that run>",
             ));
         }
         None => None,
@@ -506,20 +523,26 @@ pub(crate) async fn plan(
     if expected.is_some_and(|total| total < bytes) {
         return Err(bad("size_bytes is below the sampled source size"));
     }
-    let (total, objects, extrapolated) = match &picked {
+    let (total, objects, extrapolated) = match (&picked, &retried) {
         // Only the skipped objects are read: their count from the report, their bytes from
-        // size_bytes or the listed ones scaled to the count.
-        Some(p) => (
-            expected.unwrap_or_else(|| {
-                p.listed_bytes
-                    .saturating_mul(p.count)
-                    .checked_div(p.listed)
-                    .unwrap_or(p.listed_bytes)
-            }),
-            p.count,
+        // size_bytes or the listed ones scaled to the count; and the failed ones, from their
+        // lines.
+        (Some(p), _) => (
+            expected
+                .unwrap_or_else(|| {
+                    p.listed_bytes
+                        .saturating_mul(p.count)
+                        .checked_div(p.listed)
+                        .unwrap_or(p.listed_bytes)
+                })
+                .saturating_add(retried.as_ref().map_or(0, |f| f.bytes)),
+            p.count + retried.as_ref().map_or(0, |f| f.keys.len() as u64),
             p.listed < p.count,
         ),
-        None => estimate::totals(count, bytes, listing.next.is_some(), expected, objects_arg),
+        (None, Some(f)) => (f.bytes.max(1), f.keys.len() as u64, false),
+        (None, None) => {
+            estimate::totals(count, bytes, listing.next.is_some(), expected, objects_arg)
+        }
     };
     let measured = throughput::measured(env, &linked, &store, &record.id, "cloudflare").await;
     let mut estimate =
@@ -562,7 +585,18 @@ pub(crate) async fn plan(
                 true,
                 throughput::live_cap(args)?,
             ),
-            None => throughput::live(args, dry_run, &listing, target.multipart)?,
+            None => match &retried {
+                Some(f) => pigeon_ingest::managed_destination::live_guard(
+                    dry_run,
+                    false,
+                    Some(total),
+                    total,
+                    f.largest,
+                    target.multipart,
+                    throughput::live_cap(args)?,
+                ),
+                None => throughput::live(args, dry_run, &listing, target.multipart)?,
+            },
         };
         match guarded {
             Ok(allowed) => live = Some(allowed),
@@ -650,9 +684,43 @@ pub(crate) async fn plan(
                 p.count, p.over, p.job.run
             ),
         ),
+        (None, Some(_)) if retried.is_some() => {}
         (None, Some((_, resume))) => lines.insert(0, throughput::continue_line(resume)),
         (None, None) => {}
     }
+    if let Some(f) = &retried {
+        let more = f.total - f.keys.len();
+        lines.insert(
+            usize::from(picked.is_some()),
+            format!(
+                "Retry the {} objects ({} listed bytes) that failed in run {} or the runs it \
+                 continues ({}) and that no later run took: list the prefix from the start and \
+                 take only those keys, passing over the rest unread{}. A runner image that \
+                 predates this lists nothing and stops (its resume is fenced).",
+                f.keys.len(),
+                f.bytes,
+                f.job.run,
+                f.runs.join(", "),
+                if more > 0 {
+                    format!(
+                        "; {more} more failed objects remain: pick up this run's failures \
+                         again after it"
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        );
+    }
+    lines.push(if revalidate {
+        "Read and hash every object again, even those the index knows unchanged (revalidate)."
+            .to_string()
+    } else {
+        "Record an object unchanged, without reading it, when the index holds a stored \
+         sighting of the same key with the same ETag and size (a runner image and Data Worker \
+         that predate this read it as before); revalidate: true reads every object."
+            .to_string()
+    });
     lines.push(throughput::time_line(&estimate));
     if let Some(allowed) = &live {
         lines.extend(allowed.notes.iter().cloned());
@@ -681,11 +749,25 @@ pub(crate) async fn plan(
         threads: throughput::CLOUDFLARE_THREADS,
         commit: resolved.revision,
         max_minutes: Some(max_minutes),
-        // Only what the prior run skipped, or (continuing such a run) only that again.
-        only_over: picked
-            .as_ref()
-            .map(|p| p.over)
-            .or_else(|| continued.as_ref().and_then(|(prior, _)| prior.only_over)),
+        // Only what the prior run skipped or failed, or (continuing such a run) only that
+        // again.
+        only_over: if only.any() {
+            picked.as_ref().map(|p| p.over)
+        } else {
+            continued.as_ref().and_then(|(prior, _)| prior.only_over)
+        },
+        only_keys: if only.any() {
+            retried.as_ref().map(|f| f.keys.clone())
+        } else {
+            continued
+                .as_ref()
+                .and_then(|(prior, _)| prior.only_keys.clone())
+        },
+        revalidate: revalidate
+            || (!only.any()
+                && continued
+                    .as_ref()
+                    .is_some_and(|(prior, _)| prior.revalidate)),
         resume: continued.map(|(_, resume)| resume),
         skip_over: live.and_then(|allowed| allowed.skip_over),
         shard: kept_shard,
@@ -1116,7 +1198,8 @@ fn pipeline_terminal(terminal: &Terminal) -> PipelineTerminal {
         counts: PipelineCounts {
             examined: counts.files.saturating_add(counts.members),
             stored: counts.uploaded,
-            duplicates: counts.duplicates,
+            // Unchanged objects are already stored, as duplicates are.
+            duplicates: counts.duplicates.saturating_add(counts.unchanged),
             failed: counts.failed,
             bytes_read: counts.bytes_read,
             bytes_written: counts.uploaded_bytes,

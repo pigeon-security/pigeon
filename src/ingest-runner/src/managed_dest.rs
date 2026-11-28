@@ -3,8 +3,27 @@
 use std::{io::Read, time::Duration};
 
 use pigeon_ingest::{
-    Error, decide::Head, engine::Dest, managed_destination as wire, metrics::Metrics,
+    Error,
+    decide::Head,
+    engine::Dest,
+    managed_destination as wire,
+    metrics::Metrics,
+    unchanged::{self, Known},
 };
+
+/// Waits before a payload write is sent again after the Data Worker answered 5xx or the request
+/// failed in transit: about half a minute in all, so a burst of D1 or Worker errors under load
+/// does not fail the file (docs/plans/ingest-retry.md; 306 files of a willowgraysen run failed
+/// with HTTP 500 in two bursts).
+const PUT_PAUSES_MS: [u64; 5] = [500, 1_500, 4_000, 8_000, 15_000];
+
+/// Whether a reply or failure is worth sending the same payload write again for.
+fn transient(result: &Result<ureq::Response, ureq::Error>) -> bool {
+    matches!(
+        result,
+        Err(ureq::Error::Status(500 | 502 | 503 | 504, _)) | Err(ureq::Error::Transport(_))
+    )
+}
 
 pub struct ManagedDest {
     target: String,
@@ -186,13 +205,22 @@ impl Dest for ManagedDest {
                 "managed payload has an unexpected length".into(),
             ));
         }
-        let reply = Self::check(
-            self.request("put-blob", key)
+        let mut pauses = PUT_PAUSES_MS.iter();
+        let result = loop {
+            let result = self
+                .request("put-blob", key)
                 .set(wire::SHA256, &metrics.sha256)
                 .set(wire::BLAKE3, &metrics.blake3)
-                .send_bytes(&bytes),
-        )?
-        .ok_or_else(|| Error::Dest("managed payload route is unavailable".into()))?;
+                .send_bytes(&bytes);
+            match pauses.next() {
+                Some(pause) if transient(&result) => {
+                    std::thread::sleep(Duration::from_millis(*pause))
+                }
+                _ => break result,
+            }
+        };
+        let reply = Self::check(result)?
+            .ok_or_else(|| Error::Dest("managed payload route is unavailable".into()))?;
         // The write is create-only: `created: false` is the same blob already stored.
         let status = reply.status();
         let receipt: serde_json::Value =
@@ -220,6 +248,32 @@ impl Dest for ManagedDest {
             return Err(Error::Dest("invalid managed existence batch reply".into()));
         }
         Ok(answer.heads)
+    }
+
+    fn known_sources(
+        &self,
+        account: &str,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<Option<Known>>, Error> {
+        if keys.is_empty() || keys.len() > unchanged::MANY {
+            return Err(Error::Dest("invalid managed sightings batch".into()));
+        }
+        let body = serde_json::to_vec(&unchanged::SightingsMany {
+            account: account.to_string(),
+            bucket: bucket.to_string(),
+            keys: keys.to_vec(),
+        })
+        .map_err(|_| Error::Dest("invalid managed sightings batch".into()))?;
+        let reply = Self::check(self.request("sightings-many", "").send_bytes(&body))?
+            .ok_or_else(|| Error::Dest("managed sightings batch is unavailable".into()))?;
+        let answer: unchanged::SightingsReply =
+            serde_json::from_slice(&Self::read(reply, unchanged::MANY_REPLY)?)
+                .map_err(|_| Error::Dest("invalid managed sightings reply".into()))?;
+        if answer.known.len() != keys.len() {
+            return Err(Error::Dest("invalid managed sightings reply".into()));
+        }
+        Ok(answer.known)
     }
 
     fn put_object(&self, key: &str, body: &[u8], _content_type: &str) -> Result<(), Error> {

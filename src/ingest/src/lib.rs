@@ -21,11 +21,13 @@ pub mod index;
 pub mod managed_destination;
 pub mod manifest;
 pub mod metrics;
+pub mod pickup;
 pub mod protocol;
 pub mod scaleway;
 pub mod shard;
 pub mod source_credentials;
 pub mod timing;
+pub mod unchanged;
 
 use std::fmt;
 

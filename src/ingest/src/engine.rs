@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +23,7 @@ use crate::manifest::{
 };
 use crate::metrics::{Hasher, Kind, Metrics, hamming, normalise};
 use crate::timing::{Stage, Stages};
+use crate::unchanged::Known;
 use crate::{Error, blob_key};
 
 /// One listed object.
@@ -73,6 +74,17 @@ pub trait Dest: Sync {
         size: u64,
         metrics: &Metrics,
     ) -> Result<(), Error>;
+    /// What the index knows of the top-level objects `keys` of source (`account`, `bucket`), in
+    /// order: a hint for skipping unchanged objects unread (docs/plans/ingest-retry.md). The
+    /// default knows nothing, so every object is read.
+    fn known_sources(
+        &self,
+        _account: &str,
+        _bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<Option<Known>>, Error> {
+        Ok(vec![None; keys.len()])
+    }
     /// Writes a small object (a manifest part, a checkpoint, the status, the report).
     fn put_object(&self, key: &str, body: &[u8], content_type: &str) -> Result<(), Error>;
     /// Reads a small object, or none.
@@ -214,11 +226,16 @@ const MAX_THREADS: usize = 256;
 const HEAD_BATCH: usize = 500;
 /// Most existence-check threads (and batches in flight) of the parallel engine.
 const MAX_LOOKUPS: usize = 8;
+/// Failed index lookups in a row after which a run stops asking (an older Data Worker, or no
+/// index), and reads every object as before.
+const INDEX_STRIKES: u32 = 3;
 
 /// What every thread of a run shares: the stage timings and the bytes staged in memory.
 struct Shared {
     stages: Stages,
     memory: Arc<AtomicU64>,
+    /// Index lookups that failed in a row.
+    index_strikes: AtomicU32,
 }
 
 impl Shared {
@@ -226,6 +243,7 @@ impl Shared {
         Self {
             stages: Stages::new(),
             memory: Arc::new(AtomicU64::new(0)),
+            index_strikes: AtomicU32::new(0),
         }
     }
 
@@ -385,9 +403,78 @@ struct Engine<'r, 'a> {
     last_error: Option<String>,
 }
 
-/// Whether this run passes over an object of `size` bytes unlisted (`job.only_over`).
-fn passed_over(r: &Run<'_>, size: u64) -> bool {
-    r.job.only_over.is_some_and(|min| size <= min)
+/// Whether this run takes listed object `o`: after its resume point `after`, of its shard, and
+/// one it picks up (`job.only_over`, `job.only_keys`).
+fn wanted(r: &Run<'_>, after: Option<&str>, o: &Object) -> bool {
+    after.is_none_or(|a| o.key.as_str() > a)
+        && crate::shard::takes(r.job, &o.key)
+        && r.job.takes(&o.key, o.size)
+}
+
+/// The source account and bucket (or root) of the run, as its lines record them.
+fn source_of(job: &JobSpec) -> (&str, &str) {
+    match &job.source {
+        SourceSpec::S3 {
+            account, bucket, ..
+        } => (account, bucket),
+        SourceSpec::Local { account, root } => (account, root),
+    }
+}
+
+/// The objects of `objects` the index knows unchanged (same key, ETag and size as a stored
+/// sighting), by key: asked in batches, one round trip each. None when the job revalidates, or
+/// after [`INDEX_STRIKES`] failed lookups in a row; a failed batch knows nothing, so its objects
+/// are read as before (docs/plans/ingest-retry.md).
+fn known_of<'o>(
+    r: &Run<'_>,
+    sh: &Shared,
+    objects: impl Iterator<Item = &'o Object>,
+) -> HashMap<String, Known> {
+    let mut out = HashMap::new();
+    if r.job.revalidate {
+        return out;
+    }
+    let asked: Vec<&Object> = objects
+        .filter(|o| o.etag.as_deref().is_some_and(|e| !e.is_empty()))
+        .collect();
+    let (account, bucket) = source_of(r.job);
+    for chunk in asked.chunks(crate::unchanged::MANY) {
+        if sh.index_strikes.load(Ordering::SeqCst) >= INDEX_STRIKES {
+            break;
+        }
+        let keys: Vec<String> = chunk.iter().map(|o| o.key.clone()).collect();
+        let answer = sh.timed(r, Stage::Lookup, 0, || {
+            r.dest.known_sources(account, bucket, &keys)
+        });
+        match answer {
+            Ok(known) if known.len() == chunk.len() => {
+                sh.index_strikes.store(0, Ordering::SeqCst);
+                for (o, k) in chunk.iter().zip(known) {
+                    if let Some(k) = k
+                        && crate::unchanged::same(&k, o.etag.as_deref(), o.size)
+                    {
+                        out.insert(o.key.clone(), k);
+                    }
+                }
+            }
+            _ => {
+                sh.index_strikes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    out
+}
+
+/// The metrics a known unchanged object records, as its first reading found them.
+fn known_metrics(k: &Known) -> Metrics {
+    Metrics {
+        size: k.size,
+        sha256: k.sha256.clone(),
+        blake3: k.blake3.clone(),
+        mime: k.mime.clone(),
+        kind: k.kind,
+        simhash: None,
+    }
 }
 
 /// Whether an object of `size` bytes is more than this run writes (`job.skip_over`).
@@ -648,8 +735,12 @@ fn worker(
     }
 }
 
-/// Objects handed to the pool to read, by sequence number, with their result once read.
-type Reading = BTreeMap<u64, (Object, Option<Result<Staged, Error>>)>;
+/// A listing page with what the index knows of its unchanged objects, from the lister thread.
+type Listed = Result<(Page, HashMap<String, Known>), Error>;
+
+/// Objects handed to the pool to read, by sequence number, with their result once read, and
+/// what the index knows of an unchanged one (not read).
+type Reading = BTreeMap<u64, (Object, Option<Result<Staged, Error>>, Option<Known>)>;
 
 /// The coordinator's side of the existence-check pool.
 struct Lookups {
@@ -685,6 +776,8 @@ enum Outcome {
     Failed(Option<Metrics>, Vec<Flag>, Error),
     /// Not read or not written, with the flags saying why.
     Skipped(Vec<Flag>),
+    /// Not read: the index knows it unchanged.
+    Unchanged(Known),
     Decided {
         metrics: Metrics,
         verdict: Verdict,
@@ -769,6 +862,10 @@ impl<'r, 'a> Engine<'r, 'a> {
                 if self.failures.len() < LIST_CAP {
                     self.failures.push(line.clone());
                 }
+            }
+            Verdict::Unchanged => {
+                self.counters.unchanged += 1;
+                self.counters.unchanged_bytes += line.size;
             }
             Verdict::Skipped => {
                 self.counters.skipped += 1;
@@ -1144,6 +1241,34 @@ impl<'r, 'a> Engine<'r, 'a> {
         self.after_key = Some(obj.key.clone());
     }
 
+    /// Records the line of an unchanged object (not read): its blob is stored, so a later
+    /// sighting of the same bytes in this run is a duplicate. The caller counts it as listed.
+    fn unchanged_line(&mut self, item: &Item<'_>, k: &Known) {
+        let m = known_metrics(k);
+        let line = self.make_line(
+            item,
+            Some(&m),
+            Verdict::Unchanged,
+            Reason::SameSource,
+            Vec::new(),
+            Vec::new(),
+            Some(blob_key(&k.sha256)),
+            None,
+        );
+        self.push_line(line, false);
+    }
+
+    /// Records a listed object the index knows unchanged, without reading it.
+    fn object_unchanged(&mut self, obj: &Object, k: &Known) {
+        let origin = self.origin_of(obj);
+        let item = top_item(&origin, obj);
+        self.counters.listed += 1;
+        self.counters.listed_bytes += obj.size;
+        self.unchanged_line(&item, k);
+        self.seen.insert(k.sha256.clone());
+        self.after_key = Some(obj.key.clone());
+    }
+
     /// Records one listed object whose bytes were read (or failed to be read): looks it up,
     /// decides, writes and opens it.
     fn object_staged(&mut self, obj: &Object, staged: Result<Staged, Error>) {
@@ -1366,6 +1491,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             match p.outcome {
                 Outcome::Failed(m, flags, e) => self.fail(&item, m.as_ref(), flags, e),
                 Outcome::Skipped(flags) => self.skip(&item, flags),
+                Outcome::Unchanged(k) => self.unchanged_line(&item, &k),
                 Outcome::Decided {
                     metrics,
                     verdict,
@@ -1420,7 +1546,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         while lookups.in_flight < lookups.threads {
             let mut want: Vec<String> = Vec::new();
             let mut batch = HashSet::new();
-            for (_, staged) in reading.values() {
+            for (_, staged, _) in reading.values() {
                 let Some(Ok(staged)) = staged else { continue };
                 let sha = &staged.metrics.sha256;
                 if !self.seen.contains(sha)
@@ -1461,6 +1587,25 @@ impl<'r, 'a> Engine<'r, 'a> {
             && let Some(mut entry) = reading.first_entry()
         {
             let seq = *entry.key();
+            // Unchanged: recorded in order without reading, once an upload of the same blob
+            // before it has its result (as the serial engine has it by then).
+            if let Some(k) = &entry.get().2 {
+                if uploading.contains_key(&k.sha256) {
+                    break;
+                }
+                let (obj, _, known) = entry.remove();
+                let Some(k) = known else { break };
+                self.seen.insert(k.sha256.clone());
+                pending.push_back(Pending {
+                    seq,
+                    obj,
+                    bytes_read: 0,
+                    outcome: Outcome::Unchanged(k),
+                    upload: Upload::None,
+                });
+                self.drain(pending)?;
+                continue;
+            }
             let (zip, waits, unanswered) = match entry.get_mut().1.as_mut() {
                 None => break,
                 Some(Err(_)) => (false, false, false),
@@ -1488,7 +1633,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             if unanswered && !zip {
                 break;
             }
-            let (obj, staged) = entry.remove();
+            let (obj, staged, _) = entry.remove();
             let Some(staged) = staged else { break };
             if too_large(self.r, obj.size) {
                 pending.push_back(Pending {
@@ -1531,13 +1676,13 @@ impl<'r, 'a> Engine<'r, 'a> {
         window: usize,
         tasks: mpsc::Sender<Task>,
         done: mpsc::Receiver<Done>,
-        pages: mpsc::Receiver<Result<Page, Error>>,
+        pages: mpsc::Receiver<Listed>,
         mut lookups: Lookups,
     ) -> Result<bool, Error> {
         let r = self.r;
         let stages = &self.sh.stages;
         let after = self.after_key.clone();
-        let mut queue: VecDeque<Object> = VecDeque::new();
+        let mut queue: VecDeque<(Object, Option<Known>)> = VecDeque::new();
         let mut listing = true;
         let mut first = true;
         let mut list_error = None;
@@ -1569,17 +1714,21 @@ impl<'r, 'a> Engine<'r, 'a> {
                     pages.try_recv()
                 };
                 match got {
-                    Ok(Ok(page)) => {
+                    Ok(Ok((page, mut known))) => {
                         if first {
                             first = false;
                             self.status(RunState::Running);
                         }
                         // A shard takes only its own keys (docs/plans/ingest-bytes.md).
-                        queue.extend(page.objects.into_iter().filter(|o| {
-                            after.as_deref().is_none_or(|a| o.key.as_str() > a)
-                                && crate::shard::takes(r.job, &o.key)
-                                && !passed_over(r, o.size)
-                        }));
+                        queue.extend(
+                            page.objects
+                                .into_iter()
+                                .filter(|o| wanted(r, after.as_deref(), o))
+                                .map(|o| {
+                                    let k = known.remove(&o.key);
+                                    (o, k)
+                                }),
+                        );
                     }
                     // Objects listed before the failure are still finished, as serially.
                     Ok(Err(e)) => {
@@ -1591,9 +1740,22 @@ impl<'r, 'a> Engine<'r, 'a> {
                 }
             }
             while !stopping && reading.len() + pending.len() < window {
-                let Some(obj) = queue.pop_front() else { break };
+                let Some((obj, known)) = queue.pop_front() else {
+                    break;
+                };
+                if known.is_some() {
+                    reading.insert(
+                        next_seq,
+                        (obj, Some(Err(Error::Io("not read".into()))), known),
+                    );
+                    next_seq += 1;
+                    continue;
+                }
                 if too_large(r, obj.size) {
-                    reading.insert(next_seq, (obj, Some(Err(Error::Io("not read".into())))));
+                    reading.insert(
+                        next_seq,
+                        (obj, Some(Err(Error::Io("not read".into()))), None),
+                    );
                     next_seq += 1;
                     continue;
                 }
@@ -1604,7 +1766,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                         size: obj.size,
                     })
                     .map_err(|_| Error::Io("the worker pool ended".into()))?;
-                reading.insert(next_seq, (obj, None));
+                reading.insert(next_seq, (obj, None, None));
                 next_seq += 1;
             }
             self.decide_ready(
@@ -1677,7 +1839,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         let task_rx = Mutex::new(task_rx);
         let (done_tx, done_rx) = mpsc::channel::<Done>();
         // One page listed ahead of the one being worked on.
-        let (page_tx, page_rx) = mpsc::sync_channel::<Result<Page, Error>>(1);
+        let (page_tx, page_rx) = mpsc::sync_channel::<Listed>(1);
         let (lookup_tx, lookup_rx) = mpsc::channel::<Vec<String>>();
         let lookup_rx = Mutex::new(lookup_rx);
         let lookup_threads = (threads / 8).clamp(2, MAX_LOOKUPS);
@@ -1705,7 +1867,26 @@ impl<'r, 'a> Engine<'r, 'a> {
                     });
                     let next = page.as_ref().ok().and_then(|p| p.next.clone());
                     let failed = page.is_err();
-                    if page_tx.send(page).is_err() || failed || r.stop.load(Ordering::SeqCst) {
+                    // Every key this run takes is listed: no need to list further.
+                    let past = page.as_ref().is_ok_and(|p| {
+                        p.objects
+                            .last()
+                            .is_some_and(|o| r.job.past_last_key(&o.key))
+                    });
+                    // The index lookups for this page, off the coordinator.
+                    let page = page.map(|p| {
+                        let known = known_of(
+                            r,
+                            sh,
+                            p.objects.iter().filter(|o| wanted(r, after.as_deref(), o)),
+                        );
+                        (p, known)
+                    });
+                    if page_tx.send(page).is_err()
+                        || failed
+                        || past
+                        || r.stop.load(Ordering::SeqCst)
+                    {
                         return;
                     }
                     match next {
@@ -1831,21 +2012,36 @@ impl<'r, 'a> Engine<'r, 'a> {
                 first = false;
                 self.status(RunState::Running);
             }
+            let known = known_of(
+                r,
+                self.sh,
+                page.objects
+                    .iter()
+                    .filter(|o| wanted(r, after.as_deref(), o)),
+            );
             for obj in &page.objects {
                 if r.stop.load(Ordering::SeqCst) {
                     return Ok(true);
                 }
-                if after.as_deref().is_some_and(|a| obj.key.as_str() <= a)
-                    || !crate::shard::takes(r.job, &obj.key)
-                    || passed_over(r, obj.size)
-                {
+                if !wanted(r, after.as_deref(), obj) {
                     continue;
                 }
-                self.object(obj);
+                match known.get(&obj.key) {
+                    Some(k) => self.object_unchanged(obj, k),
+                    None => self.object(obj),
+                }
                 if self.exhausted {
                     return Ok(true);
                 }
                 self.after_object()?;
+            }
+            // Every key this run takes is listed: no need to list further.
+            if page
+                .objects
+                .last()
+                .is_some_and(|o| r.job.past_last_key(&o.key))
+            {
+                return Ok(r.stop.load(Ordering::SeqCst));
             }
             match page.next {
                 Some(t) => token = Some(t),
@@ -1885,7 +2081,11 @@ impl<'r, 'a> Engine<'r, 'a> {
             top_duplicates: top,
             started_ms: self.started_ms,
             finished_ms,
-            files_per_s: rate(self.counters.listed.saturating_sub(self.base_listed)),
+            // Unchanged objects were not read: a rate for later estimates counts read ones.
+            files_per_s: rate(
+                (self.counters.listed.saturating_sub(self.counters.unchanged))
+                    .saturating_sub(self.base_listed),
+            ),
             bytes_per_s: rate(self.counters.bytes_read.saturating_sub(self.base_read)),
             continues: self.r.job.resume.as_ref().map(|r| r.run.clone()),
             too_large: self.too_large.clone(),
@@ -1936,7 +2136,7 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
             .job
             .resume
             .as_ref()
-            .filter(|r| !(run.job.only_over.is_some() && crate::manifest::is_fenced(r)))
+            .filter(|r| !(run.job.picks_up() && crate::manifest::is_fenced(r)))
             .map_or_else(Checkpoint::default, |r| Checkpoint {
                 seq: 0,
                 ..r.checkpoint.clone()
@@ -1949,7 +2149,7 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
         sh: &shared,
         started_us: run.clock.now_us(),
         base_read: cp.counters.bytes_read,
-        base_listed: cp.counters.listed,
+        base_listed: cp.counters.listed.saturating_sub(cp.counters.unchanged),
         counters: cp.counters,
         seq: cp.seq,
         after_key: cp.after_key,

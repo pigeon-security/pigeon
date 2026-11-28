@@ -1,7 +1,7 @@
 //! The only R2 authority available to a managed ingest runner.
 
 use futures_util::StreamExt;
-use pigeon_ingest::{decide::Head, managed_destination as wire};
+use pigeon_ingest::{decide::Head, managed_destination as wire, unchanged};
 use serde_json::json;
 use std::collections::HashMap;
 use worker::{
@@ -68,7 +68,29 @@ pub async fn ready(req: &mut Request, env: &Env) -> Result<Response> {
     )
 }
 
+/// Waits before a budget charge is tried again after D1 failed: a manifest part's index batch
+/// holds D1's writer for a while, and a charge that meets it should wait rather than fail the
+/// payload write with a 500 (docs/plans/ingest-retry.md).
+const CHARGE_PAUSES_MS: [u64; 3] = [100, 400, 1_200];
+
+/// [`charge_once`], tried again after each of [`CHARGE_PAUSES_MS`] when D1 fails.
 pub(crate) async fn charge(env: &Env, grant: &wire::Grant, bytes: u64) -> Result<bool> {
+    let mut pauses = CHARGE_PAUSES_MS.iter();
+    loop {
+        match charge_once(env, grant, bytes).await {
+            Ok(charged) => return Ok(charged),
+            Err(e) => match pauses.next() {
+                Some(ms) => {
+                    console_log!("budget charge failed, trying again: {e}");
+                    worker::Delay::from(std::time::Duration::from_millis(*ms)).await;
+                }
+                None => return Err(e),
+            },
+        }
+    }
+}
+
+async fn charge_once(env: &Env, grant: &wire::Grant, bytes: u64) -> Result<bool> {
     if now_ms() >= grant.expires_ms || bytes > grant.max_bytes {
         return Ok(false);
     }
@@ -198,6 +220,35 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
             };
             Response::from_json(&wire::HeadManyReply { heads })
         }
+        // Up to 500 source keys of the run's own source: what the index knows of each, for the
+        // runner to skip unchanged objects unread (docs/plans/ingest-retry.md). Before the index
+        // migration, or when D1 fails, nothing is known and every object is read.
+        "sightings-many" => {
+            let Some(body) = bounded_body(req, unchanged::MANY_BODY).await? else {
+                return error(413, "sightings batch too large");
+            };
+            let Ok(batch) = serde_json::from_slice::<unchanged::SightingsMany>(&body) else {
+                return error(400, "invalid sightings batch");
+            };
+            if !unchanged::valid_request(&batch) || !own_source(&bucket, &grant.run, &batch).await?
+            {
+                return error(403, "sightings batch outside grant");
+            }
+            let mut rows = Vec::new();
+            if crate::index_ready(env).await {
+                for s in unchanged::statements(&batch.account, &batch.bucket, &batch.keys) {
+                    match crate::store::rows(env, &s).await {
+                        Ok(found) => rows.extend(found),
+                        Err(e) => {
+                            console_log!("sightings lookup failed: {e}");
+                            rows.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            Response::from_json(&unchanged::reply(&batch.keys, &rows))
+        }
         "get" if key == pigeon_ingest::manifest::checkpoint_key(&grant.run) => {
             let Some(object) = bucket.get(&key).execute().await? else {
                 return error(404, "checkpoint absent");
@@ -234,7 +285,11 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
                 bounded_body(req, expected),
             )
             .await;
-            if !charged? {
+            // D1 still failing after the retries: a busy answer the runner tries again.
+            let Ok(charged) = charged else {
+                return error(503, "run write budget is busy");
+            };
+            if !charged {
                 return error(429, "run write budget exhausted");
             }
             let Some(body) = body? else {
@@ -326,6 +381,30 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
         }
         _ => error(403, "operation outside grant"),
     }
+}
+
+/// Whether `batch` asks about the source of run `run`'s job (written by core, never the runner).
+async fn own_source(bucket: &Bucket, run: &str, batch: &unchanged::SightingsMany) -> Result<bool> {
+    let Some(object) = bucket
+        .get(pigeon_ingest::manifest::job_key(run))
+        .execute()
+        .await?
+    else {
+        return Ok(false);
+    };
+    let Some(body) = object.body() else {
+        return Ok(false);
+    };
+    let Ok(job) = serde_json::from_slice::<pigeon_ingest::manifest::JobSpec>(&body.bytes().await?)
+    else {
+        return Ok(false);
+    };
+    Ok(match &job.source {
+        pigeon_ingest::manifest::SourceSpec::S3 {
+            account, bucket, ..
+        } => *account == batch.account && *bucket == batch.bucket,
+        pigeon_ingest::manifest::SourceSpec::Local { .. } => false,
+    })
 }
 
 /// The index's identities of the blob keys among `keys`, once the index migration is applied;

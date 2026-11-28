@@ -551,6 +551,12 @@ pub(super) async fn plan(
         shard: None,
         // A continuation of a run that took only large objects takes only those too.
         only_over: continued.as_ref().and_then(|(prior, _)| prior.only_over),
+        only_keys: continued
+            .as_ref()
+            .and_then(|(prior, _)| prior.only_keys.clone()),
+        revalidate: continued
+            .as_ref()
+            .is_some_and(|(prior, _)| prior.revalidate),
     };
     if continued
         .as_ref()
@@ -1135,7 +1141,7 @@ fn counts(report: &Report) -> PipelineCounts {
     PipelineCounts {
         examined: c.files.saturating_add(c.members),
         stored: c.uploaded,
-        duplicates: c.duplicates,
+        duplicates: c.duplicates.saturating_add(c.unchanged),
         failed: c.failed,
         bytes_read: c.bytes_read,
         bytes_written: c.uploaded_bytes,

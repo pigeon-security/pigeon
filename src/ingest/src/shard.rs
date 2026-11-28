@@ -88,6 +88,8 @@ pub fn add_counters(all: &[&Counters]) -> Counters {
         c.skipped += n.skipped;
         c.archives_opened += n.archives_opened;
         c.archives_not_opened += n.archives_not_opened;
+        c.unchanged += n.unchanged;
+        c.unchanged_bytes += n.unchanged_bytes;
     }
     c
 }

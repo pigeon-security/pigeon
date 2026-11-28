@@ -73,7 +73,10 @@ fn terminal(run: &RunRecord, outcome: PipelineOutcome, report: Option<Report>) -
             .files
             .saturating_add(report.counters.members),
         stored: report.counters.uploaded,
-        duplicates: report.counters.duplicates,
+        duplicates: report
+            .counters
+            .duplicates
+            .saturating_add(report.counters.unchanged),
         failed: report.counters.failed,
         bytes_read: report.counters.bytes_read,
         bytes_written: report.counters.uploaded_bytes,

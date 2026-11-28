@@ -179,6 +179,11 @@ ON CONFLICT DO NOTHING"
     let mut sightings = Vec::new();
     let mut hints = Vec::new();
     for l in lines {
+        // An unchanged line was decided from the sighting it would make (same id): it adds
+        // nothing (docs/plans/ingest-retry.md).
+        if l.verdict == Verdict::Unchanged {
+            continue;
+        }
         if proves_stored(l) {
             let key = l.r2_key.clone().unwrap_or_else(|| blob_key(&l.sha256));
             blobs.push(vec![

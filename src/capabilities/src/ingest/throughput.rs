@@ -66,6 +66,16 @@ pub(crate) fn plan_estimate(
 struct Counted {
     listed: u64,
     bytes_read: u64,
+    /// Listed but not read (docs/plans/ingest-retry.md): not part of a rate.
+    #[serde(default)]
+    unchanged: u64,
+}
+
+impl Counted {
+    /// The objects read (or tried): listed less unchanged.
+    fn read(&self) -> u64 {
+        self.listed.saturating_sub(self.unchanged)
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,7 +107,7 @@ fn rate_of(run: &str, report: Option<&[u8]>, status: Option<&[u8]>) -> Option<Me
         let end = r.finished_ms.unwrap_or(r.started_ms);
         return estimate::measure(
             run,
-            r.counters.listed,
+            r.counters.read(),
             r.counters.bytes_read,
             end - r.started_ms,
         );
@@ -106,7 +116,7 @@ fn rate_of(run: &str, report: Option<&[u8]>, status: Option<&[u8]>) -> Option<Me
     let end = s.updated_ms.unwrap_or(s.started_ms);
     estimate::measure(
         run,
-        s.counters.listed,
+        s.counters.read(),
         s.counters.bytes_read,
         end - s.started_ms,
     )
@@ -232,15 +242,226 @@ pub struct TooLarge {
     pub listed_bytes: u64,
 }
 
-/// The `only` argument: `Some(true)` for `"too_large"`, `None` when absent.
-pub(crate) fn only_arg(args: &Value) -> Result<bool> {
-    match args.get("only") {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::String(s)) if s == "too_large" => Ok(true),
-        Some(_) => Err(bad(
-            "only takes \"too_large\", with continue naming the run",
-        )),
+/// What a pick-up takes from the run it continues: the `only` argument.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Only {
+    /// The objects that failed in the run's chain (docs/plans/ingest-retry.md).
+    pub failed: bool,
+    /// The objects the run skipped as too large (docs/plans/multipart-enable.md).
+    pub too_large: bool,
+}
+
+impl Only {
+    /// Whether this is a pick-up at all.
+    pub fn any(self) -> bool {
+        self.failed || self.too_large
     }
+}
+
+/// The `only` argument: `"failed"`, `"too_large"` or a list of them; nothing when absent.
+pub fn only_arg(args: &Value) -> Result<Only> {
+    let refuse = || {
+        bad("only takes \"failed\", \"too_large\" or both in a list, with continue naming the run")
+    };
+    let names: Vec<&Value> = match args.get("only") {
+        None | Some(Value::Null) => return Ok(Only::default()),
+        Some(Value::Array(list)) if !list.is_empty() => list.iter().collect(),
+        Some(one @ Value::String(_)) => vec![one],
+        Some(_) => return Err(refuse()),
+    };
+    let mut only = Only::default();
+    for name in names {
+        match name.as_str() {
+            Some("failed") => only.failed = true,
+            Some("too_large") => only.too_large = true,
+            _ => return Err(refuse()),
+        }
+    }
+    Ok(only)
+}
+
+/// The `revalidate` argument: read and hash every object, even those the index knows unchanged.
+pub(crate) fn revalidate_arg(args: &Value) -> Result<bool> {
+    match args.get("revalidate") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad("revalidate must be true or false")),
+    }
+}
+
+/// Most runs a failed-only pick-up reads back through a chain of continuations.
+const MAX_CHAIN: usize = 64;
+/// Most manifest parts read of one run (5,000 lines each).
+const MAX_PARTS: u64 = 2_000;
+/// Manifest parts fetched at once.
+const PART_FETCHES: usize = 4;
+
+/// What `only: "failed"` picks up from an ended run and the runs it continues
+/// (docs/plans/ingest-retry.md).
+pub struct FailedPick {
+    /// The named run's job: the pick-up keeps its source and settings.
+    pub job: JobSpec,
+    /// The runs read, oldest first.
+    pub runs: Vec<String>,
+    /// The keys this pick-up takes (sorted, at most [`pigeon_ingest::pickup::MAX_KEYS`]).
+    pub keys: Vec<String>,
+    /// Every key still failed, of which `keys` are the first.
+    pub total: usize,
+    /// The listed bytes of `keys`, and the largest of them.
+    pub bytes: u64,
+    pub largest: u64,
+}
+
+/// Whether `run` has ended: it wrote its report, or its status went quiet.
+async fn ended(account: &pigeon_core::Account, bucket: &Bucket, run: &str) -> Result<bool> {
+    if r2::get(account, bucket, &manifest::report_key(run))
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let status = r2::get(account, bucket, &manifest::status_key(run)).await?;
+    let status: Option<Ended> = status.and_then(|b| serde_json::from_slice(&b).ok());
+    Ok(status.as_ref().is_none_or(|s| {
+        s.state == RunState::Done || s.updated_ms.unwrap_or(s.started_ms) < now_ms() - STALE_MS
+    }))
+}
+
+/// Appends the runs of `run`'s chain to `order`, oldest first: the run it continues (and that
+/// one's, and so on) before it, and a sharded run's shards (each with its own chain) for it.
+fn chain<'b>(
+    env: &'b Env,
+    account: &'b pigeon_core::Account,
+    bucket: &'b Bucket,
+    instance: &'b str,
+    run: String,
+    order: &'b mut Vec<String>,
+) -> futures_util::future::LocalBoxFuture<'b, Result<()>> {
+    use futures_util::FutureExt;
+    async move {
+        if order.contains(&run) {
+            return Ok(());
+        }
+        if order.len() >= MAX_CHAIN {
+            return Err(bad(format!(
+                "the chain of runs is longer than {MAX_CHAIN}; pick up a later run"
+            )));
+        }
+        if let Some(parts) = super::backblaze::shard_runs(env, instance, &run).await? {
+            for part in parts {
+                chain(env, account, bucket, instance, part, &mut *order).await?;
+            }
+        }
+        if let Some(bytes) = r2::get(account, bucket, &manifest::job_key(&run)).await? {
+            let job: JobSpec = serde_json::from_slice(&bytes)?;
+            if job.instance != instance || job.run != run {
+                return Err(bad(format!("run `{run}` belongs to another instance")));
+            }
+            if let Some(prev) = job.resume.as_ref().map(|r| r.run.clone()) {
+                chain(env, account, bucket, instance, prev, &mut *order).await?;
+            }
+        }
+        if !order.contains(&run) {
+            order.push(run);
+        }
+        Ok(())
+    }
+    .boxed_local()
+}
+
+/// Feeds every manifest part of `run` to `tally`, in order, a few fetched at once.
+async fn feed(
+    account: &pigeon_core::Account,
+    bucket: &Bucket,
+    run: &str,
+    tally: &mut pigeon_ingest::pickup::Failed,
+) -> Result<()> {
+    let mut seq = 0u64;
+    'parts: while seq < MAX_PARTS {
+        let keys: Vec<String> = (seq..seq + PART_FETCHES as u64)
+            .map(|s| manifest::part_key(run, s))
+            .collect();
+        let got =
+            futures_util::future::join_all(keys.iter().map(|k| r2::get(account, bucket, k))).await;
+        for part in got {
+            match part? {
+                Some(bytes) => tally.part(&String::from_utf8_lossy(&bytes)),
+                None => break 'parts,
+            }
+            seq += 1;
+        }
+    }
+    tally.end_run();
+    Ok(())
+}
+
+/// The objects still failed after run `prior` and every run of its chain: failed in some run and
+/// not taken without failure by a later one. A sharded run's shards are read too. `prior` (or
+/// each of its shards) must have ended.
+pub(crate) async fn failed(
+    env: &Env,
+    account: &pigeon_core::Account,
+    bucket: &str,
+    instance: &str,
+    prior: &str,
+) -> Result<FailedPick> {
+    let bucket = Bucket {
+        name: bucket.to_string(),
+        jurisdiction: None,
+    };
+    let job: JobSpec = match r2::get(account, &bucket, &manifest::job_key(prior)).await? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => return Err(bad(format!("run `{prior}` has no job.json"))),
+    };
+    if job.instance != instance || job.run != prior {
+        return Err(bad(format!("run `{prior}` belongs to another instance")));
+    }
+    let heads = super::backblaze::shard_runs(env, instance, prior)
+        .await?
+        .unwrap_or_else(|| vec![prior.to_string()]);
+    for head in &heads {
+        if !ended(account, &bucket, head).await? {
+            return Err(bad(format!(
+                "run `{head}` is still running; pick up its failed files once it has stopped"
+            )));
+        }
+    }
+    let mut order = Vec::new();
+    chain(
+        env,
+        account,
+        &bucket,
+        instance,
+        prior.to_string(),
+        &mut order,
+    )
+    .await?;
+    let mut tally = pigeon_ingest::pickup::Failed::new();
+    for run in &order {
+        feed(account, &bucket, run, &mut tally).await?;
+    }
+    let total = tally.keys().len();
+    if total == 0 {
+        return Err(bad(format!(
+            "no object failed in run `{prior}` or the runs it continues ({}) that a later run did not take",
+            order.join(", ")
+        )));
+    }
+    let (keys, bytes) = pigeon_ingest::pickup::chosen(tally.keys());
+    let largest = keys
+        .iter()
+        .filter_map(|k| tally.keys().get(k))
+        .copied()
+        .max()
+        .unwrap_or(0);
+    Ok(FailedPick {
+        job,
+        runs: order,
+        keys,
+        total,
+        bytes,
+        largest,
+    })
 }
 
 /// The too-large objects of run `prior`, from its job and report: the run must belong to

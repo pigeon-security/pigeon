@@ -43,6 +43,9 @@ pub enum Verdict {
     Failed,
     /// Not read, with a flag saying why (an encrypted member, a limit).
     Skipped,
+    /// Not read: the index holds a stored sighting of the same source key with the same ETag
+    /// and size, whose blob R2 holds (docs/plans/ingest-retry.md).
+    Unchanged,
 }
 
 /// Why, in one word, for the manifest and the report.
@@ -63,6 +66,8 @@ pub enum Reason {
     Error,
     /// Not opened, for a flag's reason.
     Flagged,
+    /// The same key, ETag and size as an indexed sighting of a stored blob.
+    SameSource,
 }
 
 /// One decision.

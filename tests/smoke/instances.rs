@@ -6646,6 +6646,8 @@ fn scaleway_owned_workflow_keeps_runner_grants_out_of_review_and_legacy_keys_out
         skip_over: None,
         shard: None,
         only_over: None,
+        only_keys: None,
+        revalidate: false,
     };
     let scoped = scaleway::owned_bootstrap(
         &job,

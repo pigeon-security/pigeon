@@ -115,6 +115,8 @@ pub fn job_spec(i: &JobInputs<'_>) -> JobSpec {
         skip_over: None,
         shard: None,
         only_over: None,
+        only_keys: None,
+        revalidate: false,
     }
 }
 

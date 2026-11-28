@@ -84,6 +84,16 @@ pub struct JobSpec {
     /// does nothing, rather than copy the whole prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_over: Option<u64>,
+    /// Only these source keys are taken (sorted, distinct); the rest are passed over unlisted
+    /// (docs/plans/ingest-retry.md, the failed-only pick-up). With [`JobSpec::only_over`] too, an
+    /// object is taken when either takes it. Like `only_over`, a job with it carries a
+    /// [`fenced`] `resume`, so a runner that predates it lists nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_keys: Option<Vec<String>>,
+    /// Read and hash every object even when the index says it is unchanged (same key, ETag and
+    /// size as a stored sighting; docs/plans/ingest-retry.md).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revalidate: bool,
 }
 
 /// One shard of a sharded run: the keys whose [`crate::shard::shard_of`] is `index` of `count`.
@@ -126,6 +136,35 @@ pub struct Resume {
 }
 
 impl JobSpec {
+    /// Whether this run takes a listed object of `key` and `size` (`only_keys`, `only_over`):
+    /// every object when it has neither.
+    pub fn takes(&self, key: &str, size: u64) -> bool {
+        match (&self.only_keys, self.only_over) {
+            (None, None) => true,
+            (Some(keys), over) => {
+                keys.binary_search_by(|k| k.as_str().cmp(key)).is_ok()
+                    || over.is_some_and(|min| size > min)
+            }
+            (None, Some(min)) => size > min,
+        }
+    }
+
+    /// Whether every object after `key` is passed over: the run takes only listed keys, none
+    /// of them after `key`, and no size pick-up.
+    pub fn past_last_key(&self, key: &str) -> bool {
+        self.only_over.is_none()
+            && self
+                .only_keys
+                .as_ref()
+                .is_some_and(|keys| keys.last().is_none_or(|last| last.as_str() <= key))
+    }
+
+    /// Whether this run picks up chosen objects from the start (`only_over` or `only_keys`), so
+    /// its [`fenced`] resume is not a place to resume from.
+    pub fn picks_up(&self) -> bool {
+        self.only_over.is_some() || self.only_keys.is_some()
+    }
+
     /// When the runner started at `started_ms` should stop itself: five minutes or a tenth of
     /// the approved time before its end, whichever is less. None with no approved time.
     pub fn stop_at_ms(&self, started_ms: i64) -> Option<i64> {
@@ -221,6 +260,12 @@ pub struct Counters {
     pub skipped: u64,
     pub archives_opened: u64,
     pub archives_not_opened: u64,
+    /// Objects not read because the index holds a stored sighting of the same key with the same
+    /// ETag and size (docs/plans/ingest-retry.md). Absent in older runs.
+    #[serde(default)]
+    pub unchanged: u64,
+    #[serde(default)]
+    pub unchanged_bytes: u64,
 }
 
 /// Where a run can resume from.
