@@ -65,7 +65,7 @@
       "on": true,
       "declared": true,
       "read_only": false,
-      "summary": "www.docs.example.org → https://docs.example.org/ · +1 more",
+      "summary": "www.docs.example.org → https://docs.example.org/ · old.docs.example.org → https://docs.example.org/archive/",
       "attention": null,
       "needs": [],
       "can_enable": false,
@@ -73,7 +73,7 @@
       "also_removes": []
     },
     {
-      "name": "cloud-gateway",
+      "name": "cloud",
       "title": "Cloud Gateway",
       "about": "Reach cloud providers through the Cloud Gateway",
       "adds": [],
@@ -126,8 +126,7 @@
       "can_enable": false,
       "can_disable": true,
       "also_removes": [
-        "data-ingest",
-        "data-email"
+        "data-ingest"
       ]
     },
     {

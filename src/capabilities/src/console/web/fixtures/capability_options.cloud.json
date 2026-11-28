@@ -1,6 +1,6 @@
 {
   "instance": "docs",
-  "capability": "cloud-gateway",
+  "capability": "cloud",
   "title": "Cloud Gateway",
   "about": "Reach cloud providers through the Cloud Gateway",
   "declared": false,
