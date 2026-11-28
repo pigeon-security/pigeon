@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use worker::{Env, Method, Result};
 
+use crate::console::options::{
+    Choices, Credential, Input, Kind, Pattern, Probe, Problem, Setting, State, hint, optional_mono,
+};
 use crate::console::write::Write;
 use crate::instances::record::Instance;
 use crate::{Context, users::directory};
@@ -15,6 +18,131 @@ use super::{bad, expected, for_write, open_pat, team};
 pub const STATUS: &str = "digitalocean_spaces_status";
 pub const VERIFY: &str = "digitalocean_spaces_verify";
 pub const SET_KEY: &str = "digitalocean-spaces-key-set";
+
+// ---- its options (console::options): the binding's three settings and its key ----
+
+/// The Spaces regions, as the region setting's choices: [`REGIONS`](pigeon_cloud::digitalocean_spaces::REGIONS)
+/// with a label each (the smoke test checks they are the same list).
+pub const REGION_CHOICES: &[(&str, &str)] = &[
+    ("ams3", "Amsterdam (ams3)"),
+    ("atl1", "Atlanta (atl1)"),
+    ("blr1", "Bangalore (blr1)"),
+    ("fra1", "Frankfurt (fra1)"),
+    ("lon1", "London (lon1)"),
+    ("mkc1", "Kansas City (mkc1)"),
+    ("nyc3", "New York (nyc3)"),
+    ("ric1", "Richmond (ric1)"),
+    ("sfo2", "San Francisco (sfo2)"),
+    ("sfo3", "San Francisco (sfo3)"),
+    ("sgp1", "Singapore (sgp1)"),
+    ("syd1", "Sydney (syd1)"),
+    ("tor1", "Toronto (tor1)"),
+];
+
+/// A binding with this region and prefix and `bucket`, checked as the platform checks one.
+fn valid(region: &str, bucket: &str, prefix: &str) -> bool {
+    Binding {
+        region: region.into(),
+        bucket: bucket.into(),
+        prefix: prefix.into(),
+    }
+    .validate()
+    .is_ok()
+}
+
+fn bucket_ok(s: &str) -> bool {
+    valid("nyc3", s, "")
+}
+
+fn prefix_ok(s: &str) -> bool {
+    valid("nyc3", "bucket", s)
+}
+
+const BUCKET: Pattern = Pattern {
+    regex: "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+    check: bucket_ok,
+};
+
+const PREFIX: Pattern = Pattern {
+    regex: "^[^\\u0000-\\u001f\\u007f-\\u009f]{0,1024}$",
+    check: prefix_ok,
+};
+
+/// The binding at `spaces`: region, bucket and prefix. Leaving all three blank keeps Spaces
+/// off (the record drops the empty `spaces`); region and bucket go together, which the
+/// record's own shape requires.
+pub const SETTINGS: [Setting; 3] = [
+    Setting {
+        path: "spaces.region",
+        label: "Spaces region",
+        hint: "Leave region and bucket blank to keep Spaces off.",
+        kind: Kind::Choice {
+            choices: Choices::Fixed(REGION_CHOICES),
+            default: None,
+        },
+        optional: true,
+        shown_if: None,
+    },
+    hint(
+        optional_mono("spaces.bucket", "Spaces bucket", BUCKET),
+        "Lowercase letters, digits and -, 3 to 63 characters.",
+    ),
+    hint(
+        optional_mono("spaces.prefix", "Spaces prefix", PREFIX),
+        "At most 1024 bytes, no control characters. Leave blank to check the bucket root.",
+    ),
+];
+
+/// The Spaces key: a read-only key limited to the bucket, shown once a bucket is set.
+pub const CREDENTIAL: Credential = Credential {
+    id: "spaces",
+    label: "Spaces key",
+    scope: "read-only, this bucket",
+    input: Input::Pair {
+        sep: ":",
+        first: "Access key ID",
+        second: "Secret access key",
+    },
+    shown_if: Some("spaces.bucket"),
+    status: Probe {
+        tool: STATUS,
+        at: "state",
+        states: &[
+            ("connected", State::Verified),
+            (
+                "unverified",
+                State::NeedsAction("The Spaces source changed. Replace the Spaces key."),
+            ),
+            ("missing", State::Missing),
+        ],
+    },
+    set: SET_KEY,
+    verify: Some(VERIFY),
+};
+
+/// The binding, as `Binding::validate` checks it, for a problem its three settings' own
+/// checks do not already name (they check the same: a supported region, a bucket name, a
+/// prefix). Named at `spaces`.
+pub fn rule(record: &Instance) -> Vec<Problem> {
+    let Some(spaces) = record
+        .capabilities
+        .get(super::NAME)
+        .and_then(|s| s.spaces.as_ref())
+    else {
+        return Vec::new();
+    };
+    let named = !REGION_CHOICES.iter().any(|(r, _)| *r == spaces.region)
+        || !bucket_ok(&spaces.bucket)
+        || !prefix_ok(&spaces.prefix);
+    match spaces.validate() {
+        Err(why) if !named => vec![Problem {
+            capability: super::NAME.into(),
+            path: "spaces".into(),
+            message: format!("Spaces: {why}."),
+        }],
+        _ => Vec::new(),
+    }
+}
 
 /// An enabled provider and a valid approved binding are both required.
 pub fn binding(record: &Instance) -> Option<&Binding> {

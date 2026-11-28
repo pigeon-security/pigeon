@@ -45,6 +45,7 @@ pub const DECLARED: &[(&str, &Options)] = &[
     ("redirects", &crate::instances::redirects::OPTIONS),
     ("ci", &crate::ci::OPTIONS),
     (crate::cloud_scope::NAME, &crate::cloud_scope::OPTIONS),
+    (crate::digitalocean::NAME, &crate::digitalocean::OPTIONS),
     (crate::data_store::NAME, &crate::data_store::OPTIONS),
     (crate::catalogue::JOBS, &crate::jobs_audit::OPTIONS),
     (crate::federation::NAME, &crate::federation::OPTIONS),
@@ -306,11 +307,16 @@ pub enum Check {
         id: &'static str,
         label: &'static str,
         tool: &'static str,
+        /// Offered only while the setting at this path (same capability) has a value: the
+        /// resolver leaves the check out of the drawer otherwise.
+        shown_if: Option<&'static str>,
     },
     /// Plan → approve with passkey → follow → cancel (the Droplet runner check).
     Planned {
         id: &'static str,
         label: &'static str,
+        /// As for `Read`.
+        shown_if: Option<&'static str>,
         /// The read that answers the plan and the last run.
         status: &'static str,
         start: &'static str,

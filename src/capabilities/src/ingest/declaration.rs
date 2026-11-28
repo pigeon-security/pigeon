@@ -184,6 +184,7 @@ pub const OPTIONS: Options = Options {
         id: "runs",
         label: "Last ingest run",
         tool: crate::jobs::LIST,
+        shown_if: None,
     }],
     rules: RULES,
 };

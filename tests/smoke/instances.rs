@@ -5859,7 +5859,17 @@ fn cloud_gateway_off_by_default_and_scoped_status_opt_in() {
 
 #[test]
 fn digitalocean_connection_uses_approved_instance_team_and_version() {
-    use pigeon_capabilities::catalogue::problems;
+    // The catalogue's problems and the declarations' (DigitalOcean's own settings), each
+    // declared one as `<path>: <message>`.
+    fn problems(r: &pigeon_capabilities::instances::record::Instance) -> Vec<String> {
+        let mut out = pigeon_capabilities::catalogue::problems(r);
+        out.extend(
+            pigeon_capabilities::console::options::problems(r)
+                .into_iter()
+                .map(|p| format!("{}: {}", p.path, p.message)),
+        );
+        out
+    }
     use pigeon_capabilities::console::write::{Step, action, digest};
     use pigeon_capabilities::digitalocean::{
         SET_TOKEN, STATUS, VERIFY, connection_status, matches_target, token_context, token_key,
@@ -5977,7 +5987,17 @@ fn digitalocean_connection_uses_approved_instance_team_and_version() {
 
 #[test]
 fn digitalocean_spaces_has_one_approved_instance_scope() {
-    use pigeon_capabilities::catalogue::problems;
+    // The catalogue's problems and the declarations' (DigitalOcean's own settings), each
+    // declared one as `<path>: <message>`.
+    fn problems(r: &pigeon_capabilities::instances::record::Instance) -> Vec<String> {
+        let mut out = pigeon_capabilities::catalogue::problems(r);
+        out.extend(
+            pigeon_capabilities::console::options::problems(r)
+                .into_iter()
+                .map(|p| format!("{}: {}", p.path, p.message)),
+        );
+        out
+    }
     use pigeon_capabilities::console::write::{Step, action};
     use pigeon_capabilities::digitalocean::{self, spaces};
     use pigeon_capabilities::instances::{record::Instance, tools::Scope};

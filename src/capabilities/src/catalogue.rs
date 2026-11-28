@@ -561,32 +561,25 @@ pub fn problems(record: &Instance) -> Vec<String> {
         {
             out.push(why);
         }
-        match (name.as_str(), record.capabilities[name].team_id.as_deref()) {
-            (crate::digitalocean::NAME, Some(id))
-                if pigeon_cloud::compute::is_digitalocean_team_id(id) => {}
-            (crate::digitalocean::NAME, _) => {
-                out.push("DigitalOcean requires a valid team_id.".into());
-            }
-            (_, Some(_)) => {
+        // DigitalOcean's own settings are checked by its declaration (`digitalocean::OPTIONS`);
+        // no other capability takes them.
+        if name != crate::digitalocean::NAME {
+            let settings = &record.capabilities[name];
+            if settings.team_id.is_some() {
                 out.push(format!(
                     "The capability \"{name}\" does not accept a team_id."
                 ));
             }
-            _ => {}
-        }
-        if let Some(spaces) = &record.capabilities[name].spaces {
-            if name != crate::digitalocean::NAME {
+            if settings.spaces.is_some() {
                 out.push(format!(
                     "The capability \"{name}\" does not accept a Spaces binding."
                 ));
-            } else if let Err(why) = spaces.validate() {
-                out.push(why.into());
             }
-        }
-        if name != crate::digitalocean::NAME && record.capabilities[name].droplet_health {
-            out.push(format!(
-                "The capability \"{name}\" does not accept Droplet health checks."
-            ));
+            if settings.droplet_health {
+                out.push(format!(
+                    "The capability \"{name}\" does not accept Droplet health checks."
+                ));
+            }
         }
         if name != crate::data_store::NAME
             && (record.capabilities[name].multipart_publisher.is_some()
