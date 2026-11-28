@@ -514,6 +514,7 @@ impl Service for Agents {
             capabilities: vec![CapabilityManifest {
                 name: NAME.into(),
                 versions: crate::versions(),
+                options: None,
                 tools: vec![
                     tool(
                         "ai_agents_start",

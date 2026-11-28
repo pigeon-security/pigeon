@@ -63,6 +63,7 @@ impl Service for CiGateway {
                 footprint: self.ci.footprint(),
                 secrets: self.ci.secrets(),
                 versions: crate::versions(),
+                options: None,
                 ..CapabilityManifest::default()
             }],
         }

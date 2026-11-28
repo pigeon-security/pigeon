@@ -86,7 +86,7 @@ impl Options {
 }
 
 /// How a capability is on for an instance.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum On {
     /// Its field holds `{state: "enabled"}` (publishing, source, ci, observability).
@@ -500,6 +500,8 @@ pub struct ChoiceAnswer {
 }
 
 /// A credential or a collection, resolved.
+// Answers are built once and serialized; boxing would only add noise.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConnectionAnswer {
@@ -547,6 +549,8 @@ pub struct ItemAnswer {
     pub credentials: Vec<CredentialAnswer>,
 }
 
+// Answers are built once and serialized; boxing would only add noise.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckAnswer {
@@ -628,9 +632,222 @@ pub struct Need {
 
 /// The problems declarations find in `record`: each declared setting of each capability the
 /// record has on, checked for its pattern, `max` and being set when required (and shown), then
-/// each declaration's `rules`. Phase 1 (with [`DECLARED`] empty) finds none.
+/// each declaration's `rules`. With [`DECLARED`] empty it finds none.
 pub fn problems(record: &Instance) -> Vec<Problem> {
-    let _ = record;
-    // Phase 1 fills this in (the server track); the shape above is the contract.
-    Vec::new()
+    let json = serde_json::to_value(record).unwrap_or(Value::Null);
+    let mut out = Vec::new();
+    for (name, options) in DECLARED {
+        out.extend(problems_of(record, &json, name, options));
+    }
+    out
+}
+
+/// The problems `options`, declared for `capability`, finds in `record` (`json`: the record as
+/// it serializes), when the record has it on.
+pub fn problems_of(
+    record: &Instance,
+    json: &Value,
+    capability: &str,
+    options: &Options,
+) -> Vec<Problem> {
+    if !crate::catalogue::is_on(record, json, capability, options.on) {
+        return Vec::new();
+    }
+    let base = at(json, &crate::catalogue::field_of(capability));
+    let mut out = Vec::new();
+    for setting in options.settings {
+        check_setting(capability, base, setting, "", &mut out);
+    }
+    for rule in options.rules {
+        out.extend(rule(record));
+    }
+    out
+}
+
+/// The value at dotted `path` under `v` (`""`: `v` itself); null when absent.
+pub fn at<'a>(v: &'a Value, path: &str) -> &'a Value {
+    static NULL: Value = Value::Null;
+    if path.is_empty() {
+        return v;
+    }
+    path.split('.')
+        .try_fold(v, |v, key| match v {
+            Value::Object(o) => o.get(key),
+            Value::Array(a) => key.parse::<usize>().ok().and_then(|i| a.get(i)),
+            _ => None,
+        })
+        .unwrap_or(&NULL)
+}
+
+/// Whether `v` counts as set: not null, not an empty string, list or map, not `false`.
+pub fn is_set(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    }
+}
+
+/// A rows setting's value as rows: a list as it is; a map as its entries, each with its key
+/// as the `key` column.
+pub fn rows_of(value: &Value, key: &str, map: bool) -> Vec<Value> {
+    match value {
+        Value::Array(a) => a.clone(),
+        Value::Object(o) if map => o
+            .iter()
+            .map(|(k, v)| {
+                let mut row = v.as_object().cloned().unwrap_or_default();
+                row.insert(key.to_string(), Value::String(k.clone()));
+                Value::Object(row)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A value as the text a pattern checks: a string, or a number or bool written out.
+fn text_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn join(prefix: &str, path: &str) -> String {
+    match (prefix.is_empty(), path.is_empty()) {
+        (true, _) => path.to_string(),
+        (false, true) => prefix.to_string(),
+        (false, false) => format!("{prefix}.{path}"),
+    }
+}
+
+/// Checks one setting of `capability` against `base` (the value its paths are under), naming
+/// problems at `prefix.path`.
+fn check_setting(
+    capability: &str,
+    base: &Value,
+    setting: &Setting,
+    prefix: &str,
+    out: &mut Vec<Problem>,
+) {
+    if let Some(gate) = setting.shown_if
+        && !is_set(at(base, gate))
+    {
+        return;
+    }
+    let path = join(prefix, setting.path);
+    let problem = |out: &mut Vec<Problem>, path: &str, message: String| {
+        out.push(Problem {
+            capability: capability.to_string(),
+            path: path.to_string(),
+            message,
+        })
+    };
+    let label = setting.label;
+    let value = at(base, setting.path);
+    // A toggle's `false` is written as absent: it is never missing.
+    if !is_set(value) {
+        if !setting.optional && !matches!(setting.kind, Kind::Toggle) {
+            problem(out, &path, format!("{label} is required."));
+        }
+        return;
+    }
+    let text_ok = |text: &str, pattern: &Option<Pattern>, max: u16| -> Option<String> {
+        if max > 0 && text.chars().count() > usize::from(max) {
+            return Some(format!("{label} is longer than {max} characters."));
+        }
+        if let Some(p) = pattern
+            && !(p.check)(text)
+        {
+            return Some(if setting.hint.is_empty() {
+                format!("{label} is not valid: {text}.")
+            } else {
+                format!("{label} is not valid: {text}. {}", setting.hint)
+            });
+        }
+        None
+    };
+    match setting.kind {
+        Kind::Text { pattern, max, .. } => match text_of(value) {
+            Some(text) => {
+                if let Some(why) = text_ok(&text, &pattern, max) {
+                    problem(out, &path, why);
+                }
+            }
+            None => problem(out, &path, format!("{label} must be text.")),
+        },
+        Kind::List { pattern, max, .. } => match value.as_array() {
+            Some(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let why = match text_of(item) {
+                        Some(text) => text_ok(&text, &pattern, max),
+                        None => Some(format!("{label} must be a list of text.")),
+                    };
+                    if let Some(why) = why {
+                        problem(out, &join(&path, &i.to_string()), why);
+                    }
+                }
+            }
+            None => problem(out, &path, format!("{label} must be a list.")),
+        },
+        Kind::Choice {
+            choices: Choices::Fixed(choices),
+        } => {
+            let text = text_of(value).unwrap_or_default();
+            if !choices.iter().any(|(v, _)| *v == text) {
+                problem(out, &path, format!("{label} cannot be {text}."));
+            }
+        }
+        Kind::Choice { .. } | Kind::Placement => {
+            if text_of(value).is_none() {
+                problem(out, &path, format!("{label} must be text."));
+            }
+        }
+        Kind::Toggle => {
+            if !value.is_boolean() {
+                problem(out, &path, format!("{label} must be true or false."));
+            }
+        }
+        Kind::Rows {
+            key,
+            map,
+            max,
+            columns,
+        } => {
+            let shaped = if map {
+                value.is_object()
+            } else {
+                value.is_array()
+            };
+            if !shaped {
+                let shape = if map { "a map" } else { "a list" };
+                problem(out, &path, format!("{label} must be {shape}."));
+                return;
+            }
+            let rows = rows_of(value, key, map);
+            if max > 0 && rows.len() > usize::from(max) {
+                problem(out, &path, format!("{label} has more than {max} rows."));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, row) in rows.iter().enumerate() {
+                let row_path = join(&path, &i.to_string());
+                if let Some(k) = text_of(at(row, key))
+                    && !seen.insert(k.to_ascii_lowercase())
+                {
+                    problem(
+                        out,
+                        &join(&row_path, key),
+                        format!("{label}: {k} appears more than once."),
+                    );
+                }
+                for column in columns {
+                    check_setting(capability, row, column, &row_path, out);
+                }
+            }
+        }
+    }
 }

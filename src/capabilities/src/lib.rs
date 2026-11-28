@@ -143,6 +143,13 @@ pub trait Capability {
     }
 
     /// The console sections it fills.
+    /// Its capability options declaration, serialized (docs/plans/capability-options.md), when
+    /// it has no line in `console::options::DECLARED`: what a remote Worker sends in its
+    /// manifest's `options`, checked as it was read. `None`: nothing declared here.
+    fn options(&self) -> Option<Value> {
+        None
+    }
+
     fn sections(&self) -> Vec<console::sections::Section> {
         Vec::new()
     }

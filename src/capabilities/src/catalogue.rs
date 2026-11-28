@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::console::options::On;
 use crate::instances::record::{AccountRef, Instance};
 
 /// Where a capability runs for an instance.
@@ -662,6 +663,275 @@ pub fn enabled(
         let name = c.name();
         if hosted_enabled(record, name) && !out.contains(&name) {
             out.push(name);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capability options (docs/plans/capability-options.md): how each capability is on, what it
+// needs, and what Disable also removes, for `capability_options` and `capabilities_options`.
+// ---------------------------------------------------------------------------------------------
+
+/// A capability an instance enables by a profile field of its record
+/// (`instances::tools::CAPABILITIES`), or one set by its field alone (redirects), with what the
+/// console's Capabilities view says of it.
+pub struct Profile {
+    pub name: &'static str,
+    /// Where it sits in the record, dotted.
+    pub field: &'static str,
+    pub on: On,
+    /// The capabilities it needs on beside it.
+    pub requires: &'static [&'static str],
+    /// What it does, when the catalogue has no entry for it.
+    pub about: &'static str,
+    /// What Disable does, in one sentence; empty: the generic sentence.
+    pub effect: &'static str,
+    /// What the record lacks before it can be on, in words; `None` when nothing.
+    pub needs: fn(&Instance) -> Option<&'static str>,
+    /// The list row's summary and the drawer's header facts, from the record.
+    pub facts: fn(&Instance) -> Vec<(String, String)>,
+}
+
+fn nothing(_: &Instance) -> Option<&'static str> {
+    None
+}
+
+fn no_facts(_: &Instance) -> Vec<(String, String)> {
+    Vec::new()
+}
+
+fn repo_text(record: &Instance) -> Option<String> {
+    use crate::instances::record::RepoRef;
+    let repo = serde_json::to_value(record.repo.as_ref()?).ok()?;
+    match record.repo.as_ref()? {
+        RepoRef::Artifacts { .. } => Some(format!(
+            "{}/{}",
+            repo["namespace"].as_str()?,
+            repo["repo"].as_str()?
+        )),
+        _ => repo["full_name"].as_str().map(str::to_string),
+    }
+}
+
+fn repository(record: &Instance) -> Vec<(String, String)> {
+    repo_text(record)
+        .map(|r| vec![("Repository".to_string(), r)])
+        .unwrap_or_default()
+}
+
+fn published_site(record: &Instance) -> Vec<(String, String)> {
+    match &record.publishing {
+        Some(pigeon_core::site_publish::Profile::Enabled { site }) => {
+            vec![("Site".to_string(), site.clone())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn served_by(record: &Instance) -> Vec<(String, String)> {
+    record
+        .worker
+        .iter()
+        .map(|w| ("Served by".to_string(), w.clone()))
+        .collect()
+}
+
+/// The capabilities a record enables by its profile fields, in the console's order.
+pub const PROFILES: &[Profile] = &[
+    Profile {
+        name: "publishing",
+        field: "site.publishing",
+        on: On::State,
+        requires: &[],
+        about: "Publish the instance's site from its repository",
+        effect: "",
+        needs: |r| r.sites.is_empty().then_some("a site in the record"),
+        facts: published_site,
+    },
+    Profile {
+        name: "site_passkeys",
+        field: "site.passkeys",
+        on: On::NonEmpty,
+        requires: &["publishing"],
+        about: "Gate a site's platform subdomains behind visitor passkeys",
+        effect: "",
+        needs: nothing,
+        facts: no_facts,
+    },
+    Profile {
+        name: "data-read",
+        field: "data.read",
+        on: On::State,
+        requires: &[crate::data_store::NAME],
+        about: "Read the objects of one approved bucket, beside the data store",
+        effect: "",
+        needs: nothing,
+        facts: no_facts,
+    },
+    Profile {
+        name: "source",
+        field: "repo.source",
+        on: On::State,
+        requires: &[],
+        about: "Mirror the instance's repository and read its files",
+        effect: "Stops reading the repository's files.",
+        needs: |r| r.repo.is_none().then_some("a repository in the record"),
+        facts: repository,
+    },
+    Profile {
+        name: "ci",
+        field: "ci",
+        on: On::State,
+        requires: &[],
+        about: "See CI jobs of the record's repository",
+        effect: "",
+        needs: |r| {
+            (!(is_home(r)
+                && matches!(
+                    r.repo,
+                    Some(crate::instances::record::RepoRef::Artifacts { .. })
+                )))
+            .then_some("a home-account Artifacts repository")
+        },
+        facts: repository,
+    },
+    Profile {
+        name: "observability",
+        field: "observability",
+        on: On::State,
+        requires: &[],
+        about: "Read Worker metrics, errors and cost",
+        effect: "",
+        needs: |r| r.worker.is_none().then_some("a Worker in the record"),
+        facts: served_by,
+    },
+    Profile {
+        name: "redirects",
+        field: "network.redirects",
+        on: On::NonEmpty,
+        requires: &[],
+        about: "Redirect hosts to other addresses",
+        effect: "Removes every redirect from the record. Their hosts stay attached to the \
+                 instance's Worker: pigeon never detaches them.",
+        needs: |r| {
+            if r.zones.is_empty() {
+                Some("a zone in the record")
+            } else if r.worker.is_none() {
+                Some("a Worker in the record")
+            } else {
+                None
+            }
+        },
+        facts: served_by,
+    },
+];
+
+/// The profile capability `name`, if it is one.
+pub fn profile(name: &str) -> Option<&'static Profile> {
+    PROFILES.iter().find(|p| p.name == name)
+}
+
+/// Where capability `name`'s settings sit in the record, dotted: its profile field, its
+/// catalogue entry's `field`, else `capabilities.<name>`.
+pub fn field_of(name: &str) -> String {
+    match profile(name) {
+        Some(p) => p.field.to_string(),
+        None => crate::instances::layout::path_of(name).join("."),
+    }
+}
+
+/// How capability `name` is on: as its declaration says, else as its profile does, else by
+/// its catalogue entry.
+pub fn on_of(name: &str) -> On {
+    crate::console::options::declared(name)
+        .map(|o| o.on)
+        .or_else(|| profile(name).map(|p| p.on))
+        .unwrap_or(On::Entry)
+}
+
+/// Whether capability `name` is on for `record` (`json`: the record as it serializes), when it
+/// is on as `on` says. A profile capability also needs each it requires on (site passkeys need
+/// publishing); a catalogue entry is on as [`hosted_enabled`] says.
+pub fn is_on(record: &Instance, json: &serde_json::Value, name: &str, on: On) -> bool {
+    let field = crate::console::options::at(json, &field_of(name));
+    let own = match on {
+        On::State => field["state"] == "enabled",
+        On::NonEmpty => crate::console::options::is_set(field),
+        On::Entry => match find(name) {
+            Some(_) => hosted_enabled(record, name),
+            None => crate::console::options::is_set(field),
+        },
+    };
+    own && profile(name).is_none_or(|p| p.requires.iter().all(|r| is_on(record, json, r, on_of(r))))
+}
+
+/// What capability `name` needs before it can be on for `record`: each capability it requires
+/// that is not on (`capability` set), and what the record lacks (`capability` null).
+pub fn needs(
+    record: &Instance,
+    json: &serde_json::Value,
+    name: &str,
+) -> Vec<crate::console::options::Need> {
+    use crate::console::options::Need;
+    let requires = profile(name)
+        .map(|p| p.requires)
+        .or_else(|| find(name).map(|e| e.requires))
+        .unwrap_or(&[]);
+    let mut out: Vec<Need> = requires
+        .iter()
+        .filter(|r| !is_on(record, json, r, on_of(r)))
+        .map(|r| Need {
+            capability: Some((*r).to_string()),
+            why: format!("Needs {r} on beside it."),
+        })
+        .collect();
+    if let Some(why) = profile(name).and_then(|p| (p.needs)(record)) {
+        out.push(Need {
+            capability: None,
+            why: format!("Needs {why}."),
+        });
+    }
+    // Jobs on a linked instance keeps its audit records in a bucket of the instance's own
+    // account (`record::validate`), so it needs the account linked.
+    if name == JOBS
+        && !is_home(record)
+        && !matches!(
+            &record.account,
+            AccountRef::Linked {
+                account_id: Some(_)
+            }
+        )
+    {
+        out.push(Need {
+            capability: None,
+            why: "Needs a linked Cloudflare account, for its audit bucket.".into(),
+        });
+    }
+    out
+}
+
+/// The capabilities Disable of `name` also removes: those that require it (by their catalogue
+/// entry or profile), transitively, in catalogue then profile order.
+pub fn dependents(name: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut todo = vec![name.to_string()];
+    while let Some(n) = todo.pop() {
+        let direct = CATALOGUE
+            .iter()
+            .filter(|e| e.requires.contains(&n.as_str()))
+            .map(|e| e.name)
+            .chain(
+                PROFILES
+                    .iter()
+                    .filter(|p| p.requires.contains(&n.as_str()))
+                    .map(|p| p.name),
+            );
+        for d in direct {
+            if d != name && !out.contains(&d) {
+                out.push(d);
+                todo.push(d.to_string());
+            }
         }
     }
     out

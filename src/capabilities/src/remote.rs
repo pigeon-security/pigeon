@@ -177,6 +177,10 @@ pub struct Remote {
     tools: Vec<Tool>,
     routes: Vec<&'static str>,
     contextual: bool,
+    /// Its options declaration as checked on read (`options_read::validate_remote`), and why
+    /// any part of what it sent was dropped.
+    options: Option<Value>,
+    dropped: Vec<String>,
 }
 
 impl Remote {
@@ -192,6 +196,17 @@ impl Remote {
             })
             .collect();
         let routes = spec.routes.iter().map(|r| intern(r)).collect();
+        // A declaration is never trusted as sent: unknown reads and writes are dropped, and
+        // said, here and by `options_dropped`.
+        let (options, dropped) = match &spec.options {
+            Some(sent) => crate::console::options_read::validate_remote(&spec.name, sent),
+            None => (None, Vec::new()),
+        };
+        // Logged only in the Workers runtime: natively (the smoke suite) there is no console.
+        #[cfg(target_arch = "wasm32")]
+        for why in &dropped {
+            worker::console_log!("capability options dropped: {why}");
+        }
         Self {
             binding: binding.binding,
             worker: binding.worker,
@@ -200,7 +215,14 @@ impl Remote {
             tools,
             routes,
             contextual: false,
+            options,
+            dropped,
         }
+    }
+
+    /// Why parts of the options declaration the Worker sent were dropped as it was read.
+    pub fn options_dropped(&self) -> &[String] {
+        &self.dropped
     }
 
     /// Asks the bound Worker; the caller is signed only when one is given.
@@ -541,6 +563,10 @@ impl Capability for Remote {
 
     fn versions(&self) -> Vec<pigeon_core::versions::Component> {
         self.spec.versions.clone()
+    }
+
+    fn options(&self) -> Option<Value> {
+        self.options.clone()
     }
 
     fn sections(&self) -> Vec<Section> {

@@ -1626,6 +1626,35 @@ impl Capability for Instances {
                 }),
             },
             Tool {
+                name: crate::console::options_read::DRAWER,
+                description: "What one capability lets a person set on one instance, resolved \
+                              from its declaration and the approved record: each setting with \
+                              its value, rules (pattern, maximum, required) and choices; each \
+                              credential's state (never a value); each check; what Disable \
+                              removes; and the record's problems on its settings. Read it \
+                              before `instance_propose` to know which settings exist. Read-only.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "instance": { "type": "string", "description": "The instance's id." },
+                        "capability": { "type": "string", "description": "The capability's name, such as `redirects`." }
+                    },
+                    "required": ["instance", "capability"]
+                }),
+            },
+            Tool {
+                name: crate::console::options_read::LIST,
+                description: "Every capability of one instance, as the console's Capabilities \
+                              list shows it: whether it is on, its summary, what needs \
+                              attention, what it needs before it can be enabled, and what \
+                              Disable also removes. Read-only.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "instance": { "type": "string", "description": "The instance's id." } },
+                    "required": ["instance"]
+                }),
+            },
+            Tool {
                 name: "instance_plan",
                 description: "Dry run of what an instance needs in its account: its R2 \
                               bucket, its site Worker and the Worker's workers.dev preview, \
@@ -1741,6 +1770,12 @@ impl Capability for Instances {
             match tool {
                 "instances_list" => Ok(to_value(listed(cx).await?)),
                 manifest::TOOL => manifest::console_manifest(cx, args).await,
+                crate::console::options_read::DRAWER => {
+                    crate::console::options_read::capability_options(cx, args).await
+                }
+                crate::console::options_read::LIST => {
+                    crate::console::options_read::capabilities_options(cx, args).await
+                }
                 "instance_propose" => self.propose(cx, args).await,
                 "instance_plan" => self.plan(cx, args).await,
                 "instance_subdomains" => subdomains(cx.env, &self.zone).await,

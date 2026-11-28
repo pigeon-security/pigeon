@@ -1127,6 +1127,12 @@ pub fn validate(instance: &Instance, others: &[Instance], rules: &Rules) -> Vec<
     check_worker(instance, others, rules, &mut problems);
     check_redirects(instance, others, rules, &mut problems);
     problems.extend(crate::catalogue::problems(instance));
+    // What each capability's declared settings and rules find (console::options).
+    problems.extend(
+        crate::console::options::problems(instance)
+            .into_iter()
+            .map(|p| p.message),
+    );
     for (capability, settings) in &instance.capabilities {
         if let Some(bucket) = &settings.audit_bucket
             && (capability != "jobs"

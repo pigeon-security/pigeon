@@ -134,6 +134,9 @@ mod models;
 /// Observability settings and monitors on every Worker.
 #[path = "smoke/observability.rs"]
 mod observability;
+/// Capability options: declarations, their validation and the resolver.
+#[path = "smoke/options.rs"]
+mod options;
 /// Policy decisions, the git proxy's push rules and tool-call approvals.
 #[path = "smoke/policy.rs"]
 mod policy;
