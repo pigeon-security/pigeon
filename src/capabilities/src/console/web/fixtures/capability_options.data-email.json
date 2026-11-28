@@ -72,11 +72,13 @@
       "choices": [
         {
           "value": "inline",
-          "label": "Inline"
+          "label": "Inline",
+          "json": "inline"
         },
         {
           "value": "own_worker",
-          "label": "Separate Worker"
+          "label": "Separate Worker",
+          "json": "own_worker"
         }
       ],
       "key": null,

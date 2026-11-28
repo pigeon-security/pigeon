@@ -56,11 +56,13 @@
           "choices": [
             {
               "value": "docs",
-              "label": "docs"
+              "label": "docs",
+              "json": "docs"
             },
             {
               "value": "staging",
-              "label": "staging"
+              "label": "staging",
+              "json": "staging"
             }
           ],
           "key": null,

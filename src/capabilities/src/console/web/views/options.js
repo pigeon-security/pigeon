@@ -163,9 +163,12 @@
     };
   }
 
-  // The record value of a cell or setting the person set: blank is absent (false, like the
-  // record, is absent too); a choice keeps the JSON type the record already uses there.
-  function recordValue(kind, v, like) {
+  // The record value of a cell or setting the person set: a choice writes its `json`, the value
+  // as the record stores it (null: absent); otherwise blank is absent (false, like the record,
+  // is absent too), and a value keeps the JSON type the record already uses there.
+  function recordValue(s, v, like) {
+    const choice = v == null ? null : (s?.choices || []).find((c) => c.value === String(v));
+    if (choice && Object.hasOwn(choice, "json")) return choice.json == null ? undefined : choice.json;
     if (blank(v)) return undefined;
     if (typeof like === "number" && typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v)) return Number(v);
     if (typeof like === "boolean" && (v === "true" || v === "false")) return v === "true";
@@ -179,7 +182,7 @@
       const row = r.from !== null && original[r.from] ? clone(original[r.from]) : {};
       for (const c of s.columns) {
         if (!r.edited.has(c.path)) continue;
-        const v = recordValue(c.kind, r.values[c.path], like(c.path));
+        const v = recordValue(c, r.values[c.path], like(c.path));
         if (v === undefined) delete row[c.path];
         else row[c.path] = v;
       }
@@ -470,7 +473,7 @@
         for (const { s, f } of controls) {
           if (!f.changed() || !shownNow(s)) continue;
           const was = edits.getAt(record, s.record_path);
-          const v = s.kind === "rows" ? rowsValue(s, f.rows(), was) : recordValue(s.kind, f.value(), was);
+          const v = s.kind === "rows" ? rowsValue(s, f.rows(), was) : recordValue(s, f.value(), was);
           if (v === undefined) edits.delAt(out, s.record_path);
           else edits.setAt(out, s.record_path, v);
         }
@@ -482,7 +485,7 @@
             const item = clone(edits.getAt(record, at)) || {};
             for (const [path, value] of Object.entries(e.values)) {
               if (JSON.stringify(blank(value) ? null : value) === JSON.stringify(blank(e.was[path]) ? null : e.was[path]) && !e.add) continue;
-              const v = recordValue("", value, edits.getAt(item, path));
+              const v = recordValue(conn.item.find((s) => s.record_path === path), value, edits.getAt(item, path));
               if (v === undefined) edits.delAt(item, path);
               else edits.setAt(item, path, v);
             }
