@@ -426,3 +426,54 @@ async fn current_target(env: &Env, instance: &str) -> Result<Option<Target>> {
         .as_ref()
         .and_then(target))
 }
+
+/// What is wrong with Jobs' audit bucket on `record`: it belongs to Jobs on a linked instance
+/// with its account id, is a valid R2 bucket name and is no site's bucket.
+fn audit_bucket_problems(record: &Instance) -> Vec<crate::console::options::Problem> {
+    let Some(bucket) = configured_bucket(record) else {
+        return Vec::new();
+    };
+    let ok = matches!(
+        &record.account,
+        AccountRef::Linked {
+            account_id: Some(_)
+        }
+    ) && bucket_ok(bucket)
+        && !record.sites.iter().any(|site| site.bucket == bucket);
+    if ok {
+        return Vec::new();
+    }
+    vec![crate::console::options::Problem {
+        capability: crate::catalogue::JOBS.into(),
+        path: "audit_bucket".into(),
+        message: "The audit bucket belongs only to Jobs on a linked instance and must be a valid \
+                  R2 bucket name."
+            .into(),
+    }]
+}
+
+/// Jobs' options (docs/plans/capability-options.md): its audit bucket, the one
+/// `app_jobs_audit_plan` reviews; choosing it adds `jobs_audit: create|reuse` to the
+/// `instance-put` change, which sets the bucket up before the record is saved.
+pub const OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{On, Options, Source, Summary, choice_from, hint, optional};
+    Options {
+        on: On::Entry,
+        effect: "",
+        summary: &[Summary::Value {
+            path: "audit_bucket",
+        }],
+        settings: &[hint(
+            optional(choice_from(
+                "audit_bucket",
+                "Audit bucket",
+                Source::JobsAuditBuckets,
+            )),
+            "On a linked instance, every job shares one private R2 audit bucket in its Cloudflare \
+             account. Pigeon verifies write access before saving.",
+        )],
+        connections: &[],
+        checks: &[],
+        rules: &[audit_bucket_problems],
+    }
+};

@@ -50,3 +50,21 @@ pub fn enabled(instance: &Instance) -> serde_json::Result<bool> {
 pub fn instance_tools(instance: &Instance) -> serde_json::Result<Enabled> {
     Ok(Enabled::when(enabled(instance)?, TOOLS, VIEWS))
 }
+
+/// Publishing's options (docs/plans/capability-options.md): the site Publish and Roll back act
+/// on. `record::validate` checks that it names one of the record's sites.
+pub const OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{On, Options, Source, Summary, choice_from, hint};
+    Options {
+        on: On::State,
+        effect: "Stops publishing the site; its last deployment keeps serving.",
+        summary: &[Summary::Value { path: "site" }],
+        settings: &[hint(
+            choice_from("site", "Site", Source::Sites),
+            "The site that Publish and Roll back act on.",
+        )],
+        connections: &[],
+        checks: &[],
+        rules: &[],
+    }
+};

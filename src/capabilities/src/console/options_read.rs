@@ -89,6 +89,9 @@ pub enum KindD {
     },
     Choice {
         choices: ChoicesD,
+        /// The choice an absent value means; older declarations have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
     },
     Toggle,
     List {
@@ -234,6 +237,7 @@ impl Decl {
                 match &s.kind {
                     KindD::Choice {
                         choices: ChoicesD::From(src),
+                        ..
                     } => out.push(src.clone()),
                     KindD::Rows { columns, .. } => walk(columns, out),
                     _ => {}
@@ -386,6 +390,17 @@ pub struct Facts<'a> {
     pub remote: BTreeMap<String, Decl>,
     /// What each hosted capability adds to the console, as "Area › View".
     pub sections: BTreeMap<String, Vec<String>>,
+    /// Each hosted capability's secret slots (`Capability::secrets()`), by capability name:
+    /// on home, where `secret-set` writes them, each is a credential in that capability's
+    /// drawer, its state from `secrets_list`.
+    pub slots: BTreeMap<String, Vec<SlotD>>,
+}
+
+/// A secret slot a capability declares: its name and the services that may read it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotD {
+    pub name: String,
+    pub scopes: Vec<String>,
 }
 
 impl<'a> Facts<'a> {
@@ -429,6 +444,7 @@ impl<'a> Facts<'a> {
             sources,
             remote: BTreeMap::new(),
             sections: BTreeMap::new(),
+            slots: BTreeMap::new(),
         }
     }
 
@@ -664,10 +680,25 @@ fn kind_name(k: &KindD) -> &'static str {
     }
 }
 
+/// The placement an absent `placement` means for `name` on `record`: on home what is
+/// deployed; on a linked instance the data store's (and what runs with it) own Worker, every
+/// other capability inline (`catalogue::placement`).
+fn placement_default(record: &Instance, e: &catalogue::Entry) -> Placement {
+    if catalogue::is_home(record) {
+        e.home
+    } else if crate::data_store::planned_apart(e.name) {
+        Placement::OwnWorker
+    } else {
+        Placement::Inline
+    }
+}
+
+/// The placements `name` may take here, the default's `json` null (written as absent).
 fn placement_choices(record: &Instance, name: &str) -> Vec<ChoiceAnswer> {
     let Some(e) = catalogue::find(name) else {
         return Vec::new();
     };
+    let default = placement_default(record, e);
     let offered: &[Placement] = if catalogue::is_home(record) {
         std::slice::from_ref(&e.home)
     } else {
@@ -677,7 +708,11 @@ fn placement_choices(record: &Instance, name: &str) -> Vec<ChoiceAnswer> {
         .iter()
         .map(|p| ChoiceAnswer {
             value: p.as_str().to_string(),
-            json: json!(p.as_str()),
+            json: if *p == default {
+                Value::Null
+            } else {
+                json!(p.as_str())
+            },
             label: match p {
                 Placement::Inline => "Inline",
                 Placement::OwnWorker => "Separate Worker",
@@ -689,12 +724,18 @@ fn placement_choices(record: &Instance, name: &str) -> Vec<ChoiceAnswer> {
 }
 
 /// A value as the clients show it: for a choice, the `value` of the choice the record holds
-/// (`302` → `"302"`), or of the choice that stands for absent (`json` null); else as stored.
+/// (`302` → `"302"`; a default written out, `301`, too), or of the choice that stands for
+/// absent (`json` null); else as stored.
 fn display(kind: &KindD, raw: &Value, choices: &[ChoiceAnswer]) -> Value {
     match kind {
         KindD::Choice { .. } | KindD::Placement => choices
             .iter()
             .find(|c| c.json == *raw)
+            .or_else(|| {
+                choices
+                    .iter()
+                    .find(|c| !raw.is_null() && stored(&c.value) == *raw)
+            })
             .map(|c| Value::String(c.value.clone()))
             .unwrap_or_else(|| raw.clone()),
         _ => raw.clone(),
@@ -728,17 +769,23 @@ fn setting(f: &Facts, name: &str, s: &SettingD, base: &Value, field: &str) -> Se
     let choices = match &s.kind {
         KindD::Choice {
             choices: ChoicesD::Fixed(c),
+            default,
         } => c
             .iter()
             .map(|(v, l)| ChoiceAnswer {
                 value: v.clone(),
                 label: l.clone(),
-                json: stored(v),
+                json: if default.as_ref() == Some(v) {
+                    Value::Null
+                } else {
+                    stored(v)
+                },
                 change: None,
             })
             .collect(),
         KindD::Choice {
             choices: ChoicesD::From(src),
+            ..
         } => f.sources.get(src).cloned().unwrap_or_default(),
         KindD::Placement => placement_choices(f.record, name),
         _ => Vec::new(),
@@ -960,6 +1007,73 @@ fn intern(s: &str) -> &'static str {
     let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
     seen.insert(leaked);
     leaked
+}
+
+/// The read whose answer says which secret slots are set.
+const SECRETS_LIST: &str = "secrets_list";
+/// The write that sets a secret slot.
+const SECRET_SET: &str = "secret-set";
+
+/// The credentials every capability has beside its declaration: its secret slots, each set
+/// through `secret-set` and read from `secrets_list`; and, when the instance's link lacks the
+/// capability's scope, a row that says to re-link.
+fn standing(f: &Facts, name: &str) -> Vec<CredentialAnswer> {
+    let listed = f.probes.get(SECRETS_LIST).and_then(Value::as_array);
+    let mut out: Vec<CredentialAnswer> = f
+        .slots
+        .get(name)
+        .into_iter()
+        .flatten()
+        .map(|slot| {
+            let set = listed
+                .into_iter()
+                .flatten()
+                .find(|l| l["name"].as_str() == Some(slot.name.as_str()))
+                .is_some_and(|l| l["set"] == true);
+            let expires_ms = f.expiry["credentials"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["name"].as_str() == Some(slot.name.as_str()))
+                .and_then(|row| row["expiry"]["at_ms"].as_u64());
+            let (set_write, why) =
+                match write(f, SECRET_SET, name, Some(&slot.name), None, Value::Null) {
+                    Ok(w) => (Some(w), None),
+                    Err(why) => (None, Some(why)),
+                };
+            CredentialAnswer {
+                id: slot.name.clone(),
+                label: slot.name.clone(),
+                scope: slot.scopes.join(", "),
+                input: Input::Single,
+                shown: true,
+                state: if set { "saved" } else { "missing" }.to_string(),
+                action: None,
+                expires_ms,
+                set: set_write,
+                verify: None,
+                why,
+            }
+        })
+        .collect();
+    if f.relink_for.iter().any(|c| c == name) {
+        out.push(CredentialAnswer {
+            id: "cloudflare-link".into(),
+            label: "Cloudflare link".into(),
+            scope: String::new(),
+            input: Input::Single,
+            shown: true,
+            state: "needs_action".into(),
+            action: Some(format!("Re-link to allow {}", title(name))),
+            expires_ms: None,
+            set: None,
+            verify: None,
+            why: Some(
+                "Re-link the instance from its Overview, allowing the scope it asks for.".into(),
+            ),
+        });
+    }
+    out
 }
 
 fn connections(f: &Facts, name: &str, decl: &Decl) -> Vec<ConnectionAnswer> {
@@ -1227,10 +1341,17 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
         .flat_map(|d| &d.settings)
         .map(|s| setting(f, name, s, base, &field))
         .collect();
-    let connections = decl
+    let standing = standing(f, name);
+    let mut connections = decl
         .as_ref()
         .map(|d| connections(f, name, d))
         .unwrap_or_default();
+    connections.extend(
+        standing
+            .iter()
+            .cloned()
+            .map(|c| ConnectionAnswer::Credential(Box::new(c))),
+    );
     let top: Vec<CredentialAnswer> = connections
         .iter()
         .filter_map(|c| match c {
@@ -1261,6 +1382,10 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
         .flatten();
     let mut reads = vec![DRAWER.to_string()];
     let mut writes: Vec<String> = save.iter().map(|w| w.action.clone()).collect();
+    if f.slots.get(name).is_some_and(|s| !s.is_empty()) {
+        reads.push(SECRETS_LIST.to_string());
+        writes.push(SECRET_SET.to_string());
+    }
     if let Some(d) = &decl {
         for c in d.credentials() {
             reads.push(c.status.tool.clone());
@@ -1327,10 +1452,11 @@ pub fn list(f: &Facts) -> List {
                 .filter(|_| on)
                 .map(|o| options::problems_of(record, &f.json, name, o))
                 .unwrap_or_default();
-            let creds = decl
+            let mut creds = decl
                 .as_ref()
                 .map(|d| all_credentials(&connections(f, name, d)))
                 .unwrap_or_default();
+            creds.extend(standing(f, name));
             let always = catalogue::find(name).is_some_and(|e| e.always);
             Row {
                 name: name.to_string(),
@@ -1359,6 +1485,59 @@ pub fn list(f: &Facts) -> List {
         version: record.version,
         capabilities,
     }
+}
+
+/// Federation's peers, from `instances_list`'s answer: the instances `record` may federate
+/// with (home with the linked ones, a linked one with home), each labelled by its title.
+pub fn peers(record: &Instance, listed: &Value) -> Vec<ChoiceAnswer> {
+    let home = catalogue::is_home(record);
+    listed
+        .as_array()
+        .or_else(|| listed["instances"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            let kind = i["account"]["kind"].as_str();
+            if home {
+                kind == Some("linked")
+            } else {
+                kind == Some("home")
+            }
+        })
+        .filter_map(|i| {
+            let id = i["id"].as_str().filter(|id| *id != record.id)?;
+            let label = match i["title"].as_str() {
+                Some(t) if !t.is_empty() && t != id => format!("{t} ({id})"),
+                _ => id.to_string(),
+            };
+            Some(ChoiceAnswer {
+                value: id.to_string(),
+                label,
+                json: json!(id),
+                change: None,
+            })
+        })
+        .collect()
+}
+
+/// Jobs' audit bucket choice, from `app_jobs_audit_plan`'s answer `{bucket, action}`: the one
+/// bucket it reviews, to create or to reuse, whose choice adds `jobs_audit` to the
+/// `instance-put` change.
+pub fn audit_choices(plan: &Value) -> Vec<ChoiceAnswer> {
+    let (Some(bucket), Some(action)) = (plan["bucket"].as_str(), plan["action"].as_str()) else {
+        return Vec::new();
+    };
+    let label = match action {
+        "create" => format!("Create a private bucket, {bucket}"),
+        "reuse" => format!("Reuse the existing private bucket, {bucket}"),
+        _ => return Vec::new(),
+    };
+    vec![ChoiceAnswer {
+        value: bucket.to_string(),
+        label,
+        json: json!(bucket),
+        change: Some(json!({ "jobs_audit": action })),
+    }]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1399,11 +1578,26 @@ mod io {
         answer.ok()
     }
 
-    /// The hosted capabilities' console sections, and the checked declarations of those with
-    /// no `DECLARED` line (a remote Worker's).
+    /// The hosted capabilities' console sections, their secret slots (on home, whose Secrets
+    /// Store `secret-set` writes), and the checked declarations of those with no `DECLARED`
+    /// line (a remote Worker's).
     fn hosted(cx: &Context<'_>, f: &mut Facts<'_>) {
+        let home = catalogue::is_home(f.record);
         for c in cx.hosted.capabilities {
             let name = c.name();
+            if home {
+                let slots: Vec<SlotD> = c
+                    .secrets()
+                    .into_iter()
+                    .map(|s| SlotD {
+                        name: s.name,
+                        scopes: s.scopes.iter().map(|x| x.to_string()).collect(),
+                    })
+                    .collect();
+                if !slots.is_empty() {
+                    f.slots.entry(name.to_string()).or_default().extend(slots);
+                }
+            }
             let sections: Vec<String> = c
                 .sections()
                 .iter()
@@ -1429,22 +1623,30 @@ mod io {
     }
 
     /// Gathers what the declarations of `names` need: their probes, choice sources, the
-    /// credentials' expiry and the link's missing scopes.
-    pub async fn gather(cx: &Context<'_>, f: &mut Facts<'_>, names: &[&str]) {
+    /// credentials' expiry and the link's missing scopes. `host` is the console's, which
+    /// Jobs' audit plan reads the link with; it is read for one drawer only.
+    pub async fn gather(cx: &Context<'_>, f: &mut Facts<'_>, names: &[&str], host: &str) {
         hosted(cx, f);
         let record = f.record;
-        let decls: Vec<Decl> = names
+        let wanted: Vec<&str> = names
             .iter()
+            .copied()
             .filter(|n| f.on(n) || names.len() == 1)
-            .filter_map(|n| f.decl(n))
             .collect();
-        let probes = dedup(decls.iter().flat_map(Decl::probes).collect());
+        let decls: Vec<Decl> = wanted.iter().filter_map(|n| f.decl(n)).collect();
+        let slotted = wanted
+            .iter()
+            .any(|n| f.slots.get(*n).is_some_and(|s| !s.is_empty()));
+        let mut probes = dedup(decls.iter().flat_map(Decl::probes).collect());
+        if slotted && !probes.iter().any(|p| p == SECRETS_LIST) {
+            probes.push(SECRETS_LIST.to_string());
+        }
         for tool in probes {
             if let Some(answer) = probe(cx, record, &tool).await {
                 f.probes.insert(tool, answer);
             }
         }
-        if decls.iter().any(|d| d.credentials().next().is_some()) {
+        if slotted || decls.iter().any(|d| d.credentials().next().is_some()) {
             f.expiry = dispatch_checked(cx, "credentials_expiry", &json!({}))
                 .await
                 .unwrap_or(Value::Null);
@@ -1457,46 +1659,27 @@ mod io {
                 "instances" => dispatch_checked(cx, "instances_list", &json!({}))
                     .await
                     .ok()
-                    .map(|v| {
-                        v.as_array()
-                            .or_else(|| v["instances"].as_array())
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|i| i["id"].as_str())
-                            .filter(|id| *id != record.id)
-                            .map(|id| ChoiceAnswer {
-                                value: id.to_string(),
-                                label: id.to_string(),
-                                json: json!(id),
-                                change: None,
-                            })
-                            .collect()
-                    }),
-                "members" => crate::users::directory(
-                    cx.env,
-                    "members.list",
-                    json!({ "instance": record.id }),
-                )
-                .await
-                .ok()
-                .map(|v| {
-                    v["members"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|m| {
-                            let id = m["person_id"].as_str()?;
-                            Some(ChoiceAnswer {
-                                value: id.to_string(),
-                                label: m["name"].as_str().unwrap_or(id).to_string(),
-                                json: json!(id),
-                                change: None,
-                            })
-                        })
-                        .collect()
-                }),
-                // Jobs' audit buckets need the console's host (`app_jobs_audit_plan`); the
-                // declaration that uses them resolves them in its phase.
+                    .map(|v| peers(record, &v)),
+                "members" => members(cx, record).await,
+                // As `app_jobs_audit_plan`: an operator of the instance, for one drawer.
+                "jobs_audit_buckets" if names.len() == 1 => match cx.caller {
+                    Some(caller)
+                        if crate::membership::require(
+                            cx.env,
+                            &caller.user,
+                            Some(&record.id),
+                            crate::membership::Role::Operator,
+                        )
+                        .await
+                        .is_ok() =>
+                    {
+                        crate::jobs_audit::setup_plan(cx.env, host, record)
+                            .await
+                            .ok()
+                            .map(|plan| audit_choices(&plan))
+                    }
+                    _ => None,
+                },
                 _ => None,
             };
             f.sources.insert(src, found.unwrap_or_default());
@@ -1511,6 +1694,36 @@ mod io {
         }
     }
 
+    /// The instance's members, as `app_federation_people` answers them: only to a person who
+    /// may manage the instance.
+    async fn members(cx: &Context<'_>, record: &Instance) -> Option<Vec<ChoiceAnswer>> {
+        let caller = cx.caller?;
+        crate::membership::access(cx.env, &caller.user.id)
+            .await
+            .ok()?
+            .may_manage(&record.id)
+            .ok()?;
+        let v = crate::users::directory(cx.env, "members.list", json!({ "instance": record.id }))
+            .await
+            .ok()?;
+        Some(
+            v["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?;
+                    Some(ChoiceAnswer {
+                        value: id.to_string(),
+                        label: m["name"].as_str().unwrap_or(id).to_string(),
+                        json: json!(id),
+                        change: None,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     async fn record(cx: &Context<'_>, args: &Value) -> Result<Instance> {
         let id = args["instance"]
             .as_str()
@@ -1521,24 +1734,24 @@ mod io {
             .ok_or_else(|| bad(format!("there is no approved instance {id}")))
     }
 
-    /// `capability_options {instance, capability}`.
-    pub async fn capability_options(cx: &Context<'_>, args: &Value) -> Result<Value> {
+    /// `capability_options {instance, capability}`; `host` is the console's.
+    pub async fn capability_options(cx: &Context<'_>, args: &Value, host: &str) -> Result<Value> {
         let record = record(cx, args).await?;
         let name = args["capability"]
             .as_str()
             .filter(|n| !n.is_empty())
             .ok_or_else(|| bad("`capability` is required"))?;
         let mut f = Facts::new(&record);
-        gather(cx, &mut f, &[name]).await;
+        gather(cx, &mut f, &[name], host).await;
         Ok(crate::to_value(drawer(&f, name).map_err(bad)?))
     }
 
     /// `capabilities_options {instance}`.
-    pub async fn capabilities_options(cx: &Context<'_>, args: &Value) -> Result<Value> {
+    pub async fn capabilities_options(cx: &Context<'_>, args: &Value, host: &str) -> Result<Value> {
         let record = record(cx, args).await?;
         let mut f = Facts::new(&record);
         let names = names();
-        gather(cx, &mut f, &names).await;
+        gather(cx, &mut f, &names, host).await;
         Ok(crate::to_value(list(&f)))
     }
 }

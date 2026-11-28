@@ -225,3 +225,55 @@ impl Capability for SitePasskeys {
         })
     }
 }
+
+/// A `site.passkeys.<site>.allow` entry: a user id, or `site` for every visitor invited.
+fn allow_entry(s: &str) -> bool {
+    (1..=128).contains(&s.chars().count()) && !s.chars().any(|c| c.is_whitespace() || c == ',')
+}
+
+/// Site passkeys' options (docs/plans/capability-options.md): the gated sites, a map keyed by
+/// site name. `record::validate` checks that a gated site is on platform subdomains alone and
+/// is the instance's one site.
+pub const OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{
+        Kind, On, Options, Pattern, Setting, Source, Summary, choice_from, hint, list,
+    };
+    Options {
+        on: On::NonEmpty,
+        effect: "Removes the passkey gate; the site answers every visitor again.",
+        summary: &[Summary::Rows {
+            path: "",
+            show: "{key}",
+        }],
+        settings: &[Setting {
+            path: "",
+            label: "Gated sites",
+            hint: "Only a site on platform subdomains can be gated.",
+            kind: Kind::Rows {
+                key: "site",
+                map: true,
+                max: 1,
+                columns: &[
+                    choice_from("site", "Site", Source::Sites),
+                    hint(
+                        list(
+                            "allow",
+                            "Who may sign in",
+                            Pattern {
+                                regex: "^[^\\s,]{1,128}$",
+                                check: allow_entry,
+                            },
+                            128,
+                        ),
+                        "Comma-separated user ids, or site for every visitor you invite.",
+                    ),
+                ],
+            },
+            optional: false,
+            shown_if: None,
+        }],
+        connections: &[],
+        checks: &[],
+        rules: &[],
+    }
+};

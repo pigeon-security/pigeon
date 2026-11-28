@@ -1,17 +1,15 @@
 {
-  "about": "Receive the zone's mail into the data store",
-  "attention": null,
+  "instance": "docs",
   "capability": "data-email",
-  "checks": [],
-  "connections": [],
-  "danger": {
-    "also_remove_fields": [],
-    "also_removes": [],
-    "can_disable": true,
-    "effect": "Removes Email › Mailboxes from this instance's console and data-email from its MCP tools. Nothing in the account is deleted."
-  },
+  "title": "Email",
+  "about": "Receive the zone's mail into the data store",
   "declared": true,
+  "on": true,
+  "on_kind": "entry",
   "enable": {},
+  "read_only": false,
+  "version": 4,
+  "field": "data.email",
   "facts": [
     [
       "Placement",
@@ -26,25 +24,138 @@
       "data"
     ]
   ],
-  "field": "data.email",
-  "instance": "docs",
-  "on": true,
-  "on_kind": "entry",
+  "attention": null,
+  "settings": [
+    {
+      "path": "addresses",
+      "record_path": "data.email.addresses",
+      "label": "Mailbox",
+      "hint": "Each listed address is its own mailbox.",
+      "kind": "rows",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": [
+        {
+          "local": "hello"
+        },
+        {
+          "forward": "accounts@example.net",
+          "local": "billing"
+        }
+      ],
+      "choices": [],
+      "key": "local",
+      "map": false,
+      "columns": [
+        {
+          "path": "local",
+          "record_path": "local",
+          "label": "Address",
+          "hint": "The part before @: 1 to 64 of a-z, 0-9, '.', '_' and '-'.",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?$",
+          "max": 64,
+          "optional": false,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        },
+        {
+          "path": "forward",
+          "record_path": "forward",
+          "label": "Forward to",
+          "hint": "Where this address's mail is forwarded, if anywhere.",
+          "kind": "text",
+          "mono": true,
+          "pattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+          "max": 254,
+          "optional": true,
+          "shown_if": null,
+          "shown": true,
+          "value": null,
+          "choices": [],
+          "key": null,
+          "map": false,
+          "columns": []
+        }
+      ]
+    },
+    {
+      "path": "forward.scope",
+      "record_path": "data.email.forward.scope",
+      "label": "Forward",
+      "hint": "Which mail goes to the forward address.",
+      "kind": "choice",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "all",
+      "choices": [
+        {
+          "value": "listed",
+          "label": "Listed addresses",
+          "json": null
+        },
+        {
+          "value": "all",
+          "label": "Every message",
+          "json": "all"
+        }
+      ],
+      "key": null,
+      "map": false,
+      "columns": []
+    },
+    {
+      "path": "forward.to",
+      "record_path": "data.email.forward.to",
+      "label": "Forward to",
+      "hint": "An address outside the zone; leave blank to keep mail only in the data store.",
+      "kind": "text",
+      "mono": true,
+      "pattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+      "max": 254,
+      "optional": true,
+      "shown_if": null,
+      "shown": true,
+      "value": "owner@example.net",
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    }
+  ],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": true,
+    "effect": "Stops receiving the zone's mail; stored messages stay in the data store.",
+    "also_removes": [],
+    "also_remove_fields": []
+  },
   "problems": [],
-  "read_only": false,
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
   "reads": [
     "capability_options"
   ],
-  "save": {
-    "action": "instance-put",
-    "change": null,
-    "destructive": false,
-    "target": "docs",
-    "title": "Save an instance record"
-  },
-  "settings": [],
-  "title": "Email",
-  "version": 4,
   "writes": [
     "instance-put"
   ]

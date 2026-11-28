@@ -208,15 +208,9 @@ fn field_rule(record: &Instance) -> Vec<crate::console::options::Problem> {
         .collect()
 }
 
-/// Email's cross-field rules (docs/plans/capability-options.md, phase 5). Phase 3's
-/// declaration of Email's settings names them as its `rules`.
+/// Email's cross-field rules (docs/plans/capability-options.md, phase 5), its [`OPTIONS`]
+/// `rules`.
 pub const RULES: &[crate::console::options::Rule] = &[field_rule];
-
-/// Email's declaration, until phase 3's settings join it: its rules alone.
-pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
-    rules: RULES,
-    ..crate::console::options::Options::EMPTY
-};
 
 /// The record with listed address `local` added (or removed when `remove`), its forward kept.
 pub fn with_address(
@@ -678,3 +672,83 @@ impl Capability for Email {
         })
     }
 }
+
+fn listed_local(local: &str) -> bool {
+    valid_local(local)
+}
+
+fn destination(address: &str) -> bool {
+    valid_destination(address)
+}
+
+const DESTINATION: crate::console::options::Pattern = crate::console::options::Pattern {
+    regex: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+    check: destination,
+};
+
+/// Email's simple settings (docs/plans/capability-options.md): the listed addresses, and
+/// forwarding. Its cross-field rules are [`RULES`].
+const SETTINGS: &[crate::console::options::Setting] = {
+    use crate::console::options::{
+        Kind, Pattern, Setting, choice_default, hint, mono_max, optional,
+    };
+    &[
+        Setting {
+            path: "addresses",
+            label: "Mailbox",
+            hint: "Each listed address is its own mailbox.",
+            kind: Kind::Rows {
+                key: "local",
+                map: false,
+                max: 0,
+                columns: &[
+                    hint(
+                        mono_max(
+                            "local",
+                            "Address",
+                            Pattern {
+                                regex: "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?$",
+                                check: listed_local,
+                            },
+                            64,
+                        ),
+                        "The part before @: 1 to 64 of a-z, 0-9, '.', '_' and '-'.",
+                    ),
+                    hint(
+                        optional(mono_max("forward", "Forward to", DESTINATION, 254)),
+                        "Where this address's mail is forwarded, if anywhere.",
+                    ),
+                ],
+            },
+            optional: true,
+            shown_if: None,
+        },
+        hint(
+            choice_default(
+                "forward.scope",
+                "Forward",
+                &[("listed", "Listed addresses"), ("all", "Every message")],
+                "listed",
+            ),
+            "Which mail goes to the forward address.",
+        ),
+        hint(
+            optional(mono_max("forward.to", "Forward to", DESTINATION, 254)),
+            "An address outside the zone; leave blank to keep mail only in the data store.",
+        ),
+    ]
+};
+
+/// Email's options (docs/plans/capability-options.md).
+pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
+    on: crate::console::options::On::Entry,
+    effect: "Stops receiving the zone's mail; stored messages stay in the data store.",
+    summary: &[crate::console::options::Summary::Rows {
+        path: "addresses",
+        show: "{local}",
+    }],
+    settings: SETTINGS,
+    connections: &[],
+    checks: &[],
+    rules: RULES,
+};

@@ -613,8 +613,9 @@ pub fn problems(record: &Instance) -> Vec<String> {
                 ));
             }
         }
+        // MCP Federation's own grants are its declaration's rule (`federation::OPTIONS`).
         let grants = &record.capabilities[name].federation;
-        if !crate::federation::valid_grants(record, name, grants) {
+        if name != crate::federation::NAME && !grants.is_empty() {
             out.push(
                 "MCP Federation requires distinct peers, people, apps and approved read tools."
                     .into(),

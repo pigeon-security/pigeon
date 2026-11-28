@@ -45,7 +45,7 @@
       "data-email"
     ],
     "can_disable": true,
-    "effect": "Removes Jobs › Runs, Email › Mailboxes from this instance's console and data and data-ingest and data-email from its MCP tools. Nothing in the account is deleted."
+    "effect": "Removes the data store from the record; its bucket and database stay in the account."
   },
   "declared": true,
   "enable": {},
@@ -77,6 +77,35 @@
     "title": "Save an instance record"
   },
   "settings": [
+    {
+      "choices": [
+        {
+          "json": "inline",
+          "label": "Inline",
+          "value": "inline"
+        },
+        {
+          "json": null,
+          "label": "Separate Worker",
+          "value": "own_worker"
+        }
+      ],
+      "columns": [],
+      "hint": "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
+      "key": null,
+      "kind": "placement",
+      "label": "Worker placement",
+      "map": false,
+      "max": 0,
+      "mono": false,
+      "optional": false,
+      "path": "placement",
+      "pattern": null,
+      "record_path": "data.placement",
+      "shown": true,
+      "shown_if": null,
+      "value": "own_worker"
+    },
     {
       "choices": [],
       "columns": [],

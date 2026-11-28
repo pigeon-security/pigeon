@@ -226,8 +226,7 @@ pub fn placement_problems(record: &Instance) -> Vec<(&'static str, String)> {
 }
 
 // ---- Capability options (docs/plans/capability-options.md, phase 5): large-file uploads. ----
-// Phase 3 declares `data`'s placement; these are the large-file part of the same declaration.
-// Until the two are merged, `OPTIONS` is the large-file part alone.
+// The large-file part of `data`'s declaration ([`OPTIONS`]), beside its placement.
 
 fn fingerprint(s: &str) -> bool {
     pigeon_ingest::managed_destination::digest(s)
@@ -301,15 +300,6 @@ fn placement_rule(record: &Instance) -> Vec<crate::console::options::Problem> {
 
 /// `data`'s cross-field rules.
 pub const RULES: &[crate::console::options::Rule] = &[placement_rule];
-
-/// `data`'s declaration. Phase 3's placement setting joins `settings` when the two are merged.
-pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
-    on: crate::console::options::On::Entry,
-    settings: MULTIPART_SETTINGS,
-    connections: MULTIPART_CONNECTIONS,
-    rules: RULES,
-    ..crate::console::options::Options::EMPTY
-};
 
 /// The tier the record names, `lite` unless set.
 pub fn tier(record: &Instance) -> Option<&str> {
@@ -447,3 +437,23 @@ pub async fn call(env: &Env, record: &Instance, call: DataCall) -> Result<Value>
     let text = crate::ingest::net::data_post(&url, datastore::CALL_PATH, &key, now, &body).await?;
     serde_json::from_str(&text).map_err(|_| bad("the data Worker's answer was not JSON"))
 }
+
+/// The data store's own settings in its options: where it runs.
+const SETTINGS: &[crate::console::options::Setting] = &[crate::console::options::placement(
+    "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
+)];
+
+/// Where it runs, then large-file uploads.
+const ALL_SETTINGS: &[crate::console::options::Setting] =
+    &[SETTINGS[0], MULTIPART_SETTINGS[0], MULTIPART_SETTINGS[1]];
+
+/// The data store's options (docs/plans/capability-options.md).
+pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {
+    on: crate::console::options::On::Entry,
+    effect: "Removes the data store from the record; its bucket and database stay in the account.",
+    summary: &[crate::console::options::Summary::Value { path: "placement" }],
+    settings: ALL_SETTINGS,
+    connections: MULTIPART_CONNECTIONS,
+    checks: &[],
+    rules: RULES,
+};

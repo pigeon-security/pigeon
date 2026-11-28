@@ -1,0 +1,64 @@
+{
+  "instance": "docs",
+  "capability": "ci",
+  "title": "CI",
+  "about": "See CI jobs of the record's repository",
+  "declared": true,
+  "on": false,
+  "on_kind": "state",
+  "enable": {
+    "state": "enabled"
+  },
+  "read_only": false,
+  "version": 4,
+  "field": "ci",
+  "facts": [
+    [
+      "Repository",
+      "example-org/docs"
+    ]
+  ],
+  "attention": null,
+  "settings": [
+    {
+      "path": "jobs",
+      "record_path": "ci.jobs",
+      "label": "Job names",
+      "hint": "Comma-separated, 1 to 64.",
+      "kind": "list",
+      "mono": true,
+      "pattern": "^[a-z0-9_-]{1,64}$",
+      "max": 64,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": null,
+      "choices": [],
+      "key": null,
+      "map": false,
+      "columns": []
+    }
+  ],
+  "connections": [],
+  "checks": [],
+  "danger": {
+    "can_disable": false,
+    "effect": "Removes ci from this instance's record and MCP tools. Nothing in the account is deleted.",
+    "also_removes": [],
+    "also_remove_fields": []
+  },
+  "problems": [],
+  "save": {
+    "action": "instance-put",
+    "title": "Save an instance record",
+    "destructive": false,
+    "target": "docs",
+    "change": null
+  },
+  "reads": [
+    "capability_options"
+  ],
+  "writes": [
+    "instance-put"
+  ]
+}

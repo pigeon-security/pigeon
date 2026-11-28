@@ -3,8 +3,10 @@
   "capability": "cloud",
   "title": "Cloud Gateway",
   "about": "Reach cloud providers through the Cloud Gateway",
-  "declared": false,
+  "declared": true,
   "on": true,
+  "on_kind": "entry",
+  "enable": {},
   "read_only": false,
   "version": 4,
   "field": "cloud.gateway",
@@ -12,17 +14,49 @@
     [
       "Placement",
       "inline"
+    ],
+    [
+      "Worker",
+      "pigeon-platform"
     ]
   ],
   "attention": null,
-  "settings": [],
+  "settings": [
+    {
+      "path": "placement",
+      "record_path": "cloud.gateway.placement",
+      "label": "Worker placement",
+      "hint": "A separate Worker needs a linked-account build of this capability; until there is one it runs inline.",
+      "kind": "placement",
+      "mono": false,
+      "pattern": null,
+      "max": 0,
+      "optional": false,
+      "shown_if": null,
+      "shown": true,
+      "value": "inline",
+      "choices": [
+        {
+          "value": "inline",
+          "label": "Inline",
+          "json": null
+        }
+      ],
+      "key": null,
+      "map": false,
+      "columns": []
+    }
+  ],
   "connections": [],
   "checks": [],
   "danger": {
     "can_disable": true,
-    "effect": "Removes the Cloud Gateway from the instance's MCP endpoint.",
+    "effect": "Removes cloud and digitalocean from this instance's record and MCP tools. Nothing in the account is deleted.",
     "also_removes": [
       "digitalocean"
+    ],
+    "also_remove_fields": [
+      "cloud.digitalocean"
     ]
   },
   "problems": [],

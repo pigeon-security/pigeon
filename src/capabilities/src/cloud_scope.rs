@@ -152,3 +152,20 @@ impl crate::Capability for Inline {
         )]
     }
 }
+
+/// Cloud Gateway's options (docs/plans/capability-options.md): where it runs.
+pub const OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{On, Options, Summary, placement};
+    Options {
+        on: On::Entry,
+        effect: "",
+        summary: &[Summary::Value { path: "placement" }],
+        settings: &[placement(
+            "A separate Worker needs a linked-account build of this capability; until there is \
+             one it runs inline.",
+        )],
+        connections: &[],
+        checks: &[],
+        rules: &[],
+    }
+};
