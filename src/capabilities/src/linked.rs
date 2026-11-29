@@ -8,7 +8,8 @@
 //! - On the console, Link (the signed-in person, same origin) sends the browser to Cloudflare;
 //!   the callback checks the state it was given, exchanges the code, checks the granted account
 //!   against the instance's record, and keeps the tokens sealed with AES-GCM in the Directory.
-//! - Unlink revokes the grant and forgets the tokens, with the person's passkey.
+//! - Unlink forgets the selected tokens with the person's passkey. Confirmed dedicated grants
+//!   can be revoked. Shared grants stay available.
 //! - [`account_for`] hands other capabilities a linked account's `Account`, refreshing its
 //!   access token first when it is about to expire.
 

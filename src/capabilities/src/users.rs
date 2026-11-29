@@ -531,12 +531,22 @@ impl Directory {
         Ok(group)
     }
 
-    /// Used by unlink, metadata reads, and dedicated callback installation.
+    /// Used by unlink, metadata reads, and account admission.
     fn linked_account_usage(
         &self,
         instance: &str,
         account: &str,
         time: i64,
+    ) -> Result<crate::linked::AccountUse> {
+        self.classify_linked_account(instance, account, time, &self.linked_accounts(time)?)
+    }
+
+    fn classify_linked_account(
+        &self,
+        instance: &str,
+        account: &str,
+        time: i64,
+        linked: &[(String, Option<String>)],
     ) -> Result<crate::linked::AccountUse> {
         use crate::instances::record::AccountRef;
         use crate::linked::AccountUse;
@@ -561,10 +571,7 @@ impl Directory {
             }
         }
         Ok(crate::linked::sibling_account_use(
-            instance,
-            account,
-            &approved,
-            &self.linked_accounts(time)?,
+            instance, account, &approved, linked,
         ))
     }
 
@@ -643,8 +650,13 @@ impl Directory {
                 &self.linked_accounts(time)?,
             )
         } else {
+            let siblings = self
+                .linked_accounts(time)?
+                .into_iter()
+                .filter(|(id, _)| id != &link.instance)
+                .collect::<Vec<_>>();
             group.is_none()
-                && self.linked_account_usage(&link.instance, account, time)?
+                && self.classify_linked_account(&link.instance, account, time, &siblings)?
                     == AccountUse::Dedicated
         };
         if !allowed {
@@ -679,17 +691,12 @@ impl Directory {
     ) -> Result<Value> {
         use crate::linked::{self, AccountUse};
         let key = linked::revoke_key(account);
-        let occupied =
-            [linked::key(instance), key.clone()]
-                .iter()
-                .try_fold(false, |prior, key| {
-                    Ok::<_, Error>(
-                        prior
-                            || self
-                                .setting_value(key, time)?
-                                .is_some_and(|value| !value.is_empty()),
-                    )
-                })?;
+        let occupied = self
+            .setting_value(&linked::key(instance), time)?
+            .is_some_and(|value| !value.is_empty())
+            || self
+                .setting_value(&key, time)?
+                .is_some_and(|value| !value.is_empty());
         if occupied || lease.is_empty() {
             return Ok(json!(AccountUse::Unknown));
         }
