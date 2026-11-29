@@ -2636,3 +2636,42 @@ fn linked_account_usage_protects_siblings_and_unknown_ownership() {
         );
     }
 }
+
+#[test]
+fn linked_callbacks_share_only_with_explicit_account_opt_ins() {
+    use pigeon_capabilities::linked::shared_link_allowed;
+    let own = ("primary".into(), true);
+    let sibling = ("sibling".into(), true);
+    let actual = ("sibling".into(), Some("account-a".into()));
+    let other = ("other".into(), Some("account-b".into()));
+    assert!(shared_link_allowed(
+        "primary",
+        "account-a",
+        std::slice::from_ref(&own),
+        std::slice::from_ref(&other)
+    ));
+    assert!(shared_link_allowed(
+        "primary",
+        "account-a",
+        &[own.clone(), sibling],
+        std::slice::from_ref(&actual)
+    ));
+    assert!(!shared_link_allowed(
+        "primary",
+        "account-a",
+        &[own.clone(), ("sibling".into(), false)],
+        std::slice::from_ref(&actual)
+    ));
+    assert!(!shared_link_allowed(
+        "primary",
+        "account-a",
+        &[own.clone()],
+        &[actual]
+    ));
+    assert!(!shared_link_allowed(
+        "primary",
+        "account-a",
+        &[own],
+        &[("unknown".into(), None)]
+    ));
+}

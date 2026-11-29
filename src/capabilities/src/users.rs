@@ -466,35 +466,30 @@ impl Directory {
         Ok(())
     }
 
-    /// Account usage needs the approved index and actual link rows, including older links
-    /// whose record did not pin the account and any link left behind by a renamed record.
-    fn linked_account_usage(&self, instance: &str, account: &str, time: i64) -> Result<Value> {
-        use crate::instances::{self, record::AccountRef};
+    fn linked_records(
+        &self,
+        time: i64,
+    ) -> Result<Vec<(String, Option<crate::instances::record::Instance>)>> {
+        use crate::instances;
         let Some(index) = self.setting_value(instances::INDEX, time)? else {
-            return Ok(json!(crate::linked::AccountUse::Unknown));
+            return Err(bad("unable to verify the approved account population"));
         };
-        let mut approved = Vec::new();
-        for id in serde_json::from_str::<Vec<String>>(&index)? {
-            let parsed = self
-                .setting_value(&instances::key(&id), time)?
-                .and_then(|text| serde_json::from_str::<instances::record::Instance>(&text).ok())
-                .filter(|record| record.id == id);
-            if parsed.as_ref().is_some_and(|record| {
-                record.shared_sites
-                    && matches!(&record.account, AccountRef::Linked { account_id: Some(id) } if id == account)
-            }) {
-                return Ok(json!(crate::linked::AccountUse::Shared));
-            }
-            match parsed.map(|record| record.account) {
-                Some(AccountRef::Linked {
-                    account_id: Some(account),
-                }) if !account.is_empty() => {
-                    approved.push((id, Some(account)));
-                }
-                Some(AccountRef::Home | AccountRef::Linked { account_id: None }) => {}
-                _ => approved.push((id, None)),
-            }
-        }
+        serde_json::from_str::<Vec<String>>(&index)?
+            .into_iter()
+            .map(|id| {
+                let record = self
+                    .setting_value(&instances::key(&id), time)?
+                    .and_then(|text| {
+                        serde_json::from_str::<instances::record::Instance>(&text).ok()
+                    })
+                    .filter(|record| record.id == id);
+                Ok((id, record))
+            })
+            .collect()
+    }
+
+    /// Also reads orphan links and old links whose records did not pin an account.
+    fn linked_accounts(&self, time: i64) -> Result<Vec<(String, Option<String>)>> {
         #[derive(Deserialize)]
         struct Row {
             key: String,
@@ -504,7 +499,7 @@ impl Directory {
             "SELECT key, value FROM settings WHERE key >= 'link:' AND key < 'link;' AND expires_at > ?",
             vec![time.into()],
         )?;
-        let linked = rows
+        Ok(rows
             .into_iter()
             .filter(|row| !row.value.is_empty())
             .map(|row| {
@@ -515,10 +510,194 @@ impl Directory {
                     .map(|link| link.account_id);
                 (id, account)
             })
-            .collect::<Vec<_>>();
-        Ok(json!(crate::linked::sibling_account_use(
-            instance, account, &approved, &linked
-        )))
+            .collect())
+    }
+
+    fn linked_group(
+        &self,
+        account: &str,
+        time: i64,
+    ) -> Result<Option<crate::instances::tenancy::Group>> {
+        let group: Option<crate::instances::tenancy::Group> = self
+            .setting_value(&crate::instances::tenancy::key(account), time)?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?;
+        if group
+            .as_ref()
+            .is_some_and(|group| group.account_id != account)
+        {
+            return Err(bad("shared account ownership is inconsistent"));
+        }
+        Ok(group)
+    }
+
+    /// Used by unlink, metadata reads, and dedicated callback installation.
+    fn linked_account_usage(
+        &self,
+        instance: &str,
+        account: &str,
+        time: i64,
+    ) -> Result<crate::linked::AccountUse> {
+        use crate::instances::record::AccountRef;
+        use crate::linked::AccountUse;
+        if self.linked_group(account, time)?.is_some() {
+            return Ok(AccountUse::Shared);
+        }
+        let records = self.linked_records(time)?;
+        let mut approved = Vec::new();
+        for (id, record) in records {
+            let Some(record) = record else {
+                approved.push((id, None));
+                continue;
+            };
+            if let AccountRef::Linked {
+                account_id: Some(bound),
+            } = record.account
+            {
+                if record.shared_sites && bound == account {
+                    return Ok(AccountUse::Shared);
+                }
+                approved.push((id, (!bound.is_empty()).then_some(bound)));
+            }
+        }
+        Ok(crate::linked::sibling_account_use(
+            instance,
+            account,
+            &approved,
+            &self.linked_accounts(time)?,
+        ))
+    }
+
+    fn linked_active_apply(&self, account: &str, time: i64) -> Result<bool> {
+        Ok(self
+            .linked_group(account, time)?
+            .is_some_and(|group| group.active.is_some()))
+    }
+
+    fn linked_save(&self, args: &Value, time: i64) -> Result<Value> {
+        use crate::instances::{
+            self,
+            record::{AccountRef, Instance},
+        };
+        use crate::linked::{self, AccountUse, Link};
+        let raw = args["value"]
+            .as_str()
+            .ok_or_else(|| bad("missing linked account"))?;
+        let link: Link = serde_json::from_str(raw)?;
+        let key = linked::key(&link.instance);
+        let prior = self
+            .setting_value(&key, time)?
+            .filter(|text| !text.is_empty());
+        if prior.as_deref() != args["previous"].as_str() {
+            return Err(bad("the instance link changed; restart linking"));
+        }
+        let record: Instance = self
+            .setting_value(&instances::key(&link.instance), time)?
+            .map(|text| serde_json::from_str::<Instance>(&text))
+            .transpose()?
+            .filter(|record| {
+                record.id == link.instance && args["version"].as_u64() == Some(record.version)
+            })
+            .ok_or_else(|| bad("the approved instance changed; restart linking"))?;
+        match &record.account {
+            AccountRef::Linked {
+                account_id: Some(bound),
+            } if bound == &link.account_id => {}
+            AccountRef::Linked { account_id: None } if !record.shared_sites => {}
+            _ => return Err(bad("the linked account differs from the approved instance")),
+        }
+        let account = &link.account_id;
+        let group = self.linked_group(account, time)?;
+        let active = group.as_ref().is_some_and(|group| group.active.is_some())
+            || self
+                .setting_value(&linked::revoke_key(account), time)?
+                .is_some_and(|value| !value.is_empty());
+        if active {
+            return Err(bad(
+                "an account apply or unlink is active; restart linking when it finishes",
+            ));
+        }
+        if let Some(prior) = prior {
+            let old: Link = serde_json::from_str(&prior)?;
+            if old.account_id != link.account_id
+                && self.linked_active_apply(&old.account_id, time)?
+            {
+                return Err(bad("the existing link is in use by a shared account apply"));
+            }
+        }
+        let allowed = if record.shared_sites {
+            let records = self.linked_records(time)?;
+            let mut siblings = Vec::new();
+            for (id, sibling) in records {
+                let sibling = sibling
+                    .ok_or_else(|| bad("approved account ownership could not be confirmed"))?;
+                if matches!(&sibling.account, AccountRef::Linked { account_id: Some(bound) } if bound == account)
+                {
+                    siblings.push((id, sibling.shared_sites));
+                }
+            }
+            linked::shared_link_allowed(
+                &link.instance,
+                account,
+                &siblings,
+                &self.linked_accounts(time)?,
+            )
+        } else {
+            group.is_none()
+                && self.linked_account_usage(&link.instance, account, time)?
+                    == AccountUse::Dedicated
+        };
+        if !allowed {
+            return Err(bad(
+                "this account has conflicting or unknown instance ownership",
+            ));
+        }
+        self.setting_keep(&key, raw, time.saturating_add(linked::KEPT_MS))?;
+        Ok(json!(true))
+    }
+
+    fn linked_forget(&self, instance: &str, previous: &str, time: i64) -> Result<Value> {
+        use crate::linked;
+        let key = linked::key(instance);
+        if self.setting_value(&key, time)?.as_deref() != Some(previous) {
+            return Ok(json!(false));
+        }
+        let link: linked::Link = serde_json::from_str(previous)?;
+        if link.instance != instance || self.linked_active_apply(&link.account_id, time)? {
+            return Ok(json!(false));
+        }
+        self.setting_keep(&key, "", time.saturating_add(1))?;
+        Ok(json!(true))
+    }
+
+    fn linked_revoke_claim(
+        &self,
+        instance: &str,
+        account: &str,
+        lease: &str,
+        time: i64,
+    ) -> Result<Value> {
+        use crate::linked::{self, AccountUse};
+        let key = linked::revoke_key(account);
+        let occupied =
+            [linked::key(instance), key.clone()]
+                .iter()
+                .try_fold(false, |prior, key| {
+                    Ok::<_, Error>(
+                        prior
+                            || self
+                                .setting_value(key, time)?
+                                .is_some_and(|value| !value.is_empty()),
+                    )
+                })?;
+        if occupied || lease.is_empty() {
+            return Ok(json!(AccountUse::Unknown));
+        }
+        let usage = self.linked_account_usage(instance, account, time)?;
+        if usage == AccountUse::Dedicated {
+            self.setting_keep(&key, lease, time.saturating_add(linked::REVOKE_LEASE_MS))?;
+        }
+        Ok(json!(usage))
     }
 
     fn droplet_history(&self, instance: &str, time: i64) -> Result<Vec<Value>> {
@@ -1431,7 +1610,14 @@ impl Directory {
                     "full"
                 })
             }
-            "linked.account_usage" => self.linked_account_usage(s("instance"), s("account"), t)?,
+            "linked.account_usage" => {
+                json!(self.linked_account_usage(s("instance"), s("account"), t)?)
+            }
+            "linked.save" => self.linked_save(a, t)?,
+            "linked.forget" => self.linked_forget(s("instance"), s("previous"), t)?,
+            "linked.revoke.claim" => {
+                self.linked_revoke_claim(s("instance"), s("account"), s("lease"), t)?
+            }
             "setting.get" => {
                 #[derive(Deserialize)]
                 struct Row {

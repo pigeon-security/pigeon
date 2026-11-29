@@ -34,7 +34,7 @@ const CLIENT_KEY: &str = "linked:oauth_client";
 /// How long a Link's state is good for.
 const STATE_TTL_MS: i64 = 10 * 60_000;
 /// How long a link is kept: until unlinked, in practice.
-const KEPT_MS: i64 = 100 * 365 * 24 * 3_600_000;
+pub(crate) const KEPT_MS: i64 = 100 * 365 * 24 * 3_600_000;
 
 /// What the client asks for: the API token permission names pigeon needs in a linked account,
 /// matched against Cloudflare's scope list to find their scope IDs.
@@ -411,10 +411,26 @@ pub fn sibling_account_use(
     AccountUse::Dedicated
 }
 
+/// An installing shared link accepts only explicit, approved opt-ins to this account.
+pub fn shared_link_allowed(
+    instance: &str,
+    account: &str,
+    approved: &[(String, bool)],
+    linked: &[(String, Option<String>)],
+) -> bool {
+    approved
+        .iter()
+        .any(|(id, shared)| id == instance && *shared)
+        && approved.iter().all(|(_, shared)| *shared)
+        && linked.iter().all(|(id, bound)| {
+            id == instance
+                || bound.as_ref().is_some_and(|bound| {
+                    bound != account || approved.iter().any(|(approved_id, _)| approved_id == id)
+                })
+        })
+}
+
 pub(crate) async fn account_use(env: &Env, instance: &str, account: &str) -> Result<AccountUse> {
-    if instances::tenancy::account_is_shared(env, account).await? {
-        return Ok(AccountUse::Shared);
-    }
     let usage = directory(
         env,
         "linked.account_usage",
@@ -457,8 +473,26 @@ async fn replace_saved_link(
     Ok(())
 }
 
+pub(crate) fn revoke_key(account: &str) -> String {
+    format!("linked:revoking:{account}")
+}
+
+/// Stop an in-flight OAuth callback from installing a new link while revoking this grant.
+pub(crate) const REVOKE_LEASE_MS: i64 = 10 * 60_000;
+
 async fn forget_current(env: &Env, instance: &str, prior: &str) -> Result<()> {
-    replace_saved_link(env, instance, prior, "", 1).await
+    let result = directory(
+        env,
+        "linked.forget",
+        json!({"instance": instance, "previous": prior}),
+    )
+    .await?;
+    if result != true {
+        return Err(bad(
+            "the instance link changed or a shared apply is active; review unlink again",
+        ));
+    }
+    Ok(())
 }
 
 /// Forgets the selected link without touching a grant shared with sibling instances.
@@ -492,27 +526,39 @@ pub(crate) async fn forget(env: &Env, host: &str, instance: &str) -> Result<Stri
     if usage != AccountUse::Dedicated {
         return Ok(kept_grant(instance, usage));
     }
-    let revoked = async {
-        let k = sealing_key(env).await?;
-        let tokens: Tokens =
-            serde_json::from_slice(&crypto::open(&k, &link.sealed, instance.as_bytes()).await?)?;
-        let (client, secret) = client(env, host).await?;
-        let Some(refresh) = tokens.refresh else {
-            return Ok(Some(AccountUse::Unknown));
-        };
-        let usage = account_use(env, instance, &link.account_id)
-            .await
-            .unwrap_or(AccountUse::Unknown);
-        if usage != AccountUse::Dedicated {
-            return Ok(Some(usage));
+    let revoked =
+        async {
+            let k = sealing_key(env).await?;
+            let tokens: Tokens = serde_json::from_slice(
+                &crypto::open(&k, &link.sealed, instance.as_bytes()).await?,
+            )?;
+            let (client, secret) = client(env, host).await?;
+            let Some(refresh) = tokens.refresh else {
+                return Ok(Some(AccountUse::Unknown));
+            };
+            let lease = pigeon_core::webauthn::random()?;
+            let usage: AccountUse = serde_json::from_value(
+                directory(
+                    env,
+                    "linked.revoke.claim",
+                    json!({
+                        "instance": instance, "account": link.account_id, "lease": lease,
+                    }),
+                )
+                .await?,
+            )?;
+            if usage != AccountUse::Dedicated {
+                return Ok(Some(usage));
+            }
+            let revoked = oauth::revoke(&client.client_id, &secret, &refresh).await;
+            // If release fails, the short lease expires and subsequent link attempts can proceed.
+            let _ = directory(env, "setting.replace", json!({
+            "key": revoke_key(&link.account_id), "previous": lease, "value": "", "ttl_ms": 1,
+        })).await;
+            revoked?;
+            Ok::<_, Error>(None)
         }
-        if saved_link(env, instance).await?.is_some() {
-            return Ok(Some(AccountUse::Unknown));
-        }
-        oauth::revoke(&client.client_id, &secret, &refresh).await?;
-        Ok::<_, Error>(None)
-    }
-    .await;
+        .await;
     Ok(match revoked {
         Ok(Some(usage)) => kept_grant(instance, usage),
         Ok(None) => format!(
@@ -799,7 +845,12 @@ impl Linked {
         let (c, _) = client(env, &self.host).await?;
         let verifier = oauth::verifier()?;
         let state = pigeon_core::webauthn::random()?;
-        let pending = json!({ "instance": instance, "verifier": verifier, "person": person });
+        let previous = saved_link(env, instance).await?;
+        let previous_digest = previous.as_deref().map(pigeon_core::oauth::hash);
+        let pending = json!({
+            "instance": instance, "version": record.version, "verifier": verifier,
+            "person": person, "previous": previous_digest,
+        });
         keep(
             env,
             &format!("linked:state:{state}"),
@@ -824,7 +875,13 @@ impl Linked {
         let instance = pending["instance"].as_str().unwrap_or_default();
         let record = instances::one(env, instance)
             .await?
-            .ok_or_else(|| bad("no such instance"))?;
+            .filter(|record| pending["version"].as_u64() == Some(record.version))
+            .ok_or_else(|| bad("the instance changed while linking: start again"))?;
+        let previous = saved_link(env, instance).await?;
+        let previous_digest = previous.as_deref().map(pigeon_core::oauth::hash);
+        if previous_digest.as_deref() != pending["previous"].as_str() {
+            return Err(bad("the instance link changed while linking: start again"));
+        }
         let wanted = match &record.account {
             AccountRef::Linked { account_id } => account_id.clone(),
             AccountRef::Home => {
@@ -835,15 +892,10 @@ impl Linked {
         let verifier = pending["verifier"].as_str().unwrap_or_default();
         let tokens = oauth::exchange(&c, &secret, &code, verifier, now_ms()).await?;
         let granted = oauth::granted_accounts(&tokens.access).await?;
-        let (account_id, account_name) = match choose_account(wanted.as_deref(), &granted) {
-            Ok(a) => a,
-            Err(why) => {
-                if let Some(r) = &tokens.refresh {
-                    let _ = oauth::revoke(&c.client_id, &secret, r).await;
-                }
-                return Err(bad(&why));
-            }
-        };
+        // An unbound grant may cover sibling accounts. Only an exclusive, installed link
+        // reaches the explicit unlink revocation path.
+        let (account_id, account_name) =
+            choose_account(wanted.as_deref(), &granted).map_err(|why| bad(&why))?;
         let k = sealing_key(env).await?;
         let sealed = crypto::seal(&k, &serde_json::to_vec(&tokens)?, instance.as_bytes()).await?;
         let l = Link {
@@ -858,7 +910,15 @@ impl Linked {
             refreshed_ms: None,
             failed: None,
         };
-        keep(env, &key(instance), &serde_json::to_string(&l)?, KEPT_MS).await?;
+        directory(
+            env,
+            "linked.save",
+            json!({
+                "value": serde_json::to_string(&l)?,
+                "previous": previous, "version": record.version,
+            }),
+        )
+        .await?;
         Ok(format!(
             "{instance} is linked to the Cloudflare account {account_name} ({account_id})."
         ))
