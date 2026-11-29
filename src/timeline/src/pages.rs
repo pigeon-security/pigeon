@@ -3,7 +3,7 @@
 //! checked when the settings were parsed.
 
 use super::site::Settings;
-use super::{CSS_PATH, JS_PATH, TIMELINE_CSS_PATH, esc};
+use super::{CSS, CSS_PATH, JS, JS_PATH, PAGE_CSS, TIMELINE_CSS_PATH, esc, versioned};
 
 /// What every page reads.
 pub struct Site<'a> {
@@ -26,10 +26,17 @@ fn frame(site: &Site<'_>, title: &str, content: &str, script: bool) -> String {
     } else {
         esc(site.commit)
     };
+    let page_css = versioned(CSS_PATH, PAGE_CSS.as_bytes());
     let (css, js) = if script {
         (
-            format!("\n<link rel=\"stylesheet\" href=\"/{TIMELINE_CSS_PATH}\">"),
-            format!("\n<script src=\"/{JS_PATH}\" defer></script>"),
+            format!(
+                "\n<link rel=\"stylesheet\" href=\"{}\">",
+                versioned(TIMELINE_CSS_PATH, CSS.as_bytes())
+            ),
+            format!(
+                "\n<script src=\"{}\" defer></script>",
+                versioned(JS_PATH, JS.as_bytes())
+            ),
         )
     } else {
         (String::new(), String::new())
@@ -43,7 +50,7 @@ fn frame(site: &Site<'_>, title: &str, content: &str, script: bool) -> String {
 <title>{title}</title>
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/{CSS_PATH}">{css}{js}</head><body>
+<link rel="stylesheet" href="{page_css}">{css}{js}</head><body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top"><div class="wrap">
 <a class="brand" href="/">{brand}</a>

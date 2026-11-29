@@ -41,7 +41,7 @@ pub use model::{
 pub const TEMPLATE: &str = "timeline@1";
 
 /// The newest exact version this build carries. A deploy records the one it used.
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.0.2";
 
 /// Where a `timeline@1` repository keeps its timeline.
 pub const DATA: &str = "content/timeline.toml";
@@ -76,6 +76,18 @@ pub const CSS_PATH: &str = "assets/pigeon.css";
 pub const TIMELINE_CSS_PATH: &str = "assets/timeline.css";
 /// Where the timeline's script is served.
 pub const JS_PATH: &str = "assets/timeline.js";
+
+/// A link to a file the template serves: `/path?v=` and the first 12 hex digits of its SHA-256.
+/// The site Worker serves by path alone, so the query only changes the URL when the bytes
+/// change, and a browser holding the old file fetches the new one on the next page load.
+pub fn versioned(path: &str, bytes: &[u8]) -> String {
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("/{path}?v={hex}")
+}
 
 /// A rendered timeline, for a page to embed: the HTML (one `<section class="tl">`) and the
 /// stylesheet and script it needs, to serve or inline once per page.
@@ -152,6 +164,12 @@ pub struct Change {
 
 /// The template's changelog, newest first.
 pub const CHANGELOG: &[Change] = &[
+    Change {
+        version: "1.0.2",
+        breaking: false,
+        summary: "Pages link the stylesheets and script with `?v=` and a hash of each file, so a new version reaches readers on their next page load instead of after the browser's cache expires.",
+        migration: None,
+    },
     Change {
         version: "1.0.1",
         breaking: false,

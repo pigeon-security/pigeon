@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use pigeon_timeline::{self as tl, Items, Timeline, Toggle, esc};
+use pigeon_timeline::{self as tl, Items, Timeline, Toggle, esc, versioned};
 
 use super::content::Entry;
 use super::v2::Hero;
 use super::{
-    CSS_V2_PATH, Date, JS_V2_PATH, MARK_PATH, Site, TIMELINE_CSS_PATH, TIMELINE_JS_PATH, Tag,
-    alias_path, feeds, json, markdown, pages,
+    CSS_V2, CSS_V2_PATH, Date, JS_V2, JS_V2_PATH, MARK_PATH, Site, TIMELINE_CSS_PATH,
+    TIMELINE_JS_PATH, Tag, alias_path, feeds, json, markdown, pages,
 };
 
 const MONTHS: [&str; 12] = [
@@ -117,9 +117,17 @@ fn frame(site: &Site, p: &Page) -> String {
             esc(&s.title)
         );
     }
-    let _ = writeln!(o, "<link rel=\"stylesheet\" href=\"/{CSS_V2_PATH}\">");
+    let _ = writeln!(
+        o,
+        "<link rel=\"stylesheet\" href=\"{}\">",
+        versioned(CSS_V2_PATH, CSS_V2.as_bytes())
+    );
     if home {
-        let _ = writeln!(o, "<link rel=\"stylesheet\" href=\"/{TIMELINE_CSS_PATH}\">");
+        let _ = writeln!(
+            o,
+            "<link rel=\"stylesheet\" href=\"{}\">",
+            versioned(TIMELINE_CSS_PATH, pigeon_timeline::CSS.as_bytes())
+        );
     }
     if f.math && !home {
         o.push_str("<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css\" integrity=\"sha384-5TcZemv2l/9On385z///+d7MSYlvIEw9FuZTIdZ14vJLqWphw7e7ZPuOiCHJcFCP\" crossorigin=\"anonymous\">\n");
@@ -134,7 +142,9 @@ fn frame(site: &Site, p: &Page) -> String {
     if home {
         let _ = writeln!(
             o,
-            "<script src=\"/{TIMELINE_JS_PATH}\" defer></script>\n<script src=\"/{JS_V2_PATH}\" defer></script>"
+            "<script src=\"{}\" defer></script>\n<script src=\"{}\" defer></script>",
+            versioned(TIMELINE_JS_PATH, pigeon_timeline::JS.as_bytes()),
+            versioned(JS_V2_PATH, JS_V2.as_bytes())
         );
     }
     let _ = write!(

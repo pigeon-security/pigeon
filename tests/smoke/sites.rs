@@ -899,7 +899,7 @@ fn blog2_renders_hero_and_timeline() {
 
     let input = blog2_site();
     let out = render(&input).expect("renders");
-    assert_eq!((out.template, out.version), ("blog@2", "2.0.1"));
+    assert_eq!((out.template, out.version), ("blog@2", "2.0.2"));
     assert_eq!(out.digest, pigeon_blog::digest());
     assert_eq!(render(&input).unwrap(), out, "the same bytes");
     for p in [
@@ -950,14 +950,38 @@ fn blog2_renders_hero_and_timeline() {
     );
     assert!(!home.contains("class=\"layers\"") && !home.contains("<nav class=\"top"));
     // The scripts and stylesheets, and the footer on the page's edges.
+    // Each is linked with `?v=` and a hash of the bytes served at that path, so a new version
+    // of a file is a new URL.
+    let v = |p: &str| pigeon_timeline::versioned(p, &out.files[p].0);
     for asset in [
-        "<link rel=\"stylesheet\" href=\"/assets/pigeon/blog.css\">",
-        "<link rel=\"stylesheet\" href=\"/assets/pigeon/timeline.css\">",
-        "<script src=\"/assets/pigeon/timeline.js\" defer></script>",
-        "<script src=\"/assets/pigeon/blog.js\" defer></script>",
+        format!(
+            "<link rel=\"stylesheet\" href=\"{}\">",
+            v("assets/pigeon/blog.css")
+        ),
+        format!(
+            "<link rel=\"stylesheet\" href=\"{}\">",
+            v("assets/pigeon/timeline.css")
+        ),
+        format!(
+            "<script src=\"{}\" defer></script>",
+            v("assets/pigeon/timeline.js")
+        ),
+        format!(
+            "<script src=\"{}\" defer></script>",
+            v("assets/pigeon/blog.js")
+        ),
     ] {
-        assert!(home.contains(asset), "{asset}");
+        assert!(home.contains(&asset), "{asset}");
     }
+    let link = pigeon_timeline::versioned("assets/x.css", b"a {}");
+    let (path, hash) = link.split_once("?v=").unwrap();
+    assert_eq!(path, "/assets/x.css");
+    assert!(hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(link, pigeon_timeline::versioned("assets/x.css", b"b {}"));
+    assert!(
+        !home.contains("href=\"/assets/pigeon/blog.css\""),
+        "no bare link"
+    );
     assert!(home.contains("<span class=\"foot-line\">© Sam Placeholder 2026 <span class=\"dot\" aria-hidden=\"true\">•</span> <a href=\"/posts/posts_feed.xml\">RSS</a></span>"));
     assert!(home.contains("Powered by <a class=\"pigeon\" href=\"https://pigeon.dev\"><img src=\"/assets/pigeon/mark.webp\" alt=\"\" width=\"18\" height=\"18\">Pigeon</a>"));
     assert_eq!(
@@ -1052,7 +1076,7 @@ fn blog2_renders_hero_and_timeline() {
         pinned("^1")
             .unwrap_err()
             .iter()
-            .any(|p| p.message.contains("blog@2 versions 2.0.1")
+            .any(|p| p.message.contains("blog@2 versions 2.0.2")
                 && p.message.contains("pin allows none"))
     );
 
@@ -1060,14 +1084,14 @@ fn blog2_renders_hero_and_timeline() {
     let t = &pigeon_blog::TEMPLATES;
     assert_eq!(
         (t[0].name, t[0].version, t[1].name, t[1].version),
-        ("blog@2", "2.0.1", "blog@1", "1.0.0")
+        ("blog@2", "2.0.2", "blog@1", "1.0.0")
     );
     assert_eq!(
         pigeon_blog::template_digest(&t[0]),
-        "5ffa26ab828d6fa26dcee2a13003f08dcdf40d849c177d404f35179671cb99a3",
+        "c401039aafaaf98720fd1bfcf3ae4632f3b20eed0cb3b4b7e036686443c59d04",
         "blog@2 changed its files: add a version and a CHANGELOG line in src/blog/src/lib.rs, then pin its digest here"
     );
-    let c = &pigeon_blog::CHANGELOG[1];
+    let c = &pigeon_blog::CHANGELOG[2];
     assert!(
         c.version == "2.0.0"
             && c.breaking
@@ -1126,7 +1150,7 @@ fn blog2_renders_hero_and_timeline() {
         commit_year: with.commit_year,
         ..s.parts
     };
-    let via = crate::sites_templates::render(&parts, &|t, v| t == Template::Blog && v == "2.0.1")
+    let via = crate::sites_templates::render(&parts, &|t, v| t == Template::Blog && v == "2.0.2")
         .expect("renders");
     assert_eq!(
         (via.kind, via.template, via.files),
@@ -3342,7 +3366,7 @@ fn timeline_template_renders_a_site() {
     use pigeon_timeline::{render, render_pinned};
 
     let out = render(&timeline_site()).expect("renders");
-    assert_eq!((out.template, out.version), ("timeline@1", "1.0.1"));
+    assert_eq!((out.template, out.version), ("timeline@1", "1.0.2"));
     assert_eq!(out.digest, pigeon_timeline::digest());
     assert_eq!(render(&timeline_site()), Ok(out.clone()), "pure");
     assert_eq!(
@@ -3364,8 +3388,18 @@ fn timeline_template_renders_a_site() {
     for want in [
         "<title>The Wren</title>",
         "<h1>The Wren</h1><p class=\"tl-intro\">Every keeper, garage and service.</p>",
-        "<link rel=\"stylesheet\" href=\"/assets/timeline.css\">",
-        "<script src=\"/assets/timeline.js\" defer></script>",
+        &format!(
+            "<link rel=\"stylesheet\" href=\"{}\">",
+            pigeon_timeline::versioned("assets/pigeon.css", &out.files["assets/pigeon.css"].0)
+        ),
+        &format!(
+            "<link rel=\"stylesheet\" href=\"{}\">",
+            pigeon_timeline::versioned("assets/timeline.css", &out.files["assets/timeline.css"].0)
+        ),
+        &format!(
+            "<script src=\"{}\" defer></script>",
+            pigeon_timeline::versioned("assets/timeline.js", &out.files["assets/timeline.js"].0)
+        ),
         "<a href=\"https://example.org/wren\">Source</a>",
         "<span>abc1234</span>",
     ] {
@@ -3441,11 +3475,11 @@ fn timeline_template_renders_a_site() {
             .message
             .contains("carries no timeline@2")
     );
-    let pinned = render_pinned(&timeline_site(), &|v| v == "1.0.2").unwrap_err();
+    let pinned = render_pinned(&timeline_site(), &|v| v == "1.0.3").unwrap_err();
     assert!(
         pinned[0]
             .message
-            .contains("carries timeline@1 versions 1.0.1; the instance's pin allows none")
+            .contains("carries timeline@1 versions 1.0.2; the instance's pin allows none")
     );
     let mut named = timeline_site();
     named.site_toml = named
@@ -3471,8 +3505,8 @@ fn timeline_template_renders_a_site() {
     // The digest covers every file the template serves as it is, tied to its version here: a
     // change to the stylesheet or script is a new version with a changelog line.
     let pinned = [(
-        "1.0.1",
-        "353faa127d64a4dd5650c0512d65c9edfa6a920ad644d8e804246b2d5c0b7dfc",
+        "1.0.2",
+        "15ce68784272907df2f19c1f5757920ce39828a330086ef9e646f90427c5ae96",
     )];
     assert_eq!(pigeon_timeline::TEMPLATES.len(), pinned.len());
     for (t, (version, digest)) in pigeon_timeline::TEMPLATES.iter().zip(pinned) {
@@ -3557,11 +3591,11 @@ fn sites_template_dispatch_timeline() {
         commit: site.commit.clone(),
         ..s.parts
     };
-    let only = |t: Template, v: &str| t == Template::Timeline && v == "1.0.1";
+    let only = |t: Template, v: &str| t == Template::Timeline && v == "1.0.2";
     let out = render(&parts, &only).expect("renders");
     assert_eq!(
         (out.kind, out.template, out.version),
-        (Template::Timeline, "timeline@1", "1.0.1")
+        (Template::Timeline, "timeline@1", "1.0.2")
     );
     assert_eq!(out.renderer_digest, pigeon_timeline::renderer_digest());
     let alone = pigeon_timeline::render(&pigeon_timeline::Input {

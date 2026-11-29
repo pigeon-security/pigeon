@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 pub const TEMPLATE: &str = "blog@2";
 
 /// The newest exact version this build carries. A deploy records the one it used.
-pub const VERSION: &str = "2.0.1";
+pub const VERSION: &str = "2.0.2";
 
 /// `blog@1`'s name.
 pub const TEMPLATE_V1: &str = "blog@1";
@@ -137,6 +137,12 @@ pub struct Change {
 
 /// The template's changelog, newest first.
 pub const CHANGELOG: &[Change] = &[
+    Change {
+        version: "2.0.2",
+        breaking: false,
+        summary: "Pages link the stylesheets and scripts with `?v=` and a hash of each file, so a new version reaches readers on their next page load instead of after the browser's cache expires.",
+        migration: None,
+    },
     Change {
         version: "2.0.1",
         breaking: false,
