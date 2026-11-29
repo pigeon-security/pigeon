@@ -186,6 +186,32 @@ pub fn valid_revision(revision: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
+/// A pinned runner and the approved job both identify the complete Git commit.
+pub fn check_runner_revision(built: Option<&str>, approved: &str) -> Result<(), String> {
+    if valid_revision(approved) && built == Some(approved) {
+        return Ok(());
+    }
+    fn shown(revision: Option<&str>) -> &str {
+        match revision {
+            None | Some("unknown") => "unknown",
+            Some(revision)
+                if (7..=40).contains(&revision.len())
+                    && revision
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')) =>
+            {
+                revision
+            }
+            Some(_) => "<invalid revision>",
+        }
+    }
+    Err(format!(
+        "runner revision {} does not match approved revision {}. Rebuild with PIGEON_COMMIT set to the full 40-character lowercase Git commit hash.",
+        shown(built),
+        shown(Some(approved))
+    ))
+}
+
 pub fn valid_deadline(started_ms: i64, deadline_ms: i64) -> bool {
     deadline_ms > started_ms && deadline_ms.saturating_sub(started_ms) <= MAX_RUNTIME_MS
 }

@@ -2501,3 +2501,94 @@ fn owned_backblaze_start_carries_only_a_matching_reference() {
     }
     assert!(!start.owns_backblaze_source(&bound));
 }
+
+#[test]
+fn ingest_runner_records_redacted_startup_failures() {
+    use pigeon_ingest::container_job::check_runner_revision;
+    use pigeon_ingest::manifest::{RunState, Status, status_key};
+    use std::sync::atomic::AtomicBool;
+
+    let approved = "a".repeat(40);
+    let mismatch = check_runner_revision(Some("63aea85"), &approved).unwrap_err();
+    assert!(mismatch.contains("63aea85"));
+    assert!(mismatch.contains(&approved));
+    assert!(mismatch.contains("full 40-character lowercase Git commit hash"));
+    assert!(check_runner_revision(Some(&approved), &approved).is_ok());
+    assert!(
+        !check_runner_revision(Some("secret:do-not-print"), &approved)
+            .unwrap_err()
+            .contains("do-not-print")
+    );
+
+    let (endpoint, state) = ingest_runner_fake_s3();
+    let mut job = json!({
+        "run": "startup-mismatch", "instance": "example", "dry_run": true,
+        "source": {"kind": "local", "account": "local:test", "root": "/unused"},
+        "dest": {"endpoint": endpoint, "bucket": "dest"},
+        "keep_archives": true, "fingerprints": false,
+        "limits": pigeon_ingest::archive::Limits::default(), "threads": 1,
+        "commit": if option_env!("PIGEON_COMMIT") == Some(approved.as_str()) { "b".repeat(40) } else { approved },
+    });
+    let stop = AtomicBool::new(false);
+    let run = |job: &Value, enforce: bool, has_dest: bool| {
+        pigeon_ingest_runner::run_job(
+            &|name| match name {
+                "INGEST_JOB" => Some(job.to_string()),
+                "DEST_KEYS" if has_dest => Some("test-id:test-secret".into()),
+                "INGEST_REQUIRE_REVISION" if enforce => Some("1".into()),
+                _ => None,
+            },
+            &stop,
+        )
+    };
+    let read = |run: &str| {
+        let objects = &state.lock().unwrap().objects;
+        serde_json::from_slice::<Status>(&objects[&status_key(run)].bytes).unwrap()
+    };
+    let error = run(&job, true, true).unwrap_err();
+    assert!(error.contains(job["commit"].as_str().unwrap()));
+    assert!(error.contains("PIGEON_COMMIT"));
+    let status = read("startup-mismatch");
+    assert_eq!(status.state, RunState::Failed);
+    assert_eq!(status.last_error.as_deref(), Some(error.as_str()));
+    assert!(status.dry_run);
+    assert!(status.started_ms <= status.updated_ms);
+
+    job["run"] = json!("startup-missing-source");
+    job["source"] = json!({
+        "kind":"s3", "account":"backblaze:test", "endpoint":"https://unused.test",
+        "region":"test", "bucket":"unused", "prefix":"",
+    });
+    assert_eq!(
+        run(&job, false, true).unwrap_err(),
+        "SOURCE_KEYS is not set"
+    );
+    assert_eq!(
+        read("startup-missing-source").last_error.as_deref(),
+        Some("SOURCE_KEYS is not set")
+    );
+
+    job["run"] = json!("startup-invalid-job");
+    job["source"] = json!("secret-shaped malformed source");
+    assert_eq!(
+        run(&job, false, true).unwrap_err(),
+        "INGEST_JOB is not a valid job"
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&status_key("startup-invalid-job"))
+    );
+    job["run"] = json!("startup-no-dest");
+    job["source"] = json!({"kind":"local","account":"local:test","root":"/unused"});
+    assert_eq!(run(&job, false, false).unwrap_err(), "DEST_KEYS is not set");
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&status_key("startup-no-dest"))
+    );
+}

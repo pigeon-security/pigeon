@@ -19,11 +19,14 @@ fn main() -> std::process::ExitCode {
     }
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
-    if let Err(e) = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst)) {
-        eprintln!("ingest runner: cannot watch for stop signals: {e}");
+    let env = |name: &str| std::env::var(name).ok();
+    if ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst)).is_err() {
+        const REASON: &str = "cannot watch for stop signals";
+        eprintln!("ingest runner: {REASON}");
+        pigeon_ingest_runner::report_startup_failure(&env, REASON);
         return ExitCode::from(1);
     }
-    match pigeon_ingest_runner::run_job(&|name| std::env::var(name).ok(), &stop) {
+    match pigeon_ingest_runner::run_job(&env, &stop) {
         Ok(RunState::Done) => ExitCode::SUCCESS,
         Ok(RunState::Stopped) => ExitCode::from(3),
         Ok(state) => {

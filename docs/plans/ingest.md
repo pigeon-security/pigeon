@@ -1064,7 +1064,13 @@ Provision the instance's private Data bucket and its separate private Jobs audit
 a dedicated R2 token with object read and write on the Data bucket for `INGEST_R2_<INSTANCE>`.
 The Cloudflare Container needs the Data Worker's `IngestJob` binding and the matching
 `pigeon-ingest-runner` image pinned to a digest in that instance account's registry.
-Publish the image with the exact revision as `PIGEON_COMMIT`. Re-link the account with the
+Build the image with the full 40-character lowercase Git commit hash in `PIGEON_COMMIT`
+(for example, `--build-arg PIGEON_COMMIT="$(git rev-parse HEAD)"`). A short hash is fine in the
+image tag. The binary's full hash must match the revision in the approved run. A startup
+failure records `failed` with `last_error` when its run ID and destination are usable.
+A malformed job can identify a run for failure reporting through a matching managed
+grant. Legacy S3 needs a valid job before the runner sends a signed request. The runner
+prints the startup error to stderr. Re-link the account with the
 optional Workers Containers Write scope. The instance plan then shows the pinned image and
 prepares it, uploads Data's Worker, and attaches the dedicated SQLite Durable Object container.
 `src/data-worker/wrangler.example.toml` documents the equivalent manual runtime bindings.

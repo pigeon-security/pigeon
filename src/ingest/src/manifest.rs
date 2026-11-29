@@ -326,6 +326,32 @@ pub struct Status {
     pub log: Vec<String>,
 }
 
+impl Status {
+    /// A failure before the engine has started tracking source progress.
+    pub fn startup_failed(
+        run: &str,
+        dry_run: bool,
+        started_ms: i64,
+        updated_ms: i64,
+        error: &str,
+    ) -> Self {
+        Self {
+            run: run.into(),
+            state: RunState::Failed,
+            dry_run,
+            counters: Counters::default(),
+            started_ms,
+            updated_ms,
+            read_rate: 0.0,
+            eta_s: None,
+            last_error: Some(error.into()),
+            timings: None,
+            activity: None,
+            log: Vec::new(),
+        }
+    }
+}
+
 /// A run's live progress (docs/plans/ingest-stall.md). The counters move only as objects are
 /// recorded in listing order; these move as bytes do, so a giant file at the head of the order
 /// still shows the run is alive.

@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pigeon_core::s3::{Keys, parse_keys};
+use pigeon_ingest::container_job::{check_runner_revision, valid_run};
 use pigeon_ingest::engine::{Clock, Dest, Run, Source, run};
 use pigeon_ingest::managed_destination as managed;
-use pigeon_ingest::manifest::{JobSpec, RunState, SourceSpec};
+use pigeon_ingest::manifest::{DestSpec, JobSpec, RunState, SourceSpec, Status, status_key};
 use pigeon_ingest::source_credentials as sources;
 use pigeon_ingest::watch::{self, Watch};
 
@@ -46,76 +47,127 @@ fn keys(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<Keys, String
     parse_keys(&value).map_err(|e| format!("{name}: {e}"))
 }
 
-/// Runs the job named by the environment (`INGEST_JOB`, `SOURCE_KEYS`, `DEST_KEYS`, `SPOOL_DIR`,
-/// `SPOOL_BYTES`; `env` looks a variable up) until it is done or `stop` is set. Answers the
-/// state the run ended in. An error never holds a key.
+fn destination(
+    env: &dyn Fn(&str) -> Option<String>,
+    legacy: Option<&DestSpec>,
+) -> Result<Box<dyn Dest>, String> {
+    if let Some(raw) = env(managed::ENV) {
+        let grant = serde_json::from_str(&raw).map_err(|_| "invalid managed destination")?;
+        return Ok(Box::new(
+            crate::managed_dest::ManagedDest::new(grant).map_err(|error| error.to_string())?,
+        ));
+    }
+    let legacy = legacy.ok_or("INGEST_JOB has no usable destination")?;
+    Ok(Box::new(R2Dest::new(
+        &legacy.endpoint,
+        &legacy.bucket,
+        keys(env, "DEST_KEYS")?,
+    )))
+}
+
+fn record_startup_failure(
+    env: &dyn Fn(&str) -> Option<String>,
+    job_json: &str,
+    started_ms: i64,
+    error: &str,
+) {
+    let Ok(job) = serde_json::from_str::<serde_json::Value>(job_json) else {
+        return;
+    };
+    let Some(run) = job["run"].as_str().filter(|run| valid_run(run)) else {
+        return;
+    };
+    // A managed grant independently authorizes the exact run. For legacy S3, require the
+    // complete job before using its destination to sign any request with the reusable key.
+    let legacy = if env(managed::ENV).is_none() {
+        let Ok(full) = serde_json::from_str::<JobSpec>(job_json) else {
+            return;
+        };
+        Some(full.dest)
+    } else {
+        None
+    };
+    let Ok(dest) = destination(env, legacy.as_ref()) else {
+        return;
+    };
+    let dry_run = job["dry_run"].as_bool().unwrap_or(false);
+    let status = Status::startup_failed(run, dry_run, started_ms, SystemClock.now_ms(), error);
+    if let Ok(body) = serde_json::to_vec(&status) {
+        let _ = dest.put_object(&status_key(run), &body, "application/json");
+    }
+}
+
+/// Reports a startup error from the executable before it enters the job loop.
+pub fn report_startup_failure(env: &dyn Fn(&str) -> Option<String>, error: &'static str) {
+    if let Some(job) = env("INGEST_JOB") {
+        record_startup_failure(env, &job, SystemClock.now_ms(), error);
+    }
+}
+
+/// Runs the job named by the environment until it is done or `stop` is set. An error
+/// never holds a key.
 pub fn run_job(
     env: &dyn Fn(&str) -> Option<String>,
     stop: &AtomicBool,
 ) -> Result<RunState, String> {
+    let started_ms = SystemClock.now_ms();
     let job_json = env("INGEST_JOB").ok_or("INGEST_JOB is not set")?;
-    let job: JobSpec =
-        serde_json::from_str(&job_json).map_err(|e| format!("INGEST_JOB is not a job: {e}"))?;
-    if env("INGEST_REQUIRE_REVISION").as_deref() == Some("1")
-        && option_env!("PIGEON_COMMIT") != Some(job.commit.as_str())
-    {
-        return Err("the runner binary does not match the approved ingest revision".into());
-    }
-    let source: Box<dyn Source> = match &job.source {
-        SourceSpec::S3 {
-            endpoint,
-            region,
-            bucket,
-            prefix,
-            ..
-        } => match env(sources::RUN_ENV) {
-            Some(raw) => {
-                let source =
-                    serde_json::from_str(&raw).map_err(|_| "invalid owning-account source")?;
-                Box::new(
-                    crate::managed_source::ManagedSource::new(source, endpoint, bucket)
-                        .map_err(|error| error.to_string())?,
-                )
-            }
-            None => Box::new(S3Source::new(
+    let startup = (|| {
+        let job: JobSpec =
+            serde_json::from_str(&job_json).map_err(|_| "INGEST_JOB is not a valid job")?;
+        if env("INGEST_REQUIRE_REVISION").as_deref() == Some("1") {
+            check_runner_revision(option_env!("PIGEON_COMMIT"), &job.commit)?;
+        }
+        let source: Box<dyn Source> = match &job.source {
+            SourceSpec::S3 {
                 endpoint,
                 region,
                 bucket,
                 prefix,
-                keys(env, "SOURCE_KEYS")?,
-            )),
-        },
-        SourceSpec::Local { root, .. } => Box::new(LocalSource::new(PathBuf::from(root))),
-    };
-    let dest: Box<dyn Dest> = match env(managed::ENV) {
-        Some(raw) => {
-            let dest = serde_json::from_str(&raw).map_err(|_| "invalid managed destination")?;
-            Box::new(crate::managed_dest::ManagedDest::new(dest).map_err(|e| e.to_string())?)
-        }
-        None => Box::new(R2Dest::new(
-            &job.dest.endpoint,
-            &job.dest.bucket,
-            keys(env, "DEST_KEYS")?,
-        )),
-    };
-    let budget = match env("SPOOL_BYTES") {
-        Some(v) => v
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| "SPOOL_BYTES is not a number".to_string())?,
-        None => DEFAULT_SPOOL_BYTES,
-    };
-    let memory = match env("SPOOL_MEMORY_BYTES") {
-        Some(v) => v
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| "SPOOL_MEMORY_BYTES is not a number".to_string())?,
-        None => DEFAULT_MEMORY_BYTES,
-    };
-    let dir = env("SPOOL_DIR").unwrap_or_else(|| "/spool".into());
-    let spool = DirSpool::new(PathBuf::from(dir), budget)
-        .map_err(|e| e.to_string())?
-        .with_memory(MEMORY_LIMIT, memory);
+                ..
+            } => match env(sources::RUN_ENV) {
+                Some(raw) => {
+                    let source =
+                        serde_json::from_str(&raw).map_err(|_| "invalid owning-account source")?;
+                    Box::new(
+                        crate::managed_source::ManagedSource::new(source, endpoint, bucket)
+                            .map_err(|error| error.to_string())?,
+                    )
+                }
+                None => Box::new(S3Source::new(
+                    endpoint,
+                    region,
+                    bucket,
+                    prefix,
+                    keys(env, "SOURCE_KEYS")?,
+                )),
+            },
+            SourceSpec::Local { root, .. } => Box::new(LocalSource::new(PathBuf::from(root))),
+        };
+        let dest = destination(env, Some(&job.dest))?;
+        let budget = match env("SPOOL_BYTES") {
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "SPOOL_BYTES is not a number".to_string())?,
+            None => DEFAULT_SPOOL_BYTES,
+        };
+        let memory = match env("SPOOL_MEMORY_BYTES") {
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "SPOOL_MEMORY_BYTES is not a number".to_string())?,
+            None => DEFAULT_MEMORY_BYTES,
+        };
+        let dir = env("SPOOL_DIR").unwrap_or_else(|| "/spool".into());
+        let spool = DirSpool::new(PathBuf::from(dir), budget)
+            .map_err(|_| "the ingest spool directory could not be prepared")?
+            .with_memory(MEMORY_LIMIT, memory);
+        Ok::<_, String>((job, source, dest, spool, budget))
+    })();
+    let (job, source, dest, spool, budget) = startup.inspect_err(|error| {
+        record_startup_failure(env, &job_json, started_ms, error);
+    })?;
     // Stop shortly before the approved run time ends, so the run checkpoints and ends `stopped`
     // (and can be continued) rather than being killed by its host.
     let stop_at = job.stop_at_ms(SystemClock.now_ms());

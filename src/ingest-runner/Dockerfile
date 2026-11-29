@@ -4,7 +4,7 @@
 #   docker build -f src/ingest-runner/Dockerfile .
 # Or, as cloud-init does, from the public repository at an exact commit:
 #   docker build -f src/ingest-runner/Dockerfile https://github.com/pigeon-security/pigeon.git#<commit>
-# Add `--build-arg PIGEON_COMMIT=<commit>` to have `--version` name the commit.
+# For a pinned image, pass the full hash: `--build-arg PIGEON_COMMIT="$(git rev-parse HEAD)"`.
 #
 # Nothing is pushed to a registry: the image is built where it runs.
 #
@@ -22,7 +22,12 @@ ENV PIGEON_COMMIT=${PIGEON_COMMIT}
 WORKDIR /src
 COPY . .
 # .cargo/config.toml defaults to wasm32, so the native target is named.
-RUN rustup target add x86_64-unknown-linux-gnu \
+RUN case "$PIGEON_COMMIT" in \
+        unknown) ;; \
+        ''|*[!0-9a-f]*) echo "PIGEON_COMMIT must be a full 40-character lowercase Git commit hash" >&2; exit 1 ;; \
+        *) test "${#PIGEON_COMMIT}" -eq 40 || { echo "PIGEON_COMMIT must be a full 40-character lowercase Git commit hash" >&2; exit 1; } ;; \
+    esac \
+    && rustup target add x86_64-unknown-linux-gnu \
     && cargo build --release --locked -p pigeon-ingest-runner --target x86_64-unknown-linux-gnu
 
 FROM debian:bookworm-slim

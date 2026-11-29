@@ -3318,11 +3318,33 @@ impl<'r, 'a> Engine<'r, 'a> {
 /// flag counts, lists and duplicate groups cover only this session, while its counters carry
 /// on from the checkpoint. A dry run remembers would-be uploads, so a repeat is a duplicate.
 pub fn run(run: &Run<'_>) -> Result<Report, Error> {
-    let cp = match retry_control(run.clock, || {
+    let started = run.clock.now_ms();
+    let checkpoint = retry_control(run.clock, || {
         run.dest.get_object(&checkpoint_key(&run.job.run))
+    })
+    .map_err(|_| Error::Dest("the ingest checkpoint could not be read".into()))
+    .and_then(|body| {
+        body.map(|bytes| {
+            serde_json::from_slice::<Checkpoint>(&bytes)
+                .map_err(|_| Error::Io("checkpoint.json is not readable".into()))
+        })
+        .transpose()
+    });
+    let cp = match checkpoint.inspect_err(|error| {
+        let status = Status::startup_failed(
+            &run.job.run,
+            run.job.dry_run,
+            started,
+            run.clock.now_ms(),
+            &error.to_string(),
+        );
+        if let Ok(body) = serde_json::to_vec(&status) {
+            let _ = run
+                .dest
+                .put_object(&status_key(&run.job.run), &body, "application/json");
+        }
     })? {
-        Some(bytes) => serde_json::from_slice::<Checkpoint>(&bytes)
-            .map_err(|e| Error::Io(format!("checkpoint.json is not readable: {e}")))?,
+        Some(checkpoint) => checkpoint,
         // A continuation starts its own manifest at part 0 from the checkpoint it was given.
         // A fenced resume (an `only_over` run) starts from the beginning.
         None => run

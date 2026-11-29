@@ -29,7 +29,7 @@ mod s3_source;
 mod spool;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use app::{SystemClock, run_job};
+pub use app::{SystemClock, report_startup_failure, run_job};
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::LocalSource;
 #[cfg(not(target_arch = "wasm32"))]

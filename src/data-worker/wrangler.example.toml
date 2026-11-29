@@ -37,7 +37,7 @@ class_name = "IngestJob"
 scheduling_policy = "durable_object"
 
 # Build src/ingest-runner/Dockerfile from the repository root with
-# --build-arg PIGEON_COMMIT=<commit>; push to this instance account's registry.
+# --build-arg PIGEON_COMMIT="$(git rev-parse HEAD)" and push to this account's registry.
 [containers.images.ingest]
 image = "registry.cloudflare.com/{account-id}/pigeon-ingest-runner@sha256:{image-digest}"
 
