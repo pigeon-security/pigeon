@@ -3031,6 +3031,322 @@ fn ingest_multipart_chain_refuses_parts_that_do_not_follow() {
     assert!(old.completion_xml().is_some());
 }
 
+/// A change another request makes to a [`MemSlot`].
+type SlotHook = Box<dyn FnOnce(&MemSlot)>;
+
+/// One multipart slot in memory, as the Data Worker keeps it in D1 and R2: the row (with
+/// compare-and-swap on its text), the object at the key and the uploads made. Every call yields
+/// once, so two starts joined on one thread interleave.
+#[derive(Default)]
+struct MemSlot {
+    row: std::cell::RefCell<Option<String>>,
+    /// The object at the key: size, `sha256` and `write-id`.
+    object: std::cell::RefCell<Option<(u64, String, String)>>,
+    /// Upload ID, its write ID, and whether it was aborted.
+    uploads: std::cell::RefCell<Vec<(String, String, bool)>>,
+    fail_create: std::cell::Cell<bool>,
+    /// Runs inside `create`: another request changing the row meanwhile.
+    during_create: std::cell::RefCell<Option<SlotHook>>,
+}
+
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|_| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+impl pigeon_ingest::immutable_multipart::Slot for MemSlot {
+    type Error = String;
+    async fn load(
+        &self,
+    ) -> Result<Option<(String, pigeon_ingest::immutable_multipart::Saved)>, String> {
+        yield_once().await;
+        Ok(self
+            .row
+            .borrow()
+            .clone()
+            .map(|raw| (raw.clone(), serde_json::from_str(&raw).unwrap())))
+    }
+    async fn insert(&self, body: &str) -> Result<bool, String> {
+        yield_once().await;
+        let mut row = self.row.borrow_mut();
+        if row.is_some() {
+            return Ok(false);
+        }
+        *row = Some(body.into());
+        Ok(true)
+    }
+    async fn replace(&self, previous: &str, next: &str) -> Result<bool, String> {
+        yield_once().await;
+        let mut row = self.row.borrow_mut();
+        if row.as_deref() != Some(previous) {
+            return Ok(false);
+        }
+        *row = Some(next.into());
+        Ok(true)
+    }
+    async fn remove(&self, previous: &str) -> Result<(), String> {
+        yield_once().await;
+        let mut row = self.row.borrow_mut();
+        if row.as_deref() == Some(previous) {
+            *row = None;
+        }
+        Ok(())
+    }
+    async fn head(
+        &self,
+        write: &pigeon_ingest::immutable_multipart::Write,
+    ) -> Result<pigeon_ingest::immutable_multipart::Reconciliation, String> {
+        yield_once().await;
+        let object = self.object.borrow();
+        Ok(pigeon_ingest::immutable_multipart::reconcile(
+            write,
+            object
+                .as_ref()
+                .map(|(size, sha, id)| (*size, Some(sha.as_str()), Some(id.as_str()))),
+        ))
+    }
+    async fn create(
+        &self,
+        write: &pigeon_ingest::immutable_multipart::Write,
+    ) -> Result<String, String> {
+        yield_once().await;
+        if self.fail_create.get() {
+            return Err("R2 unavailable".into());
+        }
+        let hook = self.during_create.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+        let mut uploads = self.uploads.borrow_mut();
+        let id = format!("upload-{}", uploads.len() + 1);
+        uploads.push((id.clone(), write.write_id.clone(), false));
+        Ok(id)
+    }
+    async fn abort(
+        &self,
+        _write: &pigeon_ingest::immutable_multipart::Write,
+        id: &str,
+    ) -> Result<(), String> {
+        yield_once().await;
+        for upload in self.uploads.borrow_mut().iter_mut() {
+            if upload.0 == id {
+                upload.2 = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MemSlot {
+    fn saved(&self) -> Option<pigeon_ingest::immutable_multipart::Saved> {
+        self.row
+            .borrow()
+            .as_deref()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+    }
+    /// Uploads not aborted.
+    fn live_uploads(&self) -> Vec<String> {
+        self.uploads
+            .borrow()
+            .iter()
+            .filter(|u| !u.2)
+            .map(|u| u.0.clone())
+            .collect()
+    }
+    fn starting(write: pigeon_ingest::immutable_multipart::Write, since_ms: u64) -> Self {
+        let slot = Self::default();
+        *slot.row.borrow_mut() = Some(
+            pigeon_ingest::immutable_multipart::Saved::Starting {
+                write,
+                since_ms: Some(since_ms),
+            }
+            .encode(),
+        );
+        slot
+    }
+}
+
+/// docs/plans/ingest-fast-small.md, slice 1: a `multipart-start` that finds its slot left
+/// starting by an earlier request that died (live: 5 large files of an 8-shard willowgraysen
+/// run failed with "upload initiation unresolved") waits out the lease, then reclaims it; two
+/// concurrent starts never both initiate; a failed charge or upload creation frees the slot.
+#[test]
+fn ingest_multipart_start_reclaims_a_stuck_initiation() {
+    use pigeon_ingest::immutable_multipart::{
+        PART_BYTES, STARTING_LEASE_MS, STARTING_PAUSES_MS, Saved, Started, Write,
+        initiation_pending, start,
+    };
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+    fn pending(started: &Started) -> bool {
+        let (status, state) = started.reply();
+        initiation_pending(
+            status,
+            &serde_json::to_vec(&serde_json::json!({ "state": state })).unwrap(),
+        )
+    }
+    let sha = "e".repeat(64);
+    let key = blob_key(&sha);
+    let size = 3 * PART_BYTES + 5;
+    let write = |id: char| Write::new(&key, size, id.to_string().repeat(64)).unwrap();
+    let charges = std::cell::Cell::new(0);
+    let reserve = |n: u64| {
+        assert_eq!(n, size);
+        charges.set(charges.get() + 1);
+        async { Ok::<_, String>(true) }
+    };
+    let t0 = 1_800_000_000_000_u64;
+    let later = t0 + STARTING_LEASE_MS;
+
+    // A start that died after its insert (timed out; its upload, if any, has no ID anyone
+    // holds) leaves the slot starting.
+    let slot = MemSlot::starting(write('a'), t0);
+    slot.uploads
+        .borrow_mut()
+        .push(("orphan".into(), "a".repeat(64), false));
+    // Its retry within the lease is asked to wait, as a pending initiation the runner retries.
+    let early = block_on(start(&slot, write('b'), t0 + 1_000, reserve)).unwrap();
+    assert_eq!(early, Started::InProgress);
+    assert!(pending(&early));
+    assert_eq!(charges.get(), 0);
+    // The runner waits past the lease before its last try.
+    assert!(STARTING_PAUSES_MS.iter().sum::<u64>() > STARTING_LEASE_MS + 10_000);
+    // After the lease the retry reclaims the slot and opens a new upload, keeping the earlier
+    // write identity; it is charged again (failed writes are charged too).
+    assert_eq!(
+        block_on(start(&slot, write('b'), later, reserve)).unwrap(),
+        Started::Open
+    );
+    assert_eq!(charges.get(), 1);
+    let Some(Saved::Open { id, checkpoint }) = slot.saved() else {
+        panic!("the slot is open")
+    };
+    assert_eq!(id, "upload-2");
+    assert_eq!(checkpoint.write.write_id, "a".repeat(64));
+    // A further retry answers the same open upload, making nothing.
+    assert_eq!(
+        block_on(start(&slot, write('c'), later + STARTING_LEASE_MS, reserve)).unwrap(),
+        Started::Open
+    );
+    assert_eq!(slot.uploads.borrow().len(), 2);
+    assert_eq!(charges.get(), 1);
+
+    // A row from before the lease (no time) is reclaimable at once.
+    let slot = MemSlot::default();
+    *slot.row.borrow_mut() = Some(
+        serde_json::json!({
+            "state": "starting",
+            "write": { "size": size, "sha256": sha, "write_id": "a".repeat(64) },
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        block_on(start(&slot, write('b'), t0, reserve)).unwrap(),
+        Started::Open
+    );
+
+    // A stale slot whose object R2 holds: ours is answered published, another's as existing.
+    for (object_id, expected) in [('a', Started::Published), ('z', Started::Exists)] {
+        let slot = MemSlot::starting(write('a'), t0);
+        *slot.object.borrow_mut() = Some((size, sha.clone(), object_id.to_string().repeat(64)));
+        let started = block_on(start(&slot, write('b'), later, reserve)).unwrap();
+        assert_eq!(started, expected);
+        assert!(slot.uploads.borrow().is_empty(), "nothing made again");
+        assert!(matches!(
+            (slot.saved(), &expected),
+            (Some(Saved::Published { .. }), Started::Published)
+                | (Some(Saved::Closed { .. }), Started::Exists)
+        ));
+    }
+
+    // Two concurrent starts of a fresh slot: exactly one initiates, the other is asked to wait.
+    let sorted = |a: Result<Started, String>, b: Result<Started, String>| {
+        let mut answers = [a.unwrap(), b.unwrap()];
+        answers.sort_by_key(|s| format!("{s:?}"));
+        answers
+    };
+    let slot = MemSlot::default();
+    let (a, b) = block_on(futures_util::future::join(
+        start(&slot, write('a'), t0, reserve),
+        start(&slot, write('b'), t0, reserve),
+    ));
+    assert_eq!(sorted(a, b), [Started::InProgress, Started::Open]);
+    assert_eq!(slot.live_uploads(), ["upload-1"]);
+
+    // Two concurrent reclaims of a stale slot: exactly one initiates.
+    let slot = MemSlot::starting(write('a'), t0);
+    let (a, b) = block_on(futures_util::future::join(
+        start(&slot, write('b'), later, reserve),
+        start(&slot, write('c'), later, reserve),
+    ));
+    assert_eq!(sorted(a, b), [Started::InProgress, Started::Open]);
+    assert_eq!(slot.uploads.borrow().len(), 1);
+
+    // The original start, still running, loses its row to a reclaim: it cancels its own upload
+    // and asks for the same request again.
+    let slot = MemSlot::default();
+    let reclaimed = Saved::Starting {
+        write: write('a'),
+        since_ms: Some(later),
+    }
+    .encode();
+    *slot.during_create.borrow_mut() = Some(Box::new(move |slot: &MemSlot| {
+        *slot.row.borrow_mut() = Some(reclaimed);
+    }));
+    let lost = block_on(start(&slot, write('a'), t0, reserve)).unwrap();
+    assert_eq!(lost, Started::Superseded);
+    assert!(pending(&lost));
+    assert!(
+        slot.live_uploads().is_empty(),
+        "the loser's upload is aborted"
+    );
+
+    // A failed upload creation frees the slot: the next try initiates at once.
+    let slot = MemSlot::default();
+    slot.fail_create.set(true);
+    assert!(block_on(start(&slot, write('a'), t0, reserve)).is_err());
+    assert!(slot.saved().is_none());
+    slot.fail_create.set(false);
+    assert_eq!(
+        block_on(start(&slot, write('a'), t0 + 1, reserve)).unwrap(),
+        Started::Open
+    );
+
+    // So does a budget charge that failed (D1 busy past its retries) or refused.
+    let slot = MemSlot::default();
+    let busy = |_| async { Err::<bool, _>("D1 busy".to_string()) };
+    assert!(block_on(start(&slot, write('a'), t0, busy)).is_err());
+    assert!(slot.saved().is_none());
+    let refused = |_| async { Ok::<_, String>(false) };
+    assert_eq!(
+        block_on(start(&slot, write('a'), t0, refused)).unwrap(),
+        Started::Budget
+    );
+    assert!(slot.saved().is_none() && slot.uploads.borrow().is_empty());
+
+    // Other refusals are not pending initiations.
+    assert!(!initiation_pending(409, br#"{"state":"upload closed"}"#));
+    assert!(!initiation_pending(
+        412,
+        br#"{"state":"upload initiation unresolved"}"#
+    ));
+}
+
 // ---- archives (docs/plans/ingest-archives.md) ----
 
 /// A zip holding `files`, each stored (not deflated) when its flag is false.

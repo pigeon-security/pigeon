@@ -110,12 +110,15 @@ impl ManagedDest {
         prefix: Option<&str>,
         bytes: &[u8],
     ) -> Result<serde_json::Value, Error> {
-        use pigeon_ingest::immutable_multipart::PREFIX_HEADER;
+        use pigeon_ingest::immutable_multipart::{
+            PREFIX_HEADER, STARTING_PAUSES_MS, initiation_pending,
+        };
         // A 409 is the Worker asking for the same request again soon. A 5xx or a failure in
         // transit is a burst of D1, R2 or Worker errors, waited out as a single write does
         // ([`PUT_PAUSES_MS`], about half a minute). Every multipart request is idempotent.
         let mut conflicts = 0;
         let mut pauses = PUT_PAUSES_MS.iter();
+        let mut starting = STARTING_PAUSES_MS.iter();
         loop {
             let mut request = self.request(op, key).set(wire::SHA256, sha);
             if let Some((name, value)) = field {
@@ -136,10 +139,23 @@ impl ManagedDest {
                     return Ok(receipt);
                 }
                 Ok(response) => format!("answered HTTP {}", response.status()),
-                Err(ureq::Error::Status(409, _)) if conflicts < 2 => {
-                    std::thread::sleep(Duration::from_millis(250 << conflicts));
-                    conflicts += 1;
-                    continue;
+                Err(ureq::Error::Status(409, reply)) => {
+                    let mut body = Vec::new();
+                    let _ = reply.into_reader().take(4096).read_to_end(&mut body);
+                    // Another initiation of the same slot (often this start's own earlier try,
+                    // timed out) holds it: the Worker reclaims it after its lease, so wait that
+                    // out ([`STARTING_PAUSES_MS`]) rather than fail the file.
+                    if op == "multipart-start" && initiation_pending(409, &body) {
+                        if let Some(pause) = starting.next() {
+                            std::thread::sleep(Duration::from_millis(*pause));
+                            continue;
+                        }
+                    } else if conflicts < 2 {
+                        std::thread::sleep(Duration::from_millis(250 << conflicts));
+                        conflicts += 1;
+                        continue;
+                    }
+                    format!("refused {}", wire::refusal(409, &body))
                 }
                 Err(ureq::Error::Status(status @ 500..=504, reply)) => {
                     let why = Self::refused(status, reply);

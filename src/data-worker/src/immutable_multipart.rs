@@ -11,34 +11,16 @@ use pigeon_core::{s3, webauthn};
 use pigeon_ingest::backup_digest::BackupDigest;
 use pigeon_ingest::datastore;
 use pigeon_ingest::immutable_multipart::{
-    CANARY_BYTES, CANARY_RESULT, Checkpoint, Completion, PARALLEL, PART_BYTES, PREFIX_HEADER,
-    PartAction, Reconciliation, Write, canary_part, canary_sha256, completion_headers,
-    is_canary_key, reconcile,
+    self as multipart, CANARY_BYTES, CANARY_RESULT, Completion, PARALLEL, PART_BYTES,
+    PREFIX_HEADER, PartAction, Reconciliation, Saved, Started, Write, canary_part, canary_sha256,
+    completion_headers, is_canary_key, reconcile,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use worker::{
     Bucket, D1Database, Env, Error, Fetch, Headers, Method, Request, RequestInit, RequestRedirect,
     Response, Result,
 };
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum Saved {
-    Starting { write: Write },
-    Open { id: String, checkpoint: Checkpoint },
-    Published { write: Write },
-    Closed { write: Write },
-}
-
-impl Saved {
-    fn write(&self) -> &Write {
-        match self {
-            Self::Starting { write } | Self::Published { write } | Self::Closed { write } => write,
-            Self::Open { checkpoint, .. } => &checkpoint.write,
-        }
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,10 +170,14 @@ async fn load(db: &D1Database, slot: &str) -> Result<Option<(String, Saved)>> {
 }
 
 async fn replace(db: &D1Database, slot: &str, previous: &str, next: &Saved) -> Result<bool> {
+    replace_raw(db, slot, previous, &encode(next)?).await
+}
+
+async fn replace_raw(db: &D1Database, slot: &str, previous: &str, next: &str) -> Result<bool> {
     let result = db
         .prepare("UPDATE ingest_multipart SET body = ?1 WHERE id = ?2 AND body = ?3")
         .bind(&[
-            crate::store::js(&json!(encode(next)?)),
+            crate::store::js(&json!(next)),
             crate::store::js(&json!(slot)),
             crate::store::js(&json!(previous)),
         ])?
@@ -215,6 +201,77 @@ async fn head(bucket: &Bucket, write: &Write) -> Result<Reconciliation> {
     ))
 }
 
+/// The D1 row and R2 bucket of one slot, for [`multipart::start`].
+struct D1Slot<'a> {
+    db: &'a D1Database,
+    bucket: &'a Bucket,
+    slot: &'a str,
+}
+
+impl multipart::Slot for D1Slot<'_> {
+    type Error = Error;
+
+    async fn load(&self) -> Result<Option<(String, Saved)>> {
+        load(self.db, self.slot).await
+    }
+
+    async fn insert(&self, body: &str) -> Result<bool> {
+        let result = self
+            .db
+            .prepare("INSERT OR IGNORE INTO ingest_multipart (id, body) VALUES (?1, ?2)")
+            .bind(&[
+                crate::store::js(&json!(self.slot)),
+                crate::store::js(&json!(body)),
+            ])?
+            .run()
+            .await?;
+        Ok(result.meta()?.and_then(|meta| meta.changes) == Some(1))
+    }
+
+    async fn replace(&self, previous: &str, next: &str) -> Result<bool> {
+        replace_raw(self.db, self.slot, previous, next).await
+    }
+
+    async fn remove(&self, previous: &str) -> Result<()> {
+        self.db
+            .prepare("DELETE FROM ingest_multipart WHERE id = ?1 AND body = ?2")
+            .bind(&[
+                crate::store::js(&json!(self.slot)),
+                crate::store::js(&json!(previous)),
+            ])?
+            .run()
+            .await?;
+        Ok(())
+    }
+
+    async fn head(&self, write: &Write) -> Result<Reconciliation> {
+        head(self.bucket, write).await
+    }
+
+    async fn create(&self, write: &Write) -> Result<String> {
+        let metadata = HashMap::from([
+            ("sha256".to_string(), write.sha256.clone()),
+            ("write-id".to_string(), write.write_id.clone()),
+        ]);
+        let upload = self
+            .bucket
+            .create_multipart_upload(write.key())
+            .custom_metadata(metadata)
+            .execute()
+            .await?;
+        Ok(upload.upload_id().await)
+    }
+
+    async fn abort(&self, write: &Write, id: &str) -> Result<()> {
+        self.bucket
+            .resume_multipart_upload(write.key(), id)?
+            .abort()
+            .await
+    }
+}
+
+/// `multipart-start`: [`multipart::start`] over the slot's D1 row, which reclaims a slot left
+/// starting by a request that died (docs/plans/ingest-fast-small.md, slice 1).
 async fn start<F, R>(
     db: &D1Database,
     bucket: &Bucket,
@@ -229,74 +286,15 @@ where
     let Some(write) = write else {
         return reply(400, "invalid multipart blob");
     };
-    let (size, key) = (write.size, write.key());
-    if let Some((_, old)) = load(db, slot).await? {
-        if old.write().size != size || old.write().key() != key {
-            return reply(409, "different upload already reserved");
+    let now = worker::js_sys::Date::now() as u64;
+    let started = multipart::start(&D1Slot { db, bucket, slot }, write, now, reserve).await?;
+    match started {
+        Started::Open => open_reply(),
+        other => {
+            let (status, state) = other.reply();
+            reply(status, state)
         }
-        return match old {
-            Saved::Open { .. } => open_reply(),
-            Saved::Published { .. } => reply(200, "published"),
-            Saved::Starting { .. } => reply(409, "upload initiation unresolved"),
-            Saved::Closed { .. } => reply(409, "upload closed"),
-        };
     }
-    if head(bucket, &write).await? != Reconciliation::Unresolved {
-        // This request did not independently verify the existing object's bytes.
-        return reply(412, "destination already exists");
-    }
-    let prior = encode(&Saved::Starting { write })?;
-    let result = db
-        .prepare("INSERT OR IGNORE INTO ingest_multipart (id, body) VALUES (?1, ?2)")
-        .bind(&[
-            crate::store::js(&json!(slot)),
-            crate::store::js(&json!(&prior)),
-        ])?
-        .run()
-        .await?;
-    if result.meta()?.and_then(|meta| meta.changes) != Some(1) {
-        return reply(409, "another initiation is in progress");
-    }
-    let Saved::Starting { write } =
-        serde_json::from_str(&prior).map_err(|_| fail("invalid initiation checkpoint"))?
-    else {
-        return Err(fail("invalid initiation checkpoint"));
-    };
-    if !reserve(size).await? {
-        db.prepare("DELETE FROM ingest_multipart WHERE id = ?1 AND body = ?2")
-            .bind(&[
-                crate::store::js(&json!(slot)),
-                crate::store::js(&json!(prior)),
-            ])?
-            .run()
-            .await?;
-        return reply(429, "upload exceeds the admitted run budget");
-    }
-    let metadata = HashMap::from([
-        ("sha256".to_string(), write.sha256.clone()),
-        ("write-id".to_string(), write.write_id.clone()),
-    ]);
-    let upload = bucket
-        .create_multipart_upload(&key)
-        .custom_metadata(metadata)
-        .execute()
-        .await?;
-    let id = upload.upload_id().await;
-    if !replace(
-        db,
-        slot,
-        &prior,
-        &Saved::Open {
-            id,
-            checkpoint: Checkpoint::new(write),
-        },
-    )
-    .await?
-    {
-        upload.abort().await?;
-        return reply(409, "multipart initiation checkpoint changed");
-    }
-    open_reply()
 }
 
 /// An open upload's answer: it takes up to [`PARALLEL`] parts at once, each with its prefix

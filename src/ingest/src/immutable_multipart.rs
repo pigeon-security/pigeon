@@ -663,3 +663,269 @@ pub fn send_parts(
     }
     read
 }
+
+/// A multipart slot as the Data Worker keeps it, one D1 row per run and blob. Every change is a
+/// compare-and-swap on the row's encoded text.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Saved {
+    /// An initiation in flight since `since_ms`. A row from before the lease has none and is
+    /// reclaimable at once ([`STARTING_LEASE_MS`]).
+    Starting {
+        write: Write,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
+    },
+    Open {
+        id: String,
+        checkpoint: Checkpoint,
+    },
+    Published {
+        write: Write,
+    },
+    Closed {
+        write: Write,
+    },
+}
+
+impl Saved {
+    pub fn write(&self) -> &Write {
+        match self {
+            Self::Starting { write, .. } | Self::Published { write } | Self::Closed { write } => {
+                write
+            }
+            Self::Open { checkpoint, .. } => &checkpoint.write,
+        }
+    }
+
+    /// The row's text, the value every compare-and-swap compares.
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+/// How long an initiation may hold its slot in [`Saved::Starting`] before another
+/// `multipart-start` of the same run and blob reclaims it (docs/plans/ingest-fast-small.md,
+/// slice 1). An initiation is a D1 insert, the budget charge and R2's upload creation: seconds
+/// even under load, so a row older than this is one whose request died or timed out.
+pub const STARTING_LEASE_MS: u64 = 30_000;
+
+/// Waits before a runner sends `multipart-start` again after the Worker answered that another
+/// initiation of the same slot is in flight: about 50 s in all, past [`STARTING_LEASE_MS`], so
+/// the last try finds the slot open or reclaimable.
+pub const STARTING_PAUSES_MS: [u64; 5] = [1_000, 3_000, 8_000, 15_000, 25_000];
+
+/// Whether a `multipart-start` refusal (status and body) means another initiation of the same
+/// slot is in flight or was just superseded: the same request soon gets an answer.
+pub fn initiation_pending(status: u16, body: &[u8]) -> bool {
+    status == 409
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| {
+            matches!(
+                v["state"].as_str(),
+                Some(
+                    "upload initiation unresolved"
+                        | "another initiation is in progress"
+                        | "multipart initiation checkpoint changed"
+                )
+            )
+        })
+}
+
+/// What a `multipart-start` answers ([`start`]); the Data Worker maps each to its reply.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Started {
+    /// The slot's upload is open (made now or earlier).
+    Open,
+    /// The slot's object is published, by this run.
+    Published,
+    /// The slot holds a different size or key.
+    Different,
+    /// The slot's upload was closed without publishing.
+    Closed,
+    /// The destination already holds an object this request cannot prove is ours.
+    Exists,
+    /// Another initiation of the slot is in flight, within its lease: ask again soon.
+    InProgress,
+    /// The run's write budget refused the size.
+    Budget,
+    /// The slot changed while this initiation ran (it was reclaimed): ask again.
+    Superseded,
+}
+
+impl Started {
+    /// The HTTP status and `state` the Data Worker answers.
+    pub fn reply(&self) -> (u16, &'static str) {
+        match self {
+            Self::Open => (200, "open"),
+            Self::Published => (200, "published"),
+            Self::Different => (409, "different upload already reserved"),
+            Self::Closed => (409, "upload closed"),
+            Self::Exists => (412, "destination already exists"),
+            Self::InProgress => (409, "upload initiation unresolved"),
+            Self::Budget => (429, "upload exceeds the admitted run budget"),
+            Self::Superseded => (409, "multipart initiation checkpoint changed"),
+        }
+    }
+}
+
+/// The storage a `multipart-start` works on: the slot's row (compare-and-swap on its text) and
+/// the bucket. The Data Worker implements it over D1 and the R2 binding, the smoke suite in
+/// memory. Single-threaded (WASM), so the futures need not be `Send`.
+#[allow(async_fn_in_trait)]
+pub trait Slot {
+    type Error;
+    /// The row's text and state, if any.
+    async fn load(&self) -> Result<Option<(String, Saved)>, Self::Error>;
+    /// Inserts the row only if there is none; whether it did.
+    async fn insert(&self, body: &str) -> Result<bool, Self::Error>;
+    /// Replaces the row only if its text is still `previous`; whether it did.
+    async fn replace(&self, previous: &str, next: &str) -> Result<bool, Self::Error>;
+    /// Removes the row only if its text is still `previous`.
+    async fn remove(&self, previous: &str) -> Result<(), Self::Error>;
+    /// What the bucket holds at the write's key ([`reconcile`]).
+    async fn head(&self, write: &Write) -> Result<Reconciliation, Self::Error>;
+    /// Creates an R2 multipart upload for the write (with its `sha256` and `write-id`
+    /// metadata) and answers its ID.
+    async fn create(&self, write: &Write) -> Result<String, Self::Error>;
+    /// Aborts upload `id` of the write's key.
+    async fn abort(&self, write: &Write, id: &str) -> Result<(), Self::Error>;
+}
+
+/// Times [`start`] reads the slot again after losing a race to reclaim it.
+const START_TRIES: u32 = 3;
+
+/// One `multipart-start` of `write` at `now_ms`. A slot left [`Saved::Starting`] by an earlier
+/// request that died (a timeout, a Worker error, a retry of the same start) is reclaimed once
+/// older than [`STARTING_LEASE_MS`]: if the bucket holds the object it is answered as before,
+/// otherwise the row is taken over by compare-and-swap and the upload made again, so of two
+/// concurrent starts exactly one initiates; the other answers [`Started::InProgress`] (or the
+/// upload, once open). An upload the dead request may have made has no ID anyone holds, so it
+/// can never be completed (only a completion publishes); R2 expires it. `reserve` charges the
+/// run's budget once per initiation, a reclaimed one included (failed writes are charged too).
+pub async fn start<S, F, R>(
+    slot: &S,
+    write: Write,
+    now_ms: u64,
+    reserve: F,
+) -> Result<Started, S::Error>
+where
+    S: Slot,
+    F: FnOnce(u64) -> R,
+    R: std::future::Future<Output = Result<bool, S::Error>>,
+{
+    let (size, key) = (write.size, write.key());
+    for _ in 0..START_TRIES {
+        let prior = match slot.load().await? {
+            Some((raw, old)) => {
+                if old.write().size != size || old.write().key() != key {
+                    return Ok(Started::Different);
+                }
+                let (old_write, since_ms) = match old {
+                    Saved::Open { .. } => return Ok(Started::Open),
+                    Saved::Published { .. } => return Ok(Started::Published),
+                    Saved::Closed { .. } => return Ok(Started::Closed),
+                    Saved::Starting { write, since_ms } => (write, since_ms),
+                };
+                if since_ms.is_some_and(|t| now_ms < t.saturating_add(STARTING_LEASE_MS)) {
+                    return Ok(Started::InProgress);
+                }
+                // Stale. The earlier initiation's write identity is kept, so its object, had
+                // it somehow been published, is still recognised as ours.
+                match slot.head(&old_write).await? {
+                    Reconciliation::Ours => {
+                        let next = Saved::Published { write: old_write }.encode();
+                        slot.replace(&raw, &next).await?;
+                        return Ok(Started::Published);
+                    }
+                    Reconciliation::AlreadyPresent => {
+                        let next = Saved::Closed { write: old_write }.encode();
+                        slot.replace(&raw, &next).await?;
+                        return Ok(Started::Exists);
+                    }
+                    Reconciliation::Unresolved => {}
+                }
+                let next = Saved::Starting {
+                    write: old_write,
+                    since_ms: Some(now_ms),
+                }
+                .encode();
+                if !slot.replace(&raw, &next).await? {
+                    continue;
+                }
+                next
+            }
+            None => {
+                if slot.head(&write).await? != Reconciliation::Unresolved {
+                    // This request did not independently verify the existing object's bytes.
+                    return Ok(Started::Exists);
+                }
+                let next = Saved::Starting {
+                    write,
+                    since_ms: Some(now_ms),
+                }
+                .encode();
+                if !slot.insert(&next).await? {
+                    // Another start inserted first: answer what it left.
+                    return match slot.load().await? {
+                        Some((_, Saved::Open { .. })) => Ok(Started::Open),
+                        _ => Ok(Started::InProgress),
+                    };
+                }
+                next
+            }
+        };
+        return initiate(slot, prior, reserve).await;
+    }
+    Ok(Started::InProgress)
+}
+
+/// The initiation of the slot whose row is now `prior`, a fresh [`Saved::Starting`].
+async fn initiate<S, F, R>(slot: &S, prior: String, reserve: F) -> Result<Started, S::Error>
+where
+    S: Slot,
+    F: FnOnce(u64) -> R,
+    R: std::future::Future<Output = Result<bool, S::Error>>,
+{
+    let Ok(Saved::Starting { write, .. }) = serde_json::from_str::<Saved>(&prior) else {
+        return Ok(Started::Superseded);
+    };
+    match reserve(write.size).await {
+        Ok(true) => {}
+        Ok(false) => {
+            slot.remove(&prior).await?;
+            return Ok(Started::Budget);
+        }
+        Err(e) => {
+            let _ = slot.remove(&prior).await;
+            return Err(e);
+        }
+    }
+    let id = match slot.create(&write).await {
+        Ok(id) => id,
+        Err(e) => {
+            // Nothing was made, or nothing anyone holds: free the slot for the retry now.
+            let _ = slot.remove(&prior).await;
+            return Err(e);
+        }
+    };
+    let open = Saved::Open {
+        id,
+        checkpoint: Checkpoint::new(write),
+    };
+    let replaced = slot.replace(&prior, &open.encode()).await;
+    let Saved::Open { id, checkpoint } = open else {
+        unreachable!("built as open above")
+    };
+    match replaced {
+        Ok(true) => Ok(Started::Open),
+        Ok(false) => {
+            // Reclaimed meanwhile: the reclaimer's upload is the slot's; cancel ours.
+            slot.abort(&checkpoint.write, &id).await?;
+            Ok(Started::Superseded)
+        }
+        Err(e) => {
+            let _ = slot.abort(&checkpoint.write, &id).await;
+            Err(e)
+        }
+    }
+}
