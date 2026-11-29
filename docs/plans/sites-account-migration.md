@@ -22,7 +22,9 @@ belong to the source instance. Its active record still points to its original
 account.
 
 A stage creates a new private R2 bucket, copies and verifies the reviewed
-release history and its referenced blobs, tests an alternate staged release
+release history and its referenced blobs. Legacy Git-commit manifests without
+release provenance and their unreferenced blobs stay in the source account.
+Staging tests an alternate release
 and restores the reviewed active pointer in the destination only. It uploads
 a Worker with the new bucket binding and preview routes disabled. The
 approving administrator can open the expiring, console-authenticated preview

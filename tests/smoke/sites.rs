@@ -3943,6 +3943,12 @@ fn sites_migration_copies_exact_releases_and_verifies_private_preview() {
     // Preserve exact pointer bytes, including an existing newline.
     run(source.put(r2::LIVE, "text/plain", format!("{active}\n").into_bytes())).unwrap();
     let before = source.0.borrow().clone();
+    let legacy = "2787e522c49898a18dbf7e89c07883f70829681a";
+    let legacy_key = r2::manifest_key(legacy);
+    run(source.put(&legacy_key, "application/json", b"legacy manifest".to_vec())).unwrap();
+    let orphan = r2::blob_key(&"a".repeat(64));
+    run(source.put(&orphan, "text/plain", b"unreferenced".to_vec())).unwrap();
+    let complete_source = source.0.borrow().clone();
     let reviewed = run(snapshot(&source, &owner)).unwrap();
     assert_eq!(reviewed.live_release, active);
     assert_eq!(reviewed.drill_release.as_deref(), Some(historical.as_str()));
@@ -3956,7 +3962,12 @@ fn sites_migration_copies_exact_releases_and_verifies_private_preview() {
     assert_eq!(report.written, before.len());
     assert_eq!(report.reused, 0);
     assert_eq!(&*destination.0.borrow(), &before);
-    assert_eq!(&*source.0.borrow(), &before);
+    assert_eq!(&*source.0.borrow(), &complete_source);
+    assert!(!destination.0.borrow().contains_key(&legacy_key));
+    assert!(!destination.0.borrow().contains_key(&orphan));
+    run(site_publish::activate(&source, legacy)).unwrap();
+    assert!(run(snapshot(&source, &owner)).is_err());
+    run(source.put(r2::LIVE, "text/plain", complete_source[r2::LIVE].clone())).unwrap();
     let replay = run(copy(&source, &destination, &owner, &reviewed)).unwrap();
     assert_eq!((replay.written, replay.reused), (0, before.len()));
     assert!(run(site_publish::staged(&destination, &historical, &owner)).is_ok());
@@ -3968,6 +3979,9 @@ fn sites_migration_copies_exact_releases_and_verifies_private_preview() {
     assert_eq!(root.commit.as_deref(), Some("current"));
     assert_eq!(root.release, active);
     assert_eq!(root.body, b"current body");
+    run(destination.put(&legacy_key, "application/json", b"legacy manifest".to_vec())).unwrap();
+    assert!(run(drill(&destination, &owner, &reviewed)).is_err());
+    destination.0.borrow_mut().remove(&legacy_key).unwrap();
     let drill_report = run(drill(&destination, &owner, &reviewed)).unwrap();
     assert_eq!(drill_report.published, historical);
     assert_eq!(drill_report.rollback, active);

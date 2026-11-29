@@ -228,12 +228,33 @@ fn verify_release(
     Ok(())
 }
 
-async fn inventory<S: Store>(store: &S, owner: &Owner<'_>) -> Result<Inventory> {
+fn legacy_commit_manifest(key: &str) -> bool {
+    key.strip_prefix("deploys/")
+        .and_then(|id| id.strip_suffix(".json"))
+        .is_some_and(|id| {
+            id.len() == 40
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+async fn inventory<S: Store>(
+    store: &S,
+    owner: &Owner<'_>,
+    allow_legacy_commits: bool,
+) -> Result<Inventory> {
     let pointer = required(store, r2::LIVE).await?;
     let live_release = std::str::from_utf8(&pointer)
         .map_err(|_| bad("invalid live pointer"))?
         .trim();
-    let ids = release_ids(store.list("deploys/").await?, "deploys/")?;
+    let mut manifests = store.list("deploys/").await?;
+    // The earlier publisher stored bare Git commit manifests without provenance.
+    // Only immutable releases with matching provenance are eligible to stage.
+    if allow_legacy_commits {
+        manifests.retain(|key| !legacy_commit_manifest(key));
+    }
+    let ids = release_ids(manifests, "deploys/")?;
     let metadata = release_ids(store.list("release-meta/").await?, "release-meta/")?;
     if ids != metadata || !ids.contains(live_release) {
         return Err(bad(
@@ -338,7 +359,7 @@ pub async fn preview_file<S: Store>(
 /// Review bytes recorded in release identities and the exact source release inventory.
 /// Blob bodies are verified during `copy` before a destination pointer is written.
 pub async fn snapshot<S: Store>(source: &S, owner: &Owner<'_>) -> Result<Snapshot> {
-    Ok(inventory(source, owner).await?.snapshot)
+    Ok(inventory(source, owner, true).await?.snapshot)
 }
 
 async fn stage<D: Store>(
@@ -375,7 +396,7 @@ pub async fn copy<S: Store, D: Store>(
     owner: &Owner<'_>,
     reviewed: &Snapshot,
 ) -> Result<CopyReport> {
-    let reviewed_source = inventory(source, owner).await?;
+    let reviewed_source = inventory(source, owner, true).await?;
     if reviewed_source.snapshot != *reviewed {
         return Err(bad("source release inventory changed since review"));
     }
@@ -406,7 +427,7 @@ pub async fn copy<S: Store, D: Store>(
         }
         written += usize::from(stage(destination, key, &object.content_type, bytes).await?);
     }
-    if inventory(source, owner).await?.snapshot != *reviewed {
+    if inventory(source, owner, true).await?.snapshot != *reviewed {
         return Err(bad("source release inventory changed during copy"));
     }
     written +=
@@ -437,7 +458,7 @@ pub async fn drill<S: Store>(
     owner: &Owner<'_>,
     reviewed: &Snapshot,
 ) -> Result<DrillReport> {
-    let initial = inventory(staged, owner).await?;
+    let initial = inventory(staged, owner, false).await?;
     if initial.snapshot != *reviewed {
         return Err(bad("the private stage changed since review"));
     }
