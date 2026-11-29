@@ -6860,3 +6860,64 @@ fn scaleway_scratch_volume_is_made_and_owned_before_the_server() {
     assert!(launch[server..].contains("ServerCreate::Refused"));
     assert!(launch[server..].contains("scw_remove_volume(&secret, &zone, &scratch)"));
 }
+
+#[test]
+fn path_mount_plan_keeps_the_host_redirect_and_distinct_private_releases() {
+    use pigeon_capabilities::instances::{
+        plan::{self, Ledger, Observed, SeenDomain, Step},
+        record::{self, Instance, Rules},
+    };
+
+    let record: Instance = serde_json::from_value(json!({
+        "id":"example", "title":"Example", "version": 3,
+        "account":{"kind":"linked","account_id":"a".repeat(32)},
+        "zones":["example.com"], "worker":"example",
+        "network":{"redirects":[{"host":"example.com","to":"https://other.example"}]},
+        "sites":[
+            {"name":"alpha","bucket":"example-site-alpha",
+             "targets":[{"kind":"path_mount","hostname":"example.com","segment":"alpha"}]},
+            {"name":"beta","bucket":"example-site-beta",
+             "targets":[{"kind":"path_mount","hostname":"example.com","segment":"beta"}]}
+        ]
+    }))
+    .unwrap();
+    let rules = Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    assert_eq!(record::validate(&record, &[], &rules), Vec::<String>::new());
+
+    let seen = Observed {
+        account_id: "a".repeat(32),
+        domains: vec![SeenDomain {
+            hostname: "example.com".into(),
+            zone_id: Some("zone".into()),
+            service: None,
+        }],
+        ..Default::default()
+    };
+    let steps = plan::plan(&record, &seen, &Ledger::default(), None);
+    assert!(steps.iter().all(|step| !step.stops()));
+    assert!(
+        matches!(&steps[0], Step::CreateBucket { name, protected: true, .. } if name == "example-site-alpha")
+    );
+    assert!(
+        matches!(&steps[1], Step::CreateBucket { name, protected: true, .. } if name == "example-site-beta")
+    );
+    assert!(
+        matches!(&steps[2], Step::UploadWorker { bucket: None, redirects: Some(_), mounts, .. }
+        if mounts.len() == 2 && mounts[0].binding != mounts[1].binding)
+    );
+    assert!(matches!(&steps[3], Step::AttachDomain { hostname, .. } if hostname == "example.com"));
+    assert!(matches!(&steps[4], Step::RegisterSiteMount { mount } if mount.segment == "alpha"));
+    assert!(matches!(&steps[5], Step::RegisterSiteMount { mount } if mount.segment == "beta"));
+
+    let mut collision = record.clone();
+    collision.sites[1].targets = collision.sites[0].targets.clone();
+    collision.sites[1].bucket = collision.sites[0].bucket.clone();
+    let errors = record::validate(&collision, &[], &rules).join("\n");
+    assert!(errors.contains("already used"));
+    assert!(errors.contains("dedicated bucket"));
+}
