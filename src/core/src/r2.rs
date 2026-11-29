@@ -593,12 +593,14 @@ pub async fn get_bounded_with(
     key: &str,
     limit: usize,
 ) -> Result<Option<Vec<u8>>> {
+    // Cloudflare Workers supports manual and follow. Manual keeps the linked
+    // account's authorization on this API origin; the status match rejects redirects.
     let path = object_path(account_id, bucket, key);
     let mut response = get_response(
         token,
         &path,
         &bucket_headers(bucket),
-        RequestRedirect::Error,
+        RequestRedirect::Manual,
     )
     .await?;
     match response.status_code() {
@@ -722,10 +724,15 @@ pub async fn list_one_page_with(
         token,
         &path,
         &bucket_headers(bucket),
-        RequestRedirect::Error,
+        RequestRedirect::Manual,
     )
     .await?;
     let status = response.status_code();
+    if (300..400).contains(&status) {
+        return Err(Error::RustError(format!(
+            "{path}: {status}: R2 redirect refused"
+        )));
+    }
     let body = bounded_body(&mut response, 8 * 1024 * 1024).await?;
     let page = parse_list(status, &path, &body)?;
     if page.truncated || page.cursor.is_some() {

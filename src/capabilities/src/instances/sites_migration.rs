@@ -240,7 +240,13 @@ async fn reviewed(
         base_url: &base_url,
     };
     let source_store = MigrationStore::new(&from, &source_bucket, StoreMode::ReadOnly)?;
-    let snapshot = releases::snapshot(&source_store, &owner).await?;
+    let snapshot = releases::snapshot(&source_store, &owner)
+        .await
+        .map_err(|error| {
+            bad(&format!(
+                "Could not review the source R2 release inventory: {error}"
+            ))
+        })?;
     let mut group = match tenancy::group(cx.env, &destination.account).await? {
         Some(group) => group,
         None => tenancy::Group::with_incumbent(
