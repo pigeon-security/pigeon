@@ -1296,6 +1296,7 @@ fn linking_a_cloudflare_account() {
         { "id": "workers-scripts.write", "name": "Workers Scripts Write" },
         { "id": "workers-routes.write", "name": "Workers Routes Write" },
         { "id": "r2.write", "name": "Workers R2 Storage Write" },
+        { "id": "memberships.read", "name": "Memberships Read" },
         { "id": "secrets-store.write", "name": "Secrets Store Write" },
         { "id": "d1.write", "name": "D1 Write" },
         { "id": "queues.write", "name": "Queues Write" },
@@ -1312,6 +1313,7 @@ fn linking_a_cloudflare_account() {
         [
             &PERMISSIONS[..],
             &[
+                "Memberships Read",
                 "Secrets Store Write",
                 "D1 Write",
                 "Queues Write",
@@ -1345,6 +1347,7 @@ fn linking_a_cloudflare_account() {
     assert_eq!(
         optional_scopes(&ids),
         [
+            "memberships.read",
             "secrets-store.write",
             "d1.write",
             "queues.write",
@@ -1363,6 +1366,7 @@ fn linking_a_cloudflare_account() {
             .map(|c| c.capability)
             .collect::<Vec<_>>(),
         [
+            "shared Sites admission",
             "secrets",
             "data",
             "data backup",

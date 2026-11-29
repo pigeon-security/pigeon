@@ -163,11 +163,11 @@ pub fn capability_refusal(
 }
 
 /// Every capability `granted` lacks a scope for, for `linked_status`: empty when it holds them
-/// all or Cloudflare did not say.
+/// all or Cloudflare did not say. Shared Sites admission checks its optional scope when reviewed.
 pub fn relink_for(granted: Option<&str>) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = CAPABILITY_SCOPES
         .iter()
-        .filter(|c| grants(granted, c.scope) == Some(false))
+        .filter(|c| c.scope != "memberships.read" && grants(granted, c.scope) == Some(false))
         .map(|c| c.capability)
         .collect();
     out.dedup();
