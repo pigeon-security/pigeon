@@ -11,10 +11,7 @@ use worker::{Env, Method, Result};
 use crate::{
     Context,
     console::write::Write,
-    instances::{
-        self,
-        record::{CapabilitySettings, Instance},
-    },
+    instances::{self, record::Instance},
     users::directory,
 };
 
@@ -79,15 +76,6 @@ pub fn binding<'a>(record: &'a Instance, name: &str) -> Result<&'a Binding> {
         })?;
     found.validate().map_err(super::bad)?;
     Ok(found)
-}
-
-/// Why capability `capability` other than Data Ingest may not hold bucket connections or source
-/// generations, when it does: a field-placement check for `catalogue::problems`, which runs
-/// for every capability (Data Ingest's own rules run only while it is on).
-pub fn misplaced(capability: &str, settings: &CapabilitySettings) -> Option<String> {
-    (capability != super::NAME
-        && (!settings.connections.is_empty() || !settings.source_generations.is_empty()))
-    .then(|| "Data Ingest supports up to 32 named bucket connections.".into())
 }
 
 /// What is wrong with Data Ingest's bucket connections on `record`, each as `(path, message)`

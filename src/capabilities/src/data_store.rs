@@ -336,6 +336,7 @@ pub const MULTIPART_CONNECTIONS: &[crate::console::options::Connection] =
 fn placement_rule(record: &Instance) -> Vec<crate::console::options::Problem> {
     placement_problems(record)
         .into_iter()
+        .chain(own_field_problems(record))
         .map(|(path, message)| crate::console::options::Problem {
             capability: NAME.into(),
             path: path.into(),
@@ -344,7 +345,7 @@ fn placement_rule(record: &Instance) -> Vec<crate::console::options::Problem> {
         .collect()
 }
 
-/// `data`'s cross-field rules.
+/// `data`'s cross-field rules, and its own fields' (tier, backup).
 pub const RULES: &[crate::console::options::Rule] = &[placement_rule];
 
 /// The tier the record names, `lite` unless set.
@@ -385,36 +386,28 @@ fn valid_bucket(name: &str) -> bool {
         && !name.ends_with('-')
 }
 
-/// What is wrong with capability `name`'s data-store fields on `record`: a tier anywhere but
-/// `data`, or one not built; a bad backup.
-pub fn field_problems(name: &str, s: &CapabilitySettings) -> Vec<String> {
+/// What is wrong with the data store's own fields on `record`, each as `(path, message)`: a
+/// tier not built, a bad backup. A field on another capability is the placement check's
+/// (`console::options::misplaced`).
+fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    if name != NAME {
-        if s.tier.is_some() {
-            out.push(format!("The capability \"{name}\" does not accept a tier."));
-        }
-        if s.backup.is_some() {
-            out.push(format!(
-                "The capability \"{name}\" does not accept a backup."
-            ));
-        }
-        if s.read.is_some() {
-            out.push(format!(
-                "The capability \"{name}\" does not accept read: it is the data store's (data.read)."
-            ));
-        }
+    let Some(s) = settings(record) else {
         return out;
-    }
+    };
     if let Some(t) = &s.tier
         && !datastore::TIERS.contains(&t.as_str())
     {
-        out.push(format!(
-            "The data store's tier \"{t}\" is not built yet: only \"lite\" is."
+        out.push((
+            "tier",
+            format!("The data store's tier \"{t}\" is not built yet: only \"lite\" is."),
         ));
     }
     if let Some(b) = &s.backup {
         if !valid_bucket(&b.bucket) {
-            out.push("The data store's backup bucket is not a B2 bucket name.".into());
+            out.push((
+                "backup",
+                "The data store's backup bucket is not a B2 bucket name.".into(),
+            ));
         }
         let host = b.endpoint.strip_prefix("https://").unwrap_or_default();
         if host.is_empty()
@@ -422,11 +415,12 @@ pub fn field_problems(name: &str, s: &CapabilitySettings) -> Vec<String> {
             || !host.ends_with(".backblazeb2.com")
             || !host.contains(&format!(".{}.", b.region))
         {
-            out.push(
+            out.push((
+                "backup",
                 "The data store's backup endpoint is `https://s3.<region>.backblazeb2.com`, \
                  with the backup's region."
                     .into(),
-            );
+            ));
         }
     }
     out

@@ -131,15 +131,6 @@ pub fn valid_destination(address: &str) -> bool {
         && !address.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Why capability `name` other than Email may not hold its fields, when it does: a
-/// field-placement check for `catalogue::problems`, which runs for every capability (Email's
-/// own rules, [`RULES`], run only while it is on).
-pub fn misplaced(name: &str, s: &CapabilitySettings) -> Option<String> {
-    (name != NAME && (s.domain.is_some() || !s.addresses.is_empty() || s.forward.is_some())).then(
-        || format!("The capability \"{name}\" does not accept a domain, addresses or forward."),
-    )
-}
-
 /// What is wrong with Email's fields on `record`, each as `(path, message)` with its path under
 /// `data.email`: `domain`, `addresses.<index>.local`, `addresses.<index>.forward`, `forward.to`.
 pub fn field_problems(record: &Instance) -> Vec<(String, String)> {

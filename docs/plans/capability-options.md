@@ -132,3 +132,16 @@ know a field draws nothing for it:
   "Use owning account" writes it at `data.ingest.source_generations.<name>`; after the save the
   listing answers `state: owning_account` with `slot`, and the row shows `held` with the slot to
   create (state `saved`). Nothing is kept until the record is saved.
+- Field placement is the declarations' (`options::misplaced`, run by `options::problems` for
+  every capability the record lists, on or not): a `CapabilitySettings` field set on a
+  capability whose declaration does not name it is refused at that field's path, "The capability
+  "x" does not accept …" (the catalogue's old words per field). A declaration names a field by a
+  setting's first path part (a modes setting by its modes' writes), a collection's path, or a
+  credential offer's writes; `options::KEPT` adds the fields a capability keeps with no setting
+  drawing them (Data Ingest's `source_generations`, `backblaze`, `scaleway`; data's `tier`,
+  `backup`, `read`). A capability with no declaration may hold only `placement`. Unknown and
+  always-on names stay the catalogue's to refuse. `catalogue::problems` keeps only the non-field
+  rules (unknown, always-on, home-only, linked, placement, requires); data's own tier and backup
+  checks moved into its `Options::rules`; the Jobs audit bucket elsewhere is refused by the
+  same check ("does not accept an audit bucket"), so `record::validate` no longer has its own
+  loop. Checked against the 4 stored records: no new problems.

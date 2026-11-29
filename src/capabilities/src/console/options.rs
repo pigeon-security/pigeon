@@ -963,12 +963,13 @@ pub struct Need {
 // Validation.
 // ---------------------------------------------------------------------------------------------
 
-/// The problems declarations find in `record`: each declared setting of each capability the
-/// record has on, checked for its pattern, `max` and being set when required (and shown), then
-/// each declaration's `rules`. With [`DECLARED`] empty it finds none.
+/// The problems declarations find in `record`: a settings field no declaration of its
+/// capability names ([`misplaced`]); each declared setting of each capability the record has
+/// on, checked for its pattern, `max` and being set when required (and shown); then each
+/// declaration's `rules`.
 pub fn problems(record: &Instance) -> Vec<Problem> {
     let json = serde_json::to_value(record).unwrap_or(Value::Null);
-    let mut out = Vec::new();
+    let mut out = misplaced(record);
     for (name, options) in DECLARED {
         out.extend(problems_of(record, &json, name, options));
     }
@@ -993,6 +994,126 @@ pub fn problems_of(
     }
     for rule in options.rules {
         out.extend(rule(record));
+    }
+    out
+}
+
+/// Record fields a capability keeps that none of its settings draws: Data Ingest's
+/// owning-account generations (staged by its key's offer, at `source_generations.<name>`) and
+/// its single-source fields from before named connections; the data store's tier, backup and
+/// read location, set through `instance_propose`. [`misplaced`] accepts them beside the paths
+/// the declaration names.
+pub const KEPT: &[(&str, &[&str])] = &[
+    (
+        crate::ingest::NAME,
+        &["source_generations", "backblaze", "scaleway"],
+    ),
+    (crate::data_store::NAME, &["tier", "backup", "read"]),
+];
+
+/// The settings fields (each the first part of a path under the capability's field) that
+/// capability `name` may hold: those its declaration names, in a setting (a modes setting's
+/// writes, not its own path), a collection, or a credential's offer, and those it keeps
+/// ([`KEPT`]). `placement` is every capability's, checked by the catalogue. A capability with
+/// no declaration holds nothing else.
+pub fn named_fields(name: &str) -> Vec<&'static str> {
+    fn first(path: &'static str) -> &'static str {
+        path.split('.').next().unwrap_or(path)
+    }
+    let mut out = vec!["placement"];
+    if let Some(o) = declared(name) {
+        for s in o.settings {
+            match s.kind {
+                Kind::Modes { modes } => {
+                    out.extend(modes.iter().flat_map(|m| m.writes).map(|w| first(w.path)))
+                }
+                _ => out.push(first(s.path)),
+            }
+        }
+        for c in o.connections {
+            let credentials = match c {
+                Connection::Credential(c) => std::slice::from_ref(c),
+                Connection::Collection {
+                    path, credentials, ..
+                } => {
+                    out.push(first(path));
+                    credentials
+                }
+            };
+            out.extend(
+                credentials
+                    .iter()
+                    .flat_map(|c| c.offers)
+                    .flat_map(|o| o.writes)
+                    .map(|w| first(w.path)),
+            );
+        }
+    }
+    for (kept, fields) in KEPT {
+        if *kept == name {
+            out.extend(*fields);
+        }
+    }
+    out.retain(|f| !f.is_empty());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// What a field holds, for a refusal's words; the messages the catalogue said before the
+/// declarations did.
+fn field_words(field: &str) -> &str {
+    match field {
+        "team_id" => "a team_id",
+        "spaces" => "a Spaces binding",
+        "droplet_health" => "Droplet health checks",
+        "multipart_publisher" | "multipart_mint" => "a Data multipart publisher",
+        "connections" | "source_generations" => "bucket connections",
+        "backblaze" => "a Backblaze source",
+        "scaleway" => "a Scaleway ingest source",
+        "federation" => "federation grants",
+        "audit_bucket" => "an audit bucket",
+        "tier" => "a tier",
+        "backup" => "a backup",
+        "read" => "read: it is the data store's (data.read)",
+        "domain" | "addresses" | "forward" => "a domain, addresses or forward",
+        other => other,
+    }
+}
+
+/// A settings field set on a capability that no declaration of it names ([`named_fields`]):
+/// refused at that field's path, for every capability the record lists, on or not. A name the
+/// catalogue does not know, or one every instance has, is the catalogue's to refuse; a field
+/// named more than once by the same words is said once.
+pub fn misplaced(record: &Instance) -> Vec<Problem> {
+    let mut out: Vec<Problem> = Vec::new();
+    for (name, settings) in &record.capabilities {
+        if crate::catalogue::find(name).is_none_or(|e| e.always) {
+            continue;
+        }
+        let Ok(Value::Object(fields)) = serde_json::to_value(settings) else {
+            continue;
+        };
+        let named = named_fields(name);
+        for field in fields.keys() {
+            if named.contains(&field.as_str()) {
+                continue;
+            }
+            let message = format!(
+                "The capability \"{name}\" does not accept {}.",
+                field_words(field)
+            );
+            if !out
+                .iter()
+                .any(|p| p.capability == *name && p.message == message)
+            {
+                out.push(Problem {
+                    capability: name.clone(),
+                    path: field.clone(),
+                    message,
+                });
+            }
+        }
     }
     out
 }

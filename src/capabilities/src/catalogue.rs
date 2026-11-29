@@ -521,7 +521,8 @@ fn placement_problem(record: &Instance, e: &Entry, placement: Placement) -> Opti
 /// What is wrong with the catalogue capabilities `record` lists, for record validation: a name
 /// the catalogue does not know, one every instance has, a home-only one on a record that is not
 /// home, one a linked instance may not enable yet, one without the capabilities it requires, or
-/// a placement it may not have ([`placement_problem`]).
+/// a placement it may not have ([`placement_problem`]). Its settings fields are the
+/// declarations' (`console::options::misplaced`).
 pub fn problems(record: &Instance) -> Vec<String> {
     let home = is_home(record);
     let mut out = Vec::new();
@@ -561,64 +562,9 @@ pub fn problems(record: &Instance) -> Vec<String> {
         {
             out.push(why);
         }
-        // DigitalOcean's own settings are checked by its declaration (`digitalocean::OPTIONS`);
-        // no other capability takes them.
-        if name != crate::digitalocean::NAME {
-            let settings = &record.capabilities[name];
-            if settings.team_id.is_some() {
-                out.push(format!(
-                    "The capability \"{name}\" does not accept a team_id."
-                ));
-            }
-            if settings.spaces.is_some() {
-                out.push(format!(
-                    "The capability \"{name}\" does not accept a Spaces binding."
-                ));
-            }
-            if settings.droplet_health {
-                out.push(format!(
-                    "The capability \"{name}\" does not accept Droplet health checks."
-                ));
-            }
-        }
-        if name != crate::data_store::NAME
-            && (record.capabilities[name].multipart_publisher.is_some()
-                || record.capabilities[name].multipart_mint)
-        {
-            out.push(format!(
-                "The capability \"{name}\" does not accept a Data multipart publisher."
-            ));
-        }
-        // Data Ingest's, Email's and Data's own rules are their declarations' (console::options,
-        // `Options::rules`); what stays here is each field on a capability that is not its own.
-        out.extend(crate::ingest::connections::misplaced(
-            name,
-            &record.capabilities[name],
-        ));
-        if name != crate::ingest::NAME {
-            out.extend(crate::ingest::scaleway_source::field_problems(
-                name,
-                &record.capabilities[name],
-            ));
-            if record.capabilities[name].backblaze.is_some() {
-                out.push(format!(
-                    "The capability \"{name}\" does not accept a Backblaze source."
-                ));
-            }
-        }
-        // MCP Federation's own grants are its declaration's rule (`federation::OPTIONS`).
-        let grants = &record.capabilities[name].federation;
-        if name != crate::federation::NAME && !grants.is_empty() {
-            out.push(
-                "MCP Federation requires distinct peers, people, apps and approved read tools."
-                    .into(),
-            );
-        }
-        out.extend(crate::data_store::field_problems(
-            name,
-            &record.capabilities[name],
-        ));
-        out.extend(crate::email::misplaced(name, &record.capabilities[name]));
+        // Which capability may hold each settings field is the declarations' to say
+        // (`console::options::misplaced`): a field no declaration of this capability names is
+        // refused there, with its path.
         for r in e.requires {
             if !record.capabilities.contains_key(*r) {
                 out.push(format!(

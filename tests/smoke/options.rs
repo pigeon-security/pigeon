@@ -1532,3 +1532,99 @@ fn follow_up_kinds_attention_and_visitors() {
     assert_eq!(kept.unwrap()["checks"], json!([]));
     assert!(why.iter().any(|w| w.contains("no_such_read")), "{why:?}");
 }
+
+#[test]
+fn a_settings_field_no_declaration_names_is_refused_at_its_path() {
+    use pigeon_capabilities::ingest::NAME as INGEST;
+    // Each capability holds the fields its declaration names, and those it keeps.
+    assert!(options::named_fields("digitalocean").contains(&"team_id"));
+    assert!(options::named_fields("data").contains(&"multipart_mint"));
+    for f in ["connections", "source_generations", "backblaze", "scaleway"] {
+        assert!(options::named_fields(INGEST).contains(&f), "{f}");
+    }
+    // A capability with no declaration holds only its placement.
+    assert_eq!(options::named_fields("secrets"), ["placement"]);
+
+    let mut v = serde_json::to_value(docs()).unwrap();
+    v["capabilities"] = json!({
+        "secrets": { "audit_bucket": "docs-audit", "team_id": "t" },
+        "jobs": { "audit_bucket": "docs-jobs-audit", "droplet_health": true },
+    });
+    let found = options::misplaced(&record(v));
+    let at: Vec<(&str, &str)> = found
+        .iter()
+        .map(|p| (p.capability.as_str(), p.path.as_str()))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("jobs", "droplet_health"),
+            ("secrets", "audit_bucket"),
+            ("secrets", "team_id"),
+        ],
+        "{found:?}"
+    );
+    assert_eq!(
+        found[0].message,
+        "The capability \"jobs\" does not accept Droplet health checks."
+    );
+    // The stored shape, with every field on its own capability, has none.
+    assert_eq!(options::misplaced(&recorded()), Vec::new());
+}
+
+#[test]
+fn an_owning_account_key_shows_its_slot_and_a_movable_one_offers_the_owning_account() {
+    use pigeon_capabilities::ingest::connections::may_use_owning_account;
+    let generation = "kq3V0rZ8yX1bN4mT7cW2eH5jL9pA6sD0fG3hK8uQ1oE";
+    let mut v = serde_json::to_value(recorded()).unwrap();
+    v["data"]["ingest"]["source_generations"] =
+        json!({ "mail": "Zt6Yb2Nc8Vd4Xe0Wf7Ug3Th9Si5Rj1Qk6Pl2Om8Nn4M" });
+    let r = record(v);
+    // Staged, it is the owning account's; the others may move there. Home has none.
+    assert!(!may_use_owning_account(&r, "mail"));
+    assert!(may_use_owning_account(&r, "archive"));
+    let mut home = serde_json::to_value(&r).unwrap();
+    home["account"] = json!({ "kind": "home" });
+    assert!(!may_use_owning_account(&record(home), "archive"));
+    assert_eq!(options::problems(&r), Vec::new());
+
+    let mut f = facts(&r);
+    f.probes.insert(
+        "data_ingest_connections".into(),
+        json!({ "instance": "docs", "version": 4, "connections": [
+            { "name": "archive", "state": "configured", "generation": "g2", "reseal_pending": false,
+              "owning_account_generation": generation },
+            { "name": "mail", "state": "owning_account", "generation": "Zt6Y", "slot": "INGEST_SRC_0123" },
+        ]}),
+    );
+    let d = serde_json::to_value(drawer(&f, "data-ingest").unwrap()).unwrap();
+    let key = |item: &str| {
+        d["connections"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == item)
+            .unwrap()["credentials"][0]
+            .clone()
+    };
+    let mail = key("mail");
+    assert_eq!(mail["state"], "saved");
+    assert!(mail["held"].as_str().unwrap().contains("INGEST_SRC_0123"));
+    assert_eq!((&mail["set"], &mail["why"]), (&Value::Null, &Value::Null));
+    assert!(mail.get("offers").is_none(), "{mail}");
+    assert_eq!(mail["verify"]["op"], "data_ingest_connection_verify");
+
+    let archive = key("archive");
+    assert!(archive.get("held").is_none());
+    assert!(archive["set"].is_object());
+    assert_eq!(
+        archive["offers"],
+        json!([{ "id": "owning-account", "label": "Use owning account",
+                 "hint": archive["offers"][0]["hint"],
+                 "writes": [{ "path": "source_generations.archive",
+                              "record_path": "data.ingest.source_generations.archive",
+                              "json": generation }] }])
+    );
+    // The offer is a record change, saved through the drawer's own write.
+    assert_eq!(d["save"]["action"], "instance-put");
+}

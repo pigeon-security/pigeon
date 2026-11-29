@@ -245,7 +245,7 @@ fn source_rule(record: &Instance) -> Vec<Problem> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    if let Some(why) = super::scaleway_source::field_problems(NAME, settings) {
+    if let Some(why) = super::scaleway_source::field_problems(settings) {
         out.push(problem("scaleway", why));
     }
     if let Some(source) = &settings.backblaze {

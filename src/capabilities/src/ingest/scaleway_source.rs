@@ -99,13 +99,8 @@ pub fn binding(record: &Instance) -> Option<&Source> {
     record.capabilities.get(NAME)?.scaleway.as_ref()
 }
 
-pub fn field_problems(name: &str, config: &CapabilitySettings) -> Option<String> {
-    let source = config.scaleway.as_ref()?;
-    if name != NAME {
-        Some(format!(
-            "The capability {name} does not accept a Scaleway ingest source."
-        ))
-    } else {
-        source.validate().err()
-    }
+/// What is wrong with Data Ingest's single Scaleway source, if it has one. On any other
+/// capability the field is the placement check's (`console::options::misplaced`).
+pub fn field_problems(config: &CapabilitySettings) -> Option<String> {
+    config.scaleway.as_ref()?.validate().err()
 }
