@@ -678,6 +678,94 @@ fn ingest_estimates_from_file_count_and_deadlines() {
     assert!((rate.files_per_s - 3.5).abs() < 1e-9);
 }
 
+/// A plan's measured rate comes only from a run that stands for a full one: a failed-only
+/// pick-up (which lists the whole source to read a few files), a dry run stopped early and a
+/// tiny run are ignored, and a large run is used; of several, the fastest.
+#[test]
+fn ingest_measures_rates_only_from_representative_runs() {
+    use pigeon_capabilities::ingest::throughput::rate_of;
+    use pigeon_ingest::estimate::{Measured, best};
+
+    let report = |state: &str, dry: bool, listed: u64, bytes: u64, minutes: i64| {
+        let secs = (minutes * 60) as f64;
+        serde_json::to_vec(&serde_json::json!({
+            "run": "r", "state": state, "dry_run": dry,
+            "counters": {"listed": listed, "bytes_read": bytes},
+            "started_ms": 0, "finished_ms": minutes * 60_000,
+            "files_per_s": listed as f64 / secs, "bytes_per_s": bytes as f64 / secs,
+        }))
+        .unwrap()
+    };
+    let plain = serde_json::to_vec(&job("r", false, 32)).unwrap();
+
+    // 2026-11-29: a 118-file failed-only pick-up that spent ~40 minutes re-listing 530k keys.
+    let mut pickup = job("r", false, 32);
+    pickup.only_keys = Some((0..118).map(|i| format!("k{i:04}")).collect());
+    pickup.resume = Some(pigeon_ingest::manifest::fenced("earlier"));
+    let pickup = serde_json::to_vec(&pickup).unwrap();
+    let small = report("done", false, 118, 1_400_000_000, 40);
+    assert_eq!(rate_of("r", Some(&pickup), Some(&small), None), None);
+    // A pick-up by size is a pick-up too, however large.
+    let mut over = job("r", false, 32);
+    over.only_over = Some(1 << 30);
+    let over = serde_json::to_vec(&over).unwrap();
+    let big = report("done", false, 50_000, 900_000_000_000, 120);
+    assert_eq!(rate_of("r", Some(&over), Some(&big), None), None);
+    // A 5-file run is no measure even when it is not a pick-up, nor a dry run stopped early.
+    let five = report("done", false, 5, 10_000, 2);
+    assert_eq!(rate_of("r", Some(&plain), Some(&five), None), None);
+    let stopped = report("stopped", true, 20_000, 0, 5);
+    assert_eq!(rate_of("r", Some(&plain), Some(&stopped), None), None);
+    // Nor a run with no report whose status shows a handful read.
+    let status = serde_json::to_vec(&serde_json::json!({
+        "run": "r", "state": "running", "dry_run": false,
+        "counters": {"listed": 300, "bytes_read": 1_000_000},
+        "started_ms": 0, "updated_ms": 3_600_000,
+    }))
+    .unwrap();
+    assert_eq!(rate_of("r", Some(&plain), None, Some(&status)), None);
+
+    // A large run is used: the Scaleway-on-Container dry run, 529,953 objects in 44 minutes.
+    let large = report("done", true, 529_953, 0, 44);
+    let m = rate_of("r", Some(&plain), Some(&large), None).unwrap();
+    assert!((m.files_per_s - 529_953.0 / 2640.0).abs() < 1e-6);
+    // So is a large live run that stopped at its deadline, measured by bytes alone.
+    let deadline = report("stopped", false, 2_000, 211_000_000_000, 600);
+    assert!(rate_of("r", Some(&plain), Some(&deadline), None).is_some());
+    // A continuation counts only its own session: 9,000 new objects of tiny files after a
+    // checkpoint of 500,000 is not enough.
+    let mut cont = job("r", false, 32);
+    let mut checkpoint = pigeon_ingest::manifest::Checkpoint {
+        after_key: Some("k".into()),
+        ..Default::default()
+    };
+    checkpoint.counters.listed = 500_000;
+    cont.resume = Some(pigeon_ingest::manifest::Resume {
+        run: "earlier".into(),
+        checkpoint,
+    });
+    let cont = serde_json::to_vec(&cont).unwrap();
+    let status = serde_json::to_vec(&serde_json::json!({
+        "run": "r", "state": "stopped", "dry_run": false,
+        "counters": {"listed": 509_000, "bytes_read": 9_000_000},
+        "started_ms": 0, "updated_ms": 600_000,
+    }))
+    .unwrap();
+    assert_eq!(rate_of("r", Some(&cont), None, Some(&status)), None);
+
+    // Of several representative runs, the fastest sets the plan.
+    let rate = |run: &str, fps: f64| Measured {
+        run: run.into(),
+        files_per_s: fps,
+        bytes_per_s: 0.0,
+    };
+    assert_eq!(
+        best([rate("a", 150.0), rate("b", 200.0), rate("c", 90.0)]).map(|m| m.run),
+        Some("b".to_string())
+    );
+    assert_eq!(best(Vec::new()), None);
+}
+
 /// The runner stops itself shortly before its approved time ends.
 #[test]
 fn ingest_runner_stops_before_its_deadline() {

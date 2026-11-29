@@ -187,6 +187,51 @@ pub fn measure(run: &str, listed: u64, bytes: u64, elapsed_ms: i64) -> Option<Me
     })
 }
 
+/// Least a run session must read, in objects or bytes, for its rate to stand for a whole run
+/// in a later plan. A pick-up of a few failed files or a dry run stopped after a minute spends
+/// its time listing, not reading, and its "rate" is no measure of a full run.
+pub const MEASURE_MIN_FILES: u64 = 10_000;
+pub const MEASURE_MIN_BYTES: u64 = 1_000_000_000;
+
+/// One earlier run session on a host, as a plan reads it back for a measured rate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample {
+    pub run: String,
+    /// It took only chosen objects (`only_keys`, `only_over`): a pick-up, which lists the
+    /// whole source to read a handful.
+    pub picks_up: bool,
+    pub dry_run: bool,
+    /// It ended `done`, rather than stopped, failed or not yet ended.
+    pub finished: bool,
+    /// Objects and bytes read in this session (a continuation's earlier sessions left out).
+    pub files: u64,
+    pub bytes: u64,
+    pub elapsed_ms: i64,
+}
+
+/// The rate of `sample`, when it is representative of a full run: not a pick-up, not a dry run
+/// that stopped before it finished, and at least [`MEASURE_MIN_FILES`] objects or
+/// [`MEASURE_MIN_BYTES`] bytes read over at least a minute. None otherwise, so the plan falls
+/// back to the assumed rates.
+pub fn representative(sample: &Sample) -> Option<Measured> {
+    if sample.picks_up || (sample.dry_run && !sample.finished) {
+        return None;
+    }
+    if sample.files < MEASURE_MIN_FILES && sample.bytes < MEASURE_MIN_BYTES {
+        return None;
+    }
+    measure(&sample.run, sample.files, sample.bytes, sample.elapsed_ms)
+}
+
+/// The fastest of some representative rates: one run slowed by a busy source or a stall
+/// should not set the next plan.
+pub fn best(rates: impl IntoIterator<Item = Measured>) -> Option<Measured> {
+    rates
+        .into_iter()
+        .filter(|m| m.files_per_s.is_finite() && m.files_per_s > 0.0)
+        .max_by(|a, b| a.files_per_s.total_cmp(&b.files_per_s))
+}
+
 /// The run time in minutes for `estimate` on `host`: `given` (an override, 10 minutes to the
 /// host's ceiling) or [`deadline_minutes`].
 pub fn run_minutes(host: Host, estimate: &Estimate, given: Option<u64>) -> Result<u64, String> {

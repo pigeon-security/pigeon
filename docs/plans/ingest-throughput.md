@@ -30,10 +30,15 @@ B2 `ca-east-006`, prefix `txt/`, about 471,000 files of about 640 bytes each) ra
   Scaleway Instance 50 ms, local 20 ms). The estimate says which bound won (`bound`: `bytes` or
   `files`), its `files_per_s`, the measured run it used, and `confidence: low` when the object
   count was extrapolated from a sample of small objects (under 64 KiB on average).
-- **Measured rate.** Every report now records `files_per_s` and `bytes_per_s`. A plan reads the
-  newest finished or stopped run of the same host on the same instance (its `report.json`, else
-  its `status.json`, so the willowgraysen dry run above already counts) and prefers that rate.
-  A run of fewer than 100 files or under a minute is not used.
+- **Measured rate.** Every report now records `files_per_s` and `bytes_per_s`. A plan looks
+  through the ten newest runs of the same host on the same instance (each one's `job.json` and
+  `report.json`, else its `status.json`), takes up to three that are representative of a full
+  run, and prefers the fastest of their rates. A run is not representative when it is a pick-up
+  (`only_keys` or `only_over`: it lists the whole source to read a few objects), a dry run that
+  did not finish, under a minute, or read fewer than 10,000 objects and under 1 GB in its own
+  session (a continuation's earlier sessions left out). With none, the assumed rates apply.
+  On 2026-11-29 a 5-file and a 118-file failed-only pick-up had set plans at 0.05 and
+  0.5 files a second, against about 200 measured by a full run.
 - **`objects`.** Every plan accepts `objects` (the provider console's object count) next to
   `size_bytes`. Without it the count is extrapolated from the first listing page.
 - **Deadline** = `1.5 × high estimate + 10 minutes`, clamped to the host's ceiling: Cloudflare

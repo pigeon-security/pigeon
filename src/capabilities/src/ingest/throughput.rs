@@ -10,8 +10,10 @@ use worker::{Env, Result};
 
 use super::{UNIQUE_SHARE, bad, now_ms};
 
-/// How many earlier runs a plan reads for a measured rate.
+/// How many representative earlier runs a plan takes the best measured rate of.
 const MEASURE_RUNS: usize = 3;
+/// How many of the newest runs on a host a plan looks through for them.
+const MEASURE_SCAN: usize = 10;
 /// A run with no report whose status is older than this is taken as ended.
 const STALE_MS: i64 = 15 * 60_000;
 
@@ -81,6 +83,8 @@ impl Counted {
 #[derive(Deserialize)]
 struct Ended {
     state: RunState,
+    #[serde(default)]
+    dry_run: bool,
     counters: Counted,
     started_ms: i64,
     #[serde(default)]
@@ -93,37 +97,72 @@ struct Ended {
     bytes_per_s: f64,
 }
 
-/// The rate of a run from its `report.json`, else its `status.json`.
-fn rate_of(run: &str, report: Option<&[u8]>, status: Option<&[u8]>) -> Option<Measured> {
-    if let Some(r) = report.and_then(|b| serde_json::from_slice::<Ended>(b).ok()) {
-        if r.files_per_s > 0.0 {
-            let elapsed = r.finished_ms.unwrap_or(r.started_ms) - r.started_ms;
-            return (elapsed >= 60_000 && r.files_per_s.is_finite()).then(|| Measured {
-                run: run.to_string(),
-                files_per_s: r.files_per_s,
-                bytes_per_s: r.bytes_per_s,
-            });
+/// The rate of a run from its `job.json` and its `report.json`, else its `status.json`, when the
+/// run is representative of a full run ([`estimate::representative`]): pick-ups, unfinished dry
+/// runs and small runs measure nothing.
+pub fn rate_of(
+    run: &str,
+    job: Option<&[u8]>,
+    report: Option<&[u8]>,
+    status: Option<&[u8]>,
+) -> Option<Measured> {
+    let job = job.and_then(|b| serde_json::from_slice::<JobSpec>(b).ok());
+    let picks_up = job.as_ref().is_some_and(JobSpec::picks_up);
+    // A continuation's counters carry on from the run it continues: count only this session.
+    let base = job
+        .as_ref()
+        .and_then(|j| j.resume.as_ref())
+        .filter(|r| !manifest::is_fenced(r))
+        .map_or((0, 0), |r| {
+            let c = &r.checkpoint.counters;
+            (c.listed.saturating_sub(c.unchanged), c.bytes_read)
+        });
+    let session = |e: &Ended| {
+        (
+            e.counters.read().saturating_sub(base.0),
+            e.counters.bytes_read.saturating_sub(base.1),
+        )
+    };
+    let sample = if let Some(r) = report.and_then(|b| serde_json::from_slice::<Ended>(b).ok()) {
+        let elapsed_ms = r.finished_ms.unwrap_or(r.started_ms) - r.started_ms;
+        let (files, bytes) = if r.files_per_s > 0.0 && r.files_per_s.is_finite() {
+            // The runner's own session rate, back to counts over its session.
+            let secs = elapsed_ms as f64 / 1000.0;
+            (
+                (r.files_per_s * secs).round() as u64,
+                (r.bytes_per_s.max(0.0) * secs).round() as u64,
+            )
+        } else {
+            session(&r)
+        };
+        estimate::Sample {
+            run: run.to_string(),
+            picks_up,
+            dry_run: r.dry_run,
+            finished: r.state == RunState::Done,
+            files,
+            bytes,
+            elapsed_ms,
         }
-        let end = r.finished_ms.unwrap_or(r.started_ms);
-        return estimate::measure(
-            run,
-            r.counters.read(),
-            r.counters.bytes_read,
-            end - r.started_ms,
-        );
-    }
-    let s = status.and_then(|b| serde_json::from_slice::<Ended>(b).ok())?;
-    let end = s.updated_ms.unwrap_or(s.started_ms);
-    estimate::measure(
-        run,
-        s.counters.read(),
-        s.counters.bytes_read,
-        end - s.started_ms,
-    )
+    } else {
+        let s = status.and_then(|b| serde_json::from_slice::<Ended>(b).ok())?;
+        let (files, bytes) = session(&s);
+        estimate::Sample {
+            run: run.to_string(),
+            picks_up,
+            dry_run: s.dry_run,
+            finished: s.state == RunState::Done,
+            files,
+            bytes,
+            elapsed_ms: s.updated_ms.unwrap_or(s.started_ms) - s.started_ms,
+        }
+    };
+    estimate::representative(&sample)
 }
 
-/// The newest measured rate of a run on `host` (`cloudflare`, `digitalocean`, `scaleway`) for
-/// `instance`, read from the Data bucket. Anything unreadable is skipped.
+/// The measured rate of runs on `host` (`cloudflare`, `digitalocean`, `scaleway`) for
+/// `instance`, read from the Data bucket: the fastest of the newest [`MEASURE_RUNS`]
+/// representative runs among the last [`MEASURE_SCAN`]. Anything unreadable is skipped.
 pub(crate) async fn measured(
     env: &Env,
     account: &pigeon_core::Account,
@@ -138,24 +177,35 @@ pub(crate) async fn measured(
         name: bucket.to_string(),
         jurisdiction: None,
     };
-    for rec in records.into_iter().take(MEASURE_RUNS) {
-        let report = r2::get(account, &bucket, &manifest::report_key(&rec.run))
-            .await
-            .ok()
-            .flatten();
+    let get = |key: String| {
+        let bucket = &bucket;
+        async move { r2::get(account, bucket, &key).await.ok().flatten() }
+    };
+    let mut rates = Vec::new();
+    for rec in records.into_iter().take(MEASURE_SCAN) {
+        let report = get(manifest::report_key(&rec.run)).await;
         let status = if report.is_none() {
-            r2::get(account, &bucket, &manifest::status_key(&rec.run))
-                .await
-                .ok()
-                .flatten()
+            get(manifest::status_key(&rec.run)).await
         } else {
             None
         };
-        if let Some(m) = rate_of(&rec.run, report.as_deref(), status.as_deref()) {
-            return Some(m);
+        if report.is_none() && status.is_none() {
+            continue;
+        }
+        let job = get(manifest::job_key(&rec.run)).await;
+        if let Some(m) = rate_of(
+            &rec.run,
+            job.as_deref(),
+            report.as_deref(),
+            status.as_deref(),
+        ) {
+            rates.push(m);
+            if rates.len() >= MEASURE_RUNS {
+                break;
+            }
         }
     }
-    None
+    estimate::best(rates)
 }
 
 /// The run time for an estimate on `host`, in minutes, or the given override.
