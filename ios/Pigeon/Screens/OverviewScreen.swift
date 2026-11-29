@@ -186,7 +186,7 @@ struct OverviewScreen: View {
             .trimmingCharacters(in: .whitespaces)
         request = WriteRequest(
             title: "Unlink \(instance.title)",
-            subtitle: "The platform forgets this account’s access. Nothing in the Cloudflare account is deleted, and its sites keep serving; the platform can’t deploy to it or read it until you link again.",
+            subtitle: "This instance loses access until you link it again. The platform keeps grants on shared accounts or when exclusive use is uncertain. Cloudflare resources and sites stay available.",
             facts: facts,
             lines: [.remove(what)],
             action: "linked-unlink",

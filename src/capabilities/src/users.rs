@@ -466,6 +466,61 @@ impl Directory {
         Ok(())
     }
 
+    /// Account usage needs the approved index and actual link rows, including older links
+    /// whose record did not pin the account and any link left behind by a renamed record.
+    fn linked_account_usage(&self, instance: &str, account: &str, time: i64) -> Result<Value> {
+        use crate::instances::{self, record::AccountRef};
+        let Some(index) = self.setting_value(instances::INDEX, time)? else {
+            return Ok(json!(crate::linked::AccountUse::Unknown));
+        };
+        let mut approved = Vec::new();
+        for id in serde_json::from_str::<Vec<String>>(&index)? {
+            let parsed = self
+                .setting_value(&instances::key(&id), time)?
+                .and_then(|text| serde_json::from_str::<instances::record::Instance>(&text).ok())
+                .filter(|record| record.id == id);
+            if parsed.as_ref().is_some_and(|record| {
+                record.shared_sites
+                    && matches!(&record.account, AccountRef::Linked { account_id: Some(id) } if id == account)
+            }) {
+                return Ok(json!(crate::linked::AccountUse::Shared));
+            }
+            match parsed.map(|record| record.account) {
+                Some(AccountRef::Linked {
+                    account_id: Some(account),
+                }) if !account.is_empty() => {
+                    approved.push((id, Some(account)));
+                }
+                Some(AccountRef::Home | AccountRef::Linked { account_id: None }) => {}
+                _ => approved.push((id, None)),
+            }
+        }
+        #[derive(Deserialize)]
+        struct Row {
+            key: String,
+            value: String,
+        }
+        let rows: Vec<Row> = self.db.rows(
+            "SELECT key, value FROM settings WHERE key >= 'link:' AND key < 'link;' AND expires_at > ?",
+            vec![time.into()],
+        )?;
+        let linked = rows
+            .into_iter()
+            .filter(|row| !row.value.is_empty())
+            .map(|row| {
+                let id = row.key.strip_prefix("link:").unwrap_or_default().to_owned();
+                let account = serde_json::from_str::<crate::linked::Link>(&row.value)
+                    .ok()
+                    .filter(|link| link.instance == id && !link.account_id.is_empty())
+                    .map(|link| link.account_id);
+                (id, account)
+            })
+            .collect::<Vec<_>>();
+        Ok(json!(crate::linked::sibling_account_use(
+            instance, account, &approved, &linked
+        )))
+    }
+
     fn droplet_history(&self, instance: &str, time: i64) -> Result<Vec<Value>> {
         use crate::digitalocean::health;
         let jobs = self
@@ -1376,6 +1431,7 @@ impl Directory {
                     "full"
                 })
             }
+            "linked.account_usage" => self.linked_account_usage(s("instance"), s("account"), t)?,
             "setting.get" => {
                 #[derive(Deserialize)]
                 struct Row {

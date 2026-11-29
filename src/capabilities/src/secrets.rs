@@ -19,6 +19,7 @@ use worker::{Error, Result};
 use crate::console::sections::Section;
 use crate::expiry::{self, Expiry};
 use crate::instances::record::Instance;
+use crate::linked::{self, AccountUse};
 use crate::users::User;
 use crate::{Call, Capability, Context, Expiring, Slot, to_value, unknown};
 
@@ -122,6 +123,28 @@ pub async fn linked_store(account: &pigeon_core::Account) -> Result<Option<Strin
     Ok(store_of(&listed))
 }
 
+/// Account-level metadata is available only with confirmed exclusive tenancy. Shared
+/// Sites v1 gives no permission to enumerate secret names, IDs, or timestamps.
+pub fn require_dedicated_metadata(usage: AccountUse) -> Result<()> {
+    match usage {
+        AccountUse::Dedicated => Ok(()),
+        AccountUse::Shared => Err(bad(
+            "Secrets metadata is unavailable on shared Cloudflare accounts.",
+        )),
+        AccountUse::Unknown => Err(bad(
+            "Exclusive use of this Cloudflare account could not be confirmed.",
+        )),
+    }
+}
+
+async fn metadata_scope(env: &worker::Env, instance: &str, account: &str) -> Result<()> {
+    require_dedicated_metadata(
+        linked::account_use(env, instance, account)
+            .await
+            .unwrap_or(AccountUse::Unknown),
+    )
+}
+
 impl Secrets {
     /// `secrets_list {instance}` for a linked instance whose record enables `secrets` (M4): the
     /// names in its own account's Secrets Store and when each changed, never values. Nothing is
@@ -134,9 +157,15 @@ impl Secrets {
                 "secrets is not enabled on {id}: enable it on the instance's Capabilities view"
             )));
         }
+        let link = linked::link(cx.env, id)
+            .await?
+            .ok_or_else(|| bad(&format!("instance {id} is not linked")))?;
+        metadata_scope(cx.env, id, &link.account_id).await?;
         let explain = |e: Error| bad(&crate::linked::explain(id, "secrets", &e.to_string()));
-        let mut account =
-            crate::linked::account_for_capability(cx.env, &self.host, id, "secrets").await?;
+        let mut account = linked::account_for_capability(cx.env, &self.host, id, "secrets").await?;
+        if account.id != link.account_id {
+            return Err(bad("The linked account changed. Reload Secrets."));
+        }
         let store = linked_store(&account)
             .await
             .map_err(explain)?
@@ -145,6 +174,7 @@ impl Secrets {
         let writer = Writer::open(&account).await?;
         let stored = writer.list().await;
         let stored = writer.finish(stored).await.map_err(explain)?;
+        metadata_scope(cx.env, id, &account.id).await?;
         let stored: Vec<(String, Option<String>)> =
             stored.into_iter().map(|s| (s.name, s.modified)).collect();
         Ok(listing(&[], &stored))
@@ -355,8 +385,7 @@ impl Capability for Secrets {
                 description: "List the secrets the platform's capabilities need, and the store's \
                               others: each one's owner, purpose, whether it is set and when it \
                               last changed. Never values. With `instance`, a linked instance \
-                              whose record enables secrets lists its own account's Secrets \
-                              Store instead.",
+                              with a dedicated account and Secrets enabled lists that account's metadata instead.",
                 input_schema: json!({
                     "type": "object",
                     "properties": { "instance": { "type": "string", "description": "An instance's id; omit for the platform's." } }

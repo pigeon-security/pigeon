@@ -2592,3 +2592,47 @@ fn ingest_runner_records_redacted_startup_failures() {
             .contains_key(&status_key("startup-no-dest"))
     );
 }
+
+#[test]
+fn linked_account_usage_protects_siblings_and_unknown_ownership() {
+    use pigeon_capabilities::linked::{AccountUse, sibling_account_use};
+    use pigeon_capabilities::secrets::require_dedicated_metadata;
+    let own = ("primary".into(), Some("account-a".into()));
+    let other = ("independent".into(), Some("account-b".into()));
+    let same = ("sibling".into(), Some("account-a".into()));
+    let unknown = ("legacy".into(), None);
+
+    for (approved, linked, expected) in [
+        (
+            vec![own.clone(), other.clone()],
+            vec![],
+            AccountUse::Dedicated,
+        ),
+        (vec![own.clone(), same.clone()], vec![], AccountUse::Shared),
+        // A link predating a record's account ID still protects the account.
+        (
+            vec![own.clone()],
+            vec![other, same.clone()],
+            AccountUse::Shared,
+        ),
+        (
+            vec![own.clone()],
+            vec![unknown.clone()],
+            AccountUse::Unknown,
+        ),
+        (vec![own.clone(), unknown], vec![same], AccountUse::Shared),
+        // An approved record and its link disagree.
+        (
+            vec![("primary".into(), Some("account-b".into()))],
+            vec![own],
+            AccountUse::Unknown,
+        ),
+    ] {
+        let use_ = sibling_account_use("primary", "account-a", &approved, &linked);
+        assert_eq!(use_, expected);
+        assert_eq!(
+            require_dedicated_metadata(use_).is_ok(),
+            expected == AccountUse::Dedicated
+        );
+    }
+}

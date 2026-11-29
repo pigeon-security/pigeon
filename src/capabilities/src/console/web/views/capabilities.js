@@ -624,7 +624,7 @@
       title: `Unlink ${inst.title}`,
       target: [["Instance", code(inst.id)], l.account_name && ["Account", l.account_name], l.account_id && ["Account id", code(l.account_id)]].filter(Boolean),
       diff: [{ op: "del", text: `link: ${l.account_name || "account"} ${l.account_id || ""}`.trim() }],
-      effect: "The platform forgets this account’s access. Nothing in the Cloudflare account is deleted, and its sites keep serving; the platform can’t deploy to it or read it until you link again.",
+      effect: "This instance loses access until you link it again. The platform keeps grants on shared accounts or when exclusive use is uncertain. Cloudflare resources and sites stay available.",
       action: "linked-unlink", id: inst.id, danger: true, confirmLabel: "Unlink with passkey",
       onDone: () => setTimeout(ctx.refresh, 0),
     }), { variant: "danger" }) : null;
