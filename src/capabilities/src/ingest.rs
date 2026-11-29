@@ -1931,52 +1931,65 @@ impl Capability for Ingest {
                         .ok_or_else(|| bad("There is no approved instance."))?;
                     if tool == connections::LIST {
                         let mut listed = connections::listings(cx.env, &record).await?;
-                        if let Some(rows) = listed["connections"].as_array_mut() {
-                            for row in rows {
-                                let Some(name) = row["name"].as_str() else {
-                                    continue;
-                                };
-                                let asked = args["compute_preview"].as_str() == Some(name);
-                                let provider = if scaleway_compute::project_scope(&record, name)
+                        // Each compute key is a Secrets Store lookup in the linked account:
+                        // ask for all of them at once, so the console's time box (a few seconds)
+                        // holds however many Scaleway and DigitalOcean connections there are.
+                        let record = &record;
+                        let wanted: Vec<(usize, String, &'static str)> = listed["connections"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .enumerate()
+                            .filter_map(|(i, row)| {
+                                let name = row["name"].as_str()?;
+                                let provider = if scaleway_compute::project_scope(record, name)
                                     .is_ok()
                                 {
                                     "scaleway"
-                                } else if digitalocean_compute::team_scope(&record, name).is_ok() {
+                                } else if digitalocean_compute::team_scope(record, name).is_ok() {
                                     "digitalocean"
                                 } else {
-                                    continue;
+                                    return None;
                                 };
-                                let record = &record;
-                                let preview = |verify| async move {
-                                    if provider == "scaleway" {
-                                        scaleway_compute::preview(cx, record, name, verify).await
-                                    } else {
-                                        digitalocean_compute::preview(cx, record, name, verify)
-                                            .await
-                                    }
-                                };
+                                Some((i, name.to_string(), provider))
+                            })
+                            .collect();
+                        let lookups = wanted.iter().map(|(_, name, provider)| {
+                            let asked = args["compute_preview"].as_str() == Some(name.as_str());
+                            let preview = move |verify| async move {
+                                if *provider == "scaleway" {
+                                    scaleway_compute::preview(cx, record, name, verify).await
+                                } else {
+                                    digitalocean_compute::preview(cx, record, name, verify).await
+                                }
+                            };
+                            async move {
                                 // Asked for this one: its fingerprint, or why not. Else the
                                 // fingerprint when the next slot's secret exists, so the
                                 // drawer can offer Register (docs/plans/capability-options.md).
-                                let mut compute = if asked {
-                                    preview(true).await?
+                                if asked {
+                                    preview(true).await
                                 } else {
                                     match preview(true).await {
-                                        Ok(found) => found,
-                                        Err(_) => preview(false).await?,
+                                        Ok(found) => Ok(found),
+                                        Err(_) => preview(false).await,
                                     }
-                                };
-                                let state = match (
-                                    compute["generation"].is_string(),
-                                    compute["fingerprint"].is_string(),
-                                ) {
-                                    (true, _) => "registered",
-                                    (false, true) => "ready",
-                                    (false, false) => "missing",
-                                };
-                                compute[provider] = json!(state);
-                                row["compute"] = compute;
+                                }
                             }
+                        });
+                        let found = futures_util::future::join_all(lookups).await;
+                        for ((i, _, provider), compute) in wanted.iter().zip(found) {
+                            let mut compute = compute?;
+                            let state = match (
+                                compute["generation"].is_string(),
+                                compute["fingerprint"].is_string(),
+                            ) {
+                                (true, _) => "registered",
+                                (false, true) => "ready",
+                                (false, false) => "missing",
+                            };
+                            compute[*provider] = json!(state);
+                            listed["connections"][*i]["compute"] = compute;
                         }
                         Ok(listed)
                     } else {
@@ -2002,6 +2015,12 @@ impl Capability for Ingest {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == scaleway_compute::STORE {
+                return scaleway_compute::store_check(cx, w).await;
+            }
+            if w.action.id == digitalocean_compute::STORE {
+                return digitalocean_compute::store_check(cx, w).await;
+            }
             if w.action.id == scaleway_compute::SET {
                 return scaleway_compute::check_write(cx, w).await;
             }
@@ -2021,6 +2040,12 @@ impl Capability for Ingest {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == scaleway_compute::STORE {
+                return scaleway_compute::store(cx, w).await;
+            }
+            if w.action.id == digitalocean_compute::STORE {
+                return digitalocean_compute::store(cx, w).await;
+            }
             if w.action.id == scaleway_compute::SET {
                 return scaleway_compute::save(cx, w).await;
             }

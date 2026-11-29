@@ -1262,6 +1262,11 @@ fn write(
             let team = text(at(f.base(name), "team_id")).ok_or("Save the team ID first.")?;
             json!({"instance": instance, "team_id": team, "version": version})
         }
+        Target::IngestComputeStore => {
+            let (key, found) = item.ok_or("Add the connection first.")?;
+            let generation = found.map_or(Value::Null, |e| e["compute"]["generation"].clone());
+            json!({"instance": instance, "name": key, "version": version, "generation": generation})
+        }
         Target::IngestConnection | Target::IngestCompute => {
             let (key, found) = item.ok_or("Add the connection first.")?;
             // A compute key's generation and fingerprint are its own, under `compute`.
@@ -1300,6 +1305,18 @@ fn write(
     })
 }
 
+/// The store-and-register write that stands in for compute register action `set` while its
+/// slot is still empty.
+fn store_action(set: &str) -> Option<&'static str> {
+    if set == crate::ingest::scaleway_compute::SET {
+        Some(crate::ingest::scaleway_compute::STORE)
+    } else if set == crate::ingest::digitalocean_compute::SET {
+        Some(crate::ingest::digitalocean_compute::STORE)
+    } else {
+        None
+    }
+}
+
 /// One credential resolved, for the item `item` (its key, and its entry in the probe's
 /// answer) of a collection, or for the capability itself.
 fn credential(
@@ -1319,7 +1336,10 @@ fn credential(
     let state = word
         .and_then(|w| c.status.states.iter().find(|(s, _)| *s == w))
         .map_or(StateD::Missing, |(_, s)| s.clone());
+    // The probe did not answer (late, or it failed): say so, never "Not set" from a gap.
+    let unknown = answer.is_none();
     let (state, action_text) = match state {
+        _ if unknown => ("unknown", Some(LATE.to_string())),
         StateD::Missing => ("missing", None),
         StateD::Saved => ("saved", None),
         StateD::Verified => ("verified", None),
@@ -1344,12 +1364,22 @@ fn credential(
         let value = text(at(found?, &h.at))?;
         Some(h.text.replace("{value}", &value))
     });
-    let (set, why) = match held {
-        Some(_) => (None, None),
-        None => match write(f, &c.set, name, Some(&c.id), item_target, change) {
+    // A compute key with no secret in its next slot yet is stored and registered in one write;
+    // once the secret is there, Register pins it as before.
+    let set_id = match store_action(&c.set) {
+        Some(store) if found.is_some_and(|e| !e["compute"]["fingerprint"].is_string()) => store,
+        _ => c.set.as_str(),
+    };
+    let change = if set_id == c.set { change } else { Value::Null };
+    // A key kept in the owning account is still set from here: the write stores it in that
+    // account's slot. Only an unanswered probe leaves nothing to write against.
+    let (set, why) = if unknown {
+        (None, None)
+    } else {
+        match write(f, set_id, name, Some(&c.id), item_target, change) {
             Ok(w) => (Some(w), None),
             Err(why) => (None, Some(why)),
-        },
+        }
     };
     let offers = c
         .offers

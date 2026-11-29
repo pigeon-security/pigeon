@@ -13,6 +13,9 @@ use crate::{
 };
 
 pub const SET: &str = "data-ingest-scaleway-compute-register";
+/// Stores a compute credential in the next slot of the linked Secrets Store, then registers it,
+/// under one passkey: the person never opens the Cloudflare dashboard.
+pub const STORE: &str = "data-ingest-scaleway-compute-store";
 pub(crate) const ACTIVE_TTL_MS: i64 = 100 * 365 * 86_400_000;
 
 pub(crate) const MAX_GENERATIONS: usize = 64;
@@ -336,4 +339,77 @@ pub(super) async fn ready(
         ));
     }
     Ok((pin, origin))
+}
+
+/// The value a store write carries, checked: printable ASCII, at most 4 KiB, and the
+/// provider's own check against the approved scope.
+async fn stored_value<'v>(scope: &str, w: &'v Write<'_>) -> Result<&'v str> {
+    let value = arg(&w.change, "value")?;
+    if value.is_empty() || value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad("invalid Scaleway compute credential"));
+    }
+    let (project, secret) = pigeon_ingest::scaleway::scaleway_parts(value).map_err(bad)?;
+    if project != scope || secret.is_empty() {
+        return Err(bad(
+            "Supply the key as PROJECT_ID:SECRET_KEY for the approved project.",
+        ));
+    }
+    Ok(value)
+}
+
+pub(super) async fn store_check(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let record = checked(cx.env, &w.target).await?;
+    let (project, _) = project_scope(&record, arg(&w.target, "name")?)?;
+    let pin = next_pin(&record.id, project, w.target["generation"].as_str());
+    let slot = pin
+        .binding(&record.id)
+        .ok_or_else(|| bad("invalid Scaleway compute scope"))?;
+    registration_account(cx, &record).await?;
+    Ok(
+        json!({"project": project, "slot": slot, "generation": pin.generation, "stores_in": "the linked account's Secrets Store"}),
+    )
+}
+
+/// Writes the credential to the next slot (creating it, or replacing a value nothing has
+/// registered yet), reads its fingerprint back, and registers that generation.
+pub(super) async fn store(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let record = checked(cx.env, &w.target).await?;
+    let (project, _) = project_scope(&record, arg(&w.target, "name")?)?;
+    let value = stored_value(project, w).await?;
+    let pin = next_pin(&record.id, project, w.target["generation"].as_str());
+    let slot = pin
+        .binding(&record.id)
+        .ok_or_else(|| bad("invalid Scaleway compute scope"))?;
+    let account = registration_account(cx, &record).await?;
+    let writer = Writer::open(&account).await?;
+    let put = writer
+        .put_scoped(
+            &slot,
+            value,
+            "pigeon Scaleway compute credential",
+            &["workers"],
+        )
+        .await;
+    writer.finish(put).await?;
+    let fingerprint = fingerprint(&account, &slot).await?;
+    let mut target = w.target.clone();
+    target["fingerprint"] = json!(fingerprint);
+    let registered = Registered { pin, fingerprint };
+    let updated = directory(
+        cx.env,
+        "scaleway.compute.activate",
+        json!({
+            "target": target, "registered": registered, "account": account.id, "store": account.secrets_store,
+        }),
+    )
+    .await?;
+    if updated != true {
+        return Err(bad(
+            "the approved record or active credential changed; review the credential again",
+        ));
+    }
+    Ok(
+        json!({"instance": record.id, "slot": slot, "generation": registered.pin.generation,
+        "registered": true, "provisioning_required": true}),
+    )
 }

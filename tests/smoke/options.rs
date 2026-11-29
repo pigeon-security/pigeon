@@ -1080,13 +1080,14 @@ fn data_ingest_data_and_email_declare_what_the_console_drew() {
         (&doc["shown"], &doc["state"]),
         (&json!(true), &json!("missing"))
     );
-    assert_eq!(doc["set"], Value::Null);
-    assert!(
-        doc["why"]
-            .as_str()
-            .unwrap()
-            .contains("DATA_INGEST_DO_DOCS_1")
+    // No secret in its slot yet: Set stores the token there and registers it in one write,
+    // so nobody opens the Cloudflare dashboard. It sends the value, so no change is filled in.
+    assert_eq!(
+        doc["set"]["action"],
+        "data-ingest-digitalocean-compute-store"
     );
+    assert_eq!(doc["set"]["change"], Value::Null);
+    assert_eq!(doc["why"], Value::Null);
     // The key is the item's title, not a fact; the Backblaze runner pin and provenance name
     // stay in the item's values for Edit source.
     assert!(
@@ -1890,7 +1891,11 @@ fn an_owning_account_key_shows_its_slot_and_a_movable_one_offers_the_owning_acco
     let mail = key("mail");
     assert_eq!(mail["state"], "saved");
     assert!(mail["held"].as_str().unwrap().contains("INGEST_SRC_0123"));
-    assert_eq!((&mail["set"], &mail["why"]), (&Value::Null, &Value::Null));
+    // Held in the owning account, it is still set from the console: the write checks the key
+    // and stores it in that slot.
+    assert_eq!(mail["set"]["action"], "data-ingest-connection-key-set");
+    assert_eq!(mail["set"]["target"]["generation"], "Zt6Y");
+    assert_eq!(mail["why"], Value::Null);
     assert!(mail.get("offers").is_none(), "{mail}");
     assert_eq!(mail["verify"]["op"], "data_ingest_connection_verify");
 
@@ -1950,4 +1955,21 @@ fn a_lookup_that_ran_out_of_time_answers_its_own_row_and_not_the_list() {
         row.attention.as_ref().map(|a| a.tone.as_str()),
         Some("danger")
     );
+}
+
+/// A probe that did not answer leaves every credential it decides "unknown" with nothing to
+/// write, never "Not set" with a Set that would mislead.
+#[test]
+fn an_unanswered_connections_probe_says_couldnt_check() {
+    let r = recorded();
+    let mut f = facts(&r);
+    f.probes.remove("data_ingest_connections");
+    f.late.push("data_ingest_connections".into());
+    let d = serde_json::to_value(drawer(&f, "data-ingest").unwrap()).unwrap();
+    for item in d["connections"][0]["items"].as_array().unwrap() {
+        for c in item["credentials"].as_array().unwrap() {
+            assert_eq!(c["state"], "unknown", "{c}");
+            assert_eq!(c["set"], Value::Null, "{c}");
+        }
+    }
 }

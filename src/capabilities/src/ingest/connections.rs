@@ -591,7 +591,13 @@ pub async fn open_pinned(env: &Env, record: &Instance, pin: &Pin) -> Result<s3::
 
 async fn probe(env: &Env, record: &Instance, binding: &Binding, keys: &s3::Keys) -> Result<()> {
     let (endpoint, region, bucket, prefix) = match binding {
-        Binding::DigitalOcean(binding) => {
+        // With the team's token, DigitalOcean's own check also proves the key is read-only and
+        // scoped to the bucket. Without one (a key kept in the owning account needs none), a
+        // bounded listing proves it reads the approved prefix, as for the other providers.
+        Binding::DigitalOcean(binding)
+            if crate::digitalocean::team(record).is_some()
+                && crate::digitalocean::open_pat(record, env).await.is_ok() =>
+        {
             let team = crate::digitalocean::team(record)
                 .ok_or_else(|| super::bad("Approve a DigitalOcean team first."))?;
             let pat = crate::digitalocean::open_pat(record, env).await?;
@@ -608,6 +614,12 @@ async fn probe(env: &Env, record: &Instance, binding: &Binding, keys: &s3::Keys)
                 super::bad("DigitalOcean could not verify the bucket-scoped read-only key.")
             });
         }
+        Binding::DigitalOcean(binding) => (
+            format!("https://{}.digitaloceanspaces.com", binding.region),
+            &binding.region,
+            &binding.bucket,
+            &binding.prefix,
+        ),
         Binding::Backblaze(binding) => (
             format!("https://s3.{}.backblazeb2.com", binding.region),
             &binding.region,
@@ -736,10 +748,15 @@ async fn checked_target(env: &Env, target: &Value) -> Result<(Instance, String, 
         .await?
         .filter(|record| target["version"].as_u64() == Some(record.version))
         .ok_or_else(|| super::bad("The approved instance changed. Review the connection again."))?;
-    if owned_reference(&record, name)?.is_some() {
-        return Err(super::bad(
-            "Set this source key in the owning Cloudflare account's Secrets Store.",
-        ));
+    // Kept in the owning account: the write stores it in the staged slot there, so the
+    // generation it was reviewed against is the staged one.
+    if let Some(reference) = owned_reference(&record, name)? {
+        if target["generation"].as_str() != Some(reference.generation.as_str()) {
+            return Err(super::bad(
+                "The staged source generation changed. Refresh the connection and try again.",
+            ));
+        }
+        return Ok((record, name.into(), String::new()));
     }
     let scope = scope(&record, name)?;
     let previous = saved(env, instance, name).await?.as_ref().map(generation);
@@ -766,6 +783,9 @@ pub(super) async fn save(cx: &Context<'_>, write: &Write<'_>) -> Result<Value> {
     }
     let keys = s3::parse_keys(pair)?;
     probe(cx.env, &record, binding(&record, &name)?, &keys).await?;
+    if let Some(source) = owned_binding(&record, &name)? {
+        return store_owned(cx, &record, &name, &source, pair).await;
+    }
     let sealing = crate::linked::sealing_key(cx.env).await?;
     let sealed = crypto::seal(&sealing, pair.as_bytes(), scope.as_bytes()).await?;
     let value = serde_json::to_string(&Saved { scope, sealed })?;
@@ -783,4 +803,41 @@ pub(super) async fn save(cx: &Context<'_>, write: &Write<'_>) -> Result<Value> {
         ));
     }
     Ok(json!({"instance": record.id, "connection": name, "verified": true}))
+}
+
+/// Stores a checked read key in its staged slot in the owning account's Secrets Store (Workers
+/// scope), creating the secret or replacing its value: the person need not open the Cloudflare
+/// dashboard. The Data plan then binds the slot; nothing here changes the record.
+async fn store_owned(
+    cx: &Context<'_>,
+    record: &Instance,
+    name: &str,
+    source: &Bound,
+    pair: &str,
+) -> Result<Value> {
+    let host = cx.env.var("PLATFORM_HOST")?.to_string();
+    let mut account =
+        crate::linked::account_for_capability(cx.env, &host, &record.id, "secrets").await?;
+    if owning_account(record) != Some(account.id.as_str()) {
+        return Err(super::bad(
+            "The linked account differs from the instance's owning account.",
+        ));
+    }
+    account.secrets_store = crate::secrets::linked_store(&account)
+        .await?
+        .ok_or_else(|| super::bad("Create a Secrets Store in the owning account first."))?;
+    let writer = pigeon_core::secrets_store::Writer::open(&account).await?;
+    let put = writer
+        .put_scoped(
+            &source.slot,
+            pair,
+            &format!("pigeon ingest read key: {name}"),
+            &["workers"],
+        )
+        .await;
+    writer.finish(put).await?;
+    Ok(json!({
+        "instance": record.id, "connection": name, "slot": source.slot, "verified": true,
+        "stored": "owning_account", "next": "Review and apply the Data plan to bind the slot.",
+    }))
 }

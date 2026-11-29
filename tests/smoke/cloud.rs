@@ -1667,13 +1667,33 @@ fn digitalocean_owned_compute_registration_has_no_secret_payload() {
     );
     assert_eq!(metadata["bindings"][1]["store_id"], "store");
 
-    let action = action("data-ingest-digitalocean-compute-register").unwrap();
-    assert!(action.change(&json!({}), Step::Finish).is_ok());
+    let register = action("data-ingest-digitalocean-compute-register").unwrap();
+    assert!(register.change(&json!({}), Step::Finish).is_ok());
     assert!(
-        action
+        register
             .change(&json!({"value": "owner-only"}), Step::Finish)
             .is_err()
     );
+    // Store-and-register carries the value, which the dialog sends once, and a target with
+    // no fingerprint yet; it is a passkey write in the console like the register.
+    for id in [
+        "data-ingest-digitalocean-compute-store",
+        "data-ingest-scaleway-compute-store",
+    ] {
+        let store = action(id).unwrap();
+        assert!(!store.destructive);
+        assert!(
+            store
+                .target(&json!({"instance": "willowgraysen", "name": "do", "version": 4, "generation": null}))
+                .is_ok()
+        );
+        assert!(
+            store
+                .change(&json!({"value": "token"}), Step::Finish)
+                .is_ok()
+        );
+        assert!(store.change(&json!({}), Step::Finish).is_err());
+    }
 }
 
 #[test]

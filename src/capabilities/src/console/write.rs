@@ -61,6 +61,9 @@ pub enum Target {
     /// A named Data Ingest connection and its current generation.
     IngestConnection,
     IngestCompute,
+    /// A compute key to store and register at once: `{instance, name, version, generation}`,
+    /// the generation being the compute key's active one (or null), with no fingerprint yet.
+    IngestComputeStore,
     /// A person's name, as an invite takes it.
     Name,
     /// `on` or `off`.
@@ -207,6 +210,22 @@ pub const ACTIONS: &[Action] = &[
         false,
         Target::IngestCompute,
         Change::Nothing,
+    ),
+    act(
+        crate::ingest::scaleway_compute::STORE,
+        "Store and register a Scaleway compute credential",
+        Cap(crate::ingest::NAME),
+        false,
+        Target::IngestComputeStore,
+        Change::Secret,
+    ),
+    act(
+        crate::ingest::digitalocean_compute::STORE,
+        "Store and register a DigitalOcean compute credential",
+        Cap(crate::ingest::NAME),
+        false,
+        Target::IngestComputeStore,
+        Change::Secret,
     ),
     act(
         crate::ingest::connections::SET_KEY,
@@ -617,7 +636,7 @@ impl Action {
                     .ok_or("the target needs the approved record version")?;
                 json!({"instance": instance, "team_id": team, "version": version})
             }
-            Target::IngestConnection | Target::IngestCompute => {
+            Target::IngestConnection | Target::IngestCompute | Target::IngestComputeStore => {
                 let object = raw
                     .as_object()
                     .ok_or("expected a bucket connection target")?;
@@ -648,7 +667,10 @@ impl Action {
                         value
                             .as_str()
                             .filter(|id| {
-                                if self.target == Target::IngestCompute {
+                                if matches!(
+                                    self.target,
+                                    Target::IngestCompute | Target::IngestComputeStore
+                                ) {
                                     crate::ingest::scaleway_compute::valid_generation(id)
                                 } else {
                                     crate::ingest::connections::valid_generation(id)
@@ -969,7 +991,7 @@ impl Action {
             Value::String(s) => s.clone(),
             v if matches!(
                 self.target,
-                Target::IngestConnection | Target::IngestCompute
+                Target::IngestConnection | Target::IngestCompute | Target::IngestComputeStore
             ) =>
             {
                 format!(

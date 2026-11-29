@@ -109,13 +109,14 @@ const COMPUTE_STATES: &[(&str, State)] = &[
 const fn compute(
     id: &'static str,
     label: &'static str,
+    scope: &'static str,
     at: &'static str,
     set: &'static str,
 ) -> Credential {
     Credential {
         id,
         label,
-        scope: "a Secrets Store secret in the linked account, Workers scope",
+        scope,
         input: Input::Single,
         shown_if: None,
         status: Probe {
@@ -190,21 +191,24 @@ pub const OPTIONS: Options = Options {
                 verify: Some(connections::VERIFY),
                 held: Some(Held {
                     at: "slot",
-                    text: "Kept in the owning account's Secrets Store as {value}: create that \
-                           secret there as ACCESS_KEY_ID:SECRET_ACCESS_KEY, then review and \
-                           apply the Data plan.",
+                    text: "Kept in the owning account's Secrets Store as {value}. Set checks the \
+                           key and stores it there for you; then review and apply the Data plan.",
                 }),
                 offers: &[USE_OWNING_ACCOUNT],
             },
             compute(
                 "scaleway-compute",
                 "Scaleway compute key",
+                "PROJECT_ID:SECRET_KEY for the bucket's project; stored in the linked account's \
+                 Secrets Store",
                 "compute.scaleway",
                 super::scaleway_compute::SET,
             ),
             compute(
                 "digitalocean-compute",
                 "DigitalOcean compute key",
+                "an API token for the approved team (Droplets and volumes); stored in the linked \
+                 account's Secrets Store",
                 "compute.digitalocean",
                 super::digitalocean_compute::SET,
             ),

@@ -267,6 +267,8 @@
   // ---- 6. credentialRow: how a credential stands, never its value.
   const STATES = {
     missing: ["Not set", "plain"],
+    // The server could not read its state in time: never shown as "Not set".
+    unknown: ["Couldn't check", "warn"],
     saved: ["Saved · not verified", "warn"],
     verified: ["Saved · verified", "ok"],
   };
