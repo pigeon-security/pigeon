@@ -358,6 +358,7 @@ details.more > .section { padding: 8px; }
 .opt { color: var(--ink-2); font-size: var(--fs-sm); }
 .field > .seg { justify-self: start; }
 .opt-stack { display: grid; gap: var(--sp-2); min-width: 0; }
+.opt-saved { border-top: 1px solid var(--line); padding-top: var(--sp-3); }
 .opt-multi { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); }
 .opt-check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--ink-2); cursor: pointer; }
 .drawer-scrim { position: fixed; inset: 0; z-index: 30; background: var(--scrim); }

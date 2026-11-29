@@ -140,5 +140,11 @@ additive; a client that does not know `saves` draws nothing for them.
 - New read `app_land_approval` (no arguments; viewer on home): `{on, by, at}` from the Lander's
   `approval_get`. There was no read of it before.
 - Recorded answers: `capability_options.{models,ai-agents,land}.json`, from a home record.
-- Web: Platform › Models keeps the providers' catalog tiers and key status (read-only facts) and
-  the defaults/caps tables, and its Edit buttons open the `models` and `ai-agents` drawers.
+- Web: `views/options.js` draws each group (`savedGroup`) in the Settings section, with its own
+  Discard and "Save with passkey"; a drawer whose record is read-only says its settings save
+  with their own write, and shows no record-version warning. Platform › Models keeps the
+  defaults, caps and providers' catalog tiers and key status as read-only tables; its per-row
+  Edit dialogs are gone, and "Edit model defaults" / "Edit caps" open the `models` and
+  `ai-agents` drawers. Capabilities on home gives a built-in capability that is declared
+  (models, ai-agents, land) a Manage button, so landing approval is set in `land`'s drawer
+  (there was no toggle for it in the console before).

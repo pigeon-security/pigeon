@@ -21,6 +21,11 @@
  * - collection(connection, ...): items in the record (bucket connections), each with its own
  *   settings and credentials.
  * - checkRow(check, ...): a read check's answer, or a planned check's facts with Start/Cancel.
+ * - savedGroup(group, ...): settings that are not in the record (`saves`: model defaults, AI
+ *   agent limits, landing approval), their values from the group's read, saved by the group's
+ *   own write: its "Save with passkey" sends `save` with the change built from the settings the
+ *   person changed (`into`: `change` text at each dotted path, `numbers` whole numbers there,
+ *   `target` the one toggle as the write's target, `on` or `off`), never the record diff bar.
  *
  * The record diff itself is the Capabilities view's (`setAt`, `delAt`, `changes`, `putRecord`),
  * passed in as `edits`, so a settings change is the same diff and ConfirmDialog as every other
@@ -416,6 +421,61 @@
         check.start ? button("Start", write(check.start, "Start"), { size: "sm", variant: "primary" }) : null));
   }
 
+  // ---- 9. savedGroup: settings saved by their own write, not the record.
+  function putPath(o, path, v) {
+    const keys = path.split(".").filter(Boolean);
+    const last = keys.pop();
+    let at = o;
+    for (const k of keys) at = at[k] && typeof at[k] === "object" ? at[k] : (at[k] = {});
+    at[last] = v;
+  }
+  function savedGroup(g, { instance, onDone }) {
+    const head = [el("strong", { text: g.label }), g.hint ? el("small", { class: "muted", text: g.hint }) : null];
+    if (!g.save) {
+      return el("div", { class: "opt-stack opt-saved" }, head,
+        shell.strip("neutral", el("span", { class: "grow", text: g.unavailable || "These settings can’t be changed here." })));
+    }
+    const say = el("small", { class: "bad-text", role: "status", hidden: true });
+    const fields = g.settings.map((s) => settingField(s, { onChange: () => update() }));
+    const pairs = () => g.settings.map((s, i) => [s, fields[i]]);
+    // What is sent: each changed setting with a value (the write has no unset), or for a
+    // target, the toggle.
+    const sent = () => pairs().filter(([, f]) => f.changed() && (g.into === "target" || !blank(f.value())));
+    const error = () => pairs().map(([, f]) => (f.changed() ? f.error() : null)).find(Boolean)
+      || (pairs().some(([, f]) => f.changed()) && !sent().length ? "A setting can’t be unset here: choose a value." : null);
+    const discard = button("Discard", () => { for (const f of fields) f.reset(); update(); }, { size: "sm", disabled: true });
+    const save = button("Save with passkey", () => submit(), { variant: "primary", icon: "key", size: "sm", disabled: true });
+    function update() {
+      const e = error();
+      say.textContent = e || "";
+      say.hidden = !e;
+      discard.disabled = !pairs().some(([, f]) => f.changed());
+      save.disabled = !sent().length || Boolean(e);
+    }
+    function submit() {
+      const picked = sent();
+      if (!picked.length || error()) return;
+      let id = g.save.target;
+      let change = g.save.change;
+      if (g.into === "target") {
+        id = picked[0][1].value() ? "on" : "off";
+      } else {
+        change = {};
+        for (const [s, f] of picked) putPath(change, s.path, g.into === "numbers" ? Number(f.value()) : f.value());
+      }
+      const shown = (s, v) => (typeof v === "boolean" ? (v ? "On" : "Off") : (s.choices || []).find((c) => c.value === String(v))?.label || String(v));
+      confirm({
+        title: g.save.title,
+        target: [["Instance", code(instance)], ...picked.map(([s, f]) => [s.label, [code(shown(s, s.value ?? "—")), " → ", code(shown(s, f.value()))]])],
+        action: g.save.action, id, change, danger: g.save.destructive, confirmLabel: "Save with passkey",
+        onDone: () => setTimeout(onDone, 0),
+      });
+    }
+    update();
+    return el("div", { class: "opt-stack opt-saved" }, head, fields.map((f) => f.node), say,
+      el("div", { class: "toolbar" }, el("span", { class: "grow" }), discard, save));
+  }
+
   // ---- 2. drawer: one capability's options for one instance.
   // `edits`: { load() → the record, getAt, setAt, delAt, changes(from, to), diffLines(record,
   // list), put({record, next, title, target, effect, write, extra, confirmLabel, onDone}) }.
@@ -503,9 +563,12 @@
       const metaPairs = [["Record field", answer.field], ...answer.facts];
       fill(meta, ...metaPairs.map(([k, v], i) => el("span", {}, `${k} `, el("b", { class: i === 0 ? "mono" : null, text: v }))));
       const ro = answer.read_only || !answer.save;
+      const saves = answer.saves || [];
       fill(notice,
-        ro ? shell.strip("neutral", el("span", { class: "grow", text: "Read-only here: changes to this capability land through code." })) : null,
-        record && record.version !== answer.version ? shell.strip("bad", el("span", { class: "grow", text: `The record is at version ${record.version}; these options were read at ${answer.version}.` }),
+        ro ? shell.strip("neutral", el("span", { class: "grow", text: saves.length
+          ? "The record can’t be changed here; the settings below save with their own passkey write."
+          : "Read-only here: changes to this capability land through code." })) : null,
+        !ro && record && record.version !== answer.version ? shell.strip("bad", el("span", { class: "grow", text: `The record is at version ${record.version}; these options were read at ${answer.version}.` }),
           button("Reload", () => load(), { size: "sm" })) : null);
 
       // Settings. A modes setting answers for every path its modes write.
@@ -594,10 +657,13 @@
       fill(barSlot, bar.node);
       const unmatched = answer.problems.filter((p) => !answer.settings.some((s) => s.path === p.path || (s.fields || []).includes(p.path)));
       fill(sects.settings.head, el("h3", { text: "Settings" }),
-        answer.settings.length ? el("span", { class: "hint", text: `Writes ${answer.field} · one record diff` }) : null);
+        answer.settings.length ? el("span", { class: "hint", text: `Writes ${answer.field} · one record diff` })
+          : saves.length ? el("span", { class: "hint", text: "Not in the record · each group is its own passkey write" }) : null);
       fill(sects.settings.body,
         unmatched.length ? shell.strip("bad", el("span", { class: "grow", text: unmatched.map((p) => p.message).join(" ") })) : null,
-        controls.length ? controls.map((c) => c.wrap) : el("p", { class: "sect-empty", text: answer.declared ? "Nothing to set." : "This capability declares no settings yet." }));
+        controls.length || saves.length ? controls.map((c) => c.wrap)
+          : el("p", { class: "sect-empty", text: answer.declared ? "Nothing to set." : "This capability declares no settings yet." }),
+        saves.map((g) => savedGroup(g, { instance: answer.instance, onDone: after })));
 
       // Connections and credentials. A credential a mode needs shows while that mode is chosen;
       // once it is saved, that mode stays chosen through the reload, so approving the drawer's
@@ -659,7 +725,7 @@
   }
 
   window.pigeonOptions = Object.freeze({
-    optionsRow, drawer, settingField, rowsField, diffBar, credentialRow, collection, checkRow,
+    optionsRow, drawer, settingField, rowsField, diffBar, credentialRow, collection, checkRow, savedGroup,
     // Reload the open drawer, after a write made outside it.
     reload: () => open?.reload(),
   });

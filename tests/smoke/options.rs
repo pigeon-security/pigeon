@@ -1599,8 +1599,8 @@ fn follow_up_kinds_attention_and_visitors() {
 /// The home instance, as the phase-7 fixtures were recorded from.
 fn home() -> Instance {
     record(json!({
-        "id": "pigeon.dev", "title": "pigeon", "version": 9,
-        "account": { "kind": "home" }, "zones": ["pigeon.dev"],
+        "id": "home", "title": "Pigeon Platform", "version": 12,
+        "account": { "kind": "home" }, "zones": ["platform.example.dev"],
     }))
 }
 

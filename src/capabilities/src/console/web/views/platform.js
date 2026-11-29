@@ -1,17 +1,18 @@
 /* Platform: Architecture (the selected instance's), Models and Endpoints. Ported from
  * architecture.js, the read-only Settings › Models panel (settings.js) and Settings ›
- * Connections' endpoint list (connections.js); C1: they are shown only here. Models edits the
- * defaults (`model-defaults`) and the concurrency caps (`agents-config`) through the one write
- * path (N1). Endpoints is read-only: no write exists for it. */
+ * Connections' endpoint list (connections.js); C1: they are shown only here. Models shows the
+ * defaults and the concurrency caps; they are set in the `models` and `ai-agents` drawers
+ * (capability options, phase 7: views/options.js draws them and saves them through
+ * `model-defaults` and `agents-config`). Endpoints is read-only: no write exists for it. */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
   if (!shell) return;
-  const { register, el, pill, code, button, segmented, field, input, strip, dataTable, confirm, copyField } = shell;
+  const { register, el, pill, code, button, segmented, strip, dataTable, copyField } = shell;
 
   const title = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
   const refresh = (ctx) => () => setTimeout(ctx.refresh, 0);
-  const head = (text, note) => el("div", { class: "section-head" }, el("h2", { text }), note ? el("span", { class: "muted", text: note }) : null);
+  const head = (text, note, act) => el("div", { class: "section-head" }, el("h2", { text }), note ? el("span", { class: "muted", text: note }) : null, act || null);
   const list = (items) => (items?.length ? el("ul", { class: "plain" }, items.map((t) => el("li", {}, code(t)))) : "—");
 
   // ---- Architecture: counts, then the selected instance's map (SVGs the platform drew, shown
@@ -84,8 +85,8 @@
       el("p", { class: "muted mono", text: `${d.commit ? `deployed ${String(d.commit).slice(0, 12)}` : "local build"} · digest ${d.digest || "—"}` }));
   }
 
-  // ---- Models: defaults by role and planner kind (edit: model-defaults), the concurrency caps
-  // (edit: agents-config), and the providers' catalog tiers with whether their key is set.
+  // ---- Models: defaults by role and planner kind, the concurrency caps, and the providers'
+  // catalog tiers with whether their key is set. Editing opens the capability's drawer.
   const ROLES = ["planner", "executor", "mechanical", "summary"];
   const KINDS = ["integrate", "docs", "fix", "design"];
   const PROVIDERS = [
@@ -96,56 +97,26 @@
     ["workers-ai", "Workers AI", "CF_PARENT_TOKEN"],
   ];
   const CAPS = [
-    ["max_live_runs", "Live runs", "Live runs of every role at once.", 1, 64],
-    ["max_executors_per_planner", "Executors per planner", "Executors one planner may run at once.", 1, 16],
-    ["executor_reserve", "Executor reserve", "Slots planners leave free for executors; less than live runs.", 0, 63],
+    ["max_live_runs", "Live runs", "Live runs of every role at once."],
+    ["max_executors_per_planner", "Executors per planner", "Executors one planner may run at once."],
+    ["executor_reserve", "Executor reserve", "Slots planners leave free for executors; less than live runs."],
   ];
 
-  // Every choice the catalog knows, as `provider/model` and bare provider names, current first.
-  function choices(models, current) {
-    const out = new Set(current ? [current] : []);
-    for (const [p, t] of Object.entries(models?.tiers || {})) {
-      out.add(p);
-      for (const tier of ["top", "middle", "small"]) if (t[tier]) out.add(`${p}/${t[tier]}`);
-      for (const extra of t.other || []) out.add(`${p}/${extra}`);
-    }
-    return [...out];
-  }
-
-  function editModel(ctx, models, slot, label, current) {
-    const select = el("select", { class: "input mono", "aria-label": "Model" },
-      choices(models, current).map((m) => el("option", { value: m, selected: m === current, text: m })));
-    confirm({
-      title: `Edit ${label} default`,
-      target: [["Slot", code(slot)], ["Now", current ? code(current) : "the planner default"]],
-      form: field({ label: "Model", control: select, hint: "A bare provider name means its model for this slot’s tier. A run can still choose its own." }),
-      action: "model-defaults", id: "models", confirmLabel: "Save with passkey",
-      prepare: () => {
-        if (select.value === current) throw new Error("Choose a different model first.");
-        return { change: { set: { [slot]: select.value } } };
+  // The capability's standard drawer (views/options.js), whose settings are saved by their own
+  // write: no record change is made from here, so the record edits are empty.
+  const getAt = (r, path) => path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), r);
+  function manage(ctx, capability) {
+    const options = window.pigeonOptions;
+    if (!options) return;
+    options.drawer({
+      instance: ctx.instance.id, capability, onChanged: refresh(ctx),
+      edits: {
+        load: async () => (await shell.op("instances_list").then((l) => (Array.isArray(l) ? l : [])).catch(() => [])).find((r) => r.id === ctx.instance.id) || null,
+        getAt, setAt: () => {}, delAt: () => {}, changes: () => [], diffLines: () => [], put: () => {},
       },
-      onDone: refresh(ctx),
     });
   }
-
-  function editCap(ctx, cap, config) {
-    const [key, label, hint, min, max] = cap;
-    const value = input({ type: "number", min: String(min), max: String(max), step: "1", value: String(config[key] ?? ""), "aria-label": label });
-    confirm({
-      title: `Set ${label.toLowerCase()}`,
-      target: [["Limit", code(key)], ["Now", `${config[key] ?? "—"}${config.is_default?.[key] ? " (default)" : ""}`]],
-      form: field({ label, control: value, hint: `${hint} ${min} to ${max}.` }),
-      effect: "A run beyond a cap stays queued and starts as slots free.",
-      action: "agents-config", id: "limits", confirmLabel: "Save with passkey",
-      prepare: () => {
-        const n = Number(value.value);
-        if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${label} is a whole number from ${min} to ${max}.`);
-        if (n === config[key]) throw new Error("Choose a different value first.");
-        return { change: { [key]: n } };
-      },
-      onDone: refresh(ctx),
-    });
-  }
+  const edit = (ctx, label, capability) => button(label, () => manage(ctx, capability), { size: "sm" });
 
   const source = (s) => (s === "stored" ? pill("Stored", "accent") : s === "built_in" ? pill("Built-in", "plain") : pill(s || "—", "plain"));
 
@@ -166,7 +137,6 @@
         { label: "Reasoning", cell: (r) => r.effort || "—" },
         { label: "Pays", cell: (r) => (r.route === "byok" ? "Own key" : r.route === "credits" ? "Cloudflare credits" : "—") },
         { label: "Source", cell: (r) => source(r.source) },
-        { label: "", cls: "acts", cell: (r) => button("Edit", () => editModel(ctx, m, r.id, title(r.id), r.model), { size: "sm" }) },
       ],
     });
     const kinds = dataTable({
@@ -176,7 +146,6 @@
         { label: "Kind", cell: (k) => el("strong", { text: title(k.id) }) },
         { label: "Model", cell: (k) => (k.model ? [code(k.model), " ", pill("Override", "accent")]
           : [el("span", { class: "muted", text: "Planner default · " }), code(planner || "—")]) },
-        { label: "", cls: "acts", cell: (k) => button("Edit", () => editModel(ctx, m, `planner_${k.id}`, `${title(k.id)} planner`, k.model || null), { size: "sm" }) },
       ],
     });
     const caps = config ? dataTable({
@@ -185,7 +154,6 @@
         { label: "Limit", cell: (c) => [el("strong", { text: c[1] }), el("span", { class: "sub", text: c[2] })] },
         { label: "Value", cls: "num", cell: (c) => String(config[c[0]] ?? "—") },
         { label: "Source", cell: (c) => (config.is_default?.[c[0]] ? pill("Default", "plain") : pill("Stored", "accent")) },
-        { label: "", cls: "acts", cell: (c) => button("Edit", () => editCap(ctx, c, config), { size: "sm" }) },
       ],
     }) : strip("neutral", el("span", { text: "The concurrency caps couldn’t be read." }));
     const set = (name) => (Array.isArray(secrets) ? secrets.find((s) => s.name === name) : undefined);
@@ -208,10 +176,10 @@
     const secretsLink = el("a", { href: shell.href({ instance: ctx.instance.id, area: "access", view: "secrets" }), text: "Access › Secrets",
       on: { click: (e) => { if (e.button === 0 && !e.metaKey && !e.ctrlKey && ctx.nav) { e.preventDefault(); ctx.nav({ instance: ctx.instance.id, area: "access", view: "secrets" }); } } } });
     return el("div", { class: "view" },
-      el("section", { class: "section" }, head("Defaults by role", "What a run uses when it names no model."), roles,
+      el("section", { class: "section" }, head("Defaults by role", "What a run uses when it names no model.", edit(ctx, "Edit model defaults", "models")), roles,
         (m?.notes || []).length ? strip("neutral", el("span", { text: m.notes.join(" ") })) : null),
-      el("section", { class: "section" }, head("Planner by kind", "Kinds without an override use the planner default."), kinds),
-      el("section", { class: "section" }, head("Concurrency caps", "How many runs may be live at once."), caps),
+      el("section", { class: "section" }, head("Planner by kind", "Kinds without an override use the planner default.", edit(ctx, "Edit model defaults", "models")), kinds),
+      el("section", { class: "section" }, head("Concurrency caps", "How many runs may be live at once.", edit(ctx, "Edit caps", "ai-agents")), caps),
       el("section", { class: "section" }, el("div", { class: "section-head" }, el("h2", { text: "Providers" }),
         el("span", { class: "muted" }, "Catalog tiers, not live availability. Keys are set in ", secretsLink, ".")), providers));
   }

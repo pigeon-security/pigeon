@@ -19,7 +19,7 @@
     ]
   ],
   "field": "capabilities.land",
-  "instance": "pigeon.dev",
+  "instance": "home",
   "on": true,
   "on_kind": "entry",
   "problems": [],
@@ -67,7 +67,7 @@
   ],
   "settings": [],
   "title": "Land",
-  "version": 9,
+  "version": 12,
   "writes": [
     "land-approval"
   ]

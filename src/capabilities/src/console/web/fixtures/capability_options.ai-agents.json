@@ -23,7 +23,7 @@
     ]
   ],
   "field": "capabilities.ai-agents",
-  "instance": "pigeon.dev",
+  "instance": "home",
   "on": true,
   "on_kind": "entry",
   "problems": [],
@@ -107,7 +107,7 @@
   ],
   "settings": [],
   "title": "AI agents",
-  "version": 9,
+  "version": 12,
   "writes": [
     "agents-config"
   ]

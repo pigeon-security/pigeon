@@ -371,7 +371,11 @@
         cap: e.name, what: e.about || "", adds: [], field: e.field || (e.default === "always" ? "— (never listed)" : null),
         latest: comps.get(e.name)?.version || null, runs: runs(e.name),
         pinText: comps.get(e.name) ? code(comps.get(e.name).version) : el("span", { class: "muted", text: "—" }),
-        status, acts: el("span", { class: "muted", text: note }),
+        // A built-in one whose drawer has settings of its own (the platform's, saved through
+        // their own writes) is managed there.
+        status, acts: listed?.get(e.name)?.declared && options
+          ? [button("Manage", () => manage({ cap: e.name }), { size: "sm" }), " ", el("span", { class: "muted", text: note })]
+          : el("span", { class: "muted", text: note }),
       });
       if (inst.home) {
         const always = builtIn.filter((e) => e.default === "always" && placed[e.name]);
