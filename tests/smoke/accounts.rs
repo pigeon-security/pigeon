@@ -237,6 +237,20 @@ fn storage_reads_s3_compatible_accounts() {
     .unwrap();
     assert_eq!(last.objects[0].key, "x & y.txt");
     assert_eq!(last.next, None);
+    // Scaleway writes an apostrophe as a numeric reference; the key must read back exact.
+    let numeric = s3::parse_list_objects(
+        "<ListBucketResult><IsTruncated>false</IsTruncated>\
+         <Contents><Key>a/Luna&#39;s Order &#x27;1&#x27; &amp;#39;.pdf</Key>\
+         <ETag>&#34;e5&#34;</ETag><Size>3</Size></Contents></ListBucketResult>",
+    )
+    .unwrap();
+    assert_eq!(numeric.objects[0].key, "a/Luna's Order '1' &#39;.pdf");
+    assert_eq!(numeric.objects[0].etag, "e5");
+    // Keys recorded before: named entities already decoded, numeric ones not.
+    assert_eq!(
+        s3::decode_numeric_refs("a/Luna&#39;s & Co &#; &#xZZ; &#1114112;.pdf"),
+        "a/Luna's & Co &#; &#xZZ; &#1114112;.pdf"
+    );
 
     assert_eq!(
         s3::parse_error(

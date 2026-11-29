@@ -361,33 +361,62 @@ pub fn amz_date(ms: f64) -> String {
 
 // ---- XML readers ----
 
-/// Text with the five XML entities unescaped.
+/// Text with XML's escapes undone: the five named entities and numeric character
+/// references (`&#39;`, `&#x27;`), as S3-compatible providers write them in listings.
+/// Scaleway writes an apostrophe in a key as `&#39;`; left escaped, the key names no object.
 fn unescape(s: &str) -> String {
+    decode_refs(s, true)
+}
+
+/// `s` with only its numeric character references decoded. Repairs a key recorded by a
+/// reader that decoded the named entities but not these (before numeric references were read).
+pub fn decode_numeric_refs(s: &str) -> String {
+    decode_refs(s, false)
+}
+
+fn decode_refs(s: &str, named: bool) -> String {
+    const NAMED: [(&str, char); 5] = [
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&apos;", '\''),
+    ];
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let table = [
-            ("&amp;", '&'),
-            ("&lt;", '<'),
-            ("&gt;", '>'),
-            ("&quot;", '"'),
-            ("&apos;", '\''),
-        ];
-        match table.iter().find(|(e, _)| rest.starts_with(e)) {
-            Some((e, c)) => {
-                out.push(*c);
-                rest = &rest[e.len()..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+        if named && let Some((e, c)) = NAMED.iter().find(|(e, _)| rest.starts_with(e)) {
+            out.push(*c);
+            rest = &rest[e.len()..];
+            continue;
         }
+        if let Some((c, len)) = numeric_ref(rest) {
+            out.push(c);
+            rest = &rest[len..];
+            continue;
+        }
+        out.push('&');
+        rest = &rest[1..];
     }
     out.push_str(rest);
     out
+}
+
+/// The character and length of a numeric reference (`&#39;` or `&#x27;`) at the start of `s`.
+fn numeric_ref(s: &str) -> Option<(char, usize)> {
+    let body = s.strip_prefix("&#")?;
+    let end = body.find(';').filter(|&e| e > 0 && e <= 8)?;
+    let digits = &body[..end];
+    let code = match digits.strip_prefix(['x', 'X']) {
+        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u32::from_str_radix(hex, 16).ok()?
+        }
+        None if digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse().ok()?,
+        _ => return None,
+    };
+    Some((char::from_u32(code)?, end + 3))
 }
 
 /// The inner text of each `<tag>…</tag>` in `xml`, raw.

@@ -832,7 +832,14 @@ pub(crate) async fn plan(
             continued.as_ref().and_then(|(prior, _)| prior.only_over)
         },
         only_keys: if only.any() {
-            retried.as_ref().map(|f| f.keys.clone())
+            // A failure recorded before numeric references were decoded (`&#39;` for `'`)
+            // names a key no listing gives; match the key as it is now listed.
+            retried.as_ref().map(|f| {
+                f.keys
+                    .iter()
+                    .map(|k| pigeon_core::s3::decode_numeric_refs(k))
+                    .collect()
+            })
         } else {
             continued
                 .as_ref()
