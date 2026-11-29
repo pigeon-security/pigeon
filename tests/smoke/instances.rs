@@ -6896,7 +6896,13 @@ fn path_mount_plan_keeps_the_host_redirect_and_distinct_private_releases() {
             zone_id: Some("zone".into()),
             service: None,
         }],
-        ..Default::default()
+        bucket_exists: false,
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
+        worker_exists: false,
+        workers_dev: None,
+        account_subdomain: None,
+        subdomains: Vec::new(),
     };
     let steps = plan::plan(&record, &seen, &Ledger::default(), None);
     assert!(steps.iter().all(|step| !step.stops()));
