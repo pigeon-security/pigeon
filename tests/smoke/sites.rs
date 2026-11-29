@@ -440,10 +440,12 @@ fn linked_site_worker_serving_unchanged() {
     let js = include_str!("../../src/capabilities/src/instances/site_worker.js");
     for line in [
         "const RECHECK_MS = 30_000;",
-        &format!("const live = await env.SITE.get(\"{LIVE}\");"),
+        "return serveSite(request, env.SITE, path);",
+        "const siteStates = new WeakMap();",
+        &format!("const live = await bucket.get(\"{LIVE}\");"),
         "if (!release.startsWith(\"release-\")) return",
-        "const m = await env.SITE.get(`deploys/${release}.json`);",
-        "const meta = await env.SITE.get(`release-meta/${release}.json`);",
+        "const m = await bucket.get(`deploys/${release}.json`);",
+        "const meta = await bucket.get(`release-meta/${release}.json`);",
         "if (path.split(\"/\").includes(\"..\")) return null;",
         "const candidate = `${path.replace(/\\/+$/, \"\")}/index.html`;",
         &format!(
@@ -452,7 +454,7 @@ fn linked_site_worker_serving_unchanged() {
         "const etag = `\"${entry.blob}\"`;",
         &format!("? \"{}\"", cache_control("/index.html")),
         &format!(": \"{}\",", cache_control("/a.png")),
-        "const obj = await env.SITE.get(`blobs/${entry.blob}`);",
+        "const obj = await bucket.get(`blobs/${entry.blob}`);",
         "if (!s.manifest) return plain(503, \"Nothing is deployed here yet.\");",
     ] {
         assert!(js.contains(line), "site_worker.js: {line}");
