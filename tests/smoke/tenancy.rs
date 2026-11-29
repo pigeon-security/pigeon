@@ -255,3 +255,91 @@ fn shared_sites_two_reviewed_applies_cannot_race_or_replay() {
     assert!(!inventory.finish("north-winner"));
     assert!(inventory.finish("south-fresh"));
 }
+
+#[test]
+fn shared_sites_provider_inventory_requires_confirmed_ownership_and_exact_attachment_ids() {
+    use pigeon_capabilities::instances::tenancy::Group;
+
+    let account = "d".repeat(32);
+    let hostname = "north.shared.example";
+    let sibling = "south.shared.example";
+    let north = shared(tenant(
+        "north",
+        &account,
+        "node-north",
+        "site-north",
+        hostname,
+    ));
+    let south = shared(tenant(
+        "south",
+        &account,
+        "node-south",
+        "site-south",
+        sibling,
+    ));
+    let mut group = Group::new(account.clone());
+    group.admit(&north.id, group.revision).unwrap();
+    group.admit(&south.id, group.revision).unwrap();
+
+    let mut seen = empty_account(&account, hostname);
+    group
+        .verify_observed(&north, &Ledger::default(), &seen, &[])
+        .unwrap();
+    let proof = group
+        .prepare(&north, &initial_plan(&north, &account, hostname))
+        .unwrap();
+    group.reserve(&north, &proof, "north-apply").unwrap();
+
+    seen.bucket_exists = true;
+    seen.worker_exists = true;
+    seen.domains[0].service = Some("node-north".into());
+    let observed = |id: Option<&str>| vec![(hostname.to_owned(), id.map(String::from))];
+    // A reservation alone cannot adopt resources reported by the provider.
+    assert!(
+        group
+            .verify_observed(
+                &north,
+                &Ledger::default(),
+                &seen,
+                &observed(Some("attachment-1"))
+            )
+            .is_err()
+    );
+    let ledger = Ledger {
+        workers: vec![("node-north".into(), "uploaded-digest".into())],
+        buckets: vec!["site-north".into()],
+        domains: vec![hostname.into()],
+        ..Ledger::default()
+    };
+    // Even the exact hostname, expected Worker, and ledger need the recorded provider ID.
+    assert!(
+        group
+            .verify_observed(&north, &ledger, &seen, &observed(Some("attachment-1")))
+            .is_err()
+    );
+    assert!(!group.record_domain(&north.id, "stale-token", hostname, "attachment-1"));
+    assert!(!group.record_domain(&north.id, "north-apply", sibling, "attachment-1"));
+    assert!(group.record_domain(&north.id, "north-apply", hostname, "attachment-1"));
+    assert!(!group.record_domain(&north.id, "north-apply", hostname, "attachment-2"));
+    assert!(group.finish("north-apply"));
+
+    group
+        .verify_observed(&north, &ledger, &seen, &observed(Some("attachment-1")))
+        .unwrap();
+    assert!(
+        group
+            .verify_observed(&north, &ledger, &seen, &observed(None))
+            .is_err()
+    );
+    assert!(
+        group
+            .verify_observed(&north, &ledger, &seen, &observed(Some("attachment-2")))
+            .is_err()
+    );
+    let proof = group
+        .prepare(&south, &initial_plan(&south, &account, sibling))
+        .unwrap();
+    group.reserve(&south, &proof, "south-apply").unwrap();
+    assert!(!group.record_domain(&south.id, "south-apply", sibling, "attachment-1"));
+    assert!(group.record_domain(&south.id, "south-apply", sibling, "attachment-2"));
+}
