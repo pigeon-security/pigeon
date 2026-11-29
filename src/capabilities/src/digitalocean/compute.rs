@@ -98,8 +98,10 @@ impl Broker {
             &body,
         )
         .await
-        .map_err(|_| {
-            bad("the approved DigitalOcean Data Worker could not perform the compute operation")
+        .map_err(|e| {
+            worker::Error::RustError(format!(
+                "the approved DigitalOcean Data Worker could not perform the compute operation: {e}"
+            ))
         })?;
         serde_json::from_str(&response).map_err(|_| {
             bad("the approved DigitalOcean Data Worker returned an invalid compute result")

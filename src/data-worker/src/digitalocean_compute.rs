@@ -132,16 +132,26 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
         );
     };
     let owner = Owner { env, pin };
-    let response = match command {
+    // An `Err` would leave the Worker as a bare 500, hiding why DigitalOcean or the broker
+    // refused (a token without volume access, say). Answer it as JSON, which core reads.
+    // Its messages carry no credential: the token is read into a value, never into an error.
+    match run(&owner, &token, command).await {
+        Ok(response) => json_answer(200, response),
+        Err(e) => json_answer(502, json!({ "error": e.to_string() })),
+    }
+}
+
+async fn run(owner: &Owner<'_>, token: &str, command: Command) -> Result<serde_json::Value> {
+    Ok(match command {
         Command::Check { region } => {
             let target = provider::Target::new("00000000000000000000000000000000", &region)?;
-            provider::find_volume(&FetchTransport, &token, &target).await?;
+            provider::find_volume(&FetchTransport, token, &target).await?;
             json!(owner.pin)
         }
         Command::CreateVolume { run, region, gib } => {
             let target = provider::Target::new(&run, &region)?;
             let result = if owner.claim(target.name(), "volume", &region).await? {
-                provider::create_volume(&FetchTransport, &token, &target, gib).await
+                provider::create_volume(&FetchTransport, token, &target, gib).await
             } else {
                 provider::Created::Unknown
             };
@@ -156,7 +166,7 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
                         "volume",
                         &region,
                         fence,
-                        provider::find_volume(&FetchTransport, &token, &target),
+                        provider::find_volume(&FetchTransport, token, &target),
                     )
                     .await?
             )
@@ -169,11 +179,11 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
         } => {
             let target = provider::Target::new(&run, &region)?;
             owner.require(target.name(), "volume", &region).await?;
-            let owned = provider::find_volume(&FetchTransport, &token, &target).await?;
+            let owned = provider::find_volume(&FetchTransport, token, &target).await?;
             let result = if owned.as_deref() != Some(volume.as_str()) {
                 provider::Created::Rejected(409)
             } else if owner.claim(target.name(), "droplet", &region).await? {
-                provider::create_droplet(&FetchTransport, &token, &target, &volume, &script).await
+                provider::create_droplet(&FetchTransport, token, &target, &volume, &script).await
             } else {
                 provider::Created::Unknown
             };
@@ -188,7 +198,7 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
                         "droplet",
                         &region,
                         fence,
-                        provider::find_droplet(&FetchTransport, &token, &target),
+                        provider::find_droplet(&FetchTransport, token, &target),
                     )
                     .await?
             )
@@ -196,18 +206,17 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
         Command::DropletIp { run, region, id } => {
             let target = provider::Target::new(&run, &region)?;
             owner.require(target.name(), "droplet", &region).await?;
-            json!(provider::public_ipv4(&FetchTransport, &token, &target, id).await?)
+            json!(provider::public_ipv4(&FetchTransport, token, &target, id).await?)
         }
         Command::RemoveDroplet { run, region, id } => {
             let target = provider::Target::new(&run, &region)?;
             owner.require(target.name(), "droplet", &region).await?;
-            json!(provider::remove_droplet(&FetchTransport, &token, &target, id).await?)
+            json!(provider::remove_droplet(&FetchTransport, token, &target, id).await?)
         }
         Command::RemoveVolume { run, region, id } => {
             let target = provider::Target::new(&run, &region)?;
             owner.require(target.name(), "volume", &region).await?;
-            json!(provider::remove_volume(&FetchTransport, &token, &target, &id).await?)
+            json!(provider::remove_volume(&FetchTransport, token, &target, &id).await?)
         }
-    };
-    json_answer(200, response)
+    })
 }
