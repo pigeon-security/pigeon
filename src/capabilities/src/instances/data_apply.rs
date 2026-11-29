@@ -240,22 +240,27 @@ pub async fn observe(
         observe_backup(token, a, secrets_store, instance, &name, &mut seen).await?;
     }
     let sources = crate::ingest::connections::owned_bindings_for_account(instance, a)?;
-    if !sources.is_empty() {
+    // Each slot is looked up by its full name, as the backup key is: the Secrets Store's
+    // `search` does not match a bare `INGEST_SRC_` prefix, so a prefix search found nothing
+    // and the plan asked for a secret that was already there.
+    for source in sources {
         let listed = get(
             token,
-            &format!("/accounts/{a}/secrets_store/stores/{secrets_store}/secrets?search=INGEST_SRC_&per_page=100"),
-        ).await?.unwrap_or(Value::Null);
-        seen.source_slots = sources
+            &format!(
+                "/accounts/{a}/secrets_store/stores/{secrets_store}/secrets?search={}",
+                source.slot
+            ),
+        )
+        .await?
+        .unwrap_or(Value::Null);
+        if listed
+            .as_array()
             .into_iter()
-            .filter_map(|source| {
-                listed
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|secret| secret["name"].as_str() == Some(source.slot.as_str()))
-                    .then_some(source.slot)
-            })
-            .collect();
+            .flatten()
+            .any(|secret| secret["name"].as_str() == Some(source.slot.as_str()))
+        {
+            seen.source_slots.push(source.slot);
+        }
     }
     let Some(domain) = crate::email::domain(instance).filter(|_| crate::email::enabled(instance))
     else {
