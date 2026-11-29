@@ -272,6 +272,7 @@ fn go_until(job: &JobSpec, source: &dyn Source, dest: &MemDest, stop: &AtomicBoo
         spool: &MemSpool,
         clock: &Fixed,
         stop,
+        watch: None,
     })
     .unwrap();
     assert!(report.timings.is_some(), "every report has its timings");
@@ -1393,6 +1394,7 @@ fn go_with(job: &JobSpec, source: &dyn Source, dest: &MemDest, spool: &dyn Spool
         spool,
         clock: &Ticking::default(),
         stop: &AtomicBool::new(false),
+        watch: None,
     })
     .unwrap()
 }
@@ -1876,6 +1878,8 @@ fn ingest_shard_status_and_terminal_combine() {
         eta_s: None,
         last_error: None,
         timings: None,
+        activity: None,
+        log: Vec::new(),
     };
     let all = combined_status(
         "r",
@@ -1910,6 +1914,8 @@ fn ingest_shard_status_and_terminal_combine() {
         finished_ms: f,
         outcome,
         counters: counters(n),
+        last_error: None,
+        log: Vec::new(),
     };
     let t = combined_terminal(
         "r",
@@ -1954,6 +1960,7 @@ fn ingest_control_writes_ride_out_a_hiccup() {
             spool: &MemSpool,
             clock: &clock,
             stop: &AtomicBool::new(false),
+            watch: None,
         })
         .expect("the run outlives the hiccup");
         assert_eq!(report.state, pigeon_ingest::manifest::RunState::Done);
@@ -1977,6 +1984,7 @@ fn ingest_control_writes_ride_out_a_hiccup() {
             spool: &MemSpool,
             clock: &Pausing::default(),
             stop: &AtomicBool::new(false),
+            watch: None,
         });
         assert!(failed.is_err());
     }
@@ -2248,6 +2256,7 @@ fn go_indexed(job: &JobSpec, source: &dyn Source, dest: &Indexed) -> Report {
         spool: &MemSpool,
         clock: &Fixed,
         stop: &AtomicBool::new(false),
+        watch: None,
     })
     .unwrap();
     report.timings = None;
@@ -2630,6 +2639,7 @@ fn go_gated(job: &JobSpec, source: &dyn Source, dest: &Gated, stop: &AtomicBool)
         spool: &MemSpool,
         clock: &Fixed,
         stop,
+        watch: None,
     })
     .unwrap()
 }
@@ -3688,6 +3698,7 @@ fn ingest_big_archive_does_not_stall_the_run() {
         spool: &MemSpool,
         clock: &Ticking(AtomicU64::new(0)),
         stop: &AtomicBool::new(false),
+        watch: None,
     })
     .unwrap();
     let t = parallel.timings.take().unwrap();
@@ -3826,6 +3837,7 @@ fn ingest_checkpoint_never_passes_an_unfinished_archive() {
         spool: &MemSpool,
         clock: &Fixed,
         stop: &flag,
+        watch: None,
     })
     .unwrap();
     assert!(
@@ -3834,3 +3846,7 @@ fn ingest_checkpoint_never_passes_an_unfinished_archive() {
         dest.passed.lock().unwrap()
     );
 }
+
+/// Runs that go silent (docs/plans/ingest-stall.md).
+#[path = "ingest_stall.rs"]
+mod stall;

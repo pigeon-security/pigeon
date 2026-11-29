@@ -28,6 +28,7 @@ pub mod shard;
 pub mod source_credentials;
 pub mod timing;
 pub mod unchanged;
+pub mod watch;
 
 use std::fmt;
 

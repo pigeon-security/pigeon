@@ -703,6 +703,11 @@ pub fn ingest_detail(
         "actions": actions,
         "deadline_ms": f.deadline_ms,
         "last_error": f.status.as_ref().and_then(|s| s.last_error.clone()),
+        // What the runner is doing now and when its status was last written
+        // (docs/plans/ingest-stall.md): alive while a giant file holds the counters still.
+        "activity": f.status.as_ref().and_then(|s| s.activity.clone()),
+        "status_updated_ms": f.status.as_ref().map(|s| s.updated_ms),
+        "log": f.status.as_ref().map(|s| s.log.clone()).unwrap_or_default(),
     })
 }
 

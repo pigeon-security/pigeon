@@ -201,6 +201,34 @@ pub struct Run<'a> {
     /// Set to stop: the run finishes its files in flight, writes its checkpoint and status
     /// (`stopped`) and returns.
     pub stop: &'a AtomicBool,
+    /// Where the run's live progress, status and log lines are kept for a watchdog
+    /// (docs/plans/ingest-stall.md); none for one of the run's own.
+    pub watch: Option<Arc<crate::watch::Watch>>,
+}
+
+/// A reader that counts the bytes passing through it as sent to an upload.
+struct Sent<'s, R: Read + ?Sized> {
+    inner: &'s mut R,
+    watch: &'s crate::watch::Watch,
+    clock: &'s dyn Clock,
+}
+
+impl<R: Read + ?Sized> Read for Sent<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.watch.sent(n as u64, self.clock.now_ms());
+        }
+        Ok(n)
+    }
+}
+
+/// Runs `f`, answering a panic inside it as an error naming `what`, so one thread's panic fails
+/// one file instead of leaving the coordinator waiting for it forever
+/// (docs/plans/ingest-stall.md).
+fn unpanicked<T>(what: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(Error::Io(format!("{what} stopped unexpectedly"))))
 }
 
 /// How many times a failed read, hash or write is tried again before the file is `Failed`.
@@ -254,14 +282,17 @@ struct Shared {
     memory: Arc<AtomicU64>,
     /// Index lookups that failed in a row.
     index_strikes: AtomicU32,
+    /// Live progress, status and log lines (docs/plans/ingest-stall.md).
+    watch: Arc<crate::watch::Watch>,
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(watch: Arc<crate::watch::Watch>) -> Self {
         Self {
             stages: Stages::new(),
             memory: Arc::new(AtomicU64::new(0)),
             index_strikes: AtomicU32::new(0),
+            watch,
         }
     }
 
@@ -658,6 +689,7 @@ fn stage(r: &Run<'_>, sh: &Shared, key: &str, size: u64) -> Result<Staged, Error
             break;
         }
         total += n as u64;
+        sh.watch.read(n as u64, r.clock.now_ms());
         h.update(&buf[..n]);
         let hashed = r.clock.now_us();
         hash_us += hashed.saturating_sub(read);
@@ -698,19 +730,32 @@ fn put(
     metrics: &Metrics,
     reopen: Option<&str>,
 ) -> Result<(), Error> {
+    let watch = sh.watch.as_ref();
     retry(|| match file.as_mut() {
         Some(f) => {
             f.seek(SeekFrom::Start(0))?;
+            let mut body = Sent {
+                inner: f.as_mut(),
+                watch,
+                clock: r.clock,
+            };
             sh.timed(r, Stage::Upload, metrics.size, || {
-                r.dest.put_blob(key, f, metrics.size, metrics)
+                r.dest.put_blob(key, &mut body, metrics.size, metrics)
             })
         }
         None => {
+            // Larger than the spool: read the source again, checked against the size and
+            // SHA-256 the first read found (docs/plans/ingest-stall.md, slice b).
             let src_key = reopen.ok_or_else(|| Error::Io("no source to copy from".into()))?;
             let src = r.source.open(src_key)?;
             let mut v = Verify::new(src, metrics.clone());
+            let mut body = Sent {
+                inner: &mut v,
+                watch,
+                clock: r.clock,
+            };
             sh.timed(r, Stage::Upload, metrics.size, || {
-                r.dest.put_blob(key, &mut v, metrics.size, metrics)
+                r.dest.put_blob(key, &mut body, metrics.size, metrics)
             })
         }
     })
@@ -757,7 +802,19 @@ fn looker(
             Err(_) => return,
         };
         let Ok(batch) = batch else { return };
-        let answers = look_up(r, sh, batch);
+        // A panic answers every hash of the batch with an error, so none is waited for forever.
+        let answers = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            look_up(r, sh, batch.clone())
+        }))
+        .unwrap_or_else(|_| {
+            batch
+                .into_iter()
+                .map(|sha| {
+                    let e = Error::Io("an existence check stopped unexpectedly".into());
+                    (sha, Err(e))
+                })
+                .collect()
+        });
         if done.send(Done::Looked { answers }).is_err() {
             return;
         }
@@ -1183,7 +1240,7 @@ fn worker(
         let out = match task {
             Task::Stage { seq, key, size } => Done::Staged {
                 seq,
-                result: retry(|| stage(r, sh, &key, size)),
+                result: retry(|| unpanicked("reading the object", || stage(r, sh, &key, size))),
             },
             Task::Put {
                 id,
@@ -1193,7 +1250,9 @@ fn worker(
                 reopen,
                 keep,
             } => {
-                let result = put(r, sh, &key, &mut file, &metrics, reopen.as_deref());
+                let result = unpanicked("uploading the object", || {
+                    put(r, sh, &key, &mut file, &metrics, reopen.as_deref())
+                });
                 Done::Put {
                     id,
                     result,
@@ -1217,8 +1276,15 @@ fn worker(
                     lines: 0,
                 };
                 let mut budget = archive_budget(r);
-                if !walker.walk(file, &parent_sha, &[], 0, 0, &mut budget) {
-                    return;
+                let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    walker.walk(file, &parent_sha, &[], 0, 0, &mut budget)
+                }));
+                match walked {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    // The members walked so far stay; the archive's walk ends here, so the
+                    // coordinator is not left waiting for the rest.
+                    Err(_) => sh.watch.log("an archive's walk stopped unexpectedly"),
                 }
                 Done::Walk {
                     seq,
@@ -1523,6 +1589,11 @@ impl<'r, 'a> Engine<'r, 'a> {
     fn fail(&mut self, item: &Item<'_>, m: Option<&Metrics>, flags: Vec<Flag>, e: Error) -> usize {
         let msg = e.to_string();
         self.last_error = Some(msg.clone());
+        // No object name: keys can be personal (docs/plans/ingest-stall.md).
+        self.sh.watch.log(&format!(
+            "a file of {} bytes failed: {msg}",
+            m.map_or(item.declared, |m| m.size)
+        ));
         let line = self.make_line(
             item,
             m,
@@ -1886,6 +1957,7 @@ impl<'r, 'a> Engine<'r, 'a> {
     /// After each finished top-level object: a checkpoint when the open part is full, else a
     /// status now and then.
     fn after_object(&mut self) -> Result<(), Error> {
+        self.sh.watch.moved(self.r.clock.now_ms());
         if self.lines.len() >= PART_LINES || self.part_bytes >= PART_BYTES {
             self.checkpoint()?;
             self.status(RunState::Running);
@@ -2608,6 +2680,20 @@ impl<'r, 'a> Engine<'r, 'a> {
             if self.exhausted {
                 return Ok(true);
             }
+            // The status on a timer, whatever is recorded: a giant file at the head of the
+            // order otherwise silences it for as long as it takes (docs/plans/ingest-stall.md).
+            self.sh.watch.flight(
+                flow.slots.active.len(),
+                flow.slots.large.len(),
+                flow.reading.len() + flow.pending.len(),
+            );
+            if r.clock.now_ms() - self.last_status_ms >= STATUS_EVERY_MS {
+                self.status(if stopping {
+                    RunState::Stopped
+                } else {
+                    RunState::Running
+                });
+            }
             if flow.reading.is_empty() && flow.pending.is_empty() {
                 if (queue.is_empty() || stopping) && (!listing || stopping) {
                     if let Some(e) = list_error {
@@ -2634,6 +2720,10 @@ impl<'r, 'a> Engine<'r, 'a> {
                     return Err(Error::Io("the worker pool ended".into()));
                 }
             };
+            if next.is_some() {
+                // A worker finished something: the run is moving.
+                self.sh.watch.moved(r.clock.now_ms());
+            }
             while let Some(d) = next {
                 match d {
                     Done::Staged { seq, result } => {
@@ -2818,17 +2908,36 @@ impl<'r, 'a> Engine<'r, 'a> {
             eta_s: None,
             last_error: self.last_error.clone(),
             timings: Some(self.timings()),
+            activity: Some(self.sh.watch.activity()),
+            log: if state == RunState::Failed {
+                self.sh.watch.tail()
+            } else {
+                Vec::new()
+            },
         };
-        if let Ok(body) = serde_json::to_vec(&st) {
+        let sh = self.sh;
+        let mut failed = None;
+        // Through the watch, so a watchdog's terminal status and this one never interleave.
+        sh.watch.write_status(st, |st| {
+            let Ok(body) = serde_json::to_vec(st) else {
+                return false;
+            };
             let key = status_key(&r.job.run);
             let size = body.len() as u64;
-            if let Err(e) = retry_control(r.clock, || {
-                self.sh.timed(r, Stage::Control, size, || {
+            match retry_control(r.clock, || {
+                sh.timed(r, Stage::Control, size, || {
                     r.dest.put_object(&key, &body, "application/json")
                 })
             }) {
-                self.last_error = Some(e.to_string());
+                Ok(()) => true,
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    false
+                }
             }
+        });
+        if let Some(e) = failed {
+            self.last_error = Some(e);
         }
     }
 
@@ -2984,7 +3093,12 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
             }),
     };
     let now = run.clock.now_ms();
-    let shared = Shared::new();
+    let watch = run
+        .watch
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::watch::Watch::new(now, false)));
+    watch.moved(now);
+    let shared = Shared::new(watch);
     let mut e = Engine {
         r: run,
         sh: &shared,
@@ -3014,6 +3128,7 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
         Ok(report) => Ok(report),
         Err(err) => {
             e.last_error = Some(err.to_string());
+            e.sh.watch.log(&format!("the run failed: {err}"));
             e.status(RunState::Failed);
             Err(err)
         }

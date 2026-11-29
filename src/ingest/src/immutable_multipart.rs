@@ -575,19 +575,35 @@ pub fn send_parts(
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, mpsc};
 
-    let unreadable = || crate::Error::Dest("could not read a managed multipart payload".into());
+    let unreadable = |e: std::io::Error| {
+        crate::Error::Dest(format!(
+            "could not read a managed multipart payload: {}",
+            crate::managed_destination::safe_detail(&e.to_string())
+        ))
+    };
     let count = u32::try_from(size.div_ceil(PART_BYTES))
         .map_err(|_| crate::Error::Dest("payload is outside managed multipart limits".into()))?;
     let length = |number: u32| (size - u64::from(number - 1) * PART_BYTES).min(PART_BYTES) as usize;
+    // A part whose sending panics fails the file, never the gauge or the threads waiting on it
+    // (docs/plans/ingest-stall.md).
+    let send_one = |number: u32, prefix: Option<&str>, part: &[u8]| {
+        gauge.up();
+        let sent =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send(number, prefix, part)))
+                .unwrap_or_else(|_| {
+                    Err(crate::Error::Dest(format!(
+                        "sending multipart part {number} stopped unexpectedly"
+                    )))
+                });
+        gauge.down();
+        sent
+    };
     if parallel <= 1 {
         let mut bytes = vec![0; PART_BYTES.min(size) as usize];
         for number in 1..=count {
             let part = &mut bytes[..length(number)];
-            body.read_exact(part).map_err(|_| unreadable())?;
-            gauge.up();
-            let sent = send(number, None, part);
-            gauge.down();
-            sent?;
+            body.read_exact(part).map_err(unreadable)?;
+            send_one(number, None, part)?;
         }
         return Ok(());
     }
@@ -609,10 +625,7 @@ pub fn send_parts(
                     if stop.load(Ordering::SeqCst) {
                         continue;
                     }
-                    gauge.up();
-                    let sent = send(number, Some(&prefix), &bytes);
-                    gauge.down();
-                    if let Err(e) = sent {
+                    if let Err(e) = send_one(number, Some(&prefix), &bytes) {
                         stop.store(true, Ordering::SeqCst);
                         if let Ok(mut first) = failed.lock() {
                             first.get_or_insert(e);
@@ -628,14 +641,16 @@ pub fn send_parts(
                 break;
             }
             let mut bytes = vec![0; length(number)];
-            if body.read_exact(&mut bytes).is_err() {
+            if let Err(e) = body.read_exact(&mut bytes) {
                 stop.store(true, Ordering::SeqCst);
-                return Err(unreadable());
+                return Err(unreadable(e));
             }
             let prefix = state.state_hex();
             if number < count && state.update(&bytes).is_none() {
                 stop.store(true, Ordering::SeqCst);
-                return Err(unreadable());
+                return Err(unreadable(std::io::Error::other(
+                    "the part state overflowed",
+                )));
             }
             if tx.send((number, prefix, bytes)).is_err() {
                 break;

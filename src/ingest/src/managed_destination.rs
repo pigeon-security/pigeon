@@ -325,3 +325,65 @@ pub fn valid_origin(origin: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
 }
+
+/// Most characters of a reason kept from an error text ([`safe_detail`]).
+pub const DETAIL_CHARS: usize = 160;
+
+/// An error text safe to record in a failure line, a report, `last_error` or a log line: cut at
+/// the first URL or query (which could carry an upload ID or a signature), printable ASCII only,
+/// tokens of 24 or more letters, digits, `-` or `_` (upload IDs, keys, signatures) replaced by
+/// `...`, and at most [`DETAIL_CHARS`] characters (docs/plans/ingest-stall.md).
+pub fn safe_detail(text: &str) -> String {
+    let cut = ["http://", "https://", "?"]
+        .iter()
+        .filter_map(|m| text.find(m))
+        .min()
+        .unwrap_or(text.len());
+    let printable: String = text[..cut]
+        .chars()
+        .map(|c| if c.is_ascii_whitespace() { ' ' } else { c })
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let mut out = String::new();
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.len() >= 24 {
+            out.push_str("...");
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in printable.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut token, &mut out);
+    let words: Vec<&str> = out.split(' ').filter(|w| !w.is_empty()).collect();
+    words.join(" ").chars().take(DETAIL_CHARS).collect()
+}
+
+/// What a Data Worker refusal says, for the runner's error: `HTTP <status>` and, when the body
+/// is JSON with an `error` or `state` text, or short plain text, `: <reason>` made safe by
+/// [`safe_detail`]. Never the body itself; HTML (a provider error page) is no reason.
+pub fn refusal(status: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+    let reason = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(value) => value["error"]
+            .as_str()
+            .or_else(|| value["state"].as_str())
+            .map(safe_detail)
+            .unwrap_or_default(),
+        Err(_) if !text.trim_start().starts_with('<') => safe_detail(&text),
+        Err(_) => String::new(),
+    };
+    if reason.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {reason}")
+    }
+}

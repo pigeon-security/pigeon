@@ -49,6 +49,7 @@ fn agent(read: Duration) -> ureq::Agent {
         .redirects(0)
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(read)
+        .timeout_write(read)
         .max_idle_connections(256)
         .max_idle_connections_per_host(128)
         .build()

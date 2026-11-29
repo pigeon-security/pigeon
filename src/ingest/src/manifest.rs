@@ -317,6 +317,34 @@ pub struct Status {
     /// Where this session's time went (docs/plans/ingest-bytes.md); absent in older runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<crate::timing::Timings>,
+    /// What this session is doing now, objects not yet recorded included
+    /// (docs/plans/ingest-stall.md); absent in older runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
+    /// The runner's last log lines, on a failed run: no object names, no secrets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<String>,
+}
+
+/// A run's live progress (docs/plans/ingest-stall.md). The counters move only as objects are
+/// recorded in listing order; these move as bytes do, so a giant file at the head of the order
+/// still shows the run is alive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    /// Bytes read from the source to be hashed this session, for objects recorded or not (a
+    /// hash-only read of an object larger than the spool included).
+    pub bytes_read: u64,
+    /// Bytes handed to uploads this session (from the spool, memory, or a verified re-read of
+    /// the source).
+    pub bytes_sent: u64,
+    /// Objects holding a worker's resources: being read, waiting for a decision, uploading.
+    pub in_flight: u64,
+    /// The large ones among them.
+    pub large_in_flight: u64,
+    /// Objects between listing and recording.
+    pub backlog: u64,
+    /// When bytes last moved or an object was last recorded (ms since the epoch).
+    pub progress_ms: i64,
 }
 
 /// `report.json`, written at the end.

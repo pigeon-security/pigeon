@@ -859,6 +859,31 @@ where
     F: FnOnce(u64) -> R,
     R: Future<Output = Result<bool>>,
 {
+    match handle(request, env, run, key, operation, reserve).await {
+        Ok(response) => Ok(response),
+        // A D1, R2 or runtime error: a 500 that says why, made safe (no upload ID, URL or
+        // query), rather than the runtime's bare one (docs/plans/ingest-stall.md). The runner
+        // waits it out and, if it persists, records the reason in the file's failure.
+        Err(e) => {
+            let why = pigeon_ingest::managed_destination::safe_detail(&e.to_string());
+            worker::console_error!("ingest {operation} failed: {why}");
+            Ok(Response::from_json(&json!({ "state": "error", "error": why }))?.with_status(500))
+        }
+    }
+}
+
+async fn handle<F, R>(
+    request: &mut Request,
+    env: &Env,
+    run: &str,
+    key: &str,
+    operation: &str,
+    reserve: F,
+) -> Result<Response>
+where
+    F: FnOnce(u64) -> R,
+    R: Future<Output = Result<bool>>,
+{
     let Some(sha) = key.rsplit('/').next() else {
         return reply(400, "invalid blob key");
     };

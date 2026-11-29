@@ -2554,6 +2554,7 @@ fn ingest_engine_dedupes_resumes_and_opens_zips() {
         spool: &MemSpool,
         clock: &Fixed,
         stop: stop_never,
+        watch: None,
     })
     .unwrap();
     assert_eq!(r1.state, RunState::Done);
@@ -2688,6 +2689,7 @@ fn ingest_engine_dedupes_resumes_and_opens_zips() {
         spool: &MemSpool,
         clock: &Fixed,
         stop: stop_never,
+        watch: None,
     })
     .unwrap();
     assert!(dest_d.puts.lock().unwrap().is_empty());
@@ -2716,6 +2718,7 @@ fn ingest_engine_dedupes_resumes_and_opens_zips() {
             spool: &MemSpool,
             clock: &Fixed,
             stop,
+            watch: None,
         })
         .unwrap()
     };

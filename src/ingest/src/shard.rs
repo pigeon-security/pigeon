@@ -133,6 +133,24 @@ pub fn combined_status(parent: &str, shards: &[Status]) -> Status {
         eta_s: shards.iter().filter_map(|s| s.eta_s).max(),
         last_error: shards.iter().find_map(|s| s.last_error.clone()),
         timings,
+        activity: shards.iter().filter_map(|s| s.activity.as_ref()).fold(
+            None,
+            |all: Option<crate::manifest::Activity>, a| {
+                let mut all = all.unwrap_or_default();
+                all.bytes_read += a.bytes_read;
+                all.bytes_sent += a.bytes_sent;
+                all.in_flight += a.in_flight;
+                all.large_in_flight += a.large_in_flight;
+                all.backlog += a.backlog;
+                all.progress_ms = all.progress_ms.max(a.progress_ms);
+                Some(all)
+            },
+        ),
+        log: shards
+            .iter()
+            .find(|s| !s.log.is_empty())
+            .map(|s| s.log.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -215,5 +233,11 @@ pub fn combined_terminal(parent: &str, shards: &[Terminal]) -> Option<Terminal> 
         finished_ms: shards.iter().map(|t| t.finished_ms).max()?,
         outcome: *outcome,
         counters: add_counters(&shards.iter().map(|t| &t.counters).collect::<Vec<_>>()),
+        last_error: shards.iter().find_map(|t| t.last_error.clone()),
+        log: shards
+            .iter()
+            .find(|t| !t.log.is_empty())
+            .map(|t| t.log.clone())
+            .unwrap_or_default(),
     })
 }

@@ -290,6 +290,28 @@ impl IngestJob {
             run.requested_stop = Some(Outcome::TimedOut);
             self.save(run).await?;
         }
+        if containers::running(&self.state) && run.requested_stop.is_none() {
+            // A runner that writes its status on a timer (it carries `activity`) and has not
+            // written it for STALE_MS is stuck, whatever its process says: end it rather than
+            // let it idle until its deadline (docs/plans/ingest-stall.md). An older runner,
+            // which writes its status only as objects are recorded, is never judged this way.
+            if let Some(mut status) = self.read_status(&run.id).await?
+                && let Some(why) = container_job::stale(&status, now)
+            {
+                run.requested_stop = Some(Outcome::Failed);
+                self.save(run).await?;
+                status.state = RunState::Failed;
+                status.updated_ms = now;
+                status.last_error = Some(why);
+                if let Ok(body) = serde_json::to_string(&status) {
+                    self.env
+                        .bucket("DATA")?
+                        .put(manifest::status_key(&run.id), body)
+                        .execute()
+                        .await?;
+                }
+            }
+        }
         if containers::running(&self.state) {
             if run.requested_stop.is_some() {
                 containers::destroy(&self.state, "ingest run ended").await?;
@@ -340,6 +362,12 @@ impl IngestJob {
                 .requested_stop
                 .or(outcome)
                 .unwrap_or(Outcome::Failed),
+            last_error: status.as_ref().and_then(|s| s.last_error.clone()),
+            // The last lines, within the Jobs callback's 8 KiB.
+            log: status
+                .as_ref()
+                .map(|s| container_job::terminal_log(&s.log))
+                .unwrap_or_default(),
             counters: status.map_or_else(Counters::default, |status| status.counters),
         });
         self.save(run).await

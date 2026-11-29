@@ -85,6 +85,12 @@ pub struct Terminal {
     pub finished_ms: i64,
     pub outcome: Outcome,
     pub counters: Counters,
+    /// The run's last error, from its status (docs/plans/ingest-stall.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// The runner's last log lines, on a failed run: no object names, no secrets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -92,6 +98,40 @@ pub struct Terminal {
 pub struct TerminalNotice {
     pub instance: String,
     pub terminal: Terminal,
+}
+
+/// How long a runner that writes its status every 30 s may go without writing it before its
+/// Durable Object fails the run: longer than the runner's own stall watchdog
+/// ([`crate::watch::STALL_MS`]), which ends the run with a clearer reason while it can write.
+pub const STALE_MS: i64 = 20 * 60_000;
+
+/// Why a run whose container still runs counts as stuck at `now_ms`, if it does: its status says
+/// it runs, was written by a runner that writes it on a timer (it carries `activity`), and is
+/// older than [`STALE_MS`]. An older runner writes its status only as objects are recorded, so a
+/// giant file legitimately silences it; it is never judged this way (docs/plans/ingest-stall.md).
+pub fn stale(status: &crate::manifest::Status, now_ms: i64) -> Option<String> {
+    use crate::manifest::RunState;
+    let quiet = now_ms.saturating_sub(status.updated_ms);
+    (status.activity.is_some()
+        && matches!(status.state, RunState::Running | RunState::Listing)
+        && quiet > STALE_MS)
+        .then(|| {
+            format!(
+                "the runner stopped writing its status for {} min; its container was stopped",
+                quiet / 60_000
+            )
+        })
+}
+
+/// Most log lines a terminal record carries, so a notice stays within the Jobs callback's 8 KiB.
+pub const TERMINAL_LOG_LINES: usize = 10;
+
+/// The last [`TERMINAL_LOG_LINES`] of a failed status's log, for its terminal record.
+pub fn terminal_log(log: &[String]) -> Vec<String> {
+    log[log.len().saturating_sub(TERMINAL_LOG_LINES)..]
+        .iter()
+        .map(|line| line.chars().take(crate::watch::LOG_CHARS).collect())
+        .collect()
 }
 
 pub fn valid_run(run: &str) -> bool {

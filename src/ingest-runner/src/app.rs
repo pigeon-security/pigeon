@@ -1,6 +1,7 @@
 //! Reads the environment, builds the source, destination and spool, and runs the job.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use pigeon_ingest::engine::{Clock, Dest, Run, Source, run};
 use pigeon_ingest::managed_destination as managed;
 use pigeon_ingest::manifest::{JobSpec, RunState, SourceSpec};
 use pigeon_ingest::source_credentials as sources;
+use pigeon_ingest::watch::{self, Watch};
 
 use crate::{DirSpool, LocalSource, R2Dest, S3Source};
 
@@ -118,6 +120,35 @@ pub fn run_job(
     // (and can be continued) rather than being killed by its host.
     let stop_at = job.stop_at_ms(SystemClock.now_ms());
     let finished = AtomicBool::new(false);
+    let watch = Arc::new(Watch::new(SystemClock.now_ms(), true));
+    {
+        // A panic anywhere is a log line (kept for the failed status), not only stderr: the
+        // engine answers it as a failed file and carries on (docs/plans/ingest-stall.md).
+        let watch = Arc::clone(&watch);
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let at = info
+                .location()
+                .map(|l| format!(" at {}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            watch.log(&format!(
+                "a thread panicked{at}: {}",
+                pigeon_ingest::managed_destination::safe_detail(&message)
+            ));
+            default(info);
+        }));
+    }
+    watch.log(&format!(
+        "run started: {} worker threads, spool {} MB",
+        job.threads,
+        budget / 1_000_000
+    ));
     let report = std::thread::scope(|scope| {
         if let Some(at) = stop_at {
             let finished = &finished;
@@ -131,6 +162,10 @@ pub fn run_job(
                 }
             });
         }
+        {
+            let (finished, watch, dest, run_id) = (&finished, &watch, dest.as_ref(), &job.run);
+            scope.spawn(move || monitor(watch, dest, run_id, finished));
+        }
         let report = run(&Run {
             job: &job,
             source: source.as_ref(),
@@ -138,10 +173,42 @@ pub fn run_job(
             spool: &spool,
             clock: &SystemClock,
             stop,
+            watch: Some(Arc::clone(&watch)),
         });
         finished.store(true, Ordering::SeqCst);
         report
     })
     .map_err(|e| e.to_string())?;
+    watch.log(&format!("run ended {:?}", report.state));
     Ok(report.state)
+}
+
+/// How often the monitor prints a line of progress.
+const PROGRESS_EVERY: Duration = Duration::from_secs(60);
+
+/// The runner's own thread beside the engine (docs/plans/ingest-stall.md): a line of progress
+/// every minute on stdout, and the stall watchdog. When nothing has been read, sent or recorded
+/// for [`watch::STALL_MS`], it writes the run's terminal `failed` status itself and ends the
+/// process with exit code 1: a thread stuck inside the engine would otherwise keep the run
+/// `running`, idle, until its deadline.
+fn monitor(watch: &Watch, dest: &dyn Dest, run: &str, finished: &AtomicBool) {
+    let mut last_line = std::time::Instant::now();
+    while !finished.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = SystemClock.now_ms();
+        if last_line.elapsed() >= PROGRESS_EVERY {
+            last_line = std::time::Instant::now();
+            println!("ingest runner: {}", watch.progress_line(now));
+        }
+        if finished.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(why) = watch.stalled(now, watch::STALL_MS) {
+            match watch.fail_stalled(dest, run, now, &why) {
+                Ok(_) => eprintln!("ingest runner: {why}; the run is failed"),
+                Err(e) => eprintln!("ingest runner: {why}; its failed status was not written: {e}"),
+            }
+            std::process::exit(1);
+        }
+    }
 }

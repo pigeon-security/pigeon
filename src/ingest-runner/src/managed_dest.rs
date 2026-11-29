@@ -60,16 +60,31 @@ impl ManagedDest {
             .set(wire::OBJECT, key)
     }
 
+    /// The reason in a refusal's body, bounded and made safe ([`wire::refusal`]).
+    fn refused(status: u16, reply: ureq::Response) -> String {
+        let mut body = Vec::new();
+        let _ = reply.into_reader().take(4096).read_to_end(&mut body);
+        wire::refusal(status, &body)
+    }
+
     fn check(result: Result<ureq::Response, ureq::Error>) -> Result<Option<ureq::Response>, Error> {
         match result {
             Ok(reply) if matches!(reply.status(), 200 | 201) => Ok(Some(reply)),
             Err(ureq::Error::Status(404, _)) => Ok(None),
             // The run's grant is spent: the engine stops for a continuation.
             Err(ureq::Error::Status(429, _)) => Err(Error::Exhausted),
-            Err(ureq::Error::Status(status, _)) => Err(Error::Dest(format!(
-                "managed destination refused HTTP {status}"
+            Err(ureq::Error::Status(status, reply)) => Err(Error::Dest(format!(
+                "managed destination refused {}",
+                Self::refused(status, reply)
             ))),
-            _ => Err(Error::Dest("managed destination request failed".into())),
+            Err(ureq::Error::Transport(t)) => Err(Error::Dest(format!(
+                "managed destination request failed: {}",
+                t.kind()
+            ))),
+            Ok(reply) => Err(Error::Dest(format!(
+                "managed destination answered HTTP {}",
+                reply.status()
+            ))),
         }
     }
 
@@ -96,7 +111,12 @@ impl ManagedDest {
         bytes: &[u8],
     ) -> Result<serde_json::Value, Error> {
         use pigeon_ingest::immutable_multipart::PREFIX_HEADER;
-        for attempt in 0..3 {
+        // A 409 is the Worker asking for the same request again soon. A 5xx or a failure in
+        // transit is a burst of D1, R2 or Worker errors, waited out as a single write does
+        // ([`PUT_PAUSES_MS`], about half a minute). Every multipart request is idempotent.
+        let mut conflicts = 0;
+        let mut pauses = PUT_PAUSES_MS.iter();
+        loop {
             let mut request = self.request(op, key).set(wire::SHA256, sha);
             if let Some((name, value)) = field {
                 request = request.set(name, value);
@@ -104,7 +124,7 @@ impl ManagedDest {
             if let Some(prefix) = prefix {
                 request = request.set(PREFIX_HEADER, prefix);
             }
-            match request.send_bytes(bytes) {
+            let failure = match request.send_bytes(bytes) {
                 Ok(response) if response.status() == 200 => {
                     let malformed = || Error::Dest("invalid managed multipart receipt".into());
                     let receipt: serde_json::Value =
@@ -115,20 +135,35 @@ impl ManagedDest {
                     }
                     return Ok(receipt);
                 }
-                Err(ureq::Error::Status(409 | 503, _)) | Err(ureq::Error::Transport(_))
-                    if attempt < 2 =>
-                {
-                    std::thread::sleep(Duration::from_millis(250 << attempt));
+                Ok(response) => format!("answered HTTP {}", response.status()),
+                Err(ureq::Error::Status(409, _)) if conflicts < 2 => {
+                    std::thread::sleep(Duration::from_millis(250 << conflicts));
+                    conflicts += 1;
+                    continue;
                 }
-                Err(ureq::Error::Status(status, _)) => {
-                    return Err(Error::Dest(format!(
-                        "managed multipart refused HTTP {status}"
-                    )));
+                Err(ureq::Error::Status(status @ 500..=504, reply)) => {
+                    let why = Self::refused(status, reply);
+                    match pauses.next() {
+                        Some(pause) => {
+                            std::thread::sleep(Duration::from_millis(*pause));
+                            continue;
+                        }
+                        None => format!("refused {why}"),
+                    }
                 }
-                _ => return Err(Error::Dest("managed multipart request failed".into())),
-            }
+                Err(ureq::Error::Status(status, reply)) => {
+                    format!("refused {}", Self::refused(status, reply))
+                }
+                Err(ureq::Error::Transport(t)) => match pauses.next() {
+                    Some(pause) => {
+                        std::thread::sleep(Duration::from_millis(*pause));
+                        continue;
+                    }
+                    None => format!("request failed: {}", t.kind()),
+                },
+            };
+            return Err(Error::Dest(format!("managed {op} {failure}")));
         }
-        Err(Error::Dest("managed multipart request failed".into()))
     }
 
     fn put_multipart(
@@ -179,10 +214,14 @@ impl ManagedDest {
                 .map(|_| ())
             },
         )?;
-        if body
-            .read(&mut [0])
-            .map_err(|_| Error::Dest("could not verify managed payload length".into()))?
-            != 0
+        // The end of the body: a verified re-read of the source (`engine::Verify`) fails here
+        // when its bytes are not those hashed.
+        if body.read(&mut [0]).map_err(|e| {
+            Error::Dest(format!(
+                "could not verify the managed payload: {}",
+                wire::safe_detail(&e.to_string())
+            ))
+        })? != 0
         {
             return Err(Error::Dest(
                 "managed payload exceeds its expected length".into(),
@@ -227,9 +266,12 @@ impl Dest for ManagedDest {
             return self.put_multipart(key, body, size, &metrics.sha256);
         }
         let mut bytes = Vec::new();
-        body.take(size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::Dest("could not verify managed payload bytes".into()))?;
+        body.take(size + 1).read_to_end(&mut bytes).map_err(|e| {
+            Error::Dest(format!(
+                "could not verify managed payload bytes: {}",
+                wire::safe_detail(&e.to_string())
+            ))
+        })?;
         if bytes.len() as u64 != size {
             return Err(Error::Dest(
                 "managed payload has an unexpected length".into(),
