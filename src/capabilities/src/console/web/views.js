@@ -28,6 +28,20 @@
   // ---- Inbox (P5, M6): every request that waits for this person's passkey, as one table.
   // app_inbox answers approvals_list's calls, drafts, plans, other and landings, filtered to an
   // instance when it names one (landings only on home); a landing has no deny.
+  // A linked plan's lines (docs/plans/plan-changes-only.md): what is in the way, what changes,
+  // what waits on the person, and the steps already in place folded under their count. The
+  // digest covers every step; an approval asked before `steps` lists its `plan` in full.
+  // A kind it does not know is shown as a change, never folded away.
+  function planLines(summary) {
+    const steps = Array.isArray(summary?.steps) ? summary.steps : null;
+    if (!steps) return (summary?.plan || []).map((s) => ({ op: "add", text: String(s) }));
+    const of = (keep, op) => steps.filter((s) => keep(s.kind)).map((s) => ({ op, text: String(s.text) }));
+    const unchanged = of((k) => k === "unchanged", "note");
+    return [...of((k) => k === "stop", "stop"), ...of((k) => !["stop", "notice", "unchanged"].includes(k), "add"),
+      ...of((k) => k === "notice", "note"),
+      ...(unchanged.length ? [{ op: "fold", text: `${unchanged.length} already in place, unchanged`, lines: unchanged }] : [])];
+  }
+
   function inboxItems(data, home) {
     const by = (caller, actingFor) => (actingFor ? `${caller} for ${actingFor}` : caller || "—");
     // A request a run asked for says which approval's run it follows.
@@ -60,14 +74,14 @@
         };
       }),
       ...(data.plans || []).map((p) => {
-        const steps = (p.summary?.plan || []).map(String);
+        const lines = planLines(p.summary);
         return {
           id: p.id, kind: "Linked plan", instance: p.instance, title: [el("span", { text: "Plan for " }), el("strong", { text: p.instance })],
           plain: `plan for ${p.instance}`, by: by(p.caller, p.acting_for), since: p.created_ms, expires: p.expires_ms,
-          action: "approval-approve", deny: true, diff: [...follows(p), ...steps.map((s) => ({ op: "add", text: s }))],
+          action: "approval-approve", deny: true, diff: [...follows(p), ...lines],
           effect: "Approving runs exactly these steps once, now. If the account no longer gives the same plan, nothing runs. Nothing is deleted.",
           detail: () => el("div", { class: "section" }, facts([["Account", code(p.summary?.account_id)], ["Plan digest", code(p.digest)]]),
-            el("ol", { class: "steps" }, steps.map((s) => el("li", { text: s })))),
+            diffBlock(lines)),
         };
       }),
       ...(data.other || []).map((o) => {

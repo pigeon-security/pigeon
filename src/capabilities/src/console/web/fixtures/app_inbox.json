@@ -43,6 +43,115 @@
   ],
   "plans": [
     {
+      "id": "apv_e41b07",
+      "instance": "home",
+      "caller": "Claude Code",
+      "acting_for": "Rowan Hale",
+      "created_ms": 1795592900000,
+      "expires_ms": 1795603580000,
+      "digest": "sha256:4c1e9a20",
+      "summary": {
+        "instance": "home",
+        "account_id": "a91f00000000000000000000000d3d20",
+        "version": 14,
+        "plan": [
+          "bucket home-site: already there, unchanged",
+          "bucket home-data: already there, unchanged",
+          "bucket home-backup-audit: already there, unchanged",
+          "custom domain home.example.org: already there, unchanged",
+          "custom domain www.home.example.org: already there, unchanged",
+          "MX record home.example.org (Cloudflare's Email Routing MX, kept): already there, unchanged",
+          "D1 database home-data: already there, unchanged",
+          "Secrets Store home-data: already there, unchanged",
+          "queue home-data-backup: already there, unchanged",
+          "queue home-data-ingest: already there, unchanged",
+          "Email Routing home.example.org: already there, unchanged",
+          "catch-all rule home.example.org: already there, unchanged",
+          "update data Worker home-data from build 7c41e09 attaching the ingest container pinned to registry.example/ingest@sha256:3b9d2f61",
+          "update authenticated origin Worker home, reading bucket home-site as SITE; it serves the live deploy, or \"nothing deployed yet\" until the first",
+          "workers.dev address home: already there, unchanged",
+          "bucket notification home-data: already there, unchanged",
+          "multipart lifecycle home-data: already there, unchanged",
+          "pending: B2 backup: the backup bucket's application key waits on the person (secrets_request)"
+        ],
+        "steps": [
+          {
+            "kind": "unchanged",
+            "text": "bucket home-site: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "bucket home-data: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "bucket home-backup-audit: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "custom domain home.example.org: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "custom domain www.home.example.org: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "MX record home.example.org (Cloudflare's Email Routing MX, kept): already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "D1 database home-data: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "Secrets Store home-data: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "queue home-data-backup: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "queue home-data-ingest: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "Email Routing home.example.org: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "catch-all rule home.example.org: already there, unchanged"
+          },
+          {
+            "kind": "change",
+            "text": "update data Worker home-data from build 7c41e09 attaching the ingest container pinned to registry.example/ingest@sha256:3b9d2f61"
+          },
+          {
+            "kind": "change",
+            "text": "update authenticated origin Worker home, reading bucket home-site as SITE; it serves the live deploy, or \"nothing deployed yet\" until the first"
+          },
+          {
+            "kind": "unchanged",
+            "text": "workers.dev address home: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "bucket notification home-data: already there, unchanged"
+          },
+          {
+            "kind": "unchanged",
+            "text": "multipart lifecycle home-data: already there, unchanged"
+          },
+          {
+            "kind": "notice",
+            "text": "pending: B2 backup: the backup bucket's application key waits on the person (secrets_request)"
+          }
+        ],
+        "unchanged": 15
+      }
+    },
+    {
       "id": "apv_c7f530",
       "instance": "notes",
       "after": "apv_a1f2e3",

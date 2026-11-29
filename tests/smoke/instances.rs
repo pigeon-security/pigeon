@@ -6927,3 +6927,141 @@ fn path_mount_plan_keeps_the_host_redirect_and_distinct_private_releases() {
     assert!(errors.contains("already used"));
     assert!(errors.contains("dedicated bucket"));
 }
+
+/// A plan's approval shows what changes (docs/plans/plan-changes-only.md): each step's kind comes
+/// from its type, `shown` keeps every step in plan order with its line, and the unchanged steps
+/// are only counted. The digest still covers every step.
+#[test]
+fn instance_plan_approvals_show_what_changes() {
+    use pigeon_capabilities::instances::plan::{Step, describe, digest, shown};
+    use pigeon_capabilities::instances::record::Instance;
+
+    let step = |v: Value| -> Step { serde_json::from_value(v).unwrap() };
+    let ok = |what: &str, name: &str| step(json!({ "step": "ok", "what": what, "name": name }));
+    // The shape of a recent home plan: mostly in place, one Worker to update, one wait.
+    let steps = vec![
+        ok("bucket", "home-data"),
+        ok(
+            "MX record",
+            "home.example.org (Cloudflare's Email Routing MX, kept)",
+        ),
+        ok("custom domain", "home.example.org"),
+        step(
+            json!({ "step": "upload_worker", "name": "home", "bucket": "home-site",
+            "jurisdiction": null, "module": "m", "replaces": true, "origin": "home.example.org" }),
+        ),
+        step(
+            json!({ "step": "pending", "what": "B2 backup", "why": "its key waits on the person" }),
+        ),
+        step(
+            json!({ "step": "keep", "what": "capability", "name": "data",
+            "why": "it waits on a re-link" }),
+        ),
+        ok("queue", "home-data-backup"),
+    ];
+    let kinds: Vec<&str> = steps.iter().map(Step::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "unchanged",
+            "unchanged",
+            "unchanged",
+            "change",
+            "notice",
+            "notice",
+            "unchanged"
+        ]
+    );
+    let (lines, unchanged) = shown(&steps);
+    assert_eq!(unchanged, 4);
+    // Every step is there, in plan order, with the very line `describe` gives it.
+    let texts: Vec<Value> = lines.iter().map(|l| l["text"].clone()).collect();
+    assert_eq!(texts, describe(&steps));
+    // What the dialog lists before the fold: the change and the notices, no unchanged line.
+    let listed: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["kind"] != "unchanged")
+        .map(|l| l["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed.len(), 3);
+    assert!(listed[0].starts_with("update authenticated origin Worker home"));
+    assert!(listed[1].starts_with("pending: B2 backup"));
+    assert!(
+        listed
+            .iter()
+            .all(|t| !t.contains("already there, unchanged"))
+    );
+
+    // The kinds agree with what applies and what stops, for every step type.
+    let stops = [
+        step(json!({ "step": "blocked", "why": "Set INGEST_SRC_X in the Secrets Store" })),
+        step(json!({ "step": "conflict", "what": "Worker", "name": "x", "why": "not pigeon's" })),
+    ];
+    for s in steps.iter().chain(&stops) {
+        assert_eq!(s.kind() == "change", s.changes(), "{s:?}");
+        assert_eq!(s.kind() == "stop", s.stops(), "{s:?}");
+    }
+    let (lines, unchanged) = shown(&stops);
+    assert_eq!(unchanged, 0);
+    assert_eq!(lines[0]["kind"], "stop");
+    assert_eq!(
+        lines[0]["text"],
+        "stop: Set INGEST_SRC_X in the Secrets Store"
+    );
+
+    // The digest binds the typed steps, unchanged ones too: dropping one moves it.
+    let inst: Instance = serde_json::from_value(json!({
+        "id": "home", "title": "home", "account": { "kind": "home" }, "version": 1
+    }))
+    .unwrap();
+    let all = digest(&inst, "acct", &steps);
+    let changed_only: Vec<Step> = steps
+        .iter()
+        .filter(|s| s.kind() != "unchanged")
+        .cloned()
+        .collect();
+    assert_ne!(all, digest(&inst, "acct", &changed_only));
+    assert_eq!(all, digest(&inst, "acct", &steps));
+
+    // The console's fixture plan reads the same way: `plan` is every step's line, `steps` the
+    // same lines with their kinds, `unchanged` their count.
+    let inbox: Value = serde_json::from_str(include_str!(
+        "../../src/capabilities/src/console/web/fixtures/app_inbox.json"
+    ))
+    .unwrap();
+    let with_steps: Vec<&Value> = inbox["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["summary"]["steps"].is_array())
+        .collect();
+    assert!(!with_steps.is_empty());
+    for p in with_steps {
+        let s = &p["summary"];
+        let steps = s["steps"].as_array().unwrap();
+        let texts: Vec<&Value> = steps.iter().map(|x| &x["text"]).collect();
+        assert_eq!(
+            texts,
+            s["plan"].as_array().unwrap().iter().collect::<Vec<_>>()
+        );
+        let n = steps.iter().filter(|x| x["kind"] == "unchanged").count();
+        assert_eq!(s["unchanged"], json!(n));
+        assert!(steps.iter().all(|x| {
+            ["change", "stop", "notice", "unchanged"].contains(&x["kind"].as_str().unwrap())
+        }));
+    }
+
+    // The console and the app draw a linked plan from `steps`, folding the unchanged ones, and
+    // fall back to `plan` in full for an approval asked before it.
+    let views = include_str!("../../src/capabilities/src/console/web/views.js");
+    assert!(views.contains("const lines = planLines(p.summary);"));
+    assert!(views.contains("summary?.steps"));
+    assert!(views.contains("already in place, unchanged"));
+    let shell = include_str!("../../src/capabilities/src/console/web/shell.js");
+    assert!(shell.contains(r#"l.op === "fold""#));
+    let api = include_str!("../../ios/Pigeon/Platform/ConsoleAPI.swift");
+    assert!(api.contains("static func plan(_ summary: JSON) -> [DiffLine]"));
+    assert!(api.contains("already in place, unchanged"));
+    let inbox_screen = include_str!("../../ios/Pigeon/Screens/InboxScreen.swift");
+    assert!(inbox_screen.contains(r#"DiffLine.plan(p["summary"])"#));
+}

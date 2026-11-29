@@ -194,9 +194,14 @@
     return el("span", { class: "meter" }, f === null ? el("span", { class: "bar-none" }) : bar([{ value: f, tone: tone || (f >= 0.8 ? "hot" : null) }]),
       el("span", { class: "num" }, text));
   }
+  // One line per change: `add`, `del`, `stop` (in the way), `note`; and `fold`, a group of
+  // lines shown under one line that opens (a plan's unchanged steps).
   function diffBlock(lines) {
-    return el("div", { class: "diff changes" }, lines.map((l) =>
-      el("span", { class: l.op === "add" ? "add" : l.op === "del" ? "del" : "note", text: `${l.op === "add" ? "+ " : l.op === "del" ? "- " : ""}${l.text}` })));
+    const MARK = { add: "+ ", del: "- ", stop: "! " };
+    const line = (l) => l.op === "fold"
+      ? el("details", { class: "fold" }, el("summary", { text: l.text }), el("div", { class: "diff" }, l.lines.map(line)))
+      : el("span", { class: MARK[l.op] ? l.op : "note", text: `${MARK[l.op] || ""}${l.text}` });
+    return el("div", { class: "diff changes" }, lines.map(line));
   }
 
   // Toast: one at a time, polite.

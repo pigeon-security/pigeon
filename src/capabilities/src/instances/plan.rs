@@ -441,6 +441,18 @@ impl Step {
     pub fn awaits_relink(&self) -> bool {
         matches!(self, Step::Keep { what, .. } if what == "capability")
     }
+
+    /// How the person is shown it (docs/plans/plan-changes-only.md): `stop` when it stops the
+    /// plan, `unchanged` when it is already in place, `notice` when it waits on the person or is
+    /// left alone, and `change` otherwise, so a step of a new type is shown, never hidden.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            s if s.stops() => "stop",
+            Step::Ok { .. } => "unchanged",
+            Step::Pending { .. } | Step::Keep { .. } => "notice",
+            _ => "change",
+        }
+    }
 }
 
 /// The digest of what is uploaded as the Worker: its module, compatibility date and binding.
@@ -1359,6 +1371,19 @@ pub fn record(ledger: &mut Ledger, step: &Step) {
         }
         _ => {}
     }
+}
+
+/// The plan as the approval shows it: each step's line with its kind (`Step::kind`), in plan
+/// order, and how many are already in place. The dialog lists the stops, changes and notices
+/// and folds the unchanged steps into their count; the digest still covers every step.
+pub fn shown(steps: &[Step]) -> (Vec<Value>, usize) {
+    let shown = steps
+        .iter()
+        .zip(describe(steps))
+        .map(|(step, text)| json!({ "kind": step.kind(), "text": text }))
+        .collect();
+    let unchanged = steps.iter().filter(|s| s.kind() == "unchanged").count();
+    (shown, unchanged)
 }
 
 /// The plan as the person reads it: one line per step.

@@ -223,9 +223,20 @@ struct DiffBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(lines) { line in
-                Text(prefix(line) + line.text)
-                    .foregroundStyle(colour(line))
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if line.kind == .fold {
+                    DisclosureGroup {
+                        DiffBlock(lines: line.lines)
+                    } label: {
+                        Text(line.text)
+                            .foregroundStyle(Theme.ink2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    Text(prefix(line) + line.text)
+                        .foregroundStyle(colour(line))
+                        .fontWeight(line.kind == .stop ? .semibold : nil)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .font(.system(.caption, design: .monospaced))
@@ -239,15 +250,16 @@ struct DiffBlock: View {
         switch line.kind {
         case .add: return "+ "
         case .remove: return "− "
-        case .note: return ""
+        case .stop: return "! "
+        case .note, .fold: return ""
         }
     }
 
     private func colour(_ line: DiffLine) -> Color {
         switch line.kind {
         case .add: return Theme.ok
-        case .remove: return Theme.bad
-        case .note: return Theme.ink2
+        case .remove, .stop: return Theme.bad
+        case .note, .fold: return Theme.ink2
         }
     }
 }

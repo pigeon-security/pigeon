@@ -1240,10 +1240,14 @@ impl Instances {
             }
         };
         let lines = plan::describe(&steps);
+        // Each step's kind, so the approval shows what changes (docs/plans/plan-changes-only.md).
+        let (kinds, unchanged) = plan::shown(&steps);
         // The record's redirects as the plan serves them, and that removing one detaches nothing.
         let shown = (!instance.redirects.is_empty())
             .then(|| json!({ "hosts": redirects::lines(&instance), "note": plan::REDIRECTS_NOTE }));
         let with_redirects = |mut out: Value| {
+            out["steps"] = json!(kinds);
+            out["unchanged"] = json!(unchanged);
             if let Some(r) = &shown {
                 out["redirects"] = r.clone();
             }
@@ -1275,7 +1279,8 @@ impl Instances {
                 "subject": id,
                 "digest": digest,
                 "summary": { "instance": id, "account_id": account_id,
-                             "version": instance.version, "plan": lines },
+                             "version": instance.version, "plan": lines,
+                             "steps": kinds, "unchanged": unchanged },
                 "payload": { "steps": steps },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
@@ -1759,7 +1764,10 @@ impl Capability for Instances {
                               platform's Workers and hosts are kept as they are, never \
                               changed. When there is something to do and nothing in the way, \
                               the plan waits on the console's Approvals tab for the person's \
-                              passkey; `instance_apply` then applies exactly that plan, once.",
+                              passkey; `instance_apply` then applies exactly that plan, once. \
+                              `plan` lists every step as text; `steps` gives each with its \
+                              `kind` (change, stop, notice or unchanged), and `unchanged` \
+                              counts the steps already in place.",
                 input_schema: json!({
                     "type": "object",
                     "properties": { "instance": { "type": "string" } },

@@ -81,7 +81,7 @@ struct InboxItem: Identifiable {
         }
         for p in data["plans"].items {
             let inst = p["instance"].string ?? home
-            let steps = p["summary"]["plan"].items.map { $0.text ?? $0.compactText }
+            let steps = DiffLine.plan(p["summary"])
             var detail: [Fact] = []
             if let account = p["summary"]["account_id"].string { detail.append(Fact("Account", account, mono: true)) }
             if let digest = p["digest"].string { detail.append(Fact("Plan digest", digest, mono: true)) }
@@ -90,7 +90,7 @@ struct InboxItem: Identifiable {
                 subject: inst, monoSubject: false, plain: "plan for \(inst)",
                 by: by(p["caller"], p["acting_for"]), since: ConsoleFormat.ms(p["created_ms"]),
                 expires: ConsoleFormat.ms(p["expires_ms"]), action: "approval-approve", deny: true,
-                lines: follows(p) + steps.map { .add($0) },
+                lines: follows(p) + steps,
                 effect: "Approving runs exactly these steps once, now. If the account no longer gives the same plan, nothing runs. Nothing is deleted.",
                 detail: detail))
         }
