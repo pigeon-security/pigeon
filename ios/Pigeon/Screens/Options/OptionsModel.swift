@@ -110,6 +110,20 @@ final class OptionsModel {
         choiceChanges[setting.recordPath] = mode.change
     }
 
+    /// Stages every write of a credential's offer into the draft; the drawer's save sends it.
+    func stage(_ offer: OptionsOffer) {
+        record = OptionsEdit.offering(offer, in: record, keep: field)
+    }
+
+    /// What a credential's offer button does: stage it, while the record may be edited here.
+    var offerAction: ((OptionsOffer) -> Void)? {
+        guard editable else { return nil }
+        return { [weak self] offer in self?.stage(offer) }
+    }
+
+    /// Whether the draft already holds an offer's writes.
+    func staged(_ offer: OptionsOffer) -> Bool { OptionsEdit.holds(offer, in: record) }
+
     /// Whether a credential is shown: one a mode lists, only while a mode listing it is chosen
     /// (the server's `shown` until the person chooses); any other, as the server says.
     func shows(_ credential: OptionsCredential) -> Bool {

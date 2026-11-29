@@ -31,7 +31,10 @@ struct OptionsDetailScreen: View {
         List {
             if let drawer = model.drawer {
                 header(drawer)
-                settings(drawer)
+                if !(drawer.settings.isEmpty && !drawer.saveGroups.isEmpty) {
+                    settings(drawer)
+                }
+                saves(drawer)
                 connections(drawer)
                 checks(drawer)
                 danger(drawer)
@@ -141,6 +144,21 @@ struct OptionsDetailScreen: View {
         }
     }
 
+    // MARK: Saves
+
+    /// Settings kept outside the record: each group its own section with its own Save with
+    /// passkey, sending only what changed. Never part of the record diff.
+    @ViewBuilder
+    private func saves(_ d: OptionsDrawer) -> some View {
+        ForEach(d.saveGroups) { g in
+            SaveGroupSection(
+                group: g, instance: model.instance,
+                onRequest: { request = $0 },
+                onDone: { credentialWritten() })
+                .id(g)
+        }
+    }
+
     // MARK: Connections and credentials
 
     @ViewBuilder
@@ -158,7 +176,9 @@ struct OptionsDetailScreen: View {
                     CredentialRow(
                         credential: cred, disabled: d.readOnly,
                         onSet: { credential = CredentialRef(credential: cred, write: $0) },
-                        onVerify: { await read($0) })
+                        onVerify: { await read($0) },
+                        onOffer: model.offerAction,
+                        staged: { model.staged($0) })
                 case .collection(let col):
                     collection(col)
                 case .unknown:

@@ -141,13 +141,62 @@ struct OptionsDrawer: Decodable, Equatable {
     let save: OptionsWrite?
     let reads: [String]
     let writes: [String]
+    /// Settings whose values are not in the record, each group saved by its own write
+    /// (phase 7). Absent when there are none, and from an older server.
+    let saves: [OptionsSave]?
+
+    /// `saves`, or none.
+    var saveGroups: [OptionsSave] { saves ?? [] }
 
     enum CodingKeys: String, CodingKey {
         case instance, capability, title, about, declared, on, version, field, facts, attention
-        case settings, connections, checks, danger, problems, save, reads, writes
+        case settings, connections, checks, danger, problems, save, reads, writes, saves
         case readOnly = "read_only"
         case onKind = "on_kind"
         case enable
+    }
+}
+
+/// A group of settings whose current values come from a read, not the record, saved by its own
+/// write with only the settings changed: never through the record diff.
+struct OptionsSave: Decodable, Equatable, Hashable, Identifiable {
+    let id: String
+    let label: String
+    let hint: String
+    /// How the changed values become the write: `change` (each as text at its dotted path),
+    /// `numbers` (each as a whole number at its path) or `target` (the one toggle as the
+    /// target, `on`/`off`, change null).
+    let into: String
+    /// `record_path` is empty; `path` is where the value goes in the change.
+    let settings: [OptionsSetting]
+    /// The write; nil when the current values could not be read (`unavailable` says why).
+    let save: OptionsWrite?
+    let unavailable: String?
+
+    private enum Keys: String, CodingKey { case id, label, hint, into, settings, save, unavailable }
+
+    init(
+        id: String, label: String, hint: String = "", into: String, settings: [OptionsSetting],
+        save: OptionsWrite?, unavailable: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.hint = hint
+        self.into = into
+        self.settings = settings
+        self.save = save
+        self.unavailable = unavailable
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        hint = try c.decodeIfPresent(String.self, forKey: .hint) ?? ""
+        into = try c.decode(String.self, forKey: .into)
+        settings = try c.decodeIfPresent([OptionsSetting].self, forKey: .settings) ?? []
+        save = try c.decodeIfPresent(OptionsWrite.self, forKey: .save)
+        unavailable = try c.decodeIfPresent(String.self, forKey: .unavailable)
     }
 }
 
@@ -315,10 +364,35 @@ struct OptionsCredential: Decodable, Equatable, Hashable, Identifiable {
     let set: OptionsWrite?
     let verify: OptionsRead?
     let why: String?
+    /// Where the credential is kept outside pigeon, as a sentence shown in place of Set (`set`
+    /// and `why` are null then). Absent when pigeon keeps it.
+    let held: String?
+    /// Record changes offered beside Set; absent when none.
+    let offers: [OptionsOffer]?
 
     enum CodingKeys: String, CodingKey {
-        case id, label, scope, input, shown, state, action, set, verify, why
+        case id, label, scope, input, shown, state, action, set, verify, why, held, offers
         case expiresMs = "expires_ms"
+    }
+}
+
+/// A record change a credential offers ("Use owning account"): choosing it stages every write
+/// into the record diff, as a chosen mode's.
+struct OptionsOffer: Decodable, Equatable, Hashable, Identifiable {
+    let id: String
+    let label: String
+    let hint: String
+    /// `json` null writes the field absent.
+    let writes: [OptionsModeWrite]
+
+    private enum Keys: String, CodingKey { case id, label, hint, writes }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        hint = try c.decodeIfPresent(String.self, forKey: .hint) ?? ""
+        writes = try c.decodeIfPresent([OptionsModeWrite].self, forKey: .writes) ?? []
     }
 }
 

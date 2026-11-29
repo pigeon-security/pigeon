@@ -344,4 +344,155 @@ final class CapabilityOptionsTests: XCTestCase {
         XCTAssertNil(OptionsEdit.problem(s, .null))
         XCTAssertTrue(OptionsEdit.problems([s], field: "data", in: ["data": [:]]).isEmpty)
     }
+
+    // MARK: Phase 7: saves, and credential held and offers
+
+    private func save(_ capability: String) throws -> OptionsSave {
+        try XCTUnwrap(try drawer(capability).saveGroups.first)
+    }
+
+    func testSavesDecode() throws {
+        let models = try drawer("models")
+        XCTAssertTrue(models.readOnly)
+        XCTAssertNil(models.save)
+        let defaults = try XCTUnwrap(models.saveGroups.first)
+        XCTAssertEqual(defaults.id, "defaults")
+        XCTAssertEqual(defaults.into, "change")
+        XCTAssertEqual(defaults.save?.action, "model-defaults")
+        XCTAssertEqual(defaults.save?.target, "models")
+        XCTAssertEqual(defaults.save?.change, .null)
+        XCTAssertNil(defaults.unavailable)
+        XCTAssertEqual(defaults.settings.count, 8)
+        XCTAssertEqual(defaults.settings.first?.path, "set.planner")
+        XCTAssertEqual(defaults.settings.first?.recordPath, "")
+        XCTAssertEqual(defaults.settings.first?.kind, "choice")
+        XCTAssertEqual(defaults.settings.first?.value, "anthropic/claude-opus-5-5")
+        XCTAssertEqual(defaults.settings.first?.choices.first?.value, "anthropic")
+
+        let limits = try save("ai-agents")
+        XCTAssertEqual(limits.into, "numbers")
+        XCTAssertEqual(limits.save?.action, "agents-config")
+        XCTAssertEqual(limits.settings.map(\.path), ["max_live_runs", "max_executors_per_planner", "executor_reserve"])
+        XCTAssertEqual(limits.settings.first?.value, "8")
+
+        let approval = try save("land")
+        XCTAssertEqual(approval.into, "target")
+        XCTAssertEqual(approval.save?.action, "land-approval")
+        XCTAssertEqual(approval.save?.target, "on")
+        XCTAssertEqual(approval.settings.first?.kind, "toggle")
+        XCTAssertEqual(approval.settings.first?.value, true)
+
+        // An answer without `saves` (every other drawer, and an older server) has none.
+        XCTAssertNil(try drawer("data").saves)
+        XCTAssertTrue(try drawer("data").saveGroups.isEmpty)
+    }
+
+    func testAnUnreadableSaveGroupDecodesWithoutASave() throws {
+        let text = #"{"id":"limits","label":"Concurrency caps","hint":"","into":"numbers","settings":[],"save":null,"unavailable":"Concurrency caps could not be read."}"#
+        let g = try JSONDecoder().decode(OptionsSave.self, from: Data(text.utf8))
+        XCTAssertNil(g.save)
+        XCTAssertEqual(g.unavailable, "Concurrency caps could not be read.")
+        XCTAssertNil(try OptionsSaves.write(g, [:]))
+    }
+
+    func testAChangeSaveSendsOnlyTheChangedSlots() throws {
+        let g = try save("models")
+        var values = OptionsSaves.values(g)
+        XCTAssertNil(try OptionsSaves.write(g, values), "nothing changed")
+        values["set.planner"] = "anthropic/claude-sonnet-5-5"
+        // An optional slot left unset is not sent.
+        values["set.planner_fix"] = .null
+        let w = try XCTUnwrap(try OptionsSaves.write(g, values))
+        XCTAssertEqual(w.target, "models")
+        XCTAssertEqual(w.change, ["set": ["planner": "anthropic/claude-sonnet-5-5"]])
+        values["set.planner_design"] = "openai"
+        XCTAssertEqual(
+            try OptionsSaves.write(g, values)?.change,
+            ["set": ["planner": "anthropic/claude-sonnet-5-5", "planner_design": "openai"]])
+        // A value not in the catalog is refused before the passkey.
+        values["set.executor"] = "nobody/none"
+        XCTAssertThrowsError(try OptionsSaves.write(g, values))
+    }
+
+    func testANumbersSaveSendsWholeNumbersAfterThePattern() throws {
+        let g = try save("ai-agents")
+        var values = OptionsSaves.values(g)
+        values["max_live_runs"] = "12"
+        let w = try XCTUnwrap(try OptionsSaves.write(g, values))
+        XCTAssertEqual(w.target, "limits")
+        XCTAssertEqual(w.change, ["max_live_runs": 12])
+        XCTAssertEqual(w.change["max_live_runs"].int, 12)
+        values["max_live_runs"] = "99"
+        XCTAssertThrowsError(try OptionsSaves.write(g, values))
+        values["max_live_runs"] = "8"
+        values["executor_reserve"] = "0"
+        XCTAssertEqual(try OptionsSaves.write(g, values)?.change, ["executor_reserve": 0])
+    }
+
+    func testATargetSaveSendsTheToggleAsTheTarget() throws {
+        let g = try save("land")
+        var values = OptionsSaves.values(g)
+        XCTAssertNil(try OptionsSaves.write(g, values))
+        // The toggle field writes off as null.
+        values["on"] = .null
+        let w = try XCTUnwrap(try OptionsSaves.write(g, values))
+        XCTAssertEqual(w.target, "off")
+        XCTAssertEqual(w.change, .null)
+        values["on"] = true
+        XCTAssertNil(try OptionsSaves.write(g, values))
+    }
+
+    private func archiveKey() throws -> OptionsCredential {
+        let d = try drawer("data-ingest")
+        guard case .collection(let c) = try XCTUnwrap(d.connections.first) else { throw XCTSkip("not a collection") }
+        let archive = try XCTUnwrap(c.items.first { $0.key == "archive" })
+        return try XCTUnwrap(archive.credentials.first)
+    }
+
+    func testCredentialOffersDecodeAndStageIntoTheDiff() throws {
+        let key = try archiveKey()
+        XCTAssertNil(key.held)
+        let offer = try XCTUnwrap(key.offers?.first)
+        XCTAssertEqual(offer.id, "owning-account")
+        XCTAssertEqual(offer.label, "Use owning account")
+        XCTAssertEqual(offer.writes.first?.recordPath, "data.ingest.source_generations.archive")
+        let generation = try XCTUnwrap(offer.writes.first?.json.string)
+        XCTAssertEqual(generation.count, 43)
+
+        let base: JSON = ["id": "docs", "data": ["ingest": ["connections": ["archive": ["bucket": "b"]]]]]
+        XCTAssertFalse(OptionsEdit.holds(offer, in: base))
+        let next = OptionsEdit.offering(offer, in: base, keep: "data.ingest")
+        XCTAssertEqual(RecordDiff.at(next, "data.ingest.source_generations.archive"), .string(generation))
+        XCTAssertEqual(RecordDiff.changes(base, next).count, 1)
+        XCTAssertTrue(OptionsEdit.holds(offer, in: next))
+        // The drawer's save (instance-put) sends the record with it.
+        XCTAssertEqual(OptionsEdit.saveChange(next, choices: []), RecordDiff.putChange(next))
+
+        // A null write removes the field, as a mode's does.
+        let undo = try JSON.object([
+            "id": "x", "label": "Undo", "hint": "",
+            "writes": [["path": "source_generations.archive", "record_path": "data.ingest.source_generations.archive", "json": .null]],
+        ]).decode(OptionsOffer.self)
+        XCTAssertEqual(OptionsEdit.offering(undo, in: next, keep: "data.ingest"), base)
+    }
+
+    func testAHeldCredentialDecodes() throws {
+        var o = try XCTUnwrap(try archiveKeyJSON().object)
+        o["held"] = "Kept in the owning account's Secrets Store as INGEST_SRC_ARCHIVE."
+        o["set"] = .null
+        o.removeValue(forKey: "offers")
+        let c = try JSON.object(o).decode(OptionsCredential.self)
+        XCTAssertEqual(c.held, "Kept in the owning account's Secrets Store as INGEST_SRC_ARCHIVE.")
+        XCTAssertNil(c.set)
+        XCTAssertNil(c.offers)
+        XCTAssertNotNil(c.verify)
+    }
+
+    private func archiveKeyJSON() throws -> JSON {
+        let data = try Data(contentsOf: Self.fixtures.appendingPathComponent("capability_options.data-ingest.json"))
+        let d = try JSONDecoder().decode(JSON.self, from: data)
+        let items = d["connections"][0]["items"].items
+        let archive = try XCTUnwrap(items.first { $0["key"] == "archive" })
+        return archive["credentials"][0]
+    }
 }

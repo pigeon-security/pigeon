@@ -102,6 +102,22 @@ enum OptionsEdit {
         }
     }
 
+    /// `record` with every write of a credential's `offer` staged (a null write removes its
+    /// field), exactly as a chosen mode's writes.
+    static func offering(_ offer: OptionsOffer, in record: JSON, keep: String) -> JSON {
+        offer.writes.reduce(record) { r, w in
+            setting(r, w.recordPath, w.json.present, keep: keep)
+        }
+    }
+
+    /// Whether `record` already holds every write of `offer`.
+    static func holds(_ offer: OptionsOffer, in record: JSON) -> Bool {
+        !offer.writes.isEmpty && offer.writes.allSatisfy { w in
+            let now = value(record, w.recordPath)
+            return RecordDiff.isNone(w.json) ? RecordDiff.isNone(now) : now == w.json
+        }
+    }
+
     /// The credential ids some mode of `settings` lists: shown only while such a mode is chosen.
     static func modeCredentials(_ settings: [OptionsSetting]) -> Set<String> {
         Set(settings.filter { $0.kind == "modes" }.flatMap { $0.choices.flatMap { $0.credentials ?? [] } })

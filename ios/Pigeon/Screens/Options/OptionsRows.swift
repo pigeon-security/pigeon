@@ -38,6 +38,10 @@ struct CredentialRow: View {
     var disabled = false
     let onSet: (OptionsWrite) -> Void
     let onVerify: (OptionsRead) async -> String?
+    /// Stages an offer's writes into the record diff; nil draws no offers.
+    var onOffer: ((OptionsOffer) -> Void)?
+    /// Whether an offer's writes are in the draft already.
+    var staged: (OptionsOffer) -> Bool = { _ in false }
     @State private var verifying = false
     @State private var result: String?
 
@@ -46,7 +50,12 @@ struct CredentialRow: View {
             ListRow(title: credential.label, subtitle: detail) {
                 StatusPill(stateText, tone: stateTone)
             }
-            if let why = credential.why {
+            if let held = credential.held {
+                // Kept outside pigeon: the sentence takes Set's place.
+                Text(held).font(Theme.Fonts.meta).foregroundStyle(Theme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } else if let why = credential.why {
                 Text(why).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
             }
             if let result {
@@ -67,9 +76,22 @@ struct CredentialRow: View {
                     .buttonStyle(RowButtonStyle(credential.state == "needs_action" ? .primary : .quiet))
                     .disabled(verifying)
                 }
-                if let set = credential.set, !disabled {
+                if let set = credential.set, credential.held == nil, !disabled {
                     Button(credential.state == "missing" ? "Set" : "Replace") { onSet(set) }
                         .buttonStyle(RowButtonStyle(credential.state == "missing" ? .primary : .quiet))
+                }
+                if let onOffer, !disabled {
+                    ForEach(credential.offers ?? []) { offer in
+                        Button(staged(offer) ? "\(offer.label) ✓" : offer.label) { onOffer(offer) }
+                            .buttonStyle(RowButtonStyle(.quiet))
+                            .disabled(staged(offer))
+                    }
+                }
+            }
+            if onOffer != nil, !disabled {
+                ForEach((credential.offers ?? []).filter { !$0.hint.isEmpty }) { offer in
+                    Text(offer.hint).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

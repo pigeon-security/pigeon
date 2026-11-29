@@ -132,7 +132,9 @@ struct ItemScreen: View {
                             CredentialRow(
                                 credential: c, disabled: !model.editable,
                                 onSet: { credential = CredentialRef(credential: c, write: $0) },
-                                onVerify: { await verify($0) })
+                                onVerify: { await verify($0) },
+                                onOffer: model.offerAction,
+                                staged: { model.staged($0) })
                         }
                     }
                 }
