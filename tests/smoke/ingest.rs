@@ -3031,6 +3031,234 @@ fn ingest_multipart_chain_refuses_parts_that_do_not_follow() {
     assert!(old.completion_xml().is_some());
 }
 
+/// [`MemDest`] with its small blob writes sent through a [`Batcher`], as the runner sends them
+/// by `put-many`: each batch's writes are made one by one, each with its own result.
+struct BatchedMem<'a> {
+    inner: &'a MemDest,
+    batcher: pigeon_ingest::batch::Batcher,
+    /// Every write sent in a batch, by key.
+    sent: Mutex<HashMap<String, u32>>,
+}
+
+impl Dest for BatchedMem<'_> {
+    fn head(&self, key: &str) -> Result<Option<Head>, Error> {
+        self.inner.head(key)
+    }
+    fn head_many(&self, keys: &[String]) -> Result<Vec<Option<Head>>, Error> {
+        self.inner.head_many(keys)
+    }
+    fn put_blob(
+        &self,
+        key: &str,
+        body: &mut dyn Read,
+        size: u64,
+        m: &Metrics,
+    ) -> Result<(), Error> {
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes)
+            .map_err(|e| Error::Dest(e.to_string()))?;
+        let small = pigeon_ingest::batch::Small {
+            key: key.into(),
+            sha256: m.sha256.clone(),
+            blake3: m.blake3.clone(),
+            bytes,
+        };
+        assert_eq!(small.bytes.len() as u64, size);
+        self.batcher.put(small, &|items| {
+            items
+                .iter()
+                .map(|s| {
+                    *self.sent.lock().unwrap().entry(s.key.clone()).or_default() += 1;
+                    self.inner.put_blob(
+                        &s.key,
+                        &mut Cursor::new(s.bytes.clone()),
+                        s.bytes.len() as u64,
+                        &metrics(&s.bytes),
+                    )
+                })
+                .collect()
+        })
+    }
+    fn put_object(&self, key: &str, body: &[u8], content_type: &str) -> Result<(), Error> {
+        self.inner.put_object(key, body, content_type)
+    }
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.inner.get_object(key)
+    }
+}
+
+/// docs/plans/ingest-fast-small.md, slice 2c: small payloads written together. The `put-many`
+/// body carries exactly its items within the limits; a batch's results map to what `put-blob`
+/// answers; queued writes go together while a request is in flight, a lone one at once; and a
+/// run through the batcher makes the serial engine's decisions, a failed write tried again
+/// alone, never the writes that succeeded with it.
+#[test]
+fn ingest_small_payloads_are_written_in_batches() {
+    use pigeon_ingest::batch::{Batcher, Small};
+    use pigeon_ingest::managed_destination::{
+        PUT_MANY, PUT_MANY_BYTES, PUT_MANY_ITEM, PutItem, PutResult, decode_put_many,
+        encode_put_many,
+    };
+    let item = |n: usize, size: usize| {
+        let bytes = vec![n as u8; size];
+        let m = metrics(&bytes);
+        (
+            PutItem {
+                key: blob_key(&m.sha256),
+                sha256: m.sha256,
+                blake3: m.blake3,
+                size: size as u64,
+            },
+            bytes,
+        )
+    };
+    let framed = |items: &[(PutItem, Vec<u8>)]| {
+        encode_put_many(
+            &items
+                .iter()
+                .map(|(i, b)| (i.clone(), b.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let three: Vec<_> = (0..3).map(|n| item(n, 10 + n)).collect();
+    let body = framed(&three);
+    let decoded = decode_put_many(&body).unwrap();
+    assert_eq!(decoded.len(), 3);
+    for ((a, b), (c, d)) in decoded.iter().zip(&three) {
+        assert_eq!((a, *b), (c, d.as_slice()));
+    }
+    // Malformed or over the limits: refused whole.
+    assert!(decode_put_many(&body[..body.len() - 1]).is_none());
+    assert!(decode_put_many(&[body.as_slice(), b"x"].concat()).is_none());
+    assert!(decode_put_many(&framed(&[])).is_none());
+    assert!(decode_put_many(&framed(&[item(1, PUT_MANY_ITEM as usize + 1)])).is_none());
+    let many: Vec<_> = (0..=PUT_MANY).map(|n| item(n, 1)).collect();
+    assert!(decode_put_many(&framed(&many)).is_none());
+    let heavy: Vec<_> = (0..=(PUT_MANY_BYTES / PUT_MANY_ITEM) as usize)
+        .map(|n| item(n, PUT_MANY_ITEM as usize))
+        .collect();
+    assert!(decode_put_many(&framed(&heavy)).is_none());
+    let mut lying = three.clone();
+    lying[1].0.size += 1;
+    assert!(decode_put_many(&framed(&lying)).is_none());
+    // Each item's answer is what `put-blob` alone answers.
+    let ok = PutResult {
+        status: 201,
+        created: true,
+        error: None,
+    };
+    assert_eq!(ok.outcome(), Ok(()));
+    let same = PutResult {
+        status: 200,
+        created: false,
+        error: None,
+    };
+    assert_eq!(same.outcome(), Err(Error::Exists));
+    assert_eq!(
+        PutResult::refused(429, "run write budget exhausted").outcome(),
+        Err(Error::Exhausted)
+    );
+    assert!(matches!(
+        PutResult::refused(422, "payload length or digest mismatch").outcome(),
+        Err(Error::Dest(e)) if e.contains("422")
+    ));
+
+    // One request in flight at a time: a lone write goes at once; the seven queued behind it
+    // go together in the next, each with its own result.
+    let batcher = Batcher::new(1, PUT_MANY, PUT_MANY_BYTES);
+    let sizes = Mutex::new(Vec::new());
+    let started = AtomicBool::new(false);
+    let send = |items: &[Small]| {
+        if !started.swap(true, Ordering::SeqCst) {
+            // Hold the first request until the rest are queued behind it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while batcher.queued() < 7 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        }
+        sizes.lock().unwrap().push(items.len());
+        items
+            .iter()
+            .map(|s| {
+                if s.key == "k3" {
+                    Err(Error::Dest("HTTP 500".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .collect()
+    };
+    let small = |key: &str| Small {
+        key: key.into(),
+        sha256: String::new(),
+        blake3: String::new(),
+        bytes: vec![0; 3],
+    };
+    let results: Vec<(String, Result<(), Error>)> = std::thread::scope(|scope| {
+        let first = scope.spawn(|| ("k0".to_string(), batcher.put(small("k0"), &send)));
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let rest: Vec<_> = (1..8)
+            .map(|n| {
+                let key = format!("k{n}");
+                let (batcher, send) = (&batcher, &send);
+                scope.spawn(move || {
+                    let result = batcher.put(small(&key), send);
+                    (key, result)
+                })
+            })
+            .collect();
+        std::iter::once(first)
+            .chain(rest)
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(*sizes.lock().unwrap(), [1, 7]);
+    for (key, result) in results {
+        assert_eq!(result.is_err(), key == "k3", "{key}");
+    }
+
+    // A run through the batcher decides as the serial engine does. The flaky blob's first
+    // writes fail inside their batches: only it is sent again.
+    let (source, serial_dest) = planted(1_200);
+    let (_, batched_dest) = planted(1_200);
+    let serial = go(&job("run", false, 1), &source, &serial_dest);
+    let batched = BatchedMem {
+        inner: &batched_dest,
+        batcher: Batcher::new(2, 8, PUT_MANY_BYTES),
+        sent: Mutex::new(HashMap::new()),
+    };
+    let report = run(&Run {
+        job: &job("run", false, 64),
+        source: &source,
+        dest: &batched,
+        spool: &MemSpool,
+        clock: &Fixed,
+        stop: &AtomicBool::new(false),
+        watch: None,
+    })
+    .unwrap();
+    let report = Report {
+        timings: None,
+        ..report
+    };
+    assert_eq!(serial, report);
+    assert_eq!(serial_dest.lines("run"), batched_dest.lines("run"));
+    assert_eq!(
+        stored(&serial_dest, "blobs/"),
+        stored(&batched_dest, "blobs/")
+    );
+    let flaky = blob_key(&metrics(b"flaky blob\n").sha256);
+    let sent = batched.sent.lock().unwrap();
+    assert!(sent[&flaky] > 1);
+    assert!(sent.len() > 100);
+    assert!(
+        sent.iter().all(|(k, n)| *k == flaky || *n == 1),
+        "a write that succeeded is never sent again"
+    );
+}
+
 /// Counts the opens in progress at once: each waits until `target` are in progress together, or
 /// `wait` passes, once, so the peak shows how many reads the engine runs at once.
 struct Crowd<'a> {

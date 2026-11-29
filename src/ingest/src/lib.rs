@@ -11,6 +11,7 @@ pub mod audit;
 pub mod backblaze;
 pub mod backup_digest;
 pub mod backup_inventory;
+pub mod batch;
 pub mod container_job;
 pub mod datastore;
 pub mod decide;

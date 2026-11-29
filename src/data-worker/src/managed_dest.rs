@@ -325,6 +325,22 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
             }
             error(409, "existing payload identity differs")
         }
+        // Up to 64 small payloads in one request (docs/plans/ingest-fast-small.md, slice 2c):
+        // each checked, charged and written create-only as `put-blob` would, with its own result.
+        "put-many" => {
+            if grant.dry_run {
+                return error(403, "payload write outside grant");
+            }
+            let Some(body) = bounded_body(req, wire::PUT_MANY_BODY).await? else {
+                return error(413, "payload batch too large");
+            };
+            let Some(items) = wire::decode_put_many(&body) else {
+                return error(400, "invalid payload batch");
+            };
+            Response::from_json(&wire::PutManyReply {
+                results: put_many(env, &bucket, &grant, &items).await,
+            })
+        }
         "put-object" => {
             let Some(immutable) = wire::control_key(&grant.run, &key) else {
                 return error(403, "control write outside grant");
@@ -380,6 +396,160 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
             error(409, "immutable control object differs")
         }
         _ => error(403, "operation outside grant"),
+    }
+}
+
+/// The writes of a `put-many` batch, each answered as `put-blob` answers it alone.
+async fn put_many(
+    env: &Env,
+    bucket: &Bucket,
+    grant: &wire::Grant,
+    items: &[(wire::PutItem, &[u8])],
+) -> Vec<wire::PutResult> {
+    use wire::PutResult;
+    // Refused before any charge, as `put-blob` refuses them.
+    let mut results: Vec<Option<PutResult>> = items
+        .iter()
+        .map(|(item, _)| {
+            (!wire::payload_key(&grant.run, &item.key, &item.sha256) || !wire::digest(&item.blake3))
+                .then(|| PutResult::refused(403, "payload write outside grant"))
+        })
+        .collect();
+    // One charge for the whole batch when it fits; near the budget's end, one per write in
+    // order, so the same writes are admitted as one by one.
+    let admitted: Vec<usize> = (0..items.len()).filter(|i| results[*i].is_none()).collect();
+    let bytes: u64 = admitted.iter().map(|i| items[*i].0.size).sum();
+    match charge_many(env, grant, bytes, admitted.len() as u64).await {
+        Ok(true) => {}
+        Ok(false) => {
+            for &i in &admitted {
+                match charge(env, grant, items[i].0.size).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        results[i] = Some(PutResult::refused(429, "run write budget exhausted"))
+                    }
+                    Err(_) => {
+                        results[i] = Some(PutResult::refused(503, "run write budget is busy"))
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            for &i in &admitted {
+                results[i] = Some(PutResult::refused(503, "run write budget is busy"));
+            }
+        }
+    }
+    let writes = items.iter().enumerate().map(|(i, (item, bytes))| {
+        let skip = results[i].is_some();
+        async move {
+            if skip {
+                return None;
+            }
+            Some(match put_one(bucket, item, bytes).await {
+                Ok(result) => result,
+                Err(e) => {
+                    console_log!("put-many write failed: {e}");
+                    PutResult::refused(500, "payload write failed")
+                }
+            })
+        }
+    });
+    let written = futures_util::future::join_all(writes).await;
+    results
+        .into_iter()
+        .zip(written)
+        .map(|(refused, written)| {
+            refused
+                .or(written)
+                .unwrap_or_else(|| PutResult::refused(500, "payload write lost"))
+        })
+        .collect()
+}
+
+/// One charged write of a `put-many` batch: checked against its digests, then create-only.
+async fn put_one(bucket: &Bucket, item: &wire::PutItem, bytes: &[u8]) -> Result<wire::PutResult> {
+    use wire::PutResult;
+    if bytes.len() as u64 != item.size
+        || wire::hashes(bytes) != (item.sha256.clone(), item.blake3.clone())
+    {
+        return Ok(PutResult::refused(422, "payload length or digest mismatch"));
+    }
+    let fields = HashMap::from([
+        ("sha256".into(), item.sha256.clone()),
+        ("blake3".into(), item.blake3.clone()),
+        ("size".into(), item.size.to_string()),
+    ]);
+    let put = bucket
+        .put(&item.key, bytes.to_vec())
+        .custom_metadata(fields)
+        .only_if(create_only())
+        .execute()
+        .await?;
+    if put.is_some() {
+        return Ok(PutResult {
+            status: 201,
+            created: true,
+            error: None,
+        });
+    }
+    let Some(existing) = bucket.head(&item.key).await? else {
+        return Ok(PutResult::refused(
+            409,
+            "payload changed during conditional write",
+        ));
+    };
+    let fields = existing.custom_metadata()?;
+    if existing.size() == item.size
+        && fields.get("sha256") == Some(&item.sha256)
+        && fields.get("blake3") == Some(&item.blake3)
+    {
+        return Ok(PutResult {
+            status: 200,
+            created: false,
+            error: None,
+        });
+    }
+    Ok(PutResult::refused(409, "existing payload identity differs"))
+}
+
+/// [`charge`] for `writes` writes of `bytes` in all, at once: whether all fit.
+async fn charge_many(env: &Env, grant: &wire::Grant, bytes: u64, writes: u64) -> Result<bool> {
+    if writes == 0 {
+        return Ok(true);
+    }
+    let mut pauses = CHARGE_PAUSES_MS.iter();
+    loop {
+        let attempt = async {
+            if now_ms() >= grant.expires_ms || bytes > grant.max_bytes || writes > grant.max_objects
+            {
+                return Ok(false);
+            }
+            let row = env
+                .d1("DB")?
+                .prepare(wire::CHARGE_MANY_SQL)
+                .bind(&[
+                    JsValue::from_str(&grant.run),
+                    JsValue::from_f64(grant.expires_ms as f64),
+                    JsValue::from_f64(bytes as f64),
+                    JsValue::from_f64(grant.max_bytes as f64),
+                    JsValue::from_f64(grant.max_objects as f64),
+                    JsValue::from_f64(writes as f64),
+                ])?
+                .first::<u64>(Some("writes"))
+                .await?;
+            Ok::<_, worker::Error>(row.is_some())
+        };
+        match attempt.await {
+            Ok(charged) => return Ok(charged),
+            Err(e) => match pauses.next() {
+                Some(ms) => {
+                    console_log!("batch budget charge failed, trying again: {e}");
+                    worker::Delay::from(std::time::Duration::from_millis(*ms)).await;
+                }
+                None => return Err(e),
+            },
+        }
     }
 }
 

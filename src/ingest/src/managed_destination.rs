@@ -100,6 +100,127 @@ pub struct HeadManyReply {
     pub heads: Vec<Option<Head>>,
 }
 
+/// Most payloads in one `put-many` request (docs/plans/ingest-fast-small.md, slice 2c).
+pub const PUT_MANY: usize = 64;
+/// The largest payload a `put-many` request carries; larger ones go by `put-blob`.
+pub const PUT_MANY_ITEM: u64 = 256 * 1024;
+/// The most payload bytes in one `put-many` request.
+pub const PUT_MANY_BYTES: u64 = 4 * 1024 * 1024;
+/// The largest `put-many` header (its JSON list of items).
+pub const PUT_MANY_HEADER: u64 = 64 * 1024;
+/// The largest `put-many` request body: the header's length, the header, the payloads.
+pub const PUT_MANY_BODY: u64 = 4 + PUT_MANY_HEADER + PUT_MANY_BYTES;
+/// The largest `put-many` reply body.
+pub const PUT_MANY_REPLY: u64 = 64 * 1024;
+
+/// One payload of a `put-many` request: what `put-blob` takes in its headers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutItem {
+    pub key: String,
+    pub sha256: String,
+    pub blake3: String,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutHeader {
+    items: Vec<PutItem>,
+}
+
+/// A `put-many` body: the header's length (4 bytes, big-endian), the header (JSON), then each
+/// item's bytes in order.
+pub fn encode_put_many(items: &[(PutItem, &[u8])]) -> Vec<u8> {
+    let header = serde_json::to_vec(&PutHeader {
+        items: items.iter().map(|(item, _)| item.clone()).collect(),
+    })
+    .unwrap_or_default();
+    let mut body =
+        Vec::with_capacity(4 + header.len() + items.iter().map(|(_, b)| b.len()).sum::<usize>());
+    body.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    body.extend_from_slice(&header);
+    for (_, bytes) in items {
+        body.extend_from_slice(bytes);
+    }
+    body
+}
+
+/// The items of a `put-many` body with their bytes, or none when it is malformed or over the
+/// limits: 1 to [`PUT_MANY`] items, each at most [`PUT_MANY_ITEM`], [`PUT_MANY_BYTES`] in all,
+/// and exactly the bytes the items declare. Keys and digests are the caller's to check.
+pub fn decode_put_many(body: &[u8]) -> Option<Vec<(PutItem, &[u8])>> {
+    let length = u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize;
+    if length as u64 > PUT_MANY_HEADER {
+        return None;
+    }
+    let header: PutHeader = serde_json::from_slice(body.get(4..4 + length)?).ok()?;
+    let mut rest = &body[4 + length..];
+    if header.items.is_empty() || header.items.len() > PUT_MANY {
+        return None;
+    }
+    let mut total = 0_u64;
+    let mut out = Vec::with_capacity(header.items.len());
+    for item in header.items {
+        total = total.checked_add(item.size)?;
+        if item.size > PUT_MANY_ITEM || total > PUT_MANY_BYTES {
+            return None;
+        }
+        let (bytes, after) = rest.split_at_checked(item.size as usize)?;
+        rest = after;
+        out.push((item, bytes));
+    }
+    rest.is_empty().then_some(out)
+}
+
+/// One item's answer in a `put-many` reply, as `put-blob` would answer it alone: `status` 201
+/// (written), 200 with `created: false` (the same blob was there), or a refusal with its
+/// `error`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PutResult {
+    pub status: u16,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PutResult {
+    pub fn refused(status: u16, error: &str) -> Self {
+        Self {
+            status,
+            created: false,
+            error: Some(error.into()),
+        }
+    }
+
+    /// What `put_blob` answers for this item.
+    pub fn outcome(&self) -> Result<(), crate::Error> {
+        match self.status {
+            201 => Ok(()),
+            200 if !self.created => Err(crate::Error::Exists),
+            200 => Ok(()),
+            429 => Err(crate::Error::Exhausted),
+            status => Err(crate::Error::Dest(format!(
+                "managed destination refused HTTP {status}: {}",
+                safe_detail(self.error.as_deref().unwrap_or_default())
+            ))),
+        }
+    }
+}
+
+/// A `put-many` reply: one result per item, in order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PutManyReply {
+    pub results: Vec<PutResult>,
+}
+
+/// [`CHARGE_SQL`] for `?6` writes at once, `?3` bytes in all: admitted only if all fit.
+pub const CHARGE_MANY_SQL: &str =
+    "INSERT INTO ingest_grants(run,expires,bytes,writes) VALUES (?1,?2,?3,?6)
+ ON CONFLICT(run) DO UPDATE SET bytes=bytes+?3,writes=writes+?6
+ WHERE expires=?2 AND bytes<=?4-?3 AND writes<=?5-?6 RETURNING writes";
+
 /// The SHA-256 a `head-many` key may be answered for from the D1 index: a blob key's own hash.
 /// A quarantine key never is (the index says nothing about `quarantine/`).
 pub fn indexable_sha(key: &str) -> Option<&str> {

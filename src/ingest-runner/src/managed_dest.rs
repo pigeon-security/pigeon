@@ -1,6 +1,12 @@
 //! Transport backed by the instance's Data Worker and an expiring run grant.
 
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use pigeon_ingest::batch::{Batcher, Small};
 
 use pigeon_ingest::{
     Error,
@@ -31,7 +37,15 @@ pub struct ManagedDest {
     agent: ureq::Agent,
     /// Multipart parts uploading now and at most (docs/plans/ingest-head-of-line.md).
     parts: pigeon_ingest::immutable_multipart::PartGauge,
+    /// Small payload writes sent together by `put-many` (docs/plans/ingest-fast-small.md,
+    /// slice 2c), while the Data Worker knows it.
+    batcher: Batcher,
+    batching: AtomicBool,
 }
+
+/// `put-many` requests in flight at once: with hundreds of worker threads writing small
+/// payloads, the rest queue behind them and go in the next batches.
+const PUT_MANY_SENDERS: usize = 16;
 
 impl ManagedDest {
     pub fn new(dest: wire::Destination) -> Result<Self, Error> {
@@ -49,6 +63,8 @@ impl ManagedDest {
                 .max_idle_connections_per_host(crate::POOL_PER_HOST)
                 .build(),
             parts: Default::default(),
+            batcher: Batcher::new(PUT_MANY_SENDERS, wire::PUT_MANY, wire::PUT_MANY_BYTES),
+            batching: AtomicBool::new(true),
         })
     }
 
@@ -247,6 +263,63 @@ impl ManagedDest {
         Ok(())
     }
 
+    /// One `put-many` request for `items`, tried again as a single write is after a 5xx or a
+    /// failure in transit (each write is create-only, so sending one twice is safe). Answers
+    /// each item's result; [`Error::NotBuilt`] for all of them when this Data Worker does not
+    /// know `put-many` (an older one), after which every write goes alone.
+    fn send_many(&self, items: &[Small]) -> Vec<Result<(), Error>> {
+        let all = |e: Error| vec![Err(e); items.len()];
+        let framed: Vec<(wire::PutItem, &[u8])> = items
+            .iter()
+            .map(|s| {
+                (
+                    wire::PutItem {
+                        key: s.key.clone(),
+                        sha256: s.sha256.clone(),
+                        blake3: s.blake3.clone(),
+                        size: s.bytes.len() as u64,
+                    },
+                    s.bytes.as_slice(),
+                )
+            })
+            .collect();
+        let body = wire::encode_put_many(&framed);
+        let mut pauses = PUT_PAUSES_MS.iter();
+        let result = loop {
+            let result = self.request("put-many", "").send_bytes(&body);
+            match pauses.next() {
+                Some(pause) if transient(&result) => {
+                    std::thread::sleep(Duration::from_millis(*pause))
+                }
+                _ => break result,
+            }
+        };
+        match result {
+            Ok(reply) if reply.status() == 200 => {
+                let answer = Self::read(reply, wire::PUT_MANY_REPLY)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<wire::PutManyReply>(&b).ok());
+                match answer {
+                    Some(answer) if answer.results.len() == items.len() => answer
+                        .results
+                        .iter()
+                        .map(wire::PutResult::outcome)
+                        .collect(),
+                    _ => all(Error::Dest("invalid managed payload batch reply".into())),
+                }
+            }
+            // An older Data Worker refuses the operation it does not know.
+            Err(ureq::Error::Status(400 | 403 | 404 | 413, _)) => {
+                self.batching.store(false, Ordering::SeqCst);
+                all(Error::NotBuilt("put-many"))
+            }
+            other => match Self::check(other) {
+                Err(e) => all(e),
+                Ok(_) => all(Error::Dest("managed payload batch is unavailable".into())),
+            },
+        }
+    }
+
     fn read(reply: ureq::Response, limit: u64) -> Result<Vec<u8>, Error> {
         let mut body = Vec::new();
         reply
@@ -292,6 +365,21 @@ impl Dest for ManagedDest {
             return Err(Error::Dest(
                 "managed payload has an unexpected length".into(),
             ));
+        }
+        if size <= wire::PUT_MANY_ITEM && self.batching.load(Ordering::SeqCst) {
+            let small = Small {
+                key: key.to_string(),
+                sha256: metrics.sha256.clone(),
+                blake3: metrics.blake3.clone(),
+                bytes,
+            };
+            match self
+                .batcher
+                .put(small.clone(), &|items| self.send_many(items))
+            {
+                Err(Error::NotBuilt(_)) => bytes = small.bytes,
+                done => return done,
+            }
         }
         let mut pauses = PUT_PAUSES_MS.iter();
         let result = loop {

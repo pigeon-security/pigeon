@@ -10,10 +10,10 @@ parts), [ingest-retry.md](ingest-retry.md) (5xx and transport retries),
 
 | Slice | What | Needs | State |
 | --- | --- | --- | --- |
-| 1 | A `multipart-start` that finds its slot left starting reclaims it after a lease; the runner waits a pending initiation out | Data Worker (willowgraysen plan/apply, no run live) + runner image | landing (`1SnBAKZQN7kB8FQM`) |
-| 2a | Connection reuse: checked (already pooled); pools sized to the most worker threads | runner image | built, lands with 2b |
-| 2b | Up to 4× worker threads (256 at most) for objects up to 256 KiB; bigger ones keep the job's threads and window | runner image | built, landing |
-| 2c | `put-many`: several small payloads in one signed Data Worker request, per-item results, fallback to single puts | Data Worker + runner image | planned |
+| 1 | A `multipart-start` that finds its slot left starting reclaims it after a lease; the runner waits a pending initiation out | Data Worker (willowgraysen plan/apply, no run live) + runner image | landed (`1SnBAKZQN7kB8FQM`) |
+| 2a | Connection reuse: checked (already pooled); pools sized to the most worker threads | runner image | landing with 2b (`kJJ6n06Sjp2_wcKh`) |
+| 2b | Up to 4× worker threads (256 at most) for objects up to 256 KiB; bigger ones keep the job's threads and window | runner image | landing (`kJJ6n06Sjp2_wcKh`) |
+| 2c | `put-many`: up to 64 small payloads in one signed Data Worker request, per-item results, fallback to single puts | Data Worker (willowgraysen plan/apply, no run live) + runner image | built, landing |
 
 ## Why
 
@@ -117,3 +117,42 @@ and slice 2c cuts its requests.
 equal the serial engine's. The existing serial/parallel equivalence tests run at 256 workers.
 
 **Going live.** A new runner image and its approved pin.
+
+## Slice 2c: `put-many`
+
+A tiny file's upload is one Data Worker request of ~500 ms (p95 1 s; 5 s with 8 shards), most
+of it the budget charge (a D1 round trip) and the R2 write, not bytes. `put-many` carries up to
+64 of them in one signed request.
+
+- **Wire** (`managed_destination`): a 4-byte big-endian header length, the header
+  `{"items": [{key, sha256, blake3, size}]}`, then the payloads in order. 1 to 64 items, each at
+  most 256 KiB (`PUT_MANY_ITEM`, the engine's small size), 4 MiB in all; anything else, or bytes
+  that do not add up, is refused whole (400). The reply is one `{status, created, error}` per
+  item, in order.
+- **Data Worker**: each item exactly as `put-blob` would answer it alone. A key or digest
+  outside the grant is 403 before any charge. The admitted items are charged at once
+  (`CHARGE_MANY_SQL`: `n` writes and their bytes, only if all fit); when that is refused (the
+  budget's end), they are charged one by one in order, so the same items are admitted as by
+  single puts. Each is then checked against its digests (422), written create-only with the
+  same metadata, and on a conditional miss compared with the object there (200
+  `created: false`, or 409). The writes run concurrently. No index rows: as for `put-blob`,
+  only manifest parts index.
+- **Runner**: a write of up to 256 KiB goes through a `Batcher`. At most 16 `put-many`
+  requests are in flight; a thread whose write is still queued sends the next batch when one is
+  free, so a lone write goes at once (no timer) and batches grow only while requests are slow.
+  A whole request that fails with 5xx or in transit is sent again as a single write is
+  (create-only, so safe); each item's result is that item's, so a failed item is tried again
+  alone by the engine's retry and the ones that succeeded are not sent again. An older Data
+  Worker answers the unknown operation 403: the runner then writes every payload alone, for
+  the rest of the run.
+
+**Tests.** `ingest_small_payloads_are_written_in_batches`: the body round-trips and is refused
+when truncated, padded, empty, over 64 items, over 256 KiB an item or 4 MiB in all, or when a
+size lies; item results map to `put-blob`'s answers (`Exists`, `Exhausted`, refusals); with one
+request in flight a lone write goes alone and the seven queued behind it go together, one of
+them failing alone; and a 64-thread run through the batcher equals the serial run (report,
+manifest lines, blobs) while the flaky blob is the only write sent more than once.
+
+**Going live.** Data Worker first (a willowgraysen plan/apply with no run live: it rotates
+`DATA_KEY`), then the runner image and its pin. A new runner against the old Data Worker falls
+back to single writes after one refused request.
