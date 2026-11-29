@@ -1408,11 +1408,16 @@ impl Ingest {
                         rec.scaleway_volumes = status.volumes;
                         scaleway::mark_started(&mut rec);
                     }
-                    _ => {
+                    other => {
+                        // Say why: the broker's refusal, or an answer without a server.
+                        let why = match other {
+                            Err(e) => e.to_string(),
+                            Ok(_) => "the broker answered without a server for this run".into(),
+                        };
                         scaleway::mark_start_failed(&mut rec);
                         save_run(env, &rec).await?;
                         return Err(bad(format!(
-                            "Scaleway launch could not be confirmed. Follow data_ingest_status for cleanup of {}.",
+                            "Scaleway launch could not be confirmed ({why}). Follow data_ingest_status for cleanup of {}.",
                             rec.run
                         )));
                     }

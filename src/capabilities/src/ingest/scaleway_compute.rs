@@ -294,8 +294,10 @@ pub(super) async fn command(
         &serde_json::to_value(command)?,
     )
     .await
-    .map_err(|_| {
-        bad("the instance's Scaleway compute broker is unavailable or rejected the operation")
+    .map_err(|e| {
+        bad(format!(
+            "the instance's Scaleway compute broker is unavailable or rejected the operation: {e}"
+        ))
     })?;
     Ok((origin, serde_json::from_str(&result)?))
 }

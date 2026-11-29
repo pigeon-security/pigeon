@@ -45,6 +45,26 @@ fn failed(what: &str, status: u16) -> Error {
     bad(format!("{what} failed ({status})"))
 }
 
+/// As [`failed`], with Scaleway's own reason: its `type` and `message` (as quota or permission
+/// errors give them), printable ASCII only and at most 200 characters, never an id or token.
+fn failed_with(what: &str, status: u16, body: &str) -> Error {
+    let v = parse(body);
+    let reason: String = [v["type"].as_str(), v["message"].as_str()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(": ")
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(200)
+        .collect();
+    if reason.trim().is_empty() {
+        failed(what, status)
+    } else {
+        bad(format!("{what} failed ({status}): {}", reason.trim()))
+    }
+}
+
 // ---- Scaleway ----
 
 const SCW_API: &str = "https://api.scaleway.com";
@@ -102,7 +122,7 @@ pub async fn scw_create(secret: &str, zone: &str, body: &Value) -> Result<Scalew
     )
     .await?;
     if !(200..300).contains(&s) {
-        return Err(failed("creating the server", s));
+        return Err(failed_with("creating the server", s, &t));
     }
     scw_resources(&parse(&t)["server"])
 }
@@ -199,7 +219,7 @@ pub async fn scw_find_created(
 /// Sets the server's cloud-init user data.
 pub async fn scw_user_data(secret: &str, zone: &str, id: &str, user_data: &str) -> Result<()> {
     let url = format!("{SCW_API}{}", hosts::scaleway_user_data_path(zone, id));
-    let (s, _) = http(
+    let (s, t) = http(
         Method::Patch,
         &url,
         &scw_auth(secret),
@@ -209,14 +229,14 @@ pub async fn scw_user_data(secret: &str, zone: &str, id: &str, user_data: &str) 
     if (200..300).contains(&s) {
         Ok(())
     } else {
-        Err(bad(format!("setting the server's user data failed ({s})")))
+        Err(failed_with("setting the server's user data", s, &t))
     }
 }
 
 /// Posts an action body (`poweron` or `terminate`). A server already gone is fine for terminate.
 pub async fn scw_action(secret: &str, zone: &str, id: &str, body: &Value) -> Result<()> {
     let url = format!("{SCW_API}{}", hosts::scaleway_action_path(zone, id));
-    let (s, _) = http(
+    let (s, t) = http(
         Method::Post,
         &url,
         &scw_auth(secret),
@@ -226,7 +246,7 @@ pub async fn scw_action(secret: &str, zone: &str, id: &str, body: &Value) -> Res
     if (200..300).contains(&s) || (s == 404 && body["action"] == "terminate") {
         Ok(())
     } else {
-        Err(failed("the server action", s))
+        Err(failed_with("the server action", s, &t))
     }
 }
 

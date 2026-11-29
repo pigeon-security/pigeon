@@ -143,8 +143,40 @@ pub async fn data_post(
     if (200..300).contains(&s) {
         Ok(t)
     } else {
-        Err(bad(format!("the data Worker rejected the request ({s})")))
+        Err(bad(format!(
+            "the data Worker rejected the request ({s}{})",
+            refusal_reason(&t)
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default()
+        )))
     }
+}
+
+/// The short reason a data Worker refusal gives: its JSON `error` (or `state`), or the first
+/// line of a plain-text body, printable ASCII only and at most 200 characters, cut before any
+/// URL or query so no signed link or upload id is repeated.
+pub(crate) fn refusal_reason(body: &str) -> Option<String> {
+    let raw = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v["error"]
+                .as_str()
+                .or_else(|| v["state"].as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.lines().next().unwrap_or_default().to_string());
+    let cut = ["http://", "https://", "?"]
+        .iter()
+        .filter_map(|m| raw.find(m))
+        .min()
+        .unwrap_or(raw.len());
+    let reason: String = raw[..cut]
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(200)
+        .collect();
+    let reason = reason.trim().to_string();
+    (!reason.is_empty()).then_some(reason)
 }
 
 /// A one-line note for a host that has no VM state to read.
