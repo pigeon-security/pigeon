@@ -409,9 +409,16 @@ pub async fn account_is_shared(env: &Env, account: &str) -> Result<bool> {
 
 pub async fn group(env: &Env, account: &str) -> Result<Option<Group>> {
     let raw = directory(env, "setting.get", json!({"key": key(account)})).await?;
-    raw.as_str()
-        .map(|text| serde_json::from_str(text).map_err(Into::into))
-        .transpose()
+    let group: Option<Group> = raw.as_str().map(serde_json::from_str).transpose()?;
+    if group
+        .as_ref()
+        .is_some_and(|group| group.account_id != account)
+    {
+        return Err(bad(
+            "The shared account inventory does not match its account.",
+        ));
+    }
+    Ok(group)
 }
 
 pub fn bad(reason: impl Into<String>) -> Error {

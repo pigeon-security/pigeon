@@ -1888,6 +1888,14 @@ impl Directory {
                         }
                     }
                 }
+                if self
+                    .setting_value(&crate::linked::revoke_key(account), t)?
+                    .is_some_and(|lease| !lease.is_empty())
+                {
+                    return Ok(json!(
+                        "An OAuth unlink is completing in this account. Review the admission again."
+                    ));
+                }
                 let key = tenancy::key(account);
                 let mut group: tenancy::Group = self
                     .setting_value(&key, t)?

@@ -1538,10 +1538,6 @@ impl Instances {
                     mounts,
                     ..
                 } => {
-                    if shared_token.is_some() && workers::exists(account, name).await? != *replaces
-                    {
-                        return Err(bad("The shared Worker changed since the approved plan."));
-                    }
                     let mut bindings = Vec::new();
                     if let Some(bucket) = bucket {
                         if shared_token.is_some() {
@@ -1641,6 +1637,10 @@ impl Instances {
                         });
                         site_mount::wrap(&module)
                     };
+                    if shared_token.is_some() && workers::exists(account, name).await? != *replaces
+                    {
+                        return Err(bad("The shared Worker changed since the approved plan."));
+                    }
                     match data {
                         // The store inline: the site module beside the data Worker's build.
                         Some(data) => {
