@@ -401,10 +401,10 @@ pub fn private_domains(managed: &serde_json::Value, custom: &serde_json::Value) 
         && custom["domains"].as_array().is_some_and(Vec::is_empty)
 }
 
-/// Verify a protected site's bucket has no independent provider-managed public routes.
+/// Verify the bucket has no independent provider-managed public routes.
 pub async fn require_private_bucket(account: &Account, bucket: &Bucket) -> Result<()> {
-    let unavailable = |_| Error::RustError("could not verify protected site bucket privacy".into());
-    let token = open(account, "verify protected site bucket")
+    let unavailable = |_| Error::RustError("could not verify bucket privacy".into());
+    let token = open(account, "verify private bucket")
         .await
         .map_err(unavailable)?;
     let headers = bucket_headers(bucket);
@@ -430,7 +430,7 @@ pub async fn require_private_bucket(account: &Account, bucket: &Bucket) -> Resul
         .map_err(unavailable)?;
         if !private_domains(&managed, &custom) {
             return Err(Error::RustError(
-                "protected site bucket has public access or unknown status".into(),
+                "bucket has public access or unknown status".into(),
             ));
         }
         Ok(())

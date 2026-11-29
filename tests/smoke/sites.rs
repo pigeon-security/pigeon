@@ -3767,3 +3767,118 @@ fn sites_mounted_auth_return_stays_on_the_exact_mount() {
         binding("owner", "docs", "willowgraysen.com")
     );
 }
+
+#[test]
+fn path_mounted_sites_publish_local_assets_and_navigation() {
+    use crate::sites_templates::{Parts, render};
+    use pigeon_core::site_publish::{base_url, mount_prefix};
+
+    let target = |segment: &str| {
+        json!({
+            "kind": "path_mount", "hostname": "example.com", "segment": segment,
+        })
+    };
+    let site = json!({"targets":[target("notes")]});
+    assert_eq!(
+        base_url(&site, "pigeon.dev").as_deref(),
+        Some("https://example.com/notes")
+    );
+    assert_eq!(mount_prefix("https://example.com/notes/"), Some("/notes"));
+    assert_eq!(mount_prefix("https://example.com/"), None);
+    for invalid in ["", "notes/archive", "..", "foo%2fbar", "A", "-x"] {
+        assert_eq!(
+            base_url(&json!({"targets":[target(invalid)]}), "pigeon.dev"),
+            None
+        );
+    }
+    let sites = json!({"targets":[target("notes"), {"kind":"domain","hostname":"example.net"}]});
+    assert_eq!(base_url(&sites, "pigeon.dev"), None);
+
+    let html = |files: &std::collections::BTreeMap<String, (Vec<u8>, &'static str)>, path: &str| {
+        String::from_utf8(files[path].0.clone()).unwrap()
+    };
+    let root = landing_site();
+    let landing = render(
+        &Parts {
+            site_toml: root.site_toml,
+            index: root.index,
+            pages: root.pages,
+            statics: root.statics,
+            base_url: "https://example.com/intro".into(),
+            commit: root.commit,
+            ..Default::default()
+        },
+        &|_, _| true,
+    )
+    .unwrap();
+    let landing_html = html(&landing.files, "index.html");
+    assert!(landing_html.contains("href=\"/intro/assets/pigeon.css\""));
+    assert!(landing_html.contains("href=\"/intro/\""));
+    assert!(landing_html.contains("href=\"#main\""));
+    assert!(html(&landing.files, "assets/pigeon.css").contains("url(\"/intro/mark/head.webp\")"));
+    assert!(!landing.files.contains_key("intro/index.html"));
+
+    let timeline = timeline_site();
+    let timeline = render(
+        &Parts {
+            site_toml: timeline.site_toml,
+            timeline: timeline.timeline,
+            statics: timeline.statics,
+            base_url: "https://example.com/history".into(),
+            commit: timeline.commit,
+            ..Default::default()
+        },
+        &|_, _| true,
+    )
+    .unwrap();
+    assert!(html(&timeline.files, "index.html").contains("href=\"/history/favicon-32.png\""));
+    assert!(html(&timeline.files, "sitemap.xml").contains("https://example.com/history/"));
+
+    let blog = render(&Parts {
+        site_toml: "template = \"blog@1\"\n\n[site]\ntitle = \"Example\"\ndescription = \"Notes.\"\n".into(),
+        posts: vec![("2025-01-02-a.md".into(), "+++\ntitle = \"A\"\ndate = 2025-01-02\naliases = [\"old\"]\n+++\n[Internal](/somewhere/?x=1&y=2) [External](https://elsewhere.test/)\n".into())],
+        statics: ["apple-touch-icon", "favicon-16x16", "favicon-32x32"].iter()
+            .map(|f| format!("assets/images/site/{f}.png")).collect(),
+        base_url: "https://example.com/notes".into(), commit_year: 2025, ..Default::default()
+    }, &|_, _| true).unwrap();
+    let pages: String = blog
+        .files
+        .values()
+        .filter(|(_, kind)| kind.starts_with("text/html"))
+        .map(|(bytes, _)| std::str::from_utf8(bytes).unwrap())
+        .collect();
+    assert!(
+        pages.contains("href=\"/notes/somewhere/?x=1&amp;y=2\""),
+        "{pages}"
+    );
+    assert!(pages.contains("href=\"https://elsewhere.test/\""));
+    assert!(
+        html(&blog.files, "old/index.html").contains("const target = \"https://example.com/notes/")
+    );
+    let manifest: Value = serde_json::from_slice(&blog.files["manifest.json"].0).unwrap();
+    assert_eq!(manifest["start_url"], "/notes/");
+    assert_eq!(manifest["scope"], "/notes/");
+    assert!(html(&blog.files, "sitemap.xml").contains("https://example.com/notes/"));
+    assert!(
+        html(&blog.files, "posts/posts_feed.xml")
+            .contains("https://example.com/notes/posts/posts_feed.xml")
+    );
+}
+
+#[test]
+fn mounted_publishing_checks_the_applied_access_mode_and_bucket() {
+    use pigeon_capabilities::sites_scope::applied_mount_matches;
+    let protected = json!({"id": "example", "site": {"passkeys": {"notes": {}}}});
+    let public = json!({"id": "example"});
+    let site = json!({"name": "notes", "bucket": "notes-release"});
+    let applied = json!({"instance": "example", "site": "notes", "bucket": "notes-release", "protected": true});
+    assert!(applied_mount_matches(&protected, &site, &applied));
+    assert!(!applied_mount_matches(&public, &site, &applied));
+    let mut old = applied.clone();
+    old["protected"] = json!(false);
+    assert!(!applied_mount_matches(&protected, &site, &old));
+    assert!(applied_mount_matches(&public, &site, &old));
+    old["bucket"] = json!("another-release");
+    assert!(!applied_mount_matches(&public, &site, &old));
+    assert!(!applied_mount_matches(&public, &site, &Value::Null));
+}

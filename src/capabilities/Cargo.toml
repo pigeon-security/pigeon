@@ -24,6 +24,7 @@ wasm-streams = "0.7"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
+lol_html = { version = "2", default-features = false }
 pigeon-ai-agents = { path = "../ai-agents" }
 pigeon-blog = { path = "../blog" }
 pigeon-landing = { path = "../landing" }

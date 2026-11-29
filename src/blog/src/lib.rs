@@ -544,7 +544,10 @@ impl Site {
         }
         for e in self.posts.iter().chain(&self.pages) {
             for a in &e.aliases {
-                out.insert(file_of(&alias_path(a)), (pages::alias(&e.path), html));
+                out.insert(
+                    file_of(&alias_path(a)),
+                    (pages::rendered_alias(self, &e.path), html),
+                );
             }
         }
         out.insert("tags/index.html".into(), (pages::tags(self), html));

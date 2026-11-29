@@ -60,10 +60,34 @@ pub fn site(record: &Value) -> Result<&Value, String> {
     }
 }
 
-/// The site's canonical public URL. An approved direct hostname takes precedence over a
-/// platform subdomain. A linked Worker's preview origin is never used as a canonical URL.
+/// Public path mounts use one lowercase segment, with no escaping or separators.
+pub fn valid_mount_segment(segment: &str) -> bool {
+    (1..=63).contains(&segment.len())
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !segment.starts_with('-')
+        && !segment.ends_with('-')
+}
+
+/// Directory marker written after applying the exact mounted route.
+pub fn applied_mount_key(hostname: &str, segment: &str) -> String {
+    format!("site-mount:{hostname}:{segment}")
+}
+
+/// The site's canonical public base, without a trailing slash.
 pub fn base_url(site: &Value, platform_zone: &str) -> Option<String> {
     let targets = site["targets"].as_array()?;
+    if let Some(target) = targets.iter().find(|target| target["kind"] == "path_mount") {
+        let host = target["hostname"].as_str()?;
+        let segment = target["segment"].as_str()?;
+        return (targets.len() == 1
+            && host.contains('.')
+            && host.len() <= 253
+            && host.split('.').all(valid_mount_segment)
+            && valid_mount_segment(segment))
+        .then(|| format!("https://{host}/{segment}"));
+    }
     if let Some(host) = targets
         .iter()
         .find(|target| matches!(target["kind"].as_str(), Some("domain" | "zone")))
@@ -71,24 +95,30 @@ pub fn base_url(site: &Value, platform_zone: &str) -> Option<String> {
     {
         return Some(format!("https://{host}"));
     }
-
-    let dns_label = |label: &str| {
-        (1..=63).contains(&label.len())
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-    };
     let label = targets
         .iter()
         .find(|target| target["kind"] == "subdomain")?["label"]
         .as_str()?;
-    (dns_label(label)
+    (valid_mount_segment(label)
         && platform_zone.contains('.')
-        && platform_zone.split('.').all(dns_label)
+        && platform_zone.split('.').all(valid_mount_segment)
         && label.len() + 1 + platform_zone.len() <= 253)
         .then(|| format!("https://{label}.{platform_zone}"))
+}
+
+/// The prefix understood by mounted templates, without its boundary slash.
+pub fn mount_prefix(base_url: &str) -> Option<&str> {
+    let (scheme, authority_and_path) = base_url.split_once("://")?;
+    let slash = authority_and_path.find('/')?;
+    if !matches!(scheme, "https" | "http") || slash == 0 {
+        return None;
+    }
+    let path = &authority_and_path[slash..];
+    let prefix = path.strip_suffix('/').unwrap_or(path);
+    prefix
+        .strip_prefix('/')
+        .is_some_and(valid_mount_segment)
+        .then_some(prefix)
 }
 
 /// Identifies the complete release inputs and manifest. An identical deployment is idempotent.

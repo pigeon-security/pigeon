@@ -609,7 +609,10 @@ pub fn files(
     }
     for e in site.posts.iter().chain(&site.pages) {
         for a in &e.aliases {
-            out.insert(file_of(&alias_path(a)), (pages::alias(&e.path), html));
+            out.insert(
+                file_of(&alias_path(a)),
+                (pages::rendered_alias(site, &e.path), html),
+            );
         }
     }
     out.insert("tags/index.html".into(), (tags(site), html));

@@ -160,7 +160,7 @@ impl Service for Sites {
                                 "index": { "type": "string", "description": "The text of content/index.toml, the landing template's home page." },
                                 "timeline": { "type": "string", "description": "The text of content/timeline.toml: the timeline template's data, or blog@2's tracks beside its posts." },
                                 "statics": { "type": "array", "items": { "type": "string" }, "description": "Paths under static/." },
-                                "base_url": { "type": "string", "description": "Such as https://example.com." },
+                                "base_url": { "type": "string", "description": "Canonical base, such as https://example.com or https://example.com/notes." },
                                 "commit": { "type": "string", "description": "The short commit, for the footer." },
                                 "commit_year": { "type": "integer" },
                                 "pin": { "type": "string", "description": "A version requirement such as ^1 or =1.0.0; the newest carried version when omitted." }

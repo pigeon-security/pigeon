@@ -478,7 +478,19 @@ pub fn tag(site: &Site, t: &Tag) -> String {
     shell(site, &b)
 }
 
-/// Zola's redirect page for an alias, pointing at `target`, a root-relative path.
+/// An alias must point inside the mount even in its inline navigation script.
+pub(crate) fn rendered_alias(site: &Site, target: &str) -> String {
+    if site
+        .base_url
+        .split_once("://")
+        .is_some_and(|(_, after)| after.contains('/'))
+    {
+        return alias(&format!("{}{target}", site.base_url));
+    }
+    alias(target)
+}
+
+/// Zola's redirect page for an alias, pointing at `target`.
 pub fn alias(target: &str) -> String {
     format!(
         "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Redirect</title>\n<script>\n  const target = \"{target}\";\n  const hash = window.location.hash || \"\";\n  window.location.replace(target + hash);\n</script>\n<noscript>\n  <meta http-equiv=\"refresh\" content=\"0; url={target}\">\n</noscript>\n<p><a href=\"{target}\">Click here</a> to be redirected.</p>\n"

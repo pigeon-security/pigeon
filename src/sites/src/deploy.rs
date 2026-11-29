@@ -91,11 +91,12 @@ pub fn target(record: &Value, platform_zone: &str) -> std::result::Result<Target
         .as_str()
         .ok_or_else(|| format!("instance {id} has no site"))?;
     let base_url = site_publish::base_url(site, platform_zone)
-        .ok_or_else(|| format!("instance {id}'s site has no hostname to be served at"))?;
+        .ok_or_else(|| format!("instance {id}'s site has no canonical public target"))?;
+    let protected = site_publish::protected(record, site);
     Ok(Target {
         repo,
         account_id: account_id.into(),
-        protected: site_publish::protected(record, site),
+        protected,
         bucket: Bucket {
             name: bucket.to_string(),
             jurisdiction: site["jurisdiction"].as_str().map(str::to_string),
@@ -269,7 +270,7 @@ pub async fn rollback(
     };
     let provenance = site_publish::staged(&store, release, &owner).await?;
     ensure_current(env, keys, caller, instance, &record).await?;
-    if target.protected {
+    if target.protected && site_publish::mount_prefix(&target.base_url).is_none() {
         crate::public::require_protected_origin(
             env,
             keys,
@@ -279,6 +280,8 @@ pub async fn rollback(
             &target.bucket.name,
         )
         .await?;
+    }
+    if target.protected || site_publish::mount_prefix(&target.base_url).is_some() {
         r2::require_private_bucket(&account, &target.bucket).await?;
     }
     site_publish::activate(&store, release).await?;
@@ -427,7 +430,7 @@ async fn publish(
     publish_stage(&mut started, "render");
     ensure_current(env, keys, caller, instance, record).await?;
     let account = linked_account(env, keys, caller, instance, &t, record).await?;
-    if t.protected {
+    if t.protected && site_publish::mount_prefix(&t.base_url).is_none() {
         crate::public::require_protected_origin(
             env,
             keys,
@@ -437,6 +440,8 @@ async fn publish(
             &t.bucket.name,
         )
         .await?;
+    }
+    if t.protected || site_publish::mount_prefix(&t.base_url).is_some() {
         r2::require_private_bucket(&account, &t.bucket).await?;
     }
     publish_stage(&mut started, "storage_preflight");

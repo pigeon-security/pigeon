@@ -10,6 +10,9 @@
 //!
 //! Pure, and free of `crate::` paths, so the smoke suite compiles this file natively.
 
+#[path = "mount.rs"]
+mod mount;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A template this build can render.
@@ -122,7 +125,7 @@ pub fn render(
     allows: &dyn Fn(Template, &str) -> bool,
 ) -> Result<Rendered, Vec<Problem>> {
     let kind = Template::of(&parts.site_toml);
-    match kind {
+    let outcome: Result<Rendered, Vec<Problem>> = match kind {
         Template::Blog => {
             let input = pigeon_blog::Input {
                 site_toml: parts.site_toml.clone(),
@@ -211,7 +214,10 @@ pub fn render(
                         .collect()
                 })
         }
-    }
+    };
+    let mut rendered = outcome?;
+    mount::apply(&mut rendered, &parts.base_url).map_err(|problem| vec![problem])?;
+    Ok(rendered)
 }
 
 /// A repository's files sorted by the template its `.pigeon/site.toml` names.
