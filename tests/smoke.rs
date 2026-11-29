@@ -150,6 +150,9 @@ mod sites;
 /// compiles the one file natively.
 #[path = "../src/sites/src/templates.rs"]
 mod sites_templates;
+/// Shared-account Sites plan and ownership isolation.
+#[path = "smoke/tenancy.rs"]
+mod tenancy;
 
 /// A number in `v`, or NaN when it is none.
 fn num_of(v: &Value) -> f64 {

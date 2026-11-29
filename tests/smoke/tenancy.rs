@@ -1,0 +1,257 @@
+use pigeon_capabilities::instances::{
+    plan::{self, Ledger, Observed, SeenDomain, Step},
+    record::Instance,
+};
+use serde_json::json;
+
+fn tenant(id: &str, account: &str, worker: &str, bucket: &str, hostname: &str) -> Instance {
+    serde_json::from_value(json!({
+        "id": id,
+        "title": id,
+        "account": {"kind": "linked", "account_id": account},
+        "zones": ["shared.example"],
+        "repo": {"kind": "github", "full_name": format!("fixture/{id}")},
+        "site": {"publishing": {"state": "enabled", "site": "public"}},
+        "worker": worker,
+        "sites": [
+            {"name": "public", "bucket": bucket, "targets": [{"kind": "domain", "hostname": hostname}]}
+        ],
+        "version": 1
+    })).unwrap()
+}
+
+fn empty_account(account: &str, hostname: &str) -> Observed {
+    Observed {
+        account_id: account.into(),
+        bucket_exists: false,
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
+        worker_exists: false,
+        workers_dev: None,
+        account_subdomain: None,
+        domains: vec![SeenDomain {
+            hostname: hostname.into(),
+            zone_id: Some("approved-zone".into()),
+            service: None,
+        }],
+        subdomains: Vec::new(),
+    }
+}
+
+#[test]
+fn shared_sites_planner_does_not_adopt_an_unowned_sibling_resource() {
+    let account = "a".repeat(32);
+    let requested = tenant("a", &account, "worker-a", "bucket-a", "a.shared.example");
+    let mut seen = empty_account(&account, "a.shared.example");
+    let ledger = Ledger::default();
+
+    let clean = plan::plan(&requested, &seen, &ledger, None);
+    assert!(clean.iter().all(|step| !step.stops()));
+    assert!(clean.iter().any(|step| matches!(step,
+        Step::AttachDomain { worker, hostname, .. }
+        if worker == "worker-a" && hostname == "a.shared.example")));
+    let approved = plan::digest(&requested, &account, &clean);
+
+    seen.bucket_exists = true;
+    seen.worker_exists = true;
+    seen.domains[0].service = Some("worker-b".into());
+    let observed = plan::plan(&requested, &seen, &ledger, None);
+    // A wider credential does not establish ownership. Provider names that
+    // appear after approval invalidate the plan and are never adopted.
+    assert!(observed.iter().any(Step::stops));
+    assert_ne!(plan::digest(&requested, &account, &observed), approved);
+    assert!(observed.iter().all(|step| !matches!(
+        step,
+        Step::AttachDomain { .. } | Step::UploadWorker { .. } | Step::CreateBucket { .. }
+    )));
+}
+
+fn shared(record: Instance) -> Instance {
+    let mut value = serde_json::to_value(record).unwrap();
+    value["shared_sites"] = json!(true);
+    serde_json::from_value(value).unwrap()
+}
+
+fn initial_plan(record: &Instance, account: &str, hostname: &str) -> Vec<Step> {
+    plan::plan(
+        record,
+        &empty_account(account, hostname),
+        &Ledger::default(),
+        None,
+    )
+}
+
+#[test]
+fn shared_sites_inventory_claims_are_exact_and_account_bound() {
+    use pigeon_capabilities::instances::tenancy::Group;
+
+    let account = "a".repeat(32);
+    let north = shared(tenant(
+        "north",
+        &account,
+        "node-north",
+        "site-north",
+        "north.shared.example",
+    ));
+    let south = shared(tenant(
+        "south",
+        &account,
+        "node-south",
+        "site-south",
+        "south.shared.example",
+    ));
+    let mut inventory = Group::new(account.clone());
+    let revision = inventory.revision;
+    inventory.admit(&north.id, revision).unwrap();
+    // Two administrators seeing the same revision cannot both update the group.
+    assert!(inventory.admit(&south.id, revision).is_err());
+    inventory.admit(&south.id, inventory.revision).unwrap();
+
+    let steps = initial_plan(&north, &account, "north.shared.example");
+    let proof = inventory.prepare(&north, &steps).unwrap();
+    let resources: Vec<&str> = proof
+        .resources
+        .iter()
+        .map(|resource| resource.id.as_str())
+        .collect();
+    assert!(resources.contains(&"node-north"));
+    assert!(resources.contains(&"site-north"));
+    assert!(resources.contains(&"north.shared.example"));
+
+    let foreign = shared(tenant(
+        "north",
+        &"b".repeat(32),
+        "node-north",
+        "site-north",
+        "north.shared.example",
+    ));
+    assert!(inventory.prepare(&foreign, &steps).is_err());
+
+    // A crafted provider operation cannot gain authority just because the user
+    // has a separate OAuth link to the same account.
+    let mut grafted = steps.clone();
+    grafted.push(Step::AttachDomain {
+        hostname: "south.shared.example".into(),
+        zone_id: "approved-zone".into(),
+        worker: "node-south".into(),
+    });
+    assert!(inventory.prepare(&north, &grafted).is_err());
+    let mut non_sites = steps.clone();
+    non_sites.push(Step::CreateDatabase {
+        name: "sibling-data".into(),
+    });
+    assert!(inventory.prepare(&north, &non_sites).is_err());
+    let dedicated = tenant(
+        "north",
+        &account,
+        "node-north",
+        "site-north",
+        "north.shared.example",
+    );
+    assert!(inventory.prepare(&dedicated, &steps).is_err());
+
+    inventory.reserve(&north, &proof, "north-apply").unwrap();
+    assert!(inventory.finish("north-apply"));
+    let south_steps = initial_plan(&south, &account, "south.shared.example");
+    let legitimate = inventory.prepare(&south, &south_steps).unwrap();
+
+    let mut expanded = legitimate.clone();
+    expanded.resources.push(proof.resources[0].clone());
+    assert!(
+        inventory
+            .reserve(&south, &expanded, "expanded-apply")
+            .is_err()
+    );
+
+    // Any of the three account-relative identities is enough to block the
+    // sibling, including a claimed resource the provider no longer lists.
+    for (worker, bucket, hostname) in [
+        ("node-north", "site-south", "south.shared.example"),
+        ("node-south", "site-north", "south.shared.example"),
+        ("node-south", "site-south", "north.shared.example"),
+    ] {
+        let sibling = shared(tenant("south", &account, worker, bucket, hostname));
+        assert!(
+            inventory
+                .prepare(&sibling, &initial_plan(&sibling, &account, hostname))
+                .is_err()
+        );
+    }
+    // Both instances can still use the same logical site name; it is the
+    // provider resource footprint that must be disjoint.
+    assert_eq!(north.sites[0].name, south.sites[0].name);
+    inventory
+        .reserve(&south, &legitimate, "south-apply")
+        .unwrap();
+    assert!(inventory.finish("south-apply"));
+}
+
+#[test]
+fn shared_sites_two_reviewed_applies_cannot_race_or_replay() {
+    use pigeon_capabilities::instances::tenancy::Group;
+
+    let account = "c".repeat(32);
+    let north = shared(tenant(
+        "north",
+        &account,
+        "node-north",
+        "site-north",
+        "north.shared.example",
+    ));
+    let south = shared(tenant(
+        "south",
+        &account,
+        "node-south",
+        "site-south",
+        "south.shared.example",
+    ));
+    let mut inventory = Group::new(account.clone());
+    inventory.admit(&north.id, inventory.revision).unwrap();
+    inventory.admit(&south.id, inventory.revision).unwrap();
+
+    let north_steps = initial_plan(&north, &account, "north.shared.example");
+    let south_steps = initial_plan(&south, &account, "south.shared.example");
+    let north_review = inventory.prepare(&north, &north_steps).unwrap();
+    let south_review = inventory.prepare(&south, &south_steps).unwrap();
+
+    let mut stale_record = north.clone();
+    stale_record.version += 1;
+    let original_revision = inventory.revision;
+    assert!(
+        inventory
+            .reserve(&stale_record, &north_review, "wrong-record")
+            .is_err()
+    );
+    assert_eq!(inventory.revision, original_revision);
+
+    inventory
+        .reserve(&north, &north_review, "north-winner")
+        .unwrap();
+    let after_reserve = inventory.revision;
+    assert!(
+        inventory
+            .reserve(&south, &south_review, "south-loser")
+            .is_err()
+    );
+    assert!(
+        inventory
+            .reserve(&north, &north_review, "north-replay")
+            .is_err()
+    );
+    assert!(!inventory.finish("south-loser"));
+    assert_eq!(inventory.revision, after_reserve);
+    assert!(inventory.finish("north-winner"));
+    assert!(!inventory.finish("north-winner"));
+
+    assert!(
+        inventory
+            .reserve(&south, &south_review, "south-stale")
+            .is_err()
+    );
+    let refreshed = inventory.prepare(&south, &south_steps).unwrap();
+    inventory
+        .reserve(&south, &refreshed, "south-fresh")
+        .unwrap();
+    assert!(!inventory.finish("north-winner"));
+    assert!(inventory.finish("south-fresh"));
+}
