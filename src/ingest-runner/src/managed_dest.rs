@@ -452,6 +452,28 @@ impl Dest for ManagedDest {
         Ok(answer.known)
     }
 
+    fn transform_links(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<Vec<pigeon_ingest::transform_links::Found>>, Error> {
+        use pigeon_ingest::transform_links::{LinksMany, LinksReply, MANY, MANY_REPLY};
+        if keys.is_empty() || keys.len() > MANY {
+            return Err(Error::Dest("invalid managed transform-links batch".into()));
+        }
+        let body = serde_json::to_vec(&LinksMany {
+            keys: keys.to_vec(),
+        })
+        .map_err(|_| Error::Dest("invalid managed transform-links batch".into()))?;
+        let reply = Self::check(self.request("transform-links", "").send_bytes(&body))?
+            .ok_or_else(|| Error::Dest("managed transform-links batch is unavailable".into()))?;
+        let answer: LinksReply = serde_json::from_slice(&Self::read(reply, MANY_REPLY)?)
+            .map_err(|_| Error::Dest("invalid managed transform-links reply".into()))?;
+        if answer.found.len() != keys.len() {
+            return Err(Error::Dest("invalid managed transform-links reply".into()));
+        }
+        Ok(answer.found)
+    }
+
     fn parts_in_flight_max(&self) -> u64 {
         self.parts.max()
     }

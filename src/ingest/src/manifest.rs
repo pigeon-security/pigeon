@@ -94,6 +94,11 @@ pub struct JobSpec {
     /// size as a stored sighting; docs/plans/ingest-retry.md).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revalidate: bool,
+    /// Link each original to the pigeon-cli transform output the index holds of it, and with
+    /// `skip_transformed` leave unread those with an exact link (docs/plans/transform-links.md).
+    /// None for older jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_links: Option<crate::transform_links::TransformLinks>,
 }
 
 /// One shard of a sharded run: the keys whose [`crate::shard::shard_of`] is `index` of `count`.
@@ -244,6 +249,10 @@ pub struct ManifestLine {
     /// otherwise, and in older runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_opened: Option<crate::archive::NotOpened>,
+    /// A listed original's links to transform outputs (docs/plans/transform-links.md), exact
+    /// first. Absent when it has none, and in older runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transform: Vec<crate::transform_links::Link>,
 }
 
 /// Counters of a run, in the status, checkpoint and report.
@@ -276,6 +285,22 @@ pub struct Counters {
     /// older runs.
     #[serde(default)]
     pub containers_kept: u64,
+    /// Originals linked to a transform output by their own name (docs/plans/transform-links.md).
+    /// These five are absent in older runs and in runs without `transform_links`.
+    #[serde(default)]
+    pub transform_exact: u64,
+    /// Originals whose only links are ambiguous (a collision name).
+    #[serde(default)]
+    pub transform_ambiguous: u64,
+    /// Originals not read because they have an exact link (`skip_transformed`): also counted in
+    /// `skipped`.
+    #[serde(default)]
+    pub transform_skipped: u64,
+    #[serde(default)]
+    pub transform_skipped_bytes: u64,
+    /// Originals of a kind pigeon-cli transformed with no transform output found.
+    #[serde(default)]
+    pub transform_none: u64,
 }
 
 /// Where a run can resume from.

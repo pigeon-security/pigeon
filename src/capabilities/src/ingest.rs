@@ -48,6 +48,7 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
             "continue",
             "only",
             "revalidate",
+            "transform_links",
             "max_live_bytes",
             "shards",
             "dry_run",
@@ -339,6 +340,32 @@ pub async fn runs(env: &Env, instance: &str) -> Result<Vec<RunRecord>> {
     out.extend(digitalocean::runs(env, instance).await?);
     out.sort_by_key(|record| record.started_ms);
     Ok(out)
+}
+
+/// `data_ingest_plan`'s `transform_links` argument, each named bucket resolved to the source
+/// accounts of the instance's live runs that ingested it (docs/plans/transform-links.md).
+pub(crate) async fn transform_links_arg(
+    env: &Env,
+    instance: &str,
+    arg: &Value,
+) -> Result<Option<pigeon_ingest::transform_links::TransformLinks>> {
+    let live: Vec<(String, String)> = runs(env, instance)
+        .await?
+        .into_iter()
+        .filter(|r| !r.dry_run)
+        .map(|r| (r.bucket, r.source))
+        .collect();
+    pigeon_ingest::transform_links::resolve(Some(arg), &live).map_err(bad)
+}
+
+/// Refuses `transform_links` on a plan that does not take it (only DigitalOcean runs do).
+pub(crate) fn no_transform_links(args: &Value) -> Result<()> {
+    if args.get("transform_links").is_some_and(|v| !v.is_null()) {
+        return Err(bad(
+            "transform_links is for DigitalOcean connections only for now.",
+        ));
+    }
+    Ok(())
 }
 
 async fn run_of(env: &Env, instance: &str, run: &str) -> Result<RunRecord> {
@@ -648,6 +675,7 @@ impl Ingest {
         } else {
             None
         };
+        no_transform_links(args)?;
         let managed_account = managed.map(|config| config.account(instance));
         let managed_id = managed_account.as_ref().map(Account::id);
         let store_bucket = crate::data_store::store_name(&record);
@@ -1856,6 +1884,7 @@ impl Capability for Ingest {
                     "continue": { "type": "string", "description": "The id of a stopped run (by its deadline, a stop or a spent grant) to continue from its checkpoint, with the same source, prefix and dry-run setting. Needs a new approval; the continuation gets a new run id." },
                     "only": { "description": "With continue naming an ended run: \"failed\" makes a new run that retries only the objects that failed in that run or the runs it continues (a sharded run: in any shard) and that no later run took, up to 2,000 at a time; \"too_large\" one that takes only the objects that live run skipped as too large (over 16 MiB), once large-file uploads pass data_ingest_multipart_check; [\"failed\", \"too_large\"] both. Backblaze connections, and Scaleway ones with host \"cloudflare\", only.", "anyOf": [ { "type": "string", "enum": ["failed", "too_large"] }, { "type": "array", "items": { "type": "string", "enum": ["failed", "too_large"] } } ] },
                     "revalidate": { "type": "boolean", "description": "Cloudflare Container runs only (Backblaze, or Scaleway with host \"cloudflare\"): read and hash every object, even those the index knows unchanged (same key, ETag and size as a stored sighting). Default false." },
+                    "transform_links": { "type": "object", "description": "DigitalOcean connections: link each original by name to the pigeon-cli transform output the index holds of it (docs/plans/transform-links.md). `buckets`: transform buckets an earlier live run of this instance ingested. `policy`: \"link\" (default) reads and copies every original and records its links; \"skip_transformed\" leaves unread each original with an exact link (skipped, flag transformed). A continuation keeps its run's setting.", "properties": { "buckets": { "type": "array", "items": { "type": "string" } }, "policy": { "type": "string", "enum": ["link", "skip_transformed"] } }, "required": ["buckets"] },
                     "commit": { "type": "string", "description": "A full commit id to build the runner from; default this Worker's own." },
                     "scratch_gib": { "type": "integer", "description": "Size of the dedicated DigitalOcean scratch volume (default 32 GiB)." },
                     "max_minutes": { "type": "integer", "description": "DigitalOcean only: override the computed deadline (1.5 times the slow estimate plus 10 minutes), 10 to 1440 minutes." },

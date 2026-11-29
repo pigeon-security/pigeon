@@ -91,6 +91,11 @@ pub fn add_counters(all: &[&Counters]) -> Counters {
         c.containers_kept += n.containers_kept;
         c.unchanged += n.unchanged;
         c.unchanged_bytes += n.unchanged_bytes;
+        c.transform_exact += n.transform_exact;
+        c.transform_ambiguous += n.transform_ambiguous;
+        c.transform_skipped += n.transform_skipped;
+        c.transform_skipped_bytes += n.transform_skipped_bytes;
+        c.transform_none += n.transform_none;
     }
     c
 }

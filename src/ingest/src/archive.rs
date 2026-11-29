@@ -55,6 +55,10 @@ pub enum Flag {
     /// Larger than the destination takes in this run (`job.skip_over`): not read, listed in
     /// the report.
     TooLarge,
+    /// An original with an exact link to its pigeon-cli transform output, in a run that skips
+    /// those (`transform_links.policy` `skip_transformed`): not read
+    /// (docs/plans/transform-links.md).
+    Transformed,
 }
 
 /// Whether `head` starts like a zip archive (a local file header or an empty archive's end

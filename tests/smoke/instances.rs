@@ -6700,6 +6700,7 @@ fn scaleway_canary_job() -> pigeon_ingest::manifest::JobSpec {
         only_over: None,
         only_keys: None,
         revalidate: false,
+        transform_links: None,
     }
 }
 

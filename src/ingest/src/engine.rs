@@ -23,6 +23,7 @@ use crate::manifest::{
 };
 use crate::metrics::{Hasher, Kind, Metrics, hamming, normalise};
 use crate::timing::{Peak, Stage, Stages};
+use crate::transform_links::{Found, Link, Policy, Strength, strength};
 use crate::unchanged::Known;
 use crate::{Error, blob_key};
 
@@ -98,6 +99,12 @@ pub trait Dest: Sync {
         keys: &[String],
     ) -> Result<Vec<Option<Known>>, Error> {
         Ok(vec![None; keys.len()])
+    }
+    /// The transform outputs the index holds among the candidates of each of `keys` (the run's
+    /// own source), in order (docs/plans/transform-links.md). The default has no index: an
+    /// error, so nothing is linked and every object is read.
+    fn transform_links(&self, _keys: &[String]) -> Result<Vec<Vec<Found>>, Error> {
+        Err(Error::Dest("transform links are not available".into()))
     }
     /// The most multipart parts it has had uploading at once, for the run's timings. None
     /// counted by default.
@@ -452,6 +459,12 @@ struct Shared {
     memory: Arc<AtomicU64>,
     /// Index lookups that failed in a row.
     index_strikes: AtomicU32,
+    /// Transform-link lookups that failed in a row.
+    link_strikes: AtomicU32,
+    /// The transform links of listed objects not yet recorded, by key: an entry (possibly empty)
+    /// for each object of a transformable kind whose lookup answered
+    /// (docs/plans/transform-links.md).
+    links: Mutex<HashMap<String, Vec<Link>>>,
     /// Live progress, status and log lines (docs/plans/ingest-stall.md).
     watch: Arc<crate::watch::Watch>,
 }
@@ -462,8 +475,24 @@ impl Shared {
             stages: Stages::new(),
             memory: Arc::new(AtomicU64::new(0)),
             index_strikes: AtomicU32::new(0),
+            link_strikes: AtomicU32::new(0),
+            links: Mutex::new(HashMap::new()),
             watch,
         }
+    }
+
+    /// Whether the run skips the object at `key` unread: it has an exact transform link and the
+    /// job's policy is `skip_transformed`.
+    fn transformed(&self, r: &Run<'_>, key: &str) -> bool {
+        r.job
+            .transform_links
+            .as_ref()
+            .is_some_and(|t| t.policy == Policy::SkipTransformed)
+            && self.links.lock().is_ok_and(|links| {
+                links
+                    .get(key)
+                    .is_some_and(|l| strength(l) == Some(Strength::Exact))
+            })
     }
 
     /// Times `f` as one pass of `stage` over `bytes`.
@@ -775,6 +804,48 @@ fn known_of<'o>(
         }
     }
     out
+}
+
+/// Looks up the transform links of `objects` that are not `known` unchanged and have candidates,
+/// and keeps them in `sh.links` for their lines (docs/plans/transform-links.md): asked in
+/// batches, one round trip each. Nothing when the job has no `transform_links`, or after
+/// [`INDEX_STRIKES`] failed lookups in a row; a failed batch links nothing, so its objects are
+/// read as before.
+fn links_of<'o>(
+    r: &Run<'_>,
+    sh: &Shared,
+    objects: impl Iterator<Item = &'o Object>,
+    known: &HashMap<String, Known>,
+) {
+    if r.job.transform_links.is_none() {
+        return;
+    }
+    let asked: Vec<&Object> = objects
+        .filter(|o| {
+            !known.contains_key(&o.key) && !crate::transform_links::candidates(&o.key).is_empty()
+        })
+        .collect();
+    for chunk in asked.chunks(crate::transform_links::MANY) {
+        if sh.link_strikes.load(Ordering::SeqCst) >= INDEX_STRIKES {
+            break;
+        }
+        let keys: Vec<String> = chunk.iter().map(|o| o.key.clone()).collect();
+        let answer = sh.timed(r, Stage::Lookup, 0, || r.dest.transform_links(&keys));
+        match answer {
+            Ok(found) if found.len() == chunk.len() => {
+                sh.link_strikes.store(0, Ordering::SeqCst);
+                if let Ok(mut links) = sh.links.lock() {
+                    for (key, f) in keys.into_iter().zip(found) {
+                        let l = crate::transform_links::links(&key, &f);
+                        links.insert(key, l);
+                    }
+                }
+            }
+            _ => {
+                sh.link_strikes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 /// The metrics a known unchanged object records, as its first reading found them.
@@ -1722,15 +1793,43 @@ impl<'r, 'a> Engine<'r, 'a> {
             error,
             at_ms: self.r.clock.now_ms(),
             not_opened: None,
+            transform: Vec::new(),
+        }
+    }
+
+    /// Gives a listed object's line the transform links its lookup found, and counts them
+    /// (docs/plans/transform-links.md).
+    fn link_line(&mut self, line: &mut ManifestLine) {
+        if self.r.job.transform_links.is_none() {
+            return;
+        }
+        let found = self
+            .sh
+            .links
+            .lock()
+            .ok()
+            .and_then(|mut links| links.remove(&line.origin.key));
+        if let Some(links) = found {
+            match strength(&links) {
+                Some(Strength::Exact) => self.counters.transform_exact += 1,
+                Some(Strength::Ambiguous) => self.counters.transform_ambiguous += 1,
+                None => self.counters.transform_none += 1,
+            }
+            line.transform = links;
+        }
+        if line.flags.contains(&Flag::Transformed) {
+            self.counters.transform_skipped += 1;
+            self.counters.transform_skipped_bytes += line.size;
         }
     }
 
     /// Keeps a line, counting it. Answers its index in the open part.
-    fn push_line(&mut self, line: ManifestLine, not_opened: bool) -> usize {
+    fn push_line(&mut self, mut line: ManifestLine, not_opened: bool) -> usize {
         if line.member.is_some() {
             self.counters.members += 1;
         } else {
             self.counters.files += 1;
+            self.link_line(&mut line);
         }
         match line.verdict {
             Verdict::Upload => {
@@ -2117,20 +2216,24 @@ impl<'r, 'a> Engine<'r, 'a> {
     fn object(&mut self, obj: &Object) {
         let r = self.r;
         if too_large(r, obj.size) {
-            self.object_too_large(obj);
+            self.object_skipped(obj, Flag::TooLarge);
+            return;
+        }
+        if self.sh.transformed(r, &obj.key) {
+            self.object_skipped(obj, Flag::Transformed);
             return;
         }
         let staged = retry(|| stage(r, self.sh, &obj.key, obj.size));
         self.object_staged(obj, staged);
     }
 
-    /// Records a listed object too large for this run, without reading it.
-    fn object_too_large(&mut self, obj: &Object) {
+    /// Records a listed object this run does not read (too large, or transformed), with `flag`.
+    fn object_skipped(&mut self, obj: &Object, flag: Flag) {
         let origin = self.origin_of(obj);
         let item = top_item(&origin, obj);
         self.counters.listed += 1;
         self.counters.listed_bytes += obj.size;
-        self.skip(&item, vec![Flag::TooLarge]);
+        self.skip(&item, vec![flag]);
         self.after_key = Some(obj.key.clone());
     }
 
@@ -2713,8 +2816,15 @@ impl<'r, 'a> Engine<'r, 'a> {
             }
             let (obj, staged, _) = entry.remove();
             let Some(staged) = staged else { break };
-            if too_large(self.r, obj.size) {
-                let skipped = Outcome::Skipped(vec![Flag::TooLarge]);
+            let unread = if too_large(self.r, obj.size) {
+                Some(Flag::TooLarge)
+            } else if self.sh.transformed(self.r, &obj.key) {
+                Some(Flag::Transformed)
+            } else {
+                None
+            };
+            if let Some(flag) = unread {
+                let skipped = Outcome::Skipped(vec![flag]);
                 flow.pending
                     .push_back(Pending::plain(seq, obj, 0, skipped, Upload::None));
                 self.drain(&mut flow.pending)?;
@@ -2865,7 +2975,8 @@ impl<'r, 'a> Engine<'r, 'a> {
                 let Some((obj, known)) = queue.pop_front() else {
                     break;
                 };
-                let cheap = known.is_some() || too_large(r, obj.size);
+                let cheap =
+                    known.is_some() || too_large(r, obj.size) || self.sh.transformed(r, &obj.key);
                 if cheap {
                     flow.reading.insert(
                         next_seq,
@@ -3050,6 +3161,12 @@ impl<'r, 'a> Engine<'r, 'a> {
                             sh,
                             p.objects.iter().filter(|o| wanted(r, after.as_deref(), o)),
                         );
+                        links_of(
+                            r,
+                            sh,
+                            p.objects.iter().filter(|o| wanted(r, after.as_deref(), o)),
+                            &known,
+                        );
                         (p, known)
                     });
                     if page_tx.send(page).is_err()
@@ -3216,6 +3333,14 @@ impl<'r, 'a> Engine<'r, 'a> {
                 page.objects
                     .iter()
                     .filter(|o| wanted(r, after.as_deref(), o)),
+            );
+            links_of(
+                r,
+                self.sh,
+                page.objects
+                    .iter()
+                    .filter(|o| wanted(r, after.as_deref(), o)),
+                &known,
             );
             for obj in &page.objects {
                 if r.stop.load(Ordering::SeqCst) {

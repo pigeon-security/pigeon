@@ -249,6 +249,40 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
             }
             Response::from_json(&unchanged::reply(&batch.keys, &rows))
         }
+        // Up to 100 keys of the run's own source: the transform outputs of the job's approved
+        // transform buckets the index holds among each key's candidates, which this Worker
+        // derives itself (docs/plans/transform-links.md). Before the index migration, or when
+        // D1 fails, nothing is found and every object is read.
+        "transform-links" => {
+            use pigeon_ingest::transform_links as links;
+            let Some(body) = bounded_body(req, links::MANY_BODY).await? else {
+                return error(413, "transform-links batch too large");
+            };
+            let Ok(batch) = serde_json::from_slice::<links::LinksMany>(&body) else {
+                return error(400, "invalid transform-links batch");
+            };
+            let option = job_of(&bucket, &grant.run)
+                .await?
+                .and_then(|job| job.transform_links)
+                .filter(links::valid_option);
+            let Some(option) = option.filter(|_| links::valid_request(&batch)) else {
+                return error(403, "transform-links batch outside grant");
+            };
+            let mut rows = Vec::new();
+            if crate::index_ready(env).await {
+                for s in links::statements(&option.sources, &batch.keys) {
+                    match crate::store::rows(env, &s).await {
+                        Ok(found) => rows.extend(found),
+                        Err(e) => {
+                            console_log!("transform-links lookup failed: {e}");
+                            rows.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            Response::from_json(&links::reply(&option.sources, &batch.keys, &rows))
+        }
         "get" if key == pigeon_ingest::manifest::checkpoint_key(&grant.run) => {
             let Some(object) = bucket.get(&key).execute().await? else {
                 return error(404, "checkpoint absent");
@@ -553,20 +587,24 @@ async fn charge_many(env: &Env, grant: &wire::Grant, bytes: u64, writes: u64) ->
     }
 }
 
-/// Whether `batch` asks about the source of run `run`'s job (written by core, never the runner).
-async fn own_source(bucket: &Bucket, run: &str, batch: &unchanged::SightingsMany) -> Result<bool> {
+/// Run `run`'s job, as core wrote it (never the runner); none when absent or unreadable.
+async fn job_of(bucket: &Bucket, run: &str) -> Result<Option<pigeon_ingest::manifest::JobSpec>> {
     let Some(object) = bucket
         .get(pigeon_ingest::manifest::job_key(run))
         .execute()
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(body) = object.body() else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Ok(job) = serde_json::from_slice::<pigeon_ingest::manifest::JobSpec>(&body.bytes().await?)
-    else {
+    Ok(serde_json::from_slice::<pigeon_ingest::manifest::JobSpec>(&body.bytes().await?).ok())
+}
+
+/// Whether `batch` asks about the source of run `run`'s job (written by core, never the runner).
+async fn own_source(bucket: &Bucket, run: &str, batch: &unchanged::SightingsMany) -> Result<bool> {
+    let Some(job) = job_of(bucket, run).await? else {
         return Ok(false);
     };
     Ok(match &job.source {

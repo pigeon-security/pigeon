@@ -369,6 +369,7 @@ pub(crate) async fn plan(
     record: &Instance,
     args: &Value,
 ) -> Result<Value> {
+    super::no_transform_links(args)?;
     let env = cx.env;
     let caller = cx
         .caller
@@ -853,6 +854,7 @@ pub(crate) async fn plan(
         resume: continued.map(|(_, resume)| resume),
         skip_over: live.and_then(|allowed| allowed.skip_over),
         shard: kept_shard,
+        transform_links: None,
     };
     Ingest::check_current(env, record).await?;
     let payload = payload(&job, &resolved.execution);

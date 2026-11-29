@@ -220,6 +220,11 @@ ON CONFLICT DO NOTHING"
             json!(run),
             json!(l.at_ms),
         ]);
+        // Links to transform outputs (docs/plans/transform-links.md): from the original's blob
+        // when it was read, else from its sighting.
+        for t in &l.transform {
+            hints.push(crate::transform_links::hint_row(l, t, run));
+        }
         if !l.sha256.is_empty() {
             for h in &l.hints {
                 hints.push(vec![

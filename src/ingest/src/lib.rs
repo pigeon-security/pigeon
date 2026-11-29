@@ -28,6 +28,7 @@ pub mod scaleway;
 pub mod shard;
 pub mod source_credentials;
 pub mod timing;
+pub mod transform_links;
 pub mod unchanged;
 pub mod watch;
 

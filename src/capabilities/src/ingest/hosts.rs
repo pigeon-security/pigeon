@@ -119,6 +119,7 @@ pub fn job_spec(i: &JobInputs<'_>) -> JobSpec {
         only_over: None,
         only_keys: None,
         revalidate: false,
+        transform_links: None,
     }
 }
 

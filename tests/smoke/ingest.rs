@@ -255,6 +255,7 @@ fn job(run_id: &str, dry: bool, threads: u32) -> JobSpec {
         only_over: None,
         only_keys: None,
         revalidate: false,
+        transform_links: None,
     }
 }
 
@@ -4788,4 +4789,613 @@ fn managed_source_keys_allow_c1_but_not_ascii_controls() {
         assert!(!valid_read_path(refused), "{refused:?}");
     }
     assert!(!valid_read_path(&"k".repeat(1025)));
+}
+
+mod transform_links {
+    //! Linking an original to pigeon-cli's transform output by name (docs/plans/transform-links.md).
+
+    use pigeon_ingest::transform_links::{
+        Found, InputKind, Strength, candidates, destination_name, links, sanitize_filename,
+        strict_stem, suffixed,
+    };
+
+    /// The verified pairs: an original's key (its folders flattened away by `deduplicate`) and the
+    /// transform output pigeon-cli wrote for it, as found in the transform buckets.
+    const VERIFIED: &[(&str, &str)] = &[
+        (
+            "poisoned/snapshot/Camera/IMG_0869.MOV",
+            "mp4/IMG_0869-e5f20fe8ba318438.mp4",
+        ),
+        (
+            "poisoned/snapshot/dashcam/2025_0419_105516_007965F.MP4",
+            "mp4/2025_0419_105516_007965F-ab8bb561834c3f22.mp4",
+        ),
+        (
+            "poisoned/snapshot/Mail/2017-08-11_Delivery_Notification_for_Item_Avis_de_livraison_pour_l\u{92}article_1.BMP",
+            "jpg/2017-08-11_Delivery_Notification_for_Item_Avis_de_livraison_pour_l\u{92}article_1-35760027383216d7.jpg",
+        ),
+    ];
+
+    fn found(bucket: &str, key: &str) -> Found {
+        Found {
+            bucket: bucket.into(),
+            key: key.into(),
+            sha256: "ab".repeat(32),
+            size: 7,
+        }
+    }
+
+    /// The verified pairs come out of the derivation as each original's first candidate, and link
+    /// exactly.
+    #[test]
+    fn ingest_transform_links_derive_the_verified_pairs() {
+        for (original, output) in VERIFIED {
+            let cands = candidates(original);
+            assert_eq!(cands[0].key, *output, "{original}");
+            assert_eq!(cands[0].suffix, 1);
+            let l = links(original, &[found("wg-snapshot", output)]);
+            assert_eq!(l.len(), 1);
+            assert_eq!(l[0].strength, Strength::Exact);
+            assert_eq!(l[0].key, *output);
+        }
+        // pigeon-cli's own spreadsheet case: strict stem, and the single-output name.
+        assert_eq!(
+            destination_name(
+                "source:xlsx/",
+                "Budget (Normal, Reduced, Crisis).xlsx",
+                InputKind::Xlsx
+            ),
+            "Budget-Normal-Reduced-Crisis-ee7a9c8a4c2e5342.csv"
+        );
+        assert_eq!(
+            candidates("a/b/Budget (Normal, Reduced, Crisis).xlsx")[0].key,
+            "csv/Budget-Normal-Reduced-Crisis-ee7a9c8a4c2e5342.csv"
+        );
+    }
+
+    /// The kind map: an mp4 is both video and audio, `.jpeg` is a jpg also looked for under its own
+    /// folder, unknown and missing extensions have no candidates, and collisions add `-2` to `-5`.
+    #[test]
+    fn ingest_transform_links_candidates_cover_kinds_folders_and_collisions() {
+        let mp4 = candidates("x/clip.mp4");
+        assert!(
+            mp4.iter()
+                .any(|c| c.key.starts_with("mp4/clip-") && c.suffix == 1)
+        );
+        assert!(
+            mp4.iter()
+                .any(|c| c.key.starts_with("opus/clip-") && c.suffix == 1)
+        );
+        // Video and audio read the same folder, so the digest is the same.
+        let digest = |k: &str| {
+            k.rsplit('-')
+                .next()
+                .unwrap()
+                .split('.')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(digest(&mp4[0].key), digest(&mp4[1].key));
+        assert_eq!(mp4.len(), 2 * 5);
+
+        let jpeg = candidates("x/Photo.JPEG");
+        let plain: Vec<_> = jpeg.iter().filter(|c| c.suffix == 1).collect();
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].source_path, "source:jpg/");
+        assert_eq!(plain[1].source_path, "source:jpeg/");
+        assert!(
+            plain
+                .iter()
+                .all(|c| c.key.starts_with("jpg/Photo-") && c.key.ends_with(".jpg"))
+        );
+        assert_eq!(jpeg.len(), 2 * 5);
+        let suffixes: Vec<u32> = jpeg.iter().map(|c| c.suffix).collect();
+        assert_eq!(suffixes, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+        assert_eq!(jpeg[2].relative_path, "Photo-2.JPEG");
+
+        assert_eq!(
+            candidates("x/vector.AI")[0].key.split('/').next(),
+            Some("svg")
+        );
+        assert_eq!(candidates("x/notes.markdown")[0].source_path, "source:md/");
+        assert_eq!(
+            candidates("x/icon.icns")[0].key.split('/').next(),
+            Some("png")
+        );
+        assert!(candidates("x/archive.zip").is_empty());
+        assert!(candidates("x/README").is_empty());
+        assert!(candidates("x/").is_empty());
+        // A key inside a zip is named after the member, as deduplicate named it.
+        assert_eq!(
+            candidates("x/a.zip!inner/IMG_0869.MOV")[0].key,
+            "mp4/IMG_0869-e5f20fe8ba318438.mp4"
+        );
+    }
+
+    /// pigeon-cli's name helpers, ported exactly.
+    #[test]
+    fn ingest_transform_links_port_pigeon_cli_name_helpers() {
+        assert_eq!(sanitize_filename("/a/b/c.txt"), "c.txt");
+        assert_eq!(sanitize_filename(""), "file");
+        let long = format!("{}.jpg", "x".repeat(150));
+        let cut = sanitize_filename(&long);
+        assert_eq!(cut.len(), 100);
+        assert!(cut.ends_with(".jpg"));
+        // Cut on a character boundary.
+        let wide = "é".repeat(80);
+        assert!(sanitize_filename(&wide).len() <= 100);
+        assert_eq!(strict_stem("A B,C"), "A-B-C");
+        assert_eq!(strict_stem("  ,, "), "file");
+        assert_eq!(strict_stem("--x--"), "x");
+        assert_eq!(suffixed("Photo.JPG", 2), "Photo-2.JPG");
+        assert_eq!(suffixed("README", 3), "README-3");
+        assert_eq!(suffixed("a.tar.gz", 2), "a.tar-2.gz");
+    }
+
+    /// A plain-name hit is exact unless a collision name of it was also written; collision hits are
+    /// ambiguous; a hit in each identical bucket links twice.
+    #[test]
+    fn ingest_transform_links_classify_exact_and_ambiguous() {
+        use pigeon_ingest::transform_links::strength;
+        let original = "x/IMG_0869.MOV";
+        let cands = candidates(original);
+        let plain = &cands[0].key;
+        let second = &cands.iter().find(|c| c.suffix == 2).unwrap().key;
+
+        let both = links(original, &[found("b2", plain), found("scw", plain)]);
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|l| l.strength == Strength::Exact));
+
+        let collided = links(original, &[found("b2", plain), found("b2", second)]);
+        assert_eq!(collided.len(), 2);
+        assert!(collided.iter().all(|l| l.strength == Strength::Ambiguous));
+
+        let only_second = links(original, &[found("b2", second)]);
+        assert_eq!(only_second[0].strength, Strength::Ambiguous);
+        assert_eq!(strength(&only_second), Some(Strength::Ambiguous));
+        assert_eq!(strength(&[]), None);
+        // Unrelated keys are ignored.
+        assert!(links(original, &[found("b2", "mp4/other-0000000000000000.mp4")]).is_empty());
+    }
+
+    /// A transform bucket ingested by an earlier run: its outputs, as the index records them.
+    fn transform_bucket(bucket: &str, keys: &[&str]) -> rusqlite::Connection {
+        use super::*;
+        let db = index_db();
+        let dest = MemDest::default();
+        let mut objs = BTreeMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            objs.insert(k.to_string(), format!("transcoded {i}\n").into_bytes());
+        }
+        let source = MemSource {
+            objs,
+            page: 7,
+            jitter_us: 0,
+        };
+        let mut j = job("transforms", false, 4);
+        j.source = SourceSpec::S3 {
+            account: "backblaze:wg".into(),
+            endpoint: "https://s3.test".into(),
+            region: "r".into(),
+            bucket: bucket.into(),
+            prefix: String::new(),
+        };
+        go(&j, &source, &dest);
+        index_run(&db, &dest, "transforms", false, false);
+        db
+    }
+
+    /// The D1 lookup finds the stored sightings of an original's candidates, in the configured
+    /// buckets only, in at most 100 parameters a statement; its answer links exactly.
+    #[test]
+    fn ingest_transform_links_lookup_reads_the_index() {
+        use pigeon_ingest::transform_links::{
+            LinksMany, TransformLinks, TransformSource, reply, statements, valid_option,
+            valid_request,
+        };
+        let db = transform_bucket(
+            "wg-snap",
+            &[
+                VERIFIED[0].1,
+                VERIFIED[1].1,
+                VERIFIED[2].1,
+                "mp4/unrelated.mp4",
+            ],
+        );
+        let sources = vec![
+            TransformSource {
+                account: "backblaze:wg".into(),
+                bucket: "wg-snap".into(),
+            },
+            TransformSource {
+                account: "scaleway:wg".into(),
+                bucket: "copy".into(),
+            },
+        ];
+        assert!(valid_option(&TransformLinks {
+            sources: sources.clone(),
+            policy: Default::default(),
+        }));
+        let mut keys: Vec<String> = VERIFIED.iter().map(|(o, _)| o.to_string()).collect();
+        keys.push("x/never-transformed.MOV".into());
+        keys.push("x/not-media.zip".into());
+        assert!(valid_request(&LinksMany { keys: keys.clone() }));
+        let mut rows = Vec::new();
+        for s in statements(&sources, &keys) {
+            assert!(s.params.len() <= pigeon_ingest::index::MAX_PARAMS);
+            rows.extend(super::sql_rows(&db, &s));
+        }
+        let answer = reply(&sources, &keys, &rows);
+        assert_eq!(answer.found.len(), keys.len());
+        for (i, (original, output)) in VERIFIED.iter().enumerate() {
+            assert_eq!(answer.found[i].len(), 1, "{original}");
+            assert_eq!(answer.found[i][0].key, *output);
+            assert_eq!(answer.found[i][0].bucket, "wg-snap");
+            assert_eq!(answer.found[i][0].sha256.len(), 64);
+            let l = links(original, &answer.found[i]);
+            assert_eq!(l[0].strength, Strength::Exact);
+        }
+        assert!(answer.found[3].is_empty());
+        assert!(answer.found[4].is_empty());
+        // Another account's sightings of the same bucket and key are not asked about.
+        let other = vec![TransformSource {
+            account: "backblaze:other".into(),
+            bucket: "wg-snap".into(),
+        }];
+        let rows: Vec<_> = statements(&other, &keys)
+            .iter()
+            .flat_map(|s| super::sql_rows(&db, s))
+            .collect();
+        assert!(rows.is_empty());
+        assert!(!valid_request(&LinksMany { keys: vec![] }));
+        assert!(!valid_request(&LinksMany {
+            keys: vec!["a".into(), "a".into()]
+        }));
+        assert!(!valid_option(&TransformLinks {
+            sources: vec![],
+            policy: Default::default(),
+        }));
+    }
+    /// R2 in memory beside the D1 index holding a transform bucket, answering `transform-links` as
+    /// the Data Worker does (`broken`: as an older Data Worker, with an error).
+    struct Linked {
+        dest: super::MemDest,
+        db: std::sync::Mutex<rusqlite::Connection>,
+        sources: Vec<pigeon_ingest::transform_links::TransformSource>,
+        broken: bool,
+    }
+
+    impl super::Dest for Linked {
+        fn head(&self, key: &str) -> Result<Option<super::Head>, super::Error> {
+            self.dest.head(key)
+        }
+        fn head_many(&self, keys: &[String]) -> Result<Vec<Option<super::Head>>, super::Error> {
+            self.dest.head_many(keys)
+        }
+        fn put_blob(
+            &self,
+            key: &str,
+            body: &mut dyn std::io::Read,
+            size: u64,
+            m: &super::Metrics,
+        ) -> Result<(), super::Error> {
+            self.dest.put_blob(key, body, size, m)
+        }
+        fn transform_links(&self, keys: &[String]) -> Result<Vec<Vec<Found>>, super::Error> {
+            use pigeon_ingest::transform_links::{
+                LinksMany, MANY, reply, statements, valid_request,
+            };
+            if self.broken {
+                return Err(super::Error::Dest(
+                    "managed destination refused HTTP 400".into(),
+                ));
+            }
+            assert!(keys.len() <= MANY);
+            assert!(valid_request(&LinksMany {
+                keys: keys.to_vec()
+            }));
+            let db = self.db.lock().unwrap();
+            let mut rows = Vec::new();
+            for s in statements(&self.sources, keys) {
+                rows.extend(super::sql_rows(&db, &s));
+            }
+            Ok(reply(&self.sources, keys, &rows).found)
+        }
+        fn put_object(&self, key: &str, body: &[u8], t: &str) -> Result<(), super::Error> {
+            self.dest.put_object(key, body, t)
+        }
+        fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, super::Error> {
+            self.dest.get_object(key)
+        }
+    }
+
+    /// The originals, and a transform bucket holding: IMG_0869's output (exact); Photo.JPG's under
+    /// its own name and `-2` (both ambiguous); clip.MOV's under `-2` only (ambiguous). none.MOV has
+    /// no output, notes.bin is no transformable kind.
+    fn linked_setup(broken: bool) -> (super::MemSource, Linked) {
+        use super::*;
+        let photo = candidates("Photo.JPG");
+        let clip = candidates("clip.MOV");
+        let outputs = [
+            VERIFIED[0].1.to_string(),
+            photo[0].key.clone(),
+            photo.iter().find(|c| c.suffix == 2).unwrap().key.clone(),
+            clip.iter().find(|c| c.suffix == 2).unwrap().key.clone(),
+        ];
+        let refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        let db = transform_bucket("wg-snap", &refs);
+        let mut objs = BTreeMap::new();
+        for (k, body) in [
+            ("orig/a/IMG_0869.MOV", "movie bytes"),
+            ("orig/b/Photo.JPG", "photo bytes"),
+            ("orig/c/clip.MOV", "clip bytes"),
+            ("orig/d/none.MOV", "none bytes"),
+            ("orig/e/notes.bin", "notes bytes"),
+        ] {
+            objs.insert(k.to_string(), body.as_bytes().to_vec());
+        }
+        (
+            MemSource {
+                objs,
+                page: 2,
+                jitter_us: 20,
+            },
+            Linked {
+                dest: MemDest::default(),
+                db: std::sync::Mutex::new(db),
+                sources: vec![pigeon_ingest::transform_links::TransformSource {
+                    account: "backblaze:wg".into(),
+                    bucket: "wg-snap".into(),
+                }],
+                broken,
+            },
+        )
+    }
+
+    fn linked_job(
+        run_id: &str,
+        threads: u32,
+        policy: pigeon_ingest::transform_links::Policy,
+    ) -> super::JobSpec {
+        let mut j = super::job(run_id, false, threads);
+        j.transform_links = Some(pigeon_ingest::transform_links::TransformLinks {
+            sources: vec![pigeon_ingest::transform_links::TransformSource {
+                account: "backblaze:wg".into(),
+                bucket: "wg-snap".into(),
+            }],
+            policy,
+        });
+        j
+    }
+
+    fn go_linked(j: &super::JobSpec, source: &dyn super::Source, dest: &Linked) -> super::Report {
+        use super::*;
+        let mut report = run(&Run {
+            job: j,
+            source,
+            dest,
+            spool: &MemSpool,
+            clock: &Fixed,
+            stop: &AtomicBool::new(false),
+            watch: None,
+        })
+        .unwrap();
+        report.timings = None;
+        report
+    }
+
+    /// `link`: every original is read and copied; its line carries its links, the counters count
+    /// exact, ambiguous and none, and the index records each link as a hint. Serial and parallel
+    /// engines agree.
+    #[test]
+    fn ingest_transform_links_link_reads_everything_and_records_links() {
+        use pigeon_ingest::transform_links::Policy;
+        let mut reports = Vec::new();
+        for threads in [1, 64] {
+            let (objs, dest) = linked_setup(false);
+            let source = super::Tagged {
+                inner: &objs,
+                etags: Default::default(),
+                opened: std::sync::Mutex::new(Vec::new()),
+            };
+            let report = go_linked(&linked_job("linked", threads, Policy::Link), &source, &dest);
+            assert_eq!(source.opened.lock().unwrap().len(), 5, "{threads}");
+            let c = &report.counters;
+            assert_eq!((c.uploaded, c.skipped), (5, 0));
+            assert_eq!(c.transform_exact, 1);
+            assert_eq!(c.transform_ambiguous, 2);
+            assert_eq!(c.transform_none, 1);
+            assert_eq!(c.transform_skipped, 0);
+            let lines = dest.dest.lines("linked");
+            let line = |k: &str| lines.iter().find(|l| l.origin.key == k).unwrap().clone();
+            let movie = line("orig/a/IMG_0869.MOV");
+            assert_eq!(movie.transform.len(), 1);
+            assert_eq!(movie.transform[0].key, VERIFIED[0].1);
+            assert_eq!(movie.transform[0].strength, Strength::Exact);
+            assert_eq!(line("orig/b/Photo.JPG").transform.len(), 2);
+            assert!(
+                line("orig/b/Photo.JPG")
+                    .transform
+                    .iter()
+                    .all(|l| l.strength == Strength::Ambiguous)
+            );
+            assert!(line("orig/d/none.MOV").transform.is_empty());
+            assert!(line("orig/e/notes.bin").transform.is_empty());
+            // Indexed: one hint per link, from the original's blob.
+            let db = dest.db.lock().unwrap();
+            super::index_run(&db, &dest.dest, "linked", false, false);
+            assert_eq!(
+                super::sql_count(
+                    &db,
+                    "SELECT COUNT(*) FROM index_hints WHERE kind = 'transform_exact'"
+                ),
+                1
+            );
+            assert_eq!(
+                super::sql_count(
+                    &db,
+                    "SELECT COUNT(*) FROM index_hints WHERE kind = 'transform_ambiguous'"
+                ),
+                3
+            );
+            assert_eq!(
+                super::sql_count(
+                    &db,
+                    &format!(
+                        "SELECT COUNT(*) FROM index_hints WHERE a = '{}' AND b = '{}'",
+                        movie.sha256, movie.transform[0].sha256
+                    )
+                ),
+                1
+            );
+            drop(db);
+            reports.push(report);
+        }
+        assert_eq!(reports[0].counters, reports[1].counters);
+    }
+
+    /// `skip_transformed`: an original with an exact link is not read, recorded skipped with flag
+    /// `transformed` and counted; ambiguous ones and the rest are read. Its hint is from the sighting.
+    #[test]
+    fn ingest_transform_links_skip_transformed_leaves_exact_ones_unread() {
+        use pigeon_ingest::archive::Flag;
+        use pigeon_ingest::transform_links::Policy;
+        let mut reports = Vec::new();
+        for threads in [1, 64] {
+            let (objs, dest) = linked_setup(false);
+            let source = super::Tagged {
+                inner: &objs,
+                etags: Default::default(),
+                opened: std::sync::Mutex::new(Vec::new()),
+            };
+            let report = go_linked(
+                &linked_job("skipping", threads, Policy::SkipTransformed),
+                &source,
+                &dest,
+            );
+            let opened = source.opened.lock().unwrap().clone();
+            assert_eq!(opened.len(), 4, "{threads}");
+            assert!(!opened.iter().any(|k| k == "orig/a/IMG_0869.MOV"));
+            let c = &report.counters;
+            assert_eq!((c.uploaded, c.skipped, c.listed), (4, 1, 5));
+            assert_eq!(c.transform_skipped, 1);
+            assert_eq!(c.transform_skipped_bytes, "movie bytes".len() as u64);
+            assert_eq!(
+                (c.transform_exact, c.transform_ambiguous, c.transform_none),
+                (1, 2, 1)
+            );
+            let lines = dest.dest.lines("skipping");
+            let movie = lines
+                .iter()
+                .find(|l| l.origin.key == "orig/a/IMG_0869.MOV")
+                .unwrap();
+            assert_eq!(movie.verdict, super::Verdict::Skipped);
+            assert_eq!(movie.flags, vec![Flag::Transformed]);
+            assert!(movie.sha256.is_empty());
+            assert_eq!(movie.transform[0].strength, Strength::Exact);
+            assert!(
+                report
+                    .flags
+                    .iter()
+                    .any(|(f, n)| *f == Flag::Transformed && *n == 1)
+            );
+            let db = dest.db.lock().unwrap();
+            super::index_run(&db, &dest.dest, "skipping", false, false);
+            assert_eq!(
+                super::sql_count(
+                    &db,
+                    &format!(
+                        "SELECT COUNT(*) FROM index_hints WHERE a = 'sighting:{}' AND kind = 'transform_exact'",
+                        movie.id
+                    )
+                ),
+                1
+            );
+            drop(db);
+            reports.push(report);
+        }
+        assert_eq!(reports[0].counters, reports[1].counters);
+    }
+
+    /// A destination without the route (an older Data Worker): nothing is linked or skipped, every
+    /// original is read, and lookups stop after three failures in a row.
+    #[test]
+    fn ingest_transform_links_without_the_route_read_everything() {
+        use pigeon_ingest::transform_links::Policy;
+        let (objs, dest) = linked_setup(true);
+        let source = super::Tagged {
+            inner: &objs,
+            etags: Default::default(),
+            opened: std::sync::Mutex::new(Vec::new()),
+        };
+        let report = go_linked(
+            &linked_job("old", 8, Policy::SkipTransformed),
+            &source,
+            &dest,
+        );
+        assert_eq!(source.opened.lock().unwrap().len(), 5);
+        let c = &report.counters;
+        assert_eq!((c.uploaded, c.skipped), (5, 0));
+        assert_eq!(
+            (
+                c.transform_exact,
+                c.transform_ambiguous,
+                c.transform_none,
+                c.transform_skipped
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    /// The plan argument: buckets resolve to the accounts of the instance's live runs; unknown
+    /// buckets, bad shapes and policies are refused; absent is none.
+    #[test]
+    fn ingest_transform_links_plan_argument_resolves_buckets() {
+        use pigeon_ingest::transform_links::{Policy, plan_line, resolve};
+        use serde_json::json;
+        let runs = vec![
+            ("wg-snap".to_string(), "backblaze:wg".to_string()),
+            ("wg-snap".to_string(), "backblaze:wg".to_string()),
+            ("copy".to_string(), "scaleway:data-wg".to_string()),
+            ("other".to_string(), "digitalocean:x".to_string()),
+        ];
+        let got = resolve(
+            Some(&json!({"buckets": ["wg-snap", "copy"], "policy": "skip_transformed"})),
+            &runs,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.policy, Policy::SkipTransformed);
+        assert_eq!(got.sources.len(), 2);
+        assert_eq!(got.sources[1].account, "scaleway:data-wg");
+        assert!(plan_line(&got).contains("wg-snap (backblaze:wg)"));
+        let linked = resolve(Some(&json!({"buckets": ["copy"]})), &runs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.policy, Policy::Link);
+        assert!(resolve(None, &runs).unwrap().is_none());
+        assert!(resolve(Some(&json!(null)), &runs).unwrap().is_none());
+        for bad in [
+            json!({"buckets": ["missing"]}),
+            json!({"buckets": []}),
+            json!({"buckets": ["copy"], "policy": "delete"}),
+            json!({"buckets": ["copy"], "extra": 1}),
+            json!({"buckets": ["copy", "copy"]}),
+            json!(["copy"]),
+        ] {
+            assert!(resolve(Some(&bad), &runs).is_err(), "{bad}");
+        }
+        // The job option round-trips, and older jobs have none.
+        let mut j = super::job("r", false, 1);
+        assert!(
+            !serde_json::to_string(&j)
+                .unwrap()
+                .contains("transform_links")
+        );
+        j.transform_links = Some(got);
+        let back: super::JobSpec =
+            serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back, j);
+    }
 }

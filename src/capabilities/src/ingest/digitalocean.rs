@@ -316,6 +316,13 @@ pub(super) async fn plan(
         }
         None => prefix,
     };
+    // Transform links (docs/plans/transform-links.md): named here, or kept from the continued run.
+    let transform_links = match args.get("transform_links").filter(|v| !v.is_null()) {
+        Some(arg) => super::transform_links_arg(cx.env, &record.id, arg).await?,
+        None => continued
+            .as_ref()
+            .and_then(|(prior, _)| prior.transform_links.clone()),
+    };
     let volume_gib = range(args, "scratch_gib", 32, 8, 1024)?;
     let max_minutes_arg = match args.get("max_minutes") {
         None | Some(Value::Null) => None,
@@ -412,6 +419,11 @@ pub(super) async fn plan(
                 json!(estimated_cost(requested_since, requested_since, volume_gib));
             if let Some(assumptions) = est["assumptions"].as_array_mut() {
                 assumptions.push(json!("Archive expansion can add egress and R2 writes. Cleanup and build time can extend the observed resource lifetime."));
+                if transform_links.as_ref().is_some_and(|t| {
+                    t.policy == pigeon_ingest::transform_links::Policy::SkipTransformed
+                }) {
+                    assumptions.push(json!(pigeon_ingest::transform_links::SKIP_NOTE));
+                }
             }
             (est, sample)
         }
@@ -557,6 +569,7 @@ pub(super) async fn plan(
         revalidate: continued
             .as_ref()
             .is_some_and(|(prior, _)| prior.revalidate),
+        transform_links,
     };
     if continued
         .as_ref()
@@ -610,6 +623,9 @@ pub(super) async fn plan(
         }
         if let Some(allowed) = &live {
             plan.extend(allowed.notes.iter().map(|note| json!(note)));
+        }
+        if let Some(option) = &approval.job.transform_links {
+            plan.push(json!(pigeon_ingest::transform_links::plan_line(option)));
         }
     }
     if let Some(reviewed) = &approval.destination {
