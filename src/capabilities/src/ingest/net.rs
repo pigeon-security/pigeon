@@ -153,7 +153,7 @@ pub async fn data_post(
 }
 
 /// The short reason a data Worker refusal gives: its JSON `error` (or `state`), or the first
-/// line of a plain-text body, printable ASCII only and at most 200 characters, cut before any
+/// line of a plain-text body, printable ASCII only and at most 320 characters, cut before any
 /// URL or query so no signed link or upload id is repeated.
 pub(crate) fn refusal_reason(body: &str) -> Option<String> {
     let raw = serde_json::from_str::<Value>(body)
@@ -173,7 +173,7 @@ pub(crate) fn refusal_reason(body: &str) -> Option<String> {
     let reason: String = raw[..cut]
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(200)
+        .take(320)
         .collect();
     let reason = reason.trim().to_string();
     (!reason.is_empty()).then_some(reason)

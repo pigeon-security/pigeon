@@ -45,24 +45,50 @@ fn failed(what: &str, status: u16) -> Error {
     bad(format!("{what} failed ({status})"))
 }
 
-/// As [`failed`], with Scaleway's own reason: its `type` and `message` (as quota or permission
-/// errors give them), printable ASCII only and at most 200 characters, never an id or token.
+/// As [`failed`], with Scaleway's own reason: its `type`, and either each refused argument from
+/// `details` (`argument_name`, `reason`, `help_message`) or else its `message`, printable ASCII
+/// only and at most 260 characters. Scaleway's error bodies name no id or token.
 fn failed_with(what: &str, status: u16, body: &str) -> Error {
-    let v = parse(body);
-    let reason: String = [v["type"].as_str(), v["message"].as_str()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(": ")
-        .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(200)
-        .collect();
-    if reason.trim().is_empty() {
+    let reason = scaleway_reason(body);
+    if reason.is_empty() {
         failed(what, status)
     } else {
-        bad(format!("{what} failed ({status}): {}", reason.trim()))
+        bad(format!("{what} failed ({status}): {reason}"))
     }
+}
+
+fn scaleway_reason(body: &str) -> String {
+    let v = parse(body);
+    let details: Vec<String> = v["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let words: Vec<&str> = ["argument_name", "reason", "help_message"]
+                .iter()
+                .filter_map(|k| d[*k].as_str())
+                .filter(|w| !w.is_empty())
+                .collect();
+            words.join(" ")
+        })
+        .filter(|d| !d.is_empty())
+        .collect();
+    let detail = if details.is_empty() {
+        v["message"].as_str().unwrap_or_default().to_string()
+    } else {
+        details.join("; ")
+    };
+    let raw = [v["type"].as_str().unwrap_or_default(), detail.as_str()]
+        .into_iter()
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(": ");
+    raw.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(260)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 // ---- Scaleway ----
