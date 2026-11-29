@@ -137,12 +137,13 @@
   }
 
   // ---- Site › Visitors (P7): each protected hostname and its visitors, loaded with the view.
-  function hostSection(ctx, { host, site }) {
-    const target = { instance: ctx.instance.id, site, host };
+  function hostSection(ctx, { host, site, segment }) {
+    const target = { instance: ctx.instance.id, site, host, ...(segment ? { segment } : {}) };
+    const address = segment ? `${host}/${segment}/` : host;
     const closed = el("p", { class: "muted", hidden: true, text: "This hostname’s allowlist does not admit new visitors, so none can be invited." });
     const invite = button("Invite visitor", () => inviteDialog(), { size: "sm", disabled: true });
     const table = dataTable({
-      label: `Visitors of ${host}`, noun: "visitors", signal: ctx.signal,
+      label: `Visitors of ${address}`, noun: "visitors", signal: ctx.signal,
       empty: "No visitors invited for this hostname.",
       columns: [
         { label: "Visitor", cell: (v) => [el("strong", { text: v.name }), el("span", { class: "sub mono", text: v.id })] },
@@ -157,14 +158,14 @@
       },
     });
     const after = () => setTimeout(() => table.reload(), 0);
-    const where = [["Hostname", code(host)], ["Site", site], ["Instance", code(ctx.instance.id)]];
+    const where = [["Hostname", code(address)], ["Site", site], ["Instance", code(ctx.instance.id)]];
 
     function revoke(v) {
       confirm({
         title: `Remove ${v.name}`,
         target: [["Visitor", v.name], ["Id", code(v.id)], ...where],
         diff: [{ op: "del", text: `visitor ${v.name} and their passkeys` }],
-        effect: `${v.name} can no longer sign in to ${host}. To let them back, invite them again.`,
+        effect: `${v.name} can no longer sign in to ${address}. To let them back, invite them again.`,
         action: "visitor-revoke", id: target, change: { user: v.id }, danger: true,
         confirmLabel: "Remove with passkey", onDone: after,
       });
@@ -172,7 +173,7 @@
     function inviteDialog() {
       const name = input({ name: "visitor", maxlength: 64, autocomplete: "off", placeholder: "Their name" });
       const d = dialog({
-        title: `Invite a visitor to ${host}`,
+        title: `Invite a visitor to ${address}`,
         body: [facts(where), field({ label: "Visitor name", hint: "Shown to you here; the visitor registers their own passkey.", control: name })],
         actions: [button("Cancel", () => d.close()), button("Review", () => review(), { variant: "primary" })],
       });
@@ -192,7 +193,7 @@
     }
 
     return el("section", { class: "section" },
-      el("div", { class: "section-head" }, el("h2", { class: "mono", text: host }), el("span", { class: "muted", text: site }),
+      el("div", { class: "section-head" }, el("h2", { class: "mono", text: address }), el("span", { class: "muted", text: site }),
         el("span", { class: "grow" }), invite),
       closed, table);
   }
@@ -207,7 +208,7 @@
         const hosts = Array.isArray(data?.hosts) ? data.hosts : [];
         out.replaceChildren(...(hosts.length ? hosts.map((h) => hostSection(ctx, h))
           : [el("div", { class: "notice" }, el("strong", { text: "No protected hostnames yet." }),
-            el("p", { class: "ink2", text: "A hostname appears here once a site gated by visitor passkeys is published on a platform subdomain." }))]),
+            el("p", { class: "ink2", text: "A hostname appears here once a site gated by visitor passkeys is published on a platform subdomain or a shared-host path." }))]),
         el("p", { class: "muted" }, "Visitor passkeys come from the site_passkeys capability; change it in ", go(ctx, capabilities, "Capabilities"), "."));
       } catch (err) {
         if (ctx.signal.aborted) return;

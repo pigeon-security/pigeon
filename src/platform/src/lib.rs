@@ -188,6 +188,9 @@ async fn route(req: Request, env: Env, ctx: &WorkerContext) -> Result<Response> 
     if !proxy::host_serves(&host, settings::PROXY_HOST, &path) {
         return Response::error("not found", 404);
     }
+    if host == settings::HOST && path == pigeon_capabilities::site_passkeys::mount::PATH {
+        return pigeon_capabilities::site_passkeys::mount::handle(&env, req).await;
+    }
     if host == settings::HOST && path == pigeon_capabilities::ingest::digitalocean::BOOT_PATH {
         if req.method() == Method::Post {
             return pigeon_capabilities::ingest::digitalocean::bootstrap(&env, settings::HOST, req)

@@ -3644,3 +3644,126 @@ fn sites_template_dispatch_timeline() {
         pigeon_landing::render(&landing_site()).unwrap().files
     );
 }
+
+#[test]
+fn sites_mounted_gate_protects_direct_assets_and_missing_paths() {
+    use pigeon_capabilities::site_passkeys::mount::{ceremony_origin, mount_gate};
+    use pigeon_core::site_auth::{self as auth, Config, Gate, Reserved};
+    let host = "willowgraysen.com";
+    let config = Config {
+        allow: vec!["visitor".into()],
+    };
+    let alpha = auth::mount_binding("willowgraysen", "alpha", host, "alpha");
+    let beta = auth::mount_binding("willowgraysen", "beta", host, "beta");
+    let alpha_key = auth::session_key(b"fixture", &alpha);
+    let beta_key = auth::session_key(b"fixture", &beta);
+    let token = auth::issue(&alpha_key, host, &auth::subject("standard", "visitor"), 100);
+    let good = format!("{}={token}", auth::mount_cookie_name(&alpha));
+    let forged = format!("{}={token}", auth::mount_cookie_name(&beta));
+
+    for path in ["/alpha/assets/site.js", "/alpha/does-not-exist"] {
+        assert_eq!(
+            mount_gate(
+                &config, "GET", path, "alpha", None, &alpha_key, &alpha, host, 200
+            ),
+            Some(Gate::SignIn)
+        );
+        assert_eq!(
+            mount_gate(
+                &config,
+                "HEAD",
+                path,
+                "alpha",
+                Some(&good),
+                &alpha_key,
+                &alpha,
+                host,
+                200
+            ),
+            Some(Gate::Pass)
+        );
+    }
+    for cookie in [&good, &forged] {
+        assert_eq!(
+            mount_gate(
+                &config,
+                "GET",
+                "/beta/assets/site.js",
+                "beta",
+                Some(cookie),
+                &beta_key,
+                &beta,
+                host,
+                200
+            ),
+            Some(Gate::SignIn)
+        );
+    }
+    assert_eq!(
+        mount_gate(
+            &config,
+            "GET",
+            "/alphabet/secret",
+            "alpha",
+            Some(&good),
+            &alpha_key,
+            &alpha,
+            host,
+            200
+        ),
+        None
+    );
+    assert_eq!(
+        mount_gate(
+            &config,
+            "POST",
+            "/alpha/_pigeon/sign-in/finish",
+            "alpha",
+            None,
+            &alpha_key,
+            &alpha,
+            host,
+            200
+        ),
+        Some(Gate::Reserved(Reserved::SignInFinish))
+    );
+    assert!(ceremony_origin(
+        host,
+        "https://willowgraysen.com",
+        "same-origin"
+    ));
+    assert!(!ceremony_origin(host, "null", "same-origin"));
+    assert!(!ceremony_origin(
+        host,
+        "https://willowgraysen.com",
+        "cross-site"
+    ));
+}
+
+#[test]
+fn sites_mounted_auth_return_stays_on_the_exact_mount() {
+    use pigeon_core::site_auth::{binding, mount_binding, mounted_next};
+    assert_eq!(
+        mounted_next("docs", "/docs/page?view=print"),
+        "/docs/page?view=print"
+    );
+    for path in [
+        "",
+        "/",
+        "/docs",
+        "/docs2/page",
+        "/blog/secret",
+        "/docs/../blog",
+        "/docs/%2e%2e/blog",
+        "/docs/%2F..%2Fblog",
+        "/docs/%5c..",
+        "//example.com",
+        "https://example.com",
+    ] {
+        assert_eq!(mounted_next("docs", path), "/docs/", "{path}");
+    }
+    assert_ne!(
+        mount_binding("owner", "docs", "willowgraysen.com", "docs"),
+        binding("owner", "docs", "willowgraysen.com")
+    );
+}

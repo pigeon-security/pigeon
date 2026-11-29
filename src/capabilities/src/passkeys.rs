@@ -159,26 +159,26 @@ impl Passkeys {
 
     /// Starts registering a passkey for the enrolment code's user.
     async fn enrol_begin(&self, cx: &Context<'_>, body: &Value) -> Result<Value> {
-        self.enrol_begin_for(cx, body, None).await
+        self.enrol_begin_for(cx.env, body, None).await
     }
 
     pub(crate) async fn enrol_begin_for(
         &self,
-        cx: &Context<'_>,
+        env: &worker::Env,
         body: &Value,
         scope: Option<&str>,
     ) -> Result<Value> {
         let code = arg(body, "code")?;
         let user: User = serde_json::from_value(
             directory(
-                cx.env,
+                env,
                 "enrol.peek",
                 json!({ "code": code, "site_scope": scope }),
             )
             .await?,
         )?;
         let c = directory(
-            cx.env,
+            env,
             "challenge.create",
             json!({ "purpose": enrol_purpose(code, scope) }),
         )
@@ -195,18 +195,18 @@ impl Passkeys {
 
     /// Checks the new passkey and keeps it for the enrolment code's user; the code is used up.
     async fn enrol_finish(&self, cx: &Context<'_>, body: &Value) -> Result<Value> {
-        self.enrol_finish_for(cx, body, None).await
+        self.enrol_finish_for(cx.env, body, None).await
     }
 
     pub(crate) async fn enrol_finish_for(
         &self,
-        cx: &Context<'_>,
+        env: &worker::Env,
         body: &Value,
         scope: Option<&str>,
     ) -> Result<Value> {
         let code = arg(body, "code")?;
         let challenge = directory(
-            cx.env,
+            env,
             "challenge.take",
             json!({ "id": arg(body, "challenge_id")?, "purpose": enrol_purpose(code, scope) }),
         )
@@ -221,14 +221,14 @@ impl Passkeys {
             webauthn::register(&registration, challenge.as_str().unwrap_or_default(), &rp)?;
         let user: User = serde_json::from_value(
             directory(
-                cx.env,
+                env,
                 "enrol.take",
                 json!({ "code": code, "site_scope": scope }),
             )
             .await?,
         )?;
         directory(
-            cx.env,
+            env,
             "passkey.add",
             json!({
                 "id": credential.id,

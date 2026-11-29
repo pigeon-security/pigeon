@@ -308,7 +308,7 @@ struct SiteVisitorsView: View {
             LoadableSection(
                 state: hosts.state,
                 emptyTitle: "No protected hostnames yet",
-                emptyMessage: "A hostname appears here once a site gated by visitor passkeys is published on a platform subdomain.",
+                emptyMessage: "A hostname appears here once a site gated by visitor passkeys is published on a platform subdomain or a shared-host path.",
                 isEmpty: { $0["hosts"].items.isEmpty },
                 retry: { await load() }
             ) { data in
@@ -317,6 +317,7 @@ struct SiteVisitorsView: View {
                         instance: context.instance.id,
                         host: h["host"].string ?? "",
                         site: h["site"].string ?? "",
+                        segment: h["segment"].string,
                         request: $request,
                         invite: $invite)
                 }
@@ -356,17 +357,25 @@ struct VisitorHostSection: View {
     let instance: String
     let host: String
     let site: String
+    let segment: String?
     @Binding var request: WriteRequest?
     @Binding var invite: VisitorInvite?
     @Environment(ConsoleAPI.self) private var api
     @State private var visitors = OpResource<JSON>("app_site_visitors")
 
     private var target: JSON {
-        ["instance": .string(instance), "site": .string(site), "host": .string(host)]
+        var value: [String: JSON] = ["instance": .string(instance), "site": .string(site), "host": .string(host)]
+        if let segment { value["segment"] = .string(segment) }
+        return .object(value)
+    }
+
+    private var address: String {
+        if let segment { return "\(host)/\(segment)/" }
+        return host
     }
 
     private var whereFacts: [Fact] {
-        [Fact("Hostname", host, mono: true), Fact("Site", site), Fact("Instance", instance, mono: true)]
+        [Fact("Address", address, mono: true), Fact("Site", site), Fact("Instance", instance, mono: true)]
     }
 
     var body: some View {
@@ -403,7 +412,7 @@ struct VisitorHostSection: View {
             }
         } header: {
             HStack(spacing: 6) {
-                Text(host).font(.system(.footnote, design: .monospaced)).textCase(nil)
+                Text(address).font(.system(.footnote, design: .monospaced)).textCase(nil)
                 Text("· \(site)").textCase(nil)
             }
             .lineLimit(1)
@@ -415,7 +424,7 @@ struct VisitorHostSection: View {
         let resource = visitors
         let api = api
         let args = target
-        invite = VisitorInvite(target: target, host: host, whereFacts: whereFacts) {
+        invite = VisitorInvite(target: target, host: address, whereFacts: whereFacts) {
             Task { await resource.load(api, args: args) }
         }
     }
@@ -428,7 +437,7 @@ struct VisitorHostSection: View {
         let name = v["name"].string ?? "this visitor"
         request = WriteRequest(
             title: "Remove \(name)",
-            subtitle: "\(name) can no longer sign in to \(host). To let them back, invite them again.",
+            subtitle: "\(name) can no longer sign in to \(address). To let them back, invite them again.",
             facts: [Fact("Visitor", name), Fact("Id", v["id"].text ?? "—", mono: true)] + whereFacts,
             lines: [.remove("visitor \(name) and their passkeys")],
             action: "visitor-revoke",

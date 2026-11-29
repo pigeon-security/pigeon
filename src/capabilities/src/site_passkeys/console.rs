@@ -6,7 +6,7 @@ use pigeon_core::site_auth;
 use serde_json::{Value, json};
 use worker::{Env, Result};
 
-use super::{admit_new_visitors, allows_new_visitors, applied, approved, bad};
+use super::{admit_new_visitors, allows_new_visitors, applied, approved, bad, mount};
 use crate::instances::{self, record};
 use crate::users::{User, Users, directory, invite_name};
 
@@ -38,6 +38,17 @@ pub(crate) async fn selection(
     target: &Value,
 ) -> Result<(String, site_auth::Config)> {
     let field = |k: &str| target[k].as_str().unwrap_or_default();
+    if let Some(segment) = target["segment"].as_str() {
+        let (scope, config) = mount::approved(env, field("host"), segment)
+            .await?
+            .ok_or_else(|| bad("the selected mount is not approved and applied"))?;
+        if scope
+            != site_auth::mount_binding(field("instance"), field("site"), field("host"), segment)
+        {
+            return Err(bad("the mount does not belong to the selected site"));
+        }
+        return Ok((scope, config));
+    }
     let (scope, config) = approved(env, zone(platform_host)?, field("host")).await?;
     if !matches_selection(&scope, field("instance"), field("site"), field("host")) {
         return Err(bad("the hostname does not belong to the selected site"));
@@ -83,11 +94,18 @@ pub(crate) async fn invite(
     }
     .enrol_new_user(env, &name, Some(host), Some(&scope))
     .await?;
+    let mut link = invite["enrol"].as_str().unwrap_or_default().to_string();
+    if let Some(segment) = target["segment"].as_str() {
+        let mut url =
+            worker::Url::parse(&link).map_err(|_| bad("the enrollment link is invalid"))?;
+        url.set_path(&format!("/{segment}/_pigeon/enrol"));
+        link = url.into();
+    }
     // `reveal` is what the console's confirm dialog shows once (P3).
     Ok(json!({
         "message": format!("{name} is invited. Send them the link: it works once."),
         "reveal": {
-            "value": invite["enrol"],
+            "value": link,
             "kind": "invite",
             "note": format!(
                 "Send this link to {name}. It works once, within {} minutes.",
@@ -130,6 +148,17 @@ async fn hosts(env: &Env, zone: &str, instance: &str) -> Result<Vec<Value>> {
             continue;
         }
         for target in &site.targets {
+            if let record::Target::PathMount { hostname, segment } = target {
+                if mount::approved(env, hostname, segment)
+                    .await?
+                    .is_some_and(|(scope, _)| {
+                        scope == site_auth::mount_binding(instance, &site.name, hostname, segment)
+                    })
+                {
+                    out.push(json!({"host": hostname, "site": site.name, "segment": segment}));
+                }
+                continue;
+            }
             let record::Target::Subdomain { label } = target else {
                 continue;
             };

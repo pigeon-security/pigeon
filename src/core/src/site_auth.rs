@@ -253,3 +253,74 @@ pub fn gate(config: Option<&Config>, method: &str, path: &str, session_ok: bool)
         Gate::Unauthorized
     }
 }
+
+/// A path-mounted site has its own binding, even when it shares a WebAuthn hostname.
+pub fn mount_binding(instance: &str, site: &str, host: &str, segment: &str) -> String {
+    crate::oauth::hash(
+        &serde_json::json!(["site-path-mount-v1", instance, site, host, segment]).to_string(),
+    )
+}
+
+/// The scoped credential a linked Worker uses for its own mount's authorization requests.
+pub fn mount_secret(
+    site_key: &[u8],
+    instance: &str,
+    site: &str,
+    host: &str,
+    segment: &str,
+) -> String {
+    let mut payload = b"pigeon-site-mount-auth-v1\0".to_vec();
+    payload.extend_from_slice(mount_binding(instance, site, host, segment).as_bytes());
+    hex(&hmac_sha256(site_key, &payload))
+}
+
+/// Keeps a return URL on the selected mount after browser URL normalization.
+pub fn mounted_next(segment: &str, next: &str) -> String {
+    let root = format!("/{segment}/");
+    let next = safe_next(next);
+    let path = next.split(['?', '#']).next().unwrap_or_default();
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return root;
+    }
+    let Ok(url) = worker::Url::parse(&format!("https://mount.invalid{next}")) else {
+        return root;
+    };
+    if !url.path().starts_with(&root) {
+        return root;
+    }
+    let mut result = url.path().to_owned();
+    if let Some(query) = url.query() {
+        result.push('?');
+        result.push_str(query);
+    }
+    result
+}
+
+/// Per-mount cookie names retain the host-only browser enforcement.
+pub fn mount_cookie_name(scope: &str) -> String {
+    format!("{COOKIE}-{scope}")
+}
+
+pub fn set_mount_cookie(scope: &str, value: &str) -> String {
+    format!(
+        "{}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
+        mount_cookie_name(scope),
+        SESSION_MS / 1000
+    )
+}
+
+pub fn clear_mount_cookie(scope: &str) -> String {
+    format!(
+        "{}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+        mount_cookie_name(scope)
+    )
+}
+
+pub fn mount_cookie<'a>(scope: &str, cookie_header: Option<&'a str>) -> Option<&'a str> {
+    let expected = mount_cookie_name(scope);
+    cookie_header?.split(';').find_map(|pair| {
+        let (name, value) = pair.trim().split_once('=')?;
+        (name == expected).then_some(value)
+    })
+}

@@ -685,7 +685,7 @@ impl Action {
                 let o = raw
                     .as_object()
                     .ok_or("the target is {instance, site, host}")?;
-                only(o, &["instance", "site", "host"], false)?;
+                only(o, &["instance", "site", "host", "segment"], false)?;
                 let field = |k: &str| {
                     o.get(k)
                         .and_then(Value::as_str)
@@ -694,7 +694,15 @@ impl Action {
                         .map(str::to_string)
                         .ok_or_else(|| format!("the target needs `{k}`"))
                 };
-                json!({ "instance": field("instance")?, "site": field("site")?, "host": field("host")? })
+                let mut target = json!({ "instance": field("instance")?, "site": field("site")?, "host": field("host")? });
+                if let Some(segment) = o.get("segment") {
+                    let segment = segment
+                        .as_str()
+                        .filter(|segment| crate::instances::record::label(segment))
+                        .ok_or("invalid mount segment")?;
+                    target["segment"] = json!(segment);
+                }
+                target
             }
             Target::Fixed(word) => match raw {
                 Value::Null => json!(word),

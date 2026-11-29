@@ -4,6 +4,7 @@
 //! made for one host cannot sign in on another.
 
 pub mod console;
+pub mod mount;
 
 use pigeon_core::{mcp::Tool, site_auth};
 use serde_json::{Value, json};
@@ -109,14 +110,14 @@ impl SitePasskeys {
     /// users are refused.
     async fn enrolling(
         &self,
-        cx: &Context<'_>,
+        env: &worker::Env,
         host: &str,
         scope: &str,
         code: &str,
     ) -> Result<User> {
         let user: User = serde_json::from_value(
             directory(
-                cx.env,
+                env,
                 "enrol.peek",
                 json!({ "code": code, "site_scope": scope }),
             )
@@ -141,24 +142,33 @@ impl SitePasskeys {
         {
             return Err(bad("the site's approved binding changed; reload the page"));
         }
+        self.run_scope(cx.env, host, &scope, &config, args).await
+    }
+
+    async fn run_scope(
+        &self,
+        env: &worker::Env,
+        host: &str,
+        scope: &str,
+        config: &site_auth::Config,
+        args: &Value,
+    ) -> Result<Value> {
         let passkeys = Passkeys {
             host: host.to_string(),
             site_name: host.to_string(),
         };
         let purpose = format!("site:{scope}");
         Ok(match arg(args, "step")? {
-            "sign_in_begin" => passkeys.sign_in_begin(cx.env, &purpose, None).await?,
+            "sign_in_begin" => passkeys.sign_in_begin(env, &purpose, None).await?,
             "sign_in_finish" => {
-                let key = passkeys
-                    .sign_in_finish(cx.env, &purpose, args, None)
-                    .await?;
+                let key = passkeys.sign_in_finish(env, &purpose, args, None).await?;
                 let user: User = serde_json::from_value(
-                    directory(cx.env, "users.get", json!({ "id": key.user_id })).await?,
+                    directory(env, "users.get", json!({ "id": key.user_id })).await?,
                 )
                 .map_err(|_| bad("this passkey has no user"))?;
-                if !site_auth::allowed(&config, host, &user.id, &user.kind)
+                if !site_auth::allowed(config, host, &user.id, &user.kind)
                     || (user.kind != "standard"
-                        && directory(cx.env, "users.site_scope", json!({ "id": user.id })).await?
+                        && directory(env, "users.site_scope", json!({ "id": user.id })).await?
                             != scope)
                 {
                     return Err(bad("this passkey is not allowed here"));
@@ -166,16 +176,16 @@ impl SitePasskeys {
                 json!({ "user": { "id": user.id, "kind": user.kind, "name": user.name }, "site_scope": scope })
             }
             "enrol_peek" => {
-                let user = self.enrolling(cx, host, &scope, arg(args, "code")?).await?;
+                let user = self.enrolling(env, host, scope, arg(args, "code")?).await?;
                 json!({ "name": user.name })
             }
             "enrol_begin" => {
-                self.enrolling(cx, host, &scope, arg(args, "code")?).await?;
-                passkeys.enrol_begin_for(cx, args, Some(&scope)).await?
+                self.enrolling(env, host, scope, arg(args, "code")?).await?;
+                passkeys.enrol_begin_for(env, args, Some(scope)).await?
             }
             "enrol_finish" => {
-                self.enrolling(cx, host, &scope, arg(args, "code")?).await?;
-                passkeys.enrol_finish_for(cx, args, Some(&scope)).await?
+                self.enrolling(env, host, scope, arg(args, "code")?).await?;
+                passkeys.enrol_finish_for(env, args, Some(scope)).await?
             }
             other => return Err(bad(&format!("no step `{other}`"))),
         })

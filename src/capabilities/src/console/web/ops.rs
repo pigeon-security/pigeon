@@ -49,7 +49,10 @@ pub const READS: &[(&str, &[&str])] = &[
     // Site: deployments (immutable releases and the live pointer) and visitors.
     ("site_releases", &["instance", "limit"]),
     ("app_site_hosts", &["instance"]),
-    ("app_site_visitors", &["instance", "site", "host"]),
+    (
+        "app_site_visitors",
+        &["instance", "site", "host", "segment"],
+    ),
     // Storage, source, CI, metrics and ingest, scoped by their own arguments. With `instance`,
     // an op in `INSTANCE_OPS` is bound to that instance's approved record first.
     ("data_read_accounts", &[]),
