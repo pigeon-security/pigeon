@@ -31,3 +31,13 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/pigeon-security/pigeon"
 publish = false
+
+# The smoke suite runs in the dev profile and hashes multi-MiB test objects (ingest's
+# multipart and stall tests push 16 MiB+ through SHA-256 several times). Unoptimised hashing
+# alone pushed the suite past its 60 s limit; optimising just the hash crates keeps it there
+# without slowing builds. Release builds (every deployed Worker) are unaffected.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
