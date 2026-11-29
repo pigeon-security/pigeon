@@ -1,6 +1,6 @@
 # Sites on a linked hostname path
 
-In **Overview → Edit record → JSON**, add a separate site with one target of kind
+In **Overview → Record → JSON**, add a separate site with one target of kind
 `path_mount`. The target's hostname must be in one of the linked instance's
 zones. Its segment uses lowercase letters, digits, and hyphens, without a leading
 or trailing hyphen. This example illustrates the record fields.

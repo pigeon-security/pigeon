@@ -242,8 +242,7 @@ fn allow_entry(s: &str) -> bool {
 }
 
 /// Site passkeys' options (docs/plans/capability-options.md): the gated sites, a map keyed by
-/// site name. `record::validate` checks that a gated site is on platform subdomains alone and
-/// is the instance's one site.
+/// site name. The record validates each protected site's targets.
 pub const OPTIONS: crate::console::options::Options = {
     use crate::console::options::{
         Check, Kind, On, Options, Pattern, Setting, Source, Summary, choice_from, hint, list,
@@ -258,11 +257,11 @@ pub const OPTIONS: crate::console::options::Options = {
         settings: &[Setting {
             path: "",
             label: "Gated sites",
-            hint: "Only a site on platform subdomains can be gated.",
+            hint: "A site needs a platform subdomain or a linked path mount.",
             kind: Kind::Rows {
                 key: "site",
                 map: true,
-                max: 1,
+                max: 0,
                 columns: &[
                     choice_from("site", "Site", Source::Sites),
                     hint(
