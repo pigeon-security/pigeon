@@ -19,6 +19,7 @@ use crate::{Context, approvals, dispatch, dispatch_checked};
 /// The reads the console may make, each with the only arguments it may be given. The called
 /// tools still check their own types and ranges.
 pub const READS: &[(&str, &[&str])] = &[
+    ("shared_sites_status", &["instance"]),
     // Inbox (P5): what waits, filtered by instance, and landings.
     ("app_inbox", &["instance"]),
     ("approvals_list", &[]),

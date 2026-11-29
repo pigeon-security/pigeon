@@ -64,6 +64,11 @@ pub struct CapabilityScope {
 /// inside Cloudflare.
 pub const CAPABILITY_SCOPES: &[CapabilityScope] = &[
     CapabilityScope {
+        capability: crate::instances::tenancy::MEMBERSHIP_SCOPE,
+        permission: "Memberships Read",
+        scope: "memberships.read",
+    },
+    CapabilityScope {
         capability: "secrets",
         permission: "Secrets Store Write",
         scope: "secrets-store.write",

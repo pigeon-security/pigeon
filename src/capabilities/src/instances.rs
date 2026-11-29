@@ -24,6 +24,7 @@ mod renaming;
 pub mod retire;
 mod retiring;
 pub mod site_mount;
+pub mod tenancy;
 pub mod tools;
 
 use pigeon_core::mcp::Tool;
@@ -602,7 +603,10 @@ async fn subdomains(env: &Env, zone: &str) -> Result<Value> {
 }
 
 /// What an instance's account holds now, for [`plan::plan`]. Reads only.
-async fn observe(account: &pigeon_core::Account, instance: &Instance) -> Result<plan::Observed> {
+async fn observe(
+    account: &pigeon_core::Account,
+    instance: &Instance,
+) -> Result<(plan::Observed, Vec<(String, Option<String>)>)> {
     use pigeon_core::cloudflare::call;
     use pigeon_core::{r2, workers};
     let site = instance
@@ -655,6 +659,7 @@ async fn observe(account: &pigeon_core::Account, instance: &Instance) -> Result<
         Err(e) => return Err(e),
     };
     let mut domains = Vec::new();
+    let mut domain_ids = Vec::new();
     // Each Domain target, then each redirect host: both are custom domains of the Worker.
     let targets = site
         .map(|s| s.targets.as_slice())
@@ -698,28 +703,35 @@ async fn observe(account: &pigeon_core::Account, instance: &Instance) -> Result<
             None => None,
         };
         let attached = workers::custom_domains(account, hostname).await?;
-        let service = attached
+        let selected = attached
             .iter()
-            .find(|d| d["hostname"].as_str() == Some(hostname))
+            .find(|d| d["hostname"].as_str() == Some(hostname));
+        let service = selected
             .and_then(|d| d["service"].as_str())
             .map(str::to_string);
+        if let Some(domain) = selected {
+            domain_ids.push((hostname.clone(), domain["id"].as_str().map(str::to_string)));
+        }
         domains.push(plan::SeenDomain {
             hostname: hostname.clone(),
             zone_id,
             service,
         });
     }
-    Ok(plan::Observed {
-        account_id: account.id.clone(),
-        bucket_exists,
-        mount_buckets,
-        applied_mounts: Vec::new(),
-        worker_exists,
-        workers_dev,
-        account_subdomain,
-        domains,
-        subdomains: Vec::new(),
-    })
+    Ok((
+        plan::Observed {
+            account_id: account.id.clone(),
+            bucket_exists,
+            mount_buckets,
+            applied_mounts: Vec::new(),
+            worker_exists,
+            workers_dev,
+            account_subdomain,
+            domains,
+            subdomains: Vec::new(),
+        },
+        domain_ids,
+    ))
 }
 
 /// What a linked account holds for the catalogue capabilities `instance`'s record enables, for
@@ -830,7 +842,13 @@ impl Instances {
         &self,
         cx: &Context<'_>,
         id: &str,
-    ) -> Result<(Instance, pigeon_core::Account, Vec<plan::Step>, String)> {
+    ) -> Result<(
+        Instance,
+        pigeon_core::Account,
+        Vec<plan::Step>,
+        String,
+        Option<tenancy::Reviewed>,
+    )> {
         let env = cx.env;
         let instance = one(env, id)
             .await?
@@ -851,6 +869,26 @@ impl Instances {
                 )));
             }
         };
+        let group = tenancy::group(env, &wanted).await?;
+        if instance.shared_sites != group.is_some() {
+            return Err(bad(
+                "This record and account do not have a matching Shared Sites admission.",
+            ));
+        }
+        if let Some(group) = &group {
+            group.prepare(&instance, &[]).map_err(tenancy::bad)?;
+        }
+        let linked_ms = if group.is_some() {
+            Some(
+                crate::linked::link(env, id)
+                    .await?
+                    .filter(|link| link.account_id == wanted)
+                    .ok_or_else(|| bad("The independent Shared Sites OAuth link is missing."))?
+                    .linked_ms,
+            )
+        } else {
+            None
+        };
         let account = crate::linked::account_for(env, &self.passkeys.host, id).await?;
         if account.id != wanted {
             return Err(bad(&format!(
@@ -858,7 +896,7 @@ impl Instances {
                 account.id
             )));
         }
-        let mut seen = observe(&account, &instance).await?;
+        let (mut seen, domain_ids) = observe(&account, &instance).await?;
         for mount in site_mount::configured(&instance) {
             let key = site_mount::applied_key(&mount.hostname, &mount.segment);
             let found = directory(env, "setting.get", json!({ "key": &key })).await?;
@@ -869,6 +907,11 @@ impl Instances {
         seen.subdomains = self.observe_subdomains(cx, &instance).await?;
         let owned = self.owned(cx, &instance);
         let kept = ledger(env, id).await?;
+        if let Some(group) = &group {
+            group
+                .verify_observed(&instance, &kept, &seen, &domain_ids)
+                .map_err(tenancy::bad)?;
+        }
         let caps = observe_capabilities(env, &account, &instance).await?;
         let data = self.linked_data(cx, &account, &instance, &kept).await?;
         // A capability's own Worker first (M5), so the instance Worker can bind it; the data
@@ -885,8 +928,21 @@ impl Instances {
         ));
         steps.extend(data.rest);
         steps.extend(plan::capability_steps(&instance, &caps));
+        let proof = group
+            .as_ref()
+            .zip(linked_ms)
+            .map(|(group, linked_ms)| {
+                group
+                    .prepare(&instance, &steps)
+                    .map(|proof| tenancy::Reviewed { proof, linked_ms })
+            })
+            .transpose()
+            .map_err(tenancy::bad)?;
         let digest = plan::digest(&instance, &account.id, &steps);
-        Ok((instance, account, steps, digest))
+        let digest = proof
+            .as_ref()
+            .map_or(digest.clone(), |proof| tenancy::digest(&digest, proof));
+        Ok((instance, account, steps, digest, proof))
     }
 
     /// A linked instance's data store and email steps (docs/plans/linked-data.md), read with
@@ -1235,7 +1291,7 @@ impl Instances {
                 (home, cx.account.id.clone(), steps, digest)
             }
             _ => {
-                let (instance, account, steps, digest) = self.planned(cx, id).await?;
+                let (instance, account, steps, digest, _) = self.planned(cx, id).await?;
                 (instance, account.id, steps, digest)
             }
         };
@@ -1343,7 +1399,7 @@ impl Instances {
                         )));
                     }
                     take(cx, approval_id, &digest, &caller.user.id).await?;
-                    let mut out = self.run(cx, id, h, &account, &steps).await?;
+                    let mut out = self.run(cx, id, h, &account, &steps, None).await?;
                     if data.iter().any(plan::Step::changes) {
                         out["data"] = json!(self.data_run(cx, h, &data, built.as_ref()).await?);
                     }
@@ -1351,14 +1407,39 @@ impl Instances {
                 })
                 .await;
         }
-        let (instance, account, steps, digest) = self.planned(cx, &id).await?;
+        let (instance, account, steps, digest, proof) = self.planned(cx, &id).await?;
         if let Some(why) = data_plan::data_refusal(&instance, &steps, None) {
             return Err(bad(&format!(
                 "the plan does not run: {why}. Nothing was changed."
             )));
         }
         take(cx, approval_id, &digest, &caller.user.id).await?;
-        self.run(cx, &id, &instance, &account, &steps).await
+        let Some(proof) = proof else {
+            return self.run(cx, &id, &instance, &account, &steps, None).await;
+        };
+        let token = pigeon_core::webauthn::random()?;
+        tenancy::success(
+            directory(
+                cx.env,
+                "cf.tenancy.reserve",
+                json!({"proof":proof.proof,"linked_ms":proof.linked_ms,"token":token}),
+            )
+            .await?,
+        )?;
+        let outcome = self
+            .run(cx, &id, &instance, &account, &steps, Some(&token))
+            .await;
+        let released = directory(
+            cx.env,
+            "cf.tenancy.finish",
+            json!({"account":account.id,"token":token}),
+        )
+        .await
+        .and_then(tenancy::success);
+        match (outcome, released) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
     }
 
     /// Applies each changing step of `steps` in `account`, in order, recording each in
@@ -1370,6 +1451,7 @@ impl Instances {
         instance: &Instance,
         account: &pigeon_core::Account,
         steps: &[plan::Step],
+        shared_token: Option<&str>,
     ) -> Result<Value> {
         use pigeon_core::{r2, workers};
         let mut l = ledger(cx.env, id).await?;
@@ -1437,12 +1519,17 @@ impl Instances {
                     name,
                     bucket,
                     jurisdiction,
+                    replaces,
                     origin,
                     redirects,
                     data,
                     mounts,
                     ..
                 } => {
+                    if shared_token.is_some() && workers::exists(account, name).await? != *replaces
+                    {
+                        return Err(bad("The shared Worker changed since the approved plan."));
+                    }
                     let mut bindings = Vec::new();
                     if let Some(bucket) = bucket {
                         bindings.push(workers::Binding::R2 {
@@ -1611,7 +1698,21 @@ impl Instances {
                     zone_id,
                     worker,
                 } => {
-                    pigeon_core::custom_domain::attach(account, zone_id, hostname, worker).await?;
+                    if let Some(token) = shared_token {
+                        if !workers::custom_domains(account, hostname).await?.is_empty() {
+                            return Err(bad("The shared custom domain changed since plan review."));
+                        }
+                        let provider_id = pigeon_core::custom_domain::attach_unoccupied(
+                            account, zone_id, hostname, worker,
+                        )
+                        .await?;
+                        tenancy::success(directory(cx.env, "cf.tenancy.domain", json!({
+                            "account": account.id, "instance": id, "token": token, "hostname": hostname, "provider_id": provider_id
+                        })).await?)?;
+                    } else {
+                        pigeon_core::custom_domain::attach(account, zone_id, hostname, worker)
+                            .await?;
+                    }
                     format!("{hostname} is served by Worker {worker}")
                 }
                 plan::Step::AttachSubdomain {
@@ -1787,6 +1888,11 @@ impl Capability for Instances {
                 }),
             },
             Tool {
+                name: tenancy::STATUS,
+                description: "Review whether an instance was admitted to its shared Sites account.",
+                input_schema: json!({"type":"object","properties":{"instance":{"type":"string"}},"required":["instance"]}),
+            },
+            Tool {
                 name: "instance_retire_plan",
                 description: "Dry run of retiring a linked instance: lists exactly what would be \
                               removed, only what pigeon's ledger says pigeon made for it (its \
@@ -1885,6 +1991,7 @@ impl Capability for Instances {
                 }
                 "instance_propose" => self.propose(cx, args).await,
                 "instance_plan" => self.plan(cx, args).await,
+                tenancy::STATUS => tenancy::status(cx.env, arg(args, "instance")?).await,
                 "instance_subdomains" => subdomains(cx.env, &self.zone).await,
                 "instance_apply" => self.apply(cx, args).await,
                 "instance_retire_plan" => self.retire_plan(cx, args).await,
@@ -1901,6 +2008,9 @@ impl Capability for Instances {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == tenancy::ADMIT {
+                return tenancy::review(cx, &self.passkeys.host, w).await;
+            }
             let text = w.change["record"].as_str().unwrap_or_default();
             self.put_check(
                 cx,
@@ -1919,6 +2029,20 @@ impl Capability for Instances {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == tenancy::ADMIT {
+                tenancy::review(cx, &self.passkeys.host, w).await?;
+                tenancy::success(
+                    directory(
+                        cx.env,
+                        "cf.tenancy.admit",
+                        json!({
+                            "target": w.target, "person": w.person.id,
+                        }),
+                    )
+                    .await?,
+                )?;
+                return Ok(json!({"message":"Shared Sites tenant admitted."}));
+            }
             let person = w.person;
             let text = w.change["record"].as_str().unwrap_or_default();
             self.put_record(cx, w.text(), text, person, w.change["jobs_audit"].as_str())

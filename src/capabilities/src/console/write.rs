@@ -64,6 +64,7 @@ pub enum Target {
     /// A compute key to store and register at once: `{instance, name, version, generation}`,
     /// the generation being the compute key's active one (or null), with no fingerprint yet.
     IngestComputeStore,
+    SharedSitesAdmission,
     /// A person's name, as an invite takes it.
     Name,
     /// `on` or `off`.
@@ -187,6 +188,14 @@ use Handler::{Capability as Cap, Tool};
 /// (docs/plans/console-redesign.md, "Bearer parity"); `land-approval` and the two Apple
 /// signing writes are not in the app, so they stay the console's own.
 pub const ACTIONS: &[Action] = &[
+    act(
+        crate::instances::tenancy::ADMIT,
+        "Admit a shared Sites tenant",
+        Cap("instances"),
+        false,
+        Target::SharedSitesAdmission,
+        Change::Nothing,
+    ),
     app(act(
         "secret-set",
         "Set a secret",
@@ -617,6 +626,40 @@ impl Action {
                     return Err("the target is not an instance's id".into());
                 }
                 json!(t)
+            }
+            Target::SharedSitesAdmission => {
+                let object = raw
+                    .as_object()
+                    .ok_or("select a reviewed shared Sites admission")?;
+                only(
+                    object,
+                    &["instance", "account", "version", "revision", "linked_ms"],
+                    true,
+                )?;
+                let instance = raw["instance"]
+                    .as_str()
+                    .filter(|id| instance_like(id))
+                    .ok_or("select an instance")?;
+                let account = raw["account"]
+                    .as_str()
+                    .filter(|id| {
+                        id.len() == 32
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                    .ok_or("select a Cloudflare account")?;
+                let version = raw["version"]
+                    .as_u64()
+                    .ok_or("the instance record version is missing")?;
+                let revision = raw["revision"]
+                    .as_u64()
+                    .ok_or("the account revision is missing")?;
+                let linked_ms = raw["linked_ms"]
+                    .as_i64()
+                    .filter(|time| *time > 0)
+                    .ok_or("the OAuth link version is missing")?;
+                json!({"instance":instance,"account":account,"version":version,"revision":revision,"linked_ms":linked_ms})
             }
             Target::DigitalOceanTeam => {
                 let o = raw

@@ -26,6 +26,7 @@ pub struct Instance {
     pub title: String,
     /// The Cloudflare account the instance lives in.
     pub account: AccountRef,
+    pub shared_sites: bool,
     /// The DNS zones this instance may serve hostnames in.
     pub zones: Vec<String>,
     /// The source repository, if there is one.
@@ -1198,6 +1199,10 @@ fn uses_platform_label(
 /// Finds every problem with a record. An empty list means the record is valid.
 pub fn validate(instance: &Instance, others: &[Instance], rules: &Rules) -> Vec<String> {
     let mut problems = Vec::new();
+    if let Some(reason) = super::tenancy::profile_problem(instance) {
+        problems.push(reason.into());
+    }
+
     check_id(instance, &mut problems);
     check_title(instance, &mut problems);
     check_account(instance, &mut problems);

@@ -17,7 +17,19 @@ pub async fn attach(
     worker: &str,
 ) -> Result<String> {
     let token = Scoped::open(account, "custom-domain", policies()).await?;
-    let attached = put(token.value(), &account.id, zone_id, hostname, worker).await;
+    let attached = put(token.value(), &account.id, zone_id, hostname, worker, true).await;
+    token.finish(attached).await
+}
+
+/// Attach a new shared-account hostname. Never replace an existing origin or DNS record.
+pub async fn attach_unoccupied(
+    account: &Account,
+    zone_id: &str,
+    hostname: &str,
+    worker: &str,
+) -> Result<String> {
+    let token = Scoped::open(account, "shared custom-domain", policies()).await?;
+    let attached = put(token.value(), &account.id, zone_id, hostname, worker, false).await;
     token.finish(attached).await
 }
 
@@ -84,15 +96,19 @@ async fn put(
     zone_id: &str,
     hostname: &str,
     worker: &str,
+    replace: bool,
 ) -> Result<String> {
-    let body = json!({
+    let mut body = json!({
         "hostname": hostname,
         "zone_id": zone_id,
         "service": worker,
         "environment": "production",
         // Setup decides which Worker serves a hostname, so it moves one from another Worker.
-        "override_existing_origin": true,
+        "override_existing_origin": replace,
     });
+    if !replace {
+        body["override_existing_dns_record"] = json!(false);
+    }
     let path = format!("/accounts/{account}/workers/domains");
     let v = call(token, Method::Put, &path, Some(&body)).await?;
     v["id"]

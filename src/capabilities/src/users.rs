@@ -1560,6 +1560,154 @@ impl Directory {
                 )?;
                 json!(rows.into_iter().map(|row| row.value).collect::<Vec<_>>())
             }
+            "cf.tenancy.admit" => {
+                use crate::instances::{self, tenancy};
+                let target = &a["target"];
+                let Some(instance) = target["instance"].as_str() else {
+                    return Ok(json!(false));
+                };
+                let Some(account) = target["account"].as_str() else {
+                    return Ok(json!(false));
+                };
+                let Some(revision) = target["revision"].as_u64() else {
+                    return Ok(json!(false));
+                };
+                if !self.admins()?.iter().any(|admin| admin == s("person")) {
+                    return Ok(json!(false));
+                }
+                let Some(raw) = self.setting_value(&instances::key(instance), t)? else {
+                    return Ok(json!(false));
+                };
+                let record: instances::record::Instance = serde_json::from_str(&raw)?;
+                if !record.shared_sites
+                    || tenancy::profile_problem(&record).is_some()
+                    || tenancy::linked_id(&record) != Some(account)
+                    || target["version"].as_u64() != Some(record.version)
+                {
+                    return Ok(json!(false));
+                }
+                let link: Option<crate::linked::Link> = self
+                    .setting_value(&crate::linked::key(instance), t)?
+                    .filter(|raw| !raw.is_empty())
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?;
+                if !link.is_some_and(|link| {
+                    link.account_id == account
+                        && link.linked_by == s("person")
+                        && target["linked_ms"].as_i64() == Some(link.linked_ms)
+                }) {
+                    return Ok(json!(false));
+                }
+                #[derive(serde::Deserialize)]
+                struct Kept {
+                    key: String,
+                    value: String,
+                }
+                let rows: Vec<Kept> = self.db.rows(
+                    "SELECT key,value FROM settings WHERE expires_at > ? AND ((key >= 'instance:' AND key < 'instance;') OR (key >= 'link:' AND key < 'link;'))",
+                    vec![t.into()],
+                )?;
+                for row in rows {
+                    if let Some(id) = row.key.strip_prefix("instance:") {
+                        if id != instance
+                            && serde_json::from_str::<instances::record::Instance>(&row.value)
+                                .is_ok_and(|candidate| {
+                                    tenancy::linked_id(&candidate) == Some(account)
+                                        && !candidate.shared_sites
+                                })
+                        {
+                            return Ok(json!("An existing dedicated instance uses this account."));
+                        }
+                    } else if let Some(id) = row.key.strip_prefix("link:")
+                        && id != instance
+                        && serde_json::from_str::<crate::linked::Link>(&row.value)
+                            .is_ok_and(|link| link.account_id == account)
+                    {
+                        let opted_in = self
+                            .setting_value(&instances::key(id), t)?
+                            .and_then(|raw| {
+                                serde_json::from_str::<instances::record::Instance>(&raw).ok()
+                            })
+                            .is_some_and(|candidate| {
+                                candidate.shared_sites
+                                    && tenancy::linked_id(&candidate) == Some(account)
+                            });
+                        if !opted_in {
+                            return Ok(json!(
+                                "An existing OAuth link uses this account without Shared Sites admission."
+                            ));
+                        }
+                    }
+                }
+                let key = tenancy::key(account);
+                let mut group: tenancy::Group = self
+                    .setting_value(&key, t)?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?
+                    .unwrap_or_else(|| tenancy::Group::new(account.into()));
+                if let Err(reason) = group.admit(instance, revision) {
+                    return Ok(json!(reason));
+                }
+                self.setting_keep(
+                    &key,
+                    &tenancy::value(&group)?,
+                    t.saturating_add(instances::KEPT_MS),
+                )?;
+                json!(true)
+            }
+            "cf.tenancy.reserve" | "cf.tenancy.finish" | "cf.tenancy.domain" => {
+                use crate::instances::{self, tenancy};
+                let proof: Option<tenancy::Proof> = if op == "cf.tenancy.reserve" {
+                    Some(serde_json::from_value(a["proof"].clone())?)
+                } else {
+                    None
+                };
+                let account = proof
+                    .as_ref()
+                    .map_or(s("account"), |proof| proof.account_id.as_str());
+                let key = tenancy::key(account);
+                let Some(raw) = self.setting_value(&key, t)? else {
+                    return Ok(json!(false));
+                };
+                let mut group: tenancy::Group = serde_json::from_str(&raw)?;
+                if let Some(proof) = proof {
+                    let Some(raw) = self.setting_value(&instances::key(&proof.instance), t)? else {
+                        return Ok(json!(false));
+                    };
+                    let record: instances::record::Instance = serde_json::from_str(&raw)?;
+                    let link: Option<crate::linked::Link> = self
+                        .setting_value(&crate::linked::key(&proof.instance), t)?
+                        .filter(|raw| !raw.is_empty())
+                        .map(|raw| serde_json::from_str(&raw))
+                        .transpose()?;
+                    if !link.is_some_and(|link| {
+                        link.account_id == group.account_id
+                            && a["linked_ms"].as_i64() == Some(link.linked_ms)
+                    }) {
+                        return Ok(json!("The instance's independent OAuth link changed."));
+                    }
+                    if let Err(reason) = group.reserve(&record, &proof, s("token")) {
+                        return Ok(json!(reason));
+                    }
+                } else if op == "cf.tenancy.domain" {
+                    if !group.record_domain(
+                        s("instance"),
+                        s("token"),
+                        s("hostname"),
+                        s("provider_id"),
+                    ) {
+                        return Ok(json!(false));
+                    }
+                } else if !group.finish(s("token")) {
+                    return Ok(json!(false));
+                }
+                self.setting_keep(
+                    &key,
+                    &tenancy::value(&group)?,
+                    t.saturating_add(instances::KEPT_MS),
+                )?;
+                json!(true)
+            }
             "instance.record_save" => {
                 use crate::instances::{self, rename::Stored};
                 let key = instances::key(s("instance"));
@@ -1573,6 +1721,40 @@ impl Directory {
                     return Ok(json!(false));
                 }
                 let next: instances::record::Instance = serde_json::from_str(s("record"))?;
+                use instances::tenancy;
+                if let Some(previous) = current.as_deref().filter(|record| record.shared_sites) {
+                    if !next.shared_sites || previous.account != next.account {
+                        return Err(bad(
+                            "A Shared Sites record cannot change tenancy or account.",
+                        ));
+                    }
+                } else if current.is_some() && next.shared_sites {
+                    return Err(bad(
+                        "Shared Sites admission is available for new instance records only.",
+                    ));
+                }
+                if let Some(account) = tenancy::linked_id(&next) {
+                    let stored = self.setting_value(&tenancy::key(account), t)?;
+                    let group: Option<tenancy::Group> =
+                        stored.map(|raw| serde_json::from_str(&raw)).transpose()?;
+                    if let Some(group) = group {
+                        if !next.shared_sites || group.active.is_some() {
+                            return Err(bad(
+                                "The shared Sites account is in use or requires explicit tenancy.",
+                            ));
+                        }
+                        if tenancy::resources(&next).iter().any(|resource| {
+                            group
+                                .owner(resource)
+                                .is_some_and(|claim| claim.owner != next.id)
+                        }) {
+                            return Err(bad(
+                                "A shared Sites resource belongs to a sibling instance.",
+                            ));
+                        }
+                    }
+                }
+
                 if crate::federation::changed(current.as_deref(), &next)
                     && !self.admins()?.iter().any(|id| id == s("person"))
                     && !self

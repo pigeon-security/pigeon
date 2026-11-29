@@ -201,6 +201,18 @@ impl Instances {
         let instance = one(cx.env, id)
             .await?
             .ok_or_else(|| bad(&format!("there is no instance {id}")))?;
+        if instance.shared_sites {
+            return Err(bad(
+                "Shared Sites retirement requires a separate exact resource retirement flow. Unlink preserves all ownership claims.",
+            ));
+        }
+        if let Some(account) = super::tenancy::linked_id(&instance)
+            && super::tenancy::account_is_shared(cx.env, account).await?
+        {
+            return Err(bad(
+                "This account is reserved for Shared Sites. No resources will be retired.",
+            ));
+        }
         if let Some(why) = retire::refusal(&instance) {
             return Err(bad(&why));
         }

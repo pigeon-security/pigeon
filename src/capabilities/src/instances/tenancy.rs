@@ -1,0 +1,563 @@
+//! The shared Sites account owns the admission and reservation index. An instance still owns its
+//! independently approved OAuth link and can only act on resources it reserves in that account.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use worker::{Env, Error, Result};
+
+use super::{
+    plan::{Ledger, Observed, Step},
+    record::{AccountRef, Instance, Target},
+};
+use crate::users::directory;
+
+pub const ADMIT: &str = "shared-sites-admit";
+pub const STATUS: &str = "shared_sites_status";
+pub const MEMBERSHIP_SCOPE: &str = "shared Sites admission";
+
+pub(crate) fn key(account: &str) -> String {
+    format!("cf-account-tenancy:{account}")
+}
+
+pub fn linked_id(record: &Instance) -> Option<&str> {
+    match &record.account {
+        AccountRef::Linked { account_id } => account_id.as_deref(),
+        AccountRef::Home => None,
+    }
+}
+
+pub fn profile_problem(record: &Instance) -> Option<&'static str> {
+    if !record.shared_sites {
+        return None;
+    }
+    if linked_id(record).is_none() {
+        return Some("Shared Sites needs an exact linked Cloudflare account ID.");
+    }
+    if !record.capabilities.is_empty()
+        || record.ci.is_some()
+        || record.observability.is_some()
+        || record.source.is_some()
+        || record.platform.is_some()
+    {
+        return Some("Shared account v1 permits Sites and its redirects and passkeys only.");
+    }
+    if record.worker.is_none() || record.sites.is_empty() {
+        return Some("A Shared Sites tenant must name its Worker and sites.");
+    }
+    if record
+        .sites
+        .iter()
+        .flat_map(|site| &site.targets)
+        .any(|target| matches!(target, Target::Zone { .. } | Target::Subdomain { .. }))
+    {
+        return Some(
+            "Shared Sites supports custom domains, path mounts, and private-account Worker previews.",
+        );
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Worker,
+    Bucket,
+    Domain,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resource {
+    pub kind: Kind,
+    pub id: String,
+}
+
+impl Resource {
+    fn new(kind: Kind, id: &str) -> Self {
+        Self {
+            kind,
+            id: id.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Claim {
+    pub resource: Resource,
+    pub owner: String,
+    /// The provider's custom-domain attachment id, when the hostname has been attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Active {
+    pub instance: String,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub account_id: String,
+    pub revision: u64,
+    pub members: BTreeSet<String>,
+    pub claims: Vec<Claim>,
+    pub active: Option<Active>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proof {
+    pub account_id: String,
+    pub instance: String,
+    pub record_version: u64,
+    pub revision: u64,
+    pub resources: Vec<Resource>,
+}
+
+/// The reviewed inventory and the independent OAuth consent generation used to observe it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Reviewed {
+    pub proof: Proof,
+    pub linked_ms: i64,
+}
+
+pub fn resources(record: &Instance) -> Vec<Resource> {
+    let mut resources = BTreeSet::new();
+    if let Some(worker) = &record.worker {
+        resources.insert(Resource::new(Kind::Worker, worker));
+    }
+    for site in &record.sites {
+        resources.insert(Resource::new(Kind::Bucket, &site.bucket));
+        for target in &site.targets {
+            if let Target::Domain { hostname } | Target::PathMount { hostname, .. } = target {
+                resources.insert(Resource::new(Kind::Domain, hostname));
+            }
+        }
+    }
+    for redirect in &record.redirects {
+        resources.insert(Resource::new(Kind::Domain, &redirect.host));
+    }
+    resources.into_iter().collect()
+}
+
+impl Group {
+    pub fn new(account_id: String) -> Self {
+        Self {
+            account_id,
+            revision: 0,
+            members: BTreeSet::new(),
+            claims: Vec::new(),
+            active: None,
+        }
+    }
+
+    fn advance(&mut self) -> std::result::Result<(), String> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or("The account inventory revision is exhausted.")?;
+        Ok(())
+    }
+
+    pub fn admit(
+        &mut self,
+        instance: &str,
+        reviewed_revision: u64,
+    ) -> std::result::Result<(), String> {
+        if self.active.is_some() || self.revision != reviewed_revision {
+            return Err("The account inventory changed or has an active apply.".into());
+        }
+        if !self.members.contains(instance) {
+            self.advance()?;
+            self.members.insert(instance.into());
+        }
+        Ok(())
+    }
+
+    pub fn owner(&self, resource: &Resource) -> Option<&Claim> {
+        self.claims.iter().find(|claim| &claim.resource == resource)
+    }
+
+    fn proof(&self, record: &Instance) -> std::result::Result<Proof, String> {
+        if !record.shared_sites
+            || linked_id(record) != Some(self.account_id.as_str())
+            || !self.members.contains(&record.id)
+        {
+            return Err("This instance has not been admitted to this shared Sites account.".into());
+        }
+        if let Some(reason) = profile_problem(record) {
+            return Err(reason.into());
+        }
+        if self.active.is_some() {
+            return Err("A shared Sites apply is already active in this account.".into());
+        }
+        let resources = resources(record);
+        for resource in &resources {
+            if let Some(owner) = self
+                .owner(resource)
+                .filter(|claim| claim.owner != record.id)
+            {
+                return Err(format!(
+                    "{} is reserved by instance {}.",
+                    resource.id, owner.owner
+                ));
+            }
+        }
+        Ok(Proof {
+            account_id: self.account_id.clone(),
+            instance: record.id.clone(),
+            record_version: record.version,
+            revision: self.revision,
+            resources,
+        })
+    }
+
+    pub fn prepare(&self, record: &Instance, steps: &[Step]) -> std::result::Result<Proof, String> {
+        let proof = self.proof(record)?;
+        for step in steps.iter().filter(|step| step.changes()) {
+            permit_step(&proof, step)?;
+        }
+        Ok(proof)
+    }
+
+    pub fn reserve(
+        &mut self,
+        record: &Instance,
+        reviewed: &Proof,
+        token: &str,
+    ) -> std::result::Result<(), String> {
+        if token.is_empty() || self.proof(record)? != *reviewed {
+            return Err("The reviewed account inventory or instance version changed.".into());
+        }
+        self.advance()?;
+        for resource in &reviewed.resources {
+            if self.owner(resource).is_none() {
+                self.claims.push(Claim {
+                    resource: resource.clone(),
+                    owner: record.id.clone(),
+                    provider_id: None,
+                });
+            }
+        }
+        self.active = Some(Active {
+            instance: record.id.clone(),
+            token: token.into(),
+        });
+        Ok(())
+    }
+
+    pub fn record_domain(
+        &mut self,
+        instance: &str,
+        token: &str,
+        hostname: &str,
+        provider_id: &str,
+    ) -> bool {
+        let resource = Resource::new(Kind::Domain, hostname);
+        if !pigeon_core::workers::valid_segment(provider_id)
+            || !self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.instance == instance && active.token == token)
+            || self.claims.iter().any(|claim| {
+                claim.resource != resource && claim.provider_id.as_deref() == Some(provider_id)
+            })
+        {
+            return false;
+        }
+        let Some(claim) = self
+            .claims
+            .iter_mut()
+            .find(|claim| claim.resource == resource && claim.owner == instance)
+        else {
+            return false;
+        };
+        if claim
+            .provider_id
+            .as_ref()
+            .is_some_and(|id| id != provider_id)
+        {
+            return false;
+        }
+        claim.provider_id = Some(provider_id.into());
+        true
+    }
+
+    pub fn verify_observed(
+        &self,
+        record: &Instance,
+        ledger: &Ledger,
+        seen: &Observed,
+        domains: &[(String, Option<String>)],
+    ) -> std::result::Result<(), String> {
+        let owns = |kind, id: &str| {
+            self.owner(&Resource::new(kind, id))
+                .is_some_and(|claim| claim.owner == record.id)
+        };
+        if seen.worker_exists
+            && record.worker.as_ref().is_some_and(|worker| {
+                !owns(Kind::Worker, worker)
+                    || !ledger.workers.iter().any(|(name, _)| name == worker)
+            })
+        {
+            return Err("An existing Worker has no reviewed shared-account ownership.".into());
+        }
+        let primary = record.sites.iter().find(|site| site.path_mount().is_none());
+        let existing_buckets = seen.mount_buckets.iter().map(String::as_str).chain(
+            primary
+                .filter(|_| seen.bucket_exists)
+                .map(|site| site.bucket.as_str()),
+        );
+        for name in existing_buckets {
+            if !owns(Kind::Bucket, name) || !ledger.buckets.iter().any(|bucket| bucket == name) {
+                return Err(format!(
+                    "The existing R2 bucket {name} has no reviewed shared-account ownership."
+                ));
+            }
+        }
+        for resource in resources(record)
+            .into_iter()
+            .filter(|resource| resource.kind == Kind::Domain)
+        {
+            if let Some(recorded) = self
+                .owner(&resource)
+                .and_then(|claim| claim.provider_id.as_deref())
+                && !domains
+                    .iter()
+                    .any(|(host, id)| host == &resource.id && id.as_deref() == Some(recorded))
+            {
+                return Err(format!(
+                    "The owned custom domain {} changed or disappeared. Reconcile it before applying.",
+                    resource.id
+                ));
+            }
+        }
+        for (hostname, provider_id) in domains {
+            if !self
+                .owner(&Resource::new(Kind::Domain, hostname))
+                .is_some_and(|claim| {
+                    claim.owner == record.id
+                        && provider_id.is_some()
+                        && claim.provider_id == *provider_id
+                })
+                || !ledger.domains.contains(hostname)
+            {
+                return Err(format!(
+                    "The existing custom domain {hostname} has no matching owned provider ID."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, token: &str) -> bool {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.token == token)
+        {
+            return false;
+        }
+        self.active = None;
+        true
+    }
+}
+
+pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String> {
+    let has = |kind, id| proof.resources.contains(&Resource::new(kind, id));
+    let allowed = match step {
+        Step::CreateBucket { name, .. } => has(Kind::Bucket, name),
+        Step::UploadWorker {
+            name,
+            bucket,
+            mounts,
+            data,
+            ..
+        } => {
+            has(Kind::Worker, name)
+                && data.is_none()
+                && bucket
+                    .as_ref()
+                    .is_none_or(|bucket| has(Kind::Bucket, bucket))
+                && mounts
+                    .iter()
+                    .all(|m| has(Kind::Bucket, &m.bucket) && has(Kind::Domain, &m.hostname))
+        }
+        Step::EnableWorkersDev { name } => has(Kind::Worker, name),
+        Step::AttachDomain {
+            hostname, worker, ..
+        } => has(Kind::Domain, hostname) && has(Kind::Worker, worker),
+        Step::RegisterSiteMount { mount } => {
+            has(Kind::Bucket, &mount.bucket) && has(Kind::Domain, &mount.hostname)
+        }
+        _ => false,
+    };
+    allowed
+        .then_some(())
+        .ok_or_else(|| "The plan includes a write outside the reviewed Sites claims.".into())
+}
+
+pub async fn account_is_shared(env: &Env, account: &str) -> Result<bool> {
+    Ok(group(env, account).await?.is_some())
+}
+
+pub async fn group(env: &Env, account: &str) -> Result<Option<Group>> {
+    let raw = directory(env, "setting.get", json!({"key": key(account)})).await?;
+    raw.as_str()
+        .map(|text| serde_json::from_str(text).map_err(Into::into))
+        .transpose()
+}
+
+pub fn bad(reason: impl Into<String>) -> Error {
+    Error::RustError(reason.into())
+}
+
+pub fn digest(base: &str, proof: &Reviewed) -> String {
+    pigeon_core::oauth::hash(&json!({"plan": base, "shared_sites": proof}).to_string())
+}
+
+/// A written publisher credential must only reach its bucket in the current account inventory.
+pub async fn require_bucket(env: &Env, record: &Instance, bucket: &str) -> Result<()> {
+    let Some(account) = linked_id(record) else {
+        return Ok(());
+    };
+    let group = group(env, account).await?;
+    if !record.shared_sites {
+        return if group.is_some() {
+            Err(bad(
+                "This account is reserved for explicit Shared Sites tenants.",
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    let group = group.ok_or_else(|| bad("The shared account admission is missing."))?;
+    let ledger = super::ledger(env, &record.id).await?;
+    let approved = group.active.is_none()
+        && group.members.contains(&record.id)
+        && ledger.buckets.iter().any(|existing| existing == bucket)
+        && group
+            .owner(&Resource::new(Kind::Bucket, bucket))
+            .is_some_and(|claim| claim.owner == record.id);
+    approved
+        .then_some(())
+        .ok_or_else(|| bad("This site does not own the bucket in the shared account inventory."))
+}
+
+pub(crate) fn value(group: &Group) -> Result<String> {
+    Ok(serde_json::to_string(group)?)
+}
+
+pub(crate) fn success(result: Value) -> Result<()> {
+    if result == true {
+        Ok(())
+    } else {
+        Err(bad(result
+            .as_str()
+            .unwrap_or("The reviewed shared account changed.")))
+    }
+}
+
+/// Cloudflare's accepted administrator membership must name this exact account.
+pub fn provider_admin(response: &Value, account: &str) -> bool {
+    response.as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["account"]["id"].as_str() == Some(account)
+                && row["status"] == "accepted"
+                && row["roles"].as_array().is_some_and(|roles| {
+                    roles.iter().any(|role| {
+                        matches!(
+                            role.as_str(),
+                            Some("Administrator" | "Super Administrator - All Privileges")
+                        )
+                    })
+                })
+        })
+    })
+}
+
+pub(crate) async fn status(env: &Env, instance: &str) -> Result<Value> {
+    let record = super::one(env, instance)
+        .await?
+        .ok_or_else(|| bad("Unknown instance."))?;
+    let account = linked_id(&record)
+        .filter(|_| record.shared_sites)
+        .ok_or_else(|| bad("This instance is not an explicit Shared Sites tenant."))?;
+    let linked = crate::linked::link(env, instance)
+        .await?
+        .filter(|link| link.account_id == account);
+    let group = group(env, account).await?;
+    let admitted = group
+        .as_ref()
+        .is_some_and(|group| group.members.contains(instance));
+    let target = linked.map(|link| {
+        json!({
+            "instance": instance, "account": account, "version": record.version,
+            "revision": group.as_ref().map_or(0, |group| group.revision),
+            "linked_ms": link.linked_ms,
+        })
+    });
+    Ok(json!({"admitted":admitted,"target":target}))
+}
+
+pub(crate) async fn review(
+    cx: &crate::Context<'_>,
+    host: &str,
+    write: &crate::console::write::Write<'_>,
+) -> Result<Value> {
+    crate::users::require_admin(cx.env, write.person, "shared Sites admission").await?;
+    let target = &write.target;
+    let instance = target["instance"]
+        .as_str()
+        .ok_or_else(|| bad("Select an instance."))?;
+    let reviewed = status(cx.env, instance).await?;
+    if reviewed["target"] != *target || reviewed["admitted"] == true {
+        return Err(bad(
+            "Refresh the admission review; the record, link, or account inventory changed.",
+        ));
+    }
+    let account_id = target["account"]
+        .as_str()
+        .ok_or_else(|| bad("Select an account."))?;
+    let link = crate::linked::link(cx.env, instance)
+        .await?
+        .filter(|link| link.linked_by == write.person.id)
+        .ok_or_else(|| {
+            bad("The Cloudflare administrator making the admission must own this OAuth link.")
+        })?;
+    if let Some(why) =
+        crate::linked::capability_refusal(instance, MEMBERSHIP_SCOPE, link.scope.as_deref())
+    {
+        return Err(bad(why));
+    }
+    let account = crate::linked::account_for(cx.env, host, instance).await?;
+    if account.id != account_id {
+        return Err(bad("The linked account changed."));
+    }
+    let token = account
+        .bearer
+        .as_deref()
+        .ok_or_else(|| bad("The linked OAuth grant is unavailable."))?;
+    let memberships = pigeon_core::cloudflare::call(
+        token,
+        worker::Method::Get,
+        "/memberships?status=accepted&per_page=50",
+        None,
+    )
+    .await
+    .map_err(|_| {
+        bad("Cloudflare administrator membership could not be verified with this OAuth grant.")
+    })?;
+    if !provider_admin(&memberships, account_id) {
+        return Err(bad(
+            "Cloudflare did not confirm administrator membership in this exact account.",
+        ));
+    }
+    Ok(json!({"instance":instance,"account":account_id,"scope":"Shared Sites"}))
+}

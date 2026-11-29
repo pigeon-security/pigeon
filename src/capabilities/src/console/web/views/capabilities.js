@@ -602,7 +602,7 @@
     return node;
   }
 
-  function linkPanel(ctx, inst, d) {
+  function linkPanel(ctx, inst, d, record) {
     if (inst.home) return panel("Cloudflare link", el("p", { class: "muted", text: "The home account runs the platform itself. It needs no link." }));
     const l = d?.link || {};
     const tone = l.status === "linked" ? "ok" : l.status === "not linked" ? "warn" : "bad";
@@ -628,6 +628,20 @@
       action: "linked-unlink", id: inst.id, danger: true, confirmLabel: "Unlink with passkey",
       onDone: () => setTimeout(ctx.refresh, 0),
     }), { variant: "danger" }) : null;
+    const admit = record.shared_sites && linked ? button("Review shared Sites admission", async () => {
+      try {
+        const review = await ctx.op("shared_sites_status", { instance: inst.id });
+        if (review.admitted) { status.textContent = "This tenant is admitted to its shared Sites account."; return; }
+        if (!review.target) throw new Error("Link this instance to its exact account first.");
+        confirm({
+          title: "Admit a shared Sites tenant",
+          target: [["Instance", code(inst.id)], ["Cloudflare account", code(review.target.account)]],
+          effect: "Confirms administrator membership and admits this instance to the account's Sites inventory.",
+          action: "shared-sites-admit", id: review.target, confirmLabel: "Admit with passkey",
+          onDone: () => setTimeout(ctx.refresh, 0),
+        });
+      } catch (err) { status.textContent = err.message || String(err); }
+    }) : null;
     return el("section", { class: "panel" },
       el("div", { class: "section-head" }, el("h2", { text: "Cloudflare link" }), el("span", { class: "grow" }), pill(l.status || "unknown", tone)),
       facts([
@@ -640,7 +654,7 @@
       ]),
       l.status === "refresh failed" ? el("p", { class: "bad-text", text: "The platform couldn’t refresh this account’s access. Link again to restore it." }) : null,
       l.error ? el("p", { class: "bad-text", text: l.error }) : null,
-      el("div", { class: "toolbar" }, link, unlink), status);
+      el("div", { class: "toolbar" }, link, unlink, admit), status);
   }
 
   function overview(ctx) {
@@ -672,7 +686,7 @@
           ["Capabilities", [enabled.length ? enabled.flatMap((c, i) => (i ? [", ", code(c.cap)] : [code(c.cap)])) : "none", " · ", go(ctx, caps, enabled.length ? "Manage" : "Enable one")]],
           ["Console sections", sections.length ? sections.join(", ") : "Only Overview and Capabilities"],
         ]));
-        out.replaceChildren(el("div", { class: "cols" }, facts1, linkPanel(ctx, inst, d)), recordEditor(ctx, r));
+        out.replaceChildren(el("div", { class: "cols" }, facts1, linkPanel(ctx, inst, d, r)), recordEditor(ctx, r));
       } catch (err) {
         if (ctx.signal.aborted) return;
         out.replaceChildren(strip("bad", el("span", { class: "grow", text: `Couldn’t load the record: ${err.message || err}` }),

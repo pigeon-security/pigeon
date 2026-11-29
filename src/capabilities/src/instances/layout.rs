@@ -26,6 +26,8 @@ pub(crate) struct Model {
     id: String,
     title: String,
     account: AccountRef,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared_sites: bool,
     #[serde(default)]
     zones: Vec<String>,
     #[serde(default)]
