@@ -220,6 +220,12 @@ impl Source for ManagedSource {
     }
 
     fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+        self.open_at(key, 0)
+    }
+
+    /// The object from `offset` on: a `Range` request on a freshly signed URL (the range is not
+    /// part of the signature), answered 206 from exactly that byte.
+    fn open_at(&self, key: &str, offset: u64) -> Result<Box<dyn Read + Send>, Error> {
         let url = self.url(key)?;
         let path = s3::object_path(&self.bucket, key);
         let expected = format!("{}{path}?", self.provider);
@@ -228,14 +234,33 @@ impl Source for ManagedSource {
                 "the signed download was outside the approved object".into(),
             ));
         }
-        let response =
-            self.download.get(&url).call().map_err(|_| {
-                Error::Source("the source provider refused the signed download".into())
-            })?;
-        if response.status() != 200 {
-            return Err(Error::Source(
-                "unexpected response from the source provider".into(),
-            ));
+        let mut request = self.download.get(&url);
+        if offset > 0 {
+            request = request.set("range", &format!("bytes={offset}-"));
+        }
+        let response = request.call().map_err(|e| {
+            Error::Source(match e {
+                ureq::Error::Status(code, _) => {
+                    format!("the source provider refused the signed download: HTTP {code}")
+                }
+                ureq::Error::Transport(t) => {
+                    format!("the signed download failed: {}", t.kind())
+                }
+            })
+        })?;
+        let expected = if offset > 0 { 206 } else { 200 };
+        let from_offset = offset == 0
+            || response
+                .header("content-range")
+                .and_then(|r| r.strip_prefix("bytes "))
+                .and_then(|r| r.split('-').next())
+                .and_then(|start| start.trim().parse::<u64>().ok())
+                == Some(offset);
+        if response.status() != expected || !from_offset {
+            return Err(Error::Source(format!(
+                "unexpected response from the source provider: HTTP {}",
+                response.status()
+            )));
         }
         Ok(Box::new(response.into_reader()))
     }

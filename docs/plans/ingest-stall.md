@@ -42,6 +42,8 @@ stderr, and the Container application was created with logs off (below).
 | b | The over-spool path through concurrent multipart, end to end, in the smoke suite | built |
 | c | Data Worker: multipart errors answered as JSON 500 with a sanitized reason, not the runtime's bare one, and logged; the run's Durable Object fails a run whose container still runs but whose timed status (one with `activity`) has not changed for 20 minutes, writing a `failed` status with the reason; the terminal record sent to Jobs carries the status's last error and last ten log lines (Jobs keeps it in the run's state; the content-addressed audit record's schema is unchanged) | built, second commit (live only after a willowgraysen plan and apply; the apply rotates `DATA_KEY`, so no run may be live) |
 
+| d | The second run (20261129-b2-3850…, runner f00e4df) stopped at the same object: reads fell from about 190 Mbit/s to about 0 over 6 minutes on the giant file's hash pass, with no Data Worker request after. A stream that trickles (bytes keep coming, too few to finish) never trips a read timeout, and the old runner then waits for that one object for ever. Now every source read is paced: under 1 MiB in 2 minutes spent waiting on it is a stall, and the read carries on from the byte it reached with a ranged request (`Source::open_at`: a `Range` on the managed source's presigned URL, a signed `Range` on the S3 source, only a 206 from exactly that byte), up to 8 times, before it fails and is retried whole. Both the hash pass and the verified re-read of an object larger than the spool do so | built, landing 2 |
+
 `jobs_get` shows the status's `activity`, `status_updated_ms` and `log` beside `last_error`.
 
 ## Not proven

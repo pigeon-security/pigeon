@@ -50,6 +50,16 @@ pub trait Source: Sync {
     fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error>;
     /// The object's bytes, streamed.
     fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error>;
+    /// The object's bytes from `offset` on, streamed: how a read that stalled or broke part way
+    /// through a large object carries on (docs/plans/ingest-stall.md). A source without ranged
+    /// reads answers [`Error::NotBuilt`] past offset 0, and such a read starts over instead.
+    fn open_at(&self, key: &str, offset: u64) -> Result<Box<dyn Read + Send>, Error> {
+        if offset == 0 {
+            self.open(key)
+        } else {
+            Err(Error::NotBuilt("ranged source reads"))
+        }
+    }
 }
 
 /// Where a run writes: the instance's R2 bucket.
@@ -229,6 +239,144 @@ impl<R: Read + ?Sized> Read for Sent<'_, R> {
 fn unpanicked<T>(what: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|_| Err(Error::Io(format!("{what} stopped unexpectedly"))))
+}
+
+/// A source stream that keeps less than this many bytes coming in [`SLOW_WINDOW_MS`] has
+/// stalled: a connection that trickles a few bytes now and then never trips a read timeout, and
+/// a giant file read that way holds the run for hours (docs/plans/ingest-stall.md).
+pub const SLOW_MIN_BYTES: u64 = 1024 * 1024;
+/// The window [`SLOW_MIN_BYTES`] is counted over.
+pub const SLOW_WINDOW_MS: i64 = 120_000;
+
+/// Times one source read of an object may carry on from where it broke before it fails.
+pub const RESUMES: u32 = 8;
+
+/// One object's bytes from the source, [`Paced`], carrying on from the byte it reached
+/// ([`Source::open_at`]) when the stream fails, stalls or ends early, up to [`RESUMES`] times.
+/// The bytes it gives are the object's from the start, in order, whatever broke between them.
+struct Resuming<'s> {
+    source: &'s dyn Source,
+    key: &'s str,
+    size: u64,
+    clock: &'s dyn Clock,
+    watch: &'s crate::watch::Watch,
+    inner: Paced<'s, Box<dyn Read + Send>>,
+    offset: u64,
+    resumes: u32,
+    /// Where the stream in use began: a read carries on only once it got past it.
+    opened_at: u64,
+}
+
+impl<'s> Resuming<'s> {
+    fn open(
+        r: &'s Run<'_>,
+        watch: &'s crate::watch::Watch,
+        key: &'s str,
+        size: u64,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            source: r.source,
+            key,
+            size,
+            clock: r.clock,
+            watch,
+            inner: Paced::new(r.source.open(key)?, r.clock),
+            offset: 0,
+            resumes: 0,
+            opened_at: 0,
+        })
+    }
+
+    /// Opens the rest of the object after `why`, or answers `why` when it cannot: when the
+    /// stream in use brought nothing (a source failing at once is the read's retries' to handle,
+    /// a whole read again), when the object is all read, or after [`RESUMES`].
+    fn resume(&mut self, why: std::io::Error) -> std::io::Result<()> {
+        if self.resumes >= RESUMES || self.offset >= self.size || self.offset <= self.opened_at {
+            return Err(why);
+        }
+        match self.source.open_at(self.key, self.offset) {
+            Ok(stream) => {
+                self.resumes += 1;
+                self.watch.log(&format!(
+                    "a source read of a {}-byte file carries on from byte {} after: {}",
+                    self.size,
+                    self.offset,
+                    crate::managed_destination::safe_detail(&why.to_string())
+                ));
+                self.inner = Paced::new(stream, self.clock);
+                self.opened_at = self.offset;
+                Ok(())
+            }
+            // No ranged reads, or the reopen failed: the read fails and is tried again whole.
+            Err(_) => Err(why),
+        }
+    }
+}
+
+impl Read for Resuming<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Ok(0) if self.offset < self.size && !buf.is_empty() => {
+                    self.resume(std::io::Error::other(
+                        "the source stream ended before the object did",
+                    ))?;
+                }
+                Ok(n) => {
+                    self.offset += n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => self.resume(e)?,
+            }
+        }
+    }
+}
+
+/// A source stream that fails once it brings less than [`SLOW_MIN_BYTES`] in
+/// [`SLOW_WINDOW_MS`] spent waiting on it, so the read is tried again (the object reopened) or
+/// the file fails, instead of trickling forever. Only time inside the source's reads counts: a
+/// reader paused by its consumer (a multipart upload waiting for room) is not slow.
+pub struct Paced<'p, R: Read> {
+    inner: R,
+    clock: &'p dyn Clock,
+    waited_ms: i64,
+    bytes: u64,
+}
+
+impl<'p, R: Read> Paced<'p, R> {
+    pub fn new(inner: R, clock: &'p dyn Clock) -> Self {
+        Self {
+            inner,
+            clock,
+            waited_ms: 0,
+            bytes: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for Paced<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let before = self.clock.now_ms();
+        let n = self.inner.read(buf)?;
+        self.waited_ms += self.clock.now_ms().saturating_sub(before);
+        self.bytes += n as u64;
+        if self.waited_ms >= SLOW_WINDOW_MS {
+            if self.bytes < SLOW_MIN_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "the source read stalled: {} bytes in {} s",
+                        self.bytes,
+                        self.waited_ms / 1000
+                    ),
+                ));
+            }
+            self.waited_ms = 0;
+            self.bytes = 0;
+        }
+        Ok(n)
+    }
 }
 
 /// How many times a failed read, hash or write is tried again before the file is `Failed`.
@@ -659,7 +807,7 @@ fn hash_file(f: &mut dyn SpoolFile, fingerprint: bool) -> Result<Metrics, Error>
 /// hashed and kept whichever holds them.
 fn stage(r: &Run<'_>, sh: &Shared, key: &str, size: u64) -> Result<Staged, Error> {
     let opened = r.clock.now_us();
-    let mut src = r.source.open(key)?;
+    let mut src = Resuming::open(r, &sh.watch, key, size)?;
     let mut at = r.clock.now_us();
     sh.stages
         .add(Stage::SourceOpen, at.saturating_sub(opened), 0);
@@ -747,7 +895,7 @@ fn put(
             // Larger than the spool: read the source again, checked against the size and
             // SHA-256 the first read found (docs/plans/ingest-stall.md, slice b).
             let src_key = reopen.ok_or_else(|| Error::Io("no source to copy from".into()))?;
-            let src = r.source.open(src_key)?;
+            let src = Resuming::open(r, watch, src_key, metrics.size)?;
             let mut v = Verify::new(src, metrics.clone());
             let mut body = Sent {
                 inner: &mut v,

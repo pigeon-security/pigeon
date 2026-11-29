@@ -594,6 +594,147 @@ fn ingest_a_file_larger_than_the_spool_uploads_through_concurrent_multipart() {
     assert_eq!(failed.len(), 1, "{:?}", report.failures);
 }
 
+/// A source whose every whole-object read slows to a trickle after `after` bytes (a byte per
+/// read, a few milliseconds apart: never a read timeout, never done), as the two willowgraysen
+/// runs saw on the same giant file. With `ranged`, a read from an offset goes at full speed.
+struct Trickle<'a> {
+    inner: &'a MemSource,
+    after: usize,
+    ranged: bool,
+    ranged_opens: AtomicU64,
+}
+
+struct TrickleRead {
+    bytes: Vec<u8>,
+    at: usize,
+    after: usize,
+}
+
+impl Read for TrickleRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at >= self.bytes.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = if self.at >= self.after {
+            std::thread::sleep(Duration::from_millis(2));
+            1
+        } else {
+            buf.len().min(self.after - self.at)
+        };
+        let n = n.min(self.bytes.len() - self.at);
+        buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+impl Source for Trickle<'_> {
+    fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error> {
+        self.inner.list(after, token)
+    }
+    fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+        Ok(Box::new(TrickleRead {
+            bytes: self.inner.objs[key].clone(),
+            at: 0,
+            after: self.after,
+        }))
+    }
+    fn open_at(&self, key: &str, offset: u64) -> Result<Box<dyn Read + Send>, Error> {
+        if offset == 0 {
+            return self.open(key);
+        }
+        if !self.ranged {
+            return Err(Error::NotBuilt("ranged source reads"));
+        }
+        self.ranged_opens.fetch_add(1, Ordering::SeqCst);
+        let bytes = self.inner.objs[key][offset as usize..].to_vec();
+        Ok(Box::new(Cursor::new(bytes)))
+    }
+}
+
+/// A source read that trickles (bytes keep coming, too few to finish) no longer holds the run:
+/// after under 1 MiB in 2 minutes of waiting it carries on from the byte it reached with a
+/// ranged read. Both reads of a file larger than the spool (the hash pass and the verified
+/// re-read for its concurrent multipart upload) do so, and the published bytes are exactly the
+/// object's. A source without ranged reads fails the file after its retries instead, and the
+/// run goes on.
+#[test]
+fn ingest_a_trickling_source_read_carries_on_from_where_it_stalled() {
+    let giant = multipart_object(1, 4321);
+    let src = source_of(&[
+        ("a", b"alpha".to_vec()),
+        ("b-giant", giant.clone()),
+        ("c", b"charlie".to_vec()),
+    ]);
+    let spool = SizedSpool {
+        limit: 1024,
+        budget: 1 << 20,
+        free: 1 << 20,
+    };
+    let trickle = Trickle {
+        inner: &src,
+        after: 3 * 1024 * 1024,
+        ranged: true,
+        ranged_opens: AtomicU64::new(0),
+    };
+    let dest = Multipart::default();
+    let clock = Fast::new();
+    let watch = Arc::new(Watch::new(clock.now_ms(), false));
+    let j = job("trickle", false, 4);
+    let report = run(&Run {
+        job: &j,
+        source: &trickle,
+        dest: &dest,
+        spool: &spool,
+        clock: &clock,
+        stop: &AtomicBool::new(false),
+        watch: Some(Arc::clone(&watch)),
+    })
+    .unwrap();
+    assert_eq!(report.state, RunState::Done);
+    assert_eq!(report.counters.failed, 0, "{:?}", report.failures);
+    assert_eq!(report.counters.uploaded, 3);
+    let key = blob_key(&metrics(&giant).sha256);
+    assert!(
+        dest.published.lock().unwrap()[&key] == giant,
+        "the exact bytes"
+    );
+    // The hash pass and the re-read each carried on once.
+    assert_eq!(trickle.ranged_opens.load(Ordering::SeqCst), 2);
+    assert!(
+        watch
+            .tail()
+            .iter()
+            .any(|l| l.contains("carries on from byte") && l.contains("the source read stalled")),
+        "{:?}",
+        watch.tail()
+    );
+
+    let unranged = Trickle {
+        inner: &src,
+        after: 3 * 1024 * 1024,
+        ranged: false,
+        ranged_opens: AtomicU64::new(0),
+    };
+    let dest = Multipart::default();
+    let j = job("trickle-unranged", false, 4);
+    let report = run(&Run {
+        job: &j,
+        source: &unranged,
+        dest: &dest,
+        spool: &spool,
+        clock: &Fast::new(),
+        stop: &AtomicBool::new(false),
+        watch: None,
+    })
+    .unwrap();
+    assert_eq!(report.state, RunState::Done);
+    assert_eq!(report.counters.failed, 1);
+    assert_eq!(report.counters.uploaded, 2);
+    let error = report.failures[0].error.clone().unwrap_or_default();
+    assert!(error.contains("the source read stalled"), "{error}");
+}
+
 /// The Durable Object's backstop: a run whose container still runs and whose status, written on
 /// a timer by a current runner, is older than 20 minutes is stuck; an older runner's status
 /// (no `activity`), a terminal one or a fresh one is not. The terminal record keeps the last

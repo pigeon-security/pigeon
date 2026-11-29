@@ -62,4 +62,29 @@ impl Source for S3Source {
             .map_err(|f| Error::Source(format!("cannot read {key}: {}", f.text)))?;
         Ok(Box::new(res.into_reader()))
     }
+
+    /// The object from `offset` on, with a signed `Range`; only a 206 from exactly that byte.
+    fn open_at(&self, key: &str, offset: u64) -> Result<Box<dyn Read + Send>, Error> {
+        if offset == 0 {
+            return self.open(key);
+        }
+        let path = object_path(&self.client.bucket, key);
+        let range = [("range".to_string(), format!("bytes={offset}-"))];
+        let res = self
+            .client
+            .call("GET", &path, &[], &range, EMPTY_SHA256, Body::Empty)
+            .map_err(|f| Error::Source(format!("cannot read {key}: {}", f.text)))?;
+        let start = res
+            .header("content-range")
+            .and_then(|r| r.strip_prefix("bytes "))
+            .and_then(|r| r.split('-').next())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if res.status() != 206 || start != Some(offset) {
+            return Err(Error::Source(format!(
+                "cannot read {key} from byte {offset}: HTTP {}",
+                res.status()
+            )));
+        }
+        Ok(Box::new(res.into_reader()))
+    }
 }
