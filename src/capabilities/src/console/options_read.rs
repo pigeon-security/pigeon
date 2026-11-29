@@ -628,7 +628,18 @@ pub struct Facts<'a> {
     /// The choice sources that do not apply to this instance at all (Jobs' audit bucket on
     /// home): a setting choosing from one is not shown.
     pub inapplicable: Vec<String>,
+    /// The reads that did not answer within their time box ([`LOOKUP_MS`]): a capability
+    /// whose state depends on one answers "couldn't check" instead of guessing from a gap.
+    pub late: Vec<String>,
 }
+
+/// How long one live lookup (a probe, the expiry, a choice source, the link) may take while
+/// the two reads gather, in ms. The lookups run at once, so the whole gather stays near this,
+/// well under the console's own [`crate::console::READ_MS`].
+pub const LOOKUP_MS: u64 = 3_000;
+
+/// What a capability's pill says when one of its reads ran out of time.
+pub const LATE: &str = "Couldn't check just now. Open it to try again.";
 
 /// A secret slot a capability declares: its name and the services that may read it.
 #[derive(Clone, Debug, PartialEq)]
@@ -676,6 +687,7 @@ impl<'a> Facts<'a> {
             slots: BTreeMap::new(),
             unavailable: BTreeMap::new(),
             inapplicable: Vec::new(),
+            late: Vec::new(),
         }
     }
 
@@ -1773,6 +1785,13 @@ fn attention(
             "Re-link the instance to allow this capability.".into(),
         );
     }
+    let slotted = f.slots.get(name).is_some_and(|s| !s.is_empty());
+    if f.decl(name)
+        .is_some_and(|d| d.probes().iter().any(|t| f.late.contains(t)))
+        || (slotted && f.late.iter().any(|t| t == SECRETS_LIST))
+    {
+        return pill("warn", LATE.into());
+    }
     if let Some(notice) = options::declared(name)
         .and_then(|o| o.attention)
         .and_then(|n| n(f.record))
@@ -2189,6 +2208,8 @@ pub fn audit_choices(plan: &Value) -> Vec<ChoiceAnswer> {
 mod io {
     use super::*;
     use crate::{Context, dispatch_checked};
+    use futures_util::future::{join, join_all, join4};
+    use std::future::Future;
     use worker::{Error, Result};
 
     fn bad(why: impl Into<String>) -> Error {
@@ -2308,38 +2329,111 @@ mod io {
         if slotted && !probes.iter().any(|p| p == SECRETS_LIST) {
             probes.push(SECRETS_LIST.to_string());
         }
-        for tool in probes {
-            if let Some(answer) = probe(cx, record, &tool).await {
-                f.probes.insert(tool, answer);
-            }
-        }
-        // A saved group's values, for one drawer: its read takes no arguments.
-        if names.len() == 1 {
-            let home = catalogue::is_home(record);
-            for tool in dedup(decls.iter().flat_map(|d| d.saved_reads(home)).collect()) {
-                if let Some(answer) = saved_read(cx, &tool).await {
-                    f.probes.insert(tool, answer);
-                }
-            }
-        }
-        if slotted || decls.iter().any(|d| d.credentials().next().is_some()) {
-            f.expiry = dispatch_checked(cx, "credentials_expiry", &json!({}))
+        // Every live lookup runs at once, each in its own time box: one slow account (a
+        // linked Secrets Store, a provider's API) answers its own rows "couldn't check" and
+        // cannot push the list past the console's deadline.
+        let one = names.len() == 1;
+        let home = catalogue::is_home(record);
+        let saved: Vec<String> = if one {
+            dedup(decls.iter().flat_map(|d| d.saved_reads(home)).collect())
+        } else {
+            Vec::new()
+        };
+        let sources = dedup(decls.iter().flat_map(Decl::sources).collect());
+        let wants = |s: &str| sources.iter().any(|x| x == s) && !f.sources.contains_key(s);
+        let expiring = slotted || decls.iter().any(|d| d.credentials().next().is_some());
+        let probed = join_all(probes.iter().map(|t| boxed(probe(cx, record, t))));
+        let saved_reads = join_all(saved.iter().map(|t| boxed(saved_read(cx, t))));
+        let expiry = async {
+            if expiring {
+                boxed(async {
+                    dispatch_checked(cx, "credentials_expiry", &json!({}))
+                        .await
+                        .ok()
+                })
                 .await
-                .unwrap_or(Value::Null);
+            } else {
+                Ok(None)
+            }
+        };
+        let instances = async {
+            if wants("instances") {
+                boxed(async {
+                    dispatch_checked(cx, "instances_list", &json!({}))
+                        .await
+                        .ok()
+                })
+                .await
+            } else {
+                Ok(None)
+            }
+        };
+        let people = async {
+            if wants("members") {
+                boxed(members(cx, record)).await
+            } else {
+                Ok(None)
+            }
+        };
+        let link = async {
+            if home {
+                Ok(None)
+            } else {
+                boxed(async { crate::linked::link(cx.env, &record.id).await.ok().flatten() }).await
+            }
+        };
+        let ((probed, saved_reads), (expiry, instances, people, link)) = join(
+            join(probed, saved_reads),
+            join4(expiry, instances, people, link),
+        )
+        .await;
+        for (tool, answer) in probes
+            .iter()
+            .zip(probed)
+            .chain(saved.iter().zip(saved_reads))
+        {
+            match answer {
+                Ok(Some(answer)) => {
+                    f.probes.insert(tool.clone(), answer);
+                }
+                Ok(None) => {}
+                Err(Late) => f.late.push(tool.clone()),
+            }
         }
-        for src in dedup(decls.iter().flat_map(Decl::sources).collect()) {
+        match expiry {
+            Ok(v) => f.expiry = v.unwrap_or(Value::Null),
+            Err(Late) => f.late.push("credentials_expiry".into()),
+        }
+        if let Ok(Some(link)) = link {
+            f.relink_for = crate::linked::relink_for(link.scope.as_deref())
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        }
+        let mut instances = Some(instances);
+        let mut people = Some(people);
+        for src in sources {
             if f.sources.contains_key(&src) {
                 continue;
             }
             let found = match src.as_str() {
-                "instances" => dispatch_checked(cx, "instances_list", &json!({}))
-                    .await
-                    .ok()
-                    .map(|v| peers(record, &v)),
-                "members" => members(cx, record).await,
+                "instances" => match instances.take() {
+                    Some(Ok(v)) => v.map(|v| peers(record, &v)),
+                    _ => {
+                        f.unavailable.insert(src.clone(), LATE.into());
+                        None
+                    }
+                },
+                "members" => match people.take() {
+                    Some(Ok(v)) => v,
+                    _ => {
+                        f.unavailable.insert(src.clone(), LATE.into());
+                        None
+                    }
+                },
                 "models" => f.probes.get("ai_agents_models").map(model_choices),
                 // Only a linked instance has a Jobs audit bucket (`jobs_audit`'s rule).
-                "jobs_audit_buckets" if catalogue::is_home(record) => {
+                "jobs_audit_buckets" if home => {
                     f.inapplicable.push(src.clone());
                     f.unavailable.insert(
                         src.clone(),
@@ -2348,7 +2442,7 @@ mod io {
                     None
                 }
                 // As `app_jobs_audit_plan`: an operator of the instance, for one drawer.
-                "jobs_audit_buckets" if names.len() == 1 => {
+                "jobs_audit_buckets" if one => {
                     let operator = match cx.caller {
                         Some(caller) => crate::membership::require(
                             cx.env,
@@ -2367,11 +2461,19 @@ mod io {
                         );
                         None
                     } else {
-                        match crate::jobs_audit::setup_plan(cx.env, host, record).await {
-                            Ok(plan) => Some(audit_choices(&plan)),
-                            Err(e) => {
+                        match boxed(async {
+                            Some(crate::jobs_audit::setup_plan(cx.env, host, record).await)
+                        })
+                        .await
+                        {
+                            Ok(Some(Ok(plan))) => Some(audit_choices(&plan)),
+                            Ok(Some(Err(e))) => {
                                 f.unavailable
                                     .insert(src.clone(), format!("Nothing to choose: {e}"));
+                                None
+                            }
+                            _ => {
+                                f.unavailable.insert(src.clone(), LATE.into());
                                 None
                             }
                         }
@@ -2381,13 +2483,21 @@ mod io {
             };
             f.sources.insert(src, found.unwrap_or_default());
         }
-        if !catalogue::is_home(record)
-            && let Ok(Some(link)) = crate::linked::link(cx.env, &record.id).await
-        {
-            f.relink_for = crate::linked::relink_for(link.scope.as_deref())
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+    }
+
+    /// A lookup that ran out of its time box.
+    struct Late;
+
+    /// `work`, or [`Late`] once [`LOOKUP_MS`] have passed.
+    async fn boxed<T>(
+        work: impl Future<Output = Option<T>>,
+    ) -> std::result::Result<Option<T>, Late> {
+        let wait = worker::Delay::from(std::time::Duration::from_millis(LOOKUP_MS));
+        futures_util::pin_mut!(work);
+        futures_util::pin_mut!(wait);
+        match futures_util::future::select(work, wait).await {
+            futures_util::future::Either::Left((done, _)) => Ok(done),
+            futures_util::future::Either::Right(_) => Err(Late),
         }
     }
 

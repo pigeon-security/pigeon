@@ -275,7 +275,9 @@
         if (!record) return [];
         // Each capability's row as capabilities_options answers it, by name.
         const listed = new Map((list?.capabilities || []).map((r) => [r.name, r]));
-        state = { record, versions, plan, listed };
+        // When the list could not be read (it timed out), every capability still opens its
+        // drawer, which reads its own options, and the page says so and offers to retry.
+        state = { record, versions, plan, listed, unlisted: !list };
         options?.reload();
         return rows(state);
       },
@@ -302,7 +304,7 @@
       });
     }
 
-    function rows({ record, versions, plan, listed }) {
+    function rows({ record, versions, plan, listed, unlisted }) {
       const comps = new Map((versions?.components || []).map((c) => [c.name, c]));
       // Where each catalogue capability runs here (catalogue::placements, M3): on home what is
       // deployed, read-only; on a linked instance inline, in the instance's own Worker.
@@ -324,7 +326,7 @@
         const view = gated.get(c.cap);
         const sm = { size: "sm" };
         const listedRow = options ? listed?.get(c.cap) : null;
-        const manageButton = listedRow ? button("Manage", () => manage(c), sm) : null;
+        const manageButton = options && (listedRow || unlisted) ? button("Manage", () => manage(c), sm) : null;
         let status;
         let acts;
         if (enabled) {
@@ -348,7 +350,7 @@
         } else {
           const need = c.needs?.(record);
           status = pill(record[c.field]?.state === "disabled" ? "Disabled" : "Off", "plain");
-          acts = need ? el("span", { class: "muted", text: `Needs ${need}` }) : button("Enable", () => (listedRow ? manage(c) : configure(c, false)), sm);
+          acts = need ? el("span", { class: "muted", text: `Needs ${need}` }) : button("Enable", () => (listedRow || (options && unlisted) ? manage(c) : configure(c, false)), sm);
         }
         const pinText = !enabled ? el("span", { class: "muted", text: "—" })
           : pin ? [code(pin.requirement), " → ", code(pin.selected || "none")]
@@ -360,6 +362,10 @@
       const yes = all.filter((r) => r.enabled);
       const no = all.filter((r) => !r.enabled);
       const out = [{ group: `Enabled on ${inst.title} (${yes.length})` }, ...yes, { group: `Available (${no.length})` }, ...no];
+      if (unlisted && options) {
+        out.unshift({ group: [el("span", { class: "muted", text: "Couldn't load each capability's options just now; Manage still opens each one. " }),
+          button("Retry", () => { redraw = false; table.reload(); }, { size: "sm", variant: "ghost" })] });
+      }
       // The catalogue's built-in capabilities (docs/plans/platform-capabilities.md): those not
       // offered above, each with its `default`. On home they are on and read-only: `always` ones
       // (home-only platform capabilities and `instances`) are never listed in a record, `on`

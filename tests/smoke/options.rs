@@ -1908,3 +1908,46 @@ fn an_owning_account_key_shows_its_slot_and_a_movable_one_offers_the_owning_acco
     // The offer is a record change, saved through the drawer's own write.
     assert_eq!(d["save"]["action"], "instance-put");
 }
+
+#[test]
+fn a_lookup_that_ran_out_of_time_answers_its_own_row_and_not_the_list() {
+    // The lookups run at once, each boxed well under the console's deadline.
+    const { assert!(options_read::LOOKUP_MS * 2 < pigeon_capabilities::console::READ_MS) };
+    let r = recorded();
+    let mut f = facts(&r);
+    // DigitalOcean's status read did not answer in time: its row says so, and the list still
+    // answers every capability, the others resolved as before.
+    f.probes.remove("digitalocean_status");
+    f.late.push("digitalocean_status".into());
+    let l = list(&f);
+    let row = |name: &str| l.capabilities.iter().find(|c| c.name == name).unwrap();
+    let late = row("digitalocean");
+    assert!(late.on && late.declared);
+    assert_eq!(
+        late.attention
+            .as_ref()
+            .map(|a| (a.tone.as_str(), a.text.as_str())),
+        Some(("warn", options_read::LATE))
+    );
+    assert_ne!(
+        row("redirects").attention.as_ref().map(|a| a.text.as_str()),
+        Some(options_read::LATE)
+    );
+    assert_eq!(l.capabilities.len(), list(&facts(&r)).capabilities.len());
+    // A problem in the record still comes first: being late never hides one.
+    let mut bad = serde_json::to_value(&r).unwrap();
+    bad["cloud"]["digitalocean"]["team_id"] = json!("not a team id!");
+    let bad = record(bad);
+    let mut f = facts(&bad);
+    f.late.push("digitalocean_status".into());
+    let l = list(&f);
+    let row = l
+        .capabilities
+        .iter()
+        .find(|c| c.name == "digitalocean")
+        .unwrap();
+    assert_eq!(
+        row.attention.as_ref().map(|a| a.tone.as_str()),
+        Some("danger")
+    );
+}

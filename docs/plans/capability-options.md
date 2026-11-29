@@ -186,3 +186,16 @@ know a field draws nothing for it:
   checks moved into its `Options::rules`; the Jobs audit bucket elsewhere is refused by the
   same check ("does not accept an audit bucket"), so `record::validate` no longer has its own
   loop. Checked against the 4 stored records: no new problems.
+
+## Gather deadline (fix after landing 7)
+
+- Both reads run every live lookup at once (probes, saved reads, `credentials_expiry`,
+  `instances_list`, members, the link), each boxed at `options_read::LOOKUP_MS` (3 s), well
+  under the console's 10 s `READ_MS`. A lookup that runs out of time is recorded in
+  `Facts.late`; a capability whose probes (or, for slots, `secrets_list`) are late answers the
+  warn pill `options_read::LATE` instead of a state guessed from the gap, after any record
+  problem or missing link scope. A late choice source answers `unavailable` with the same text.
+- Web Capabilities: if `capabilities_options` fails anyway, every capability still gets Manage
+  (its drawer reads its own options) and the page says so with Retry, instead of silently
+  falling back to the old buttons. iOS already shows the error with Retry.
+
