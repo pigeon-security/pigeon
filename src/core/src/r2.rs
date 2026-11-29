@@ -12,9 +12,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use worker::{Error, Fetch, Headers, Method, Request, RequestInit, Result};
+use worker::{
+    Error, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response, ResponseBody,
+    Result,
+};
 
 use crate::Account;
 use crate::cloudflare::call_with;
@@ -338,20 +342,49 @@ async fn open<'a>(account: &'a Account, purpose: &str) -> Result<Scoped<'a>> {
     Scoped::open(account, purpose, policies()).await
 }
 
-/// Fetches an API path with the token and answers the status and the raw body.
-async fn raw_get(token: &str, path: &str, extra: &[(&str, &str)]) -> Result<(u16, Vec<u8>)> {
+async fn get_response(
+    token: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    redirect: RequestRedirect,
+) -> Result<Response> {
     let headers = Headers::new();
     headers.set("Authorization", &format!("Bearer {token}"))?;
     for (name, value) in extra {
         headers.set(name, value)?;
     }
     let mut init = RequestInit::new();
-    init.with_method(Method::Get).with_headers(headers);
+    init.with_method(Method::Get)
+        .with_headers(headers)
+        .with_redirect(redirect);
     let request = Request::new_with_init(&format!("{API}{path}"), &init)?;
-    let mut response = Fetch::Request(request).send().await?;
+    Fetch::Request(request).send().await
+}
+
+/// Fetches an API path with the token and answers the status and the raw body.
+async fn raw_get(token: &str, path: &str, extra: &[(&str, &str)]) -> Result<(u16, Vec<u8>)> {
+    let mut response = get_response(token, path, extra, RequestRedirect::Follow).await?;
     let status = response.status_code();
     let body = response.bytes().await?;
     Ok((status, body))
+}
+
+async fn bounded_body(response: &mut Response, limit: usize) -> Result<Vec<u8>> {
+    if matches!(response.body(), ResponseBody::Empty) {
+        return Ok(Vec::new());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.stream()?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit - body.len() {
+            return Err(Error::RustError(
+                "R2 response exceeds the read limit".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Makes sure the bucket exists, using an open token. Creates it only when it is missing.
@@ -552,6 +585,31 @@ pub async fn get_with(
     }
 }
 
+/// Reads an object incrementally with an explicit maximum response size.
+pub async fn get_bounded_with(
+    token: &str,
+    account_id: &str,
+    bucket: &Bucket,
+    key: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let path = object_path(account_id, bucket, key);
+    let mut response = get_response(
+        token,
+        &path,
+        &bucket_headers(bucket),
+        RequestRedirect::Error,
+    )
+    .await?;
+    match response.status_code() {
+        404 => Ok(None),
+        200..=299 => Ok(Some(bounded_body(&mut response, limit).await?)),
+        status => Err(Error::RustError(format!(
+            "{path}: {status}: R2 read failed"
+        ))),
+    }
+}
+
 /// Reads an object. Answers None when the object does not exist.
 pub async fn get(account: &Account, bucket: &Bucket, key: &str) -> Result<Option<Vec<u8>>> {
     let token = open(account, "r2 get").await?;
@@ -650,6 +708,30 @@ pub async fn list_with(
         };
         cursor = Some(next);
     }
+}
+
+/// Lists one bounded page and refuses partial inventory instead of guessing.
+pub async fn list_one_page_with(
+    token: &str,
+    account_id: &str,
+    bucket: &Bucket,
+    prefix: &str,
+) -> Result<Vec<String>> {
+    let path = list_path(account_id, bucket, prefix, None);
+    let mut response = get_response(
+        token,
+        &path,
+        &bucket_headers(bucket),
+        RequestRedirect::Error,
+    )
+    .await?;
+    let status = response.status_code();
+    let body = bounded_body(&mut response, 8 * 1024 * 1024).await?;
+    let page = parse_list(status, &path, &body)?;
+    if page.truncated || page.cursor.is_some() {
+        return Err(Error::RustError("R2 inventory exceeds one page".into()));
+    }
+    Ok(page.keys)
 }
 
 /// Lists the keys that start with a prefix.

@@ -692,6 +692,11 @@ pub fn listing(open: &[Record]) -> Value {
                         r.subject,
                         r.summary["to"].as_str().unwrap_or_default()
                     )
+                } else if crate::instances::sites_migration::is_stage(&r.payload) {
+                    format!(
+                        "Stage the {} site in a second Cloudflare account",
+                        r.subject
+                    )
                 } else {
                     format!("Apply the plan for {}", r.subject)
                 },
@@ -903,6 +908,8 @@ pub fn follow_up(r: &Record) -> std::result::Result<Option<FollowUp>, String> {
                 plan("instance_retire_apply")
             } else if r.payload["rename"] == true {
                 plan(crate::instances::rename::TOOL)
+            } else if crate::instances::sites_migration::is_stage(&r.payload) {
+                plan(crate::instances::sites_migration::APPLY)
             } else {
                 plan("instance_apply")
             }

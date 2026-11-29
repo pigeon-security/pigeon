@@ -65,6 +65,8 @@ pub enum Kind {
     Worker,
     Bucket,
     Domain,
+    Database,
+    Queue,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -100,6 +102,17 @@ pub struct Active {
     pub token: String,
 }
 
+/// The previously dedicated instance whose applied footprint can be maintained in the account.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Incumbent {
+    pub instance: String,
+    pub record_version: u64,
+    pub resources: Vec<Resource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publisher_mint: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
@@ -108,6 +121,8 @@ pub struct Group {
     pub members: BTreeSet<String>,
     pub claims: Vec<Claim>,
     pub active: Option<Active>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incumbent: Option<Incumbent>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -154,7 +169,186 @@ impl Group {
             members: BTreeSet::new(),
             claims: Vec::new(),
             active: None,
+            incumbent: None,
         }
+    }
+
+    /// Capture the destination's existing ledger without adopting any new resources.
+    pub fn with_incumbent(record: &Instance, ledger: &Ledger) -> std::result::Result<Self, String> {
+        let account = linked_id(record).ok_or("The destination needs an exact linked account.")?;
+        if record.shared_sites {
+            return Err("An incoming Sites tenant cannot become the destination incumbent.".into());
+        }
+
+        let mut footprint: BTreeSet<_> = ledger
+            .workers
+            .iter()
+            .map(|(name, _)| Resource::new(Kind::Worker, name))
+            .chain(
+                ledger
+                    .buckets
+                    .iter()
+                    .map(|name| Resource::new(Kind::Bucket, name)),
+            )
+            .chain(
+                ledger
+                    .domains
+                    .iter()
+                    .map(|name| Resource::new(Kind::Domain, name)),
+            )
+            .chain(
+                ledger
+                    .databases
+                    .iter()
+                    .map(|name| Resource::new(Kind::Database, name)),
+            )
+            .chain(
+                ledger
+                    .queues
+                    .iter()
+                    .map(|name| Resource::new(Kind::Queue, name)),
+            )
+            .collect();
+        if resources(record)
+            .iter()
+            .any(|resource| !footprint.contains(resource))
+        {
+            return Err(
+                "The destination has a site resource without matching applied ownership.".into(),
+            );
+        }
+
+        if super::data_ingest_runtime::configured(record).is_some() {
+            return Err("The destination's container runtime needs a reviewed ownership plan before shared staging.".into());
+        }
+        if crate::data_store::enabled(record) {
+            let data = crate::data_store::store_name(record);
+            if !footprint.contains(&Resource::new(Kind::Bucket, &data))
+                || !footprint.contains(&Resource::new(Kind::Database, &data))
+                || (!crate::data_store::inline(record)
+                    && !footprint.contains(&Resource::new(Kind::Worker, &data)))
+            {
+                return Err("The destination Data footprint is not fully applied.".into());
+            }
+        }
+        if crate::data_store::backup(record).is_some() {
+            let data = crate::data_store::store_name(record);
+            if [
+                pigeon_ingest::datastore::backup_queue(&data),
+                pigeon_ingest::datastore::backup_dlq(&data),
+            ]
+            .iter()
+            .any(|name| !footprint.contains(&Resource::new(Kind::Queue, name)))
+            {
+                return Err(
+                    "The destination's existing backup queues are not fully applied.".into(),
+                );
+            }
+        }
+        let publisher_mint = super::data_mint::mints(record);
+        if publisher_mint {
+            let bucket = crate::data_store::store_name(record);
+            let rotation_ready = ledger.multipart.as_ref().is_some_and(|minted| {
+                minted.bucket == bucket
+                    && pigeon_ingest::managed_destination::digest(&minted.fingerprint)
+                    && minted.slot
+                        == super::data_publisher::slot_for(&record.id, &minted.fingerprint)
+                    && pigeon_core::workers::valid_segment(&minted.token)
+            });
+            if !rotation_ready {
+                return Err("The existing multipart publisher must be applied before staging the shared account.".into());
+            }
+        }
+        if let Some(audit) = crate::jobs_audit::configured_bucket(record) {
+            // A Jobs audit bucket may be created directly by the account owner. This claim
+            // prevents a staged site from claiming its name, but does not allow it to be written
+            // by any incumbent maintenance step.
+            footprint.insert(Resource::new(Kind::Bucket, audit));
+        }
+        let resources: Vec<_> = footprint.into_iter().collect();
+        let mut group = Self::new(account.into());
+        group.claims = resources
+            .iter()
+            .cloned()
+            .map(|resource| Claim {
+                resource,
+                owner: record.id.clone(),
+                provider_id: None,
+            })
+            .collect();
+        group.incumbent = Some(Incumbent {
+            instance: record.id.clone(),
+            record_version: record.version,
+            resources,
+            publisher_mint,
+        });
+        Ok(group)
+    }
+
+    pub fn is_incumbent(&self, instance: &str) -> bool {
+        self.incumbent
+            .as_ref()
+            .is_some_and(|incumbent| incumbent.instance == instance)
+    }
+
+    /// Reserve only the reviewed destination Worker and bucket for a dormant source.
+    pub fn reserve_stage(
+        &mut self,
+        destination_owner: &str,
+        logical_source: &str,
+        resources: &[Resource],
+        reviewed_revision: u64,
+        token: &str,
+    ) -> std::result::Result<(), String> {
+        if !self.is_incumbent(destination_owner)
+            || logical_source.is_empty()
+            || logical_source == destination_owner
+            || self.members.contains(logical_source)
+            || self.active.is_some()
+            || reviewed_revision != self.revision
+            || token.is_empty()
+        {
+            return Err("The destination group changed or cannot stage this source.".into());
+        }
+        if resources.len() != 2
+            || !resources
+                .iter()
+                .any(|resource| resource.kind == Kind::Worker)
+            || !resources
+                .iter()
+                .any(|resource| resource.kind == Kind::Bucket)
+            || resources
+                .iter()
+                .any(|resource| !pigeon_core::workers::valid_segment(&resource.id))
+        {
+            return Err("Staging requires exactly one reviewed Worker and bucket.".into());
+        }
+
+        if resources.iter().any(|resource| {
+            self.owner(resource)
+                .is_some_and(|claim| claim.owner != logical_source)
+        }) || self
+            .claims
+            .iter()
+            .any(|claim| claim.owner == logical_source && !resources.contains(&claim.resource))
+        {
+            return Err("The destination resources conflict with reserved ownership.".into());
+        }
+        self.advance()?;
+        for resource in resources {
+            if self.owner(resource).is_none() {
+                self.claims.push(Claim {
+                    resource: resource.clone(),
+                    owner: logical_source.into(),
+                    provider_id: None,
+                });
+            }
+        }
+        self.active = Some(Active {
+            instance: logical_source.into(),
+            token: token.into(),
+        });
+        Ok(())
     }
 
     fn advance(&mut self) -> std::result::Result<(), String> {
@@ -185,6 +379,33 @@ impl Group {
     }
 
     fn proof(&self, record: &Instance) -> std::result::Result<Proof, String> {
+        if let Some(incumbent) = self
+            .incumbent
+            .as_ref()
+            .filter(|incumbent| incumbent.instance == record.id)
+        {
+            if record.shared_sites
+                || linked_id(record) != Some(self.account_id.as_str())
+                || record.version != incumbent.record_version
+                || self.active.is_some()
+                || incumbent.resources.iter().any(|resource| {
+                    self.owner(resource)
+                        .is_none_or(|claim| claim.owner != record.id)
+                })
+            {
+                return Err(
+                    "The incumbent account, approved record, or ownership footprint changed."
+                        .into(),
+                );
+            }
+            return Ok(Proof {
+                account_id: self.account_id.clone(),
+                instance: record.id.clone(),
+                record_version: record.version,
+                revision: self.revision,
+                resources: incumbent.resources.clone(),
+            });
+        }
         if !record.shared_sites
             || linked_id(record) != Some(self.account_id.as_str())
             || !self.members.contains(&record.id)
@@ -221,7 +442,15 @@ impl Group {
     pub fn prepare(&self, record: &Instance, steps: &[Step]) -> std::result::Result<Proof, String> {
         let proof = self.proof(record)?;
         for step in steps.iter().filter(|step| step.changes()) {
-            permit_step(&proof, step)?;
+            if let Some(incumbent) = self
+                .incumbent
+                .as_ref()
+                .filter(|owner| owner.instance == record.id)
+            {
+                permit_incumbent_step(record, incumbent, &proof, step)?;
+            } else {
+                permit_step(&proof, step)?;
+            }
         }
         Ok(proof)
     }
@@ -296,6 +525,11 @@ impl Group {
         seen: &Observed,
         domains: &[(String, Option<String>)],
     ) -> std::result::Result<(), String> {
+        if self.is_incumbent(&record.id) {
+            // Legacy custom-domain IDs were not recorded by this ledger. Existing applies
+            // can observe these names, and the maintenance gate refuses any domain write.
+            return Ok(());
+        }
         let owns = |kind, id: &str| {
             self.owner(&Resource::new(kind, id))
                 .is_some_and(|claim| claim.owner == record.id)
@@ -403,6 +637,102 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
         .ok_or_else(|| "The plan includes a write outside the reviewed Sites claims.".into())
 }
 
+fn lowercase_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn cloudflare_id(value: &str) -> bool {
+    lowercase_hex(value, 32)
+}
+
+fn permit_incumbent_step(
+    record: &Instance,
+    owner: &Incumbent,
+    proof: &Proof,
+    step: &Step,
+) -> std::result::Result<(), String> {
+    let owns = |kind: Kind, id: &str| proof.resources.contains(&Resource::new(kind, id));
+    let data_bucket = crate::data_store::store_name(record);
+    let data = |name: &str| name == data_bucket && owns(Kind::Bucket, name);
+    let db = |name: &str| name == data_bucket && owns(Kind::Database, name);
+    let allowed = match step {
+        Step::UploadWorker {
+            name,
+            bucket,
+            mounts,
+            data: inline,
+            replaces,
+            ..
+        } => {
+            *replaces
+                && owns(Kind::Worker, name)
+                && bucket
+                    .as_ref()
+                    .is_none_or(|bucket| owns(Kind::Bucket, bucket))
+                && mounts.iter().all(|mount| {
+                    owns(Kind::Bucket, &mount.bucket) && owns(Kind::Domain, &mount.hostname)
+                })
+                && inline
+                    .as_ref()
+                    .is_none_or(|inline| data(&inline.bucket) && db(&inline.database))
+        }
+        Step::UploadDataWorker {
+            name,
+            replaces,
+            bucket,
+            database,
+            ingest_runtime,
+            publisher,
+            ..
+        } => {
+            *replaces
+                && name == &data_bucket
+                && owns(Kind::Worker, name)
+                && data(bucket)
+                && db(database)
+                && ingest_runtime.is_none()
+                && publisher.as_ref().is_none_or(|publisher| {
+                    publisher.account == proof.account_id && publisher.bucket == *bucket
+                })
+        }
+        Step::EnableWorkersDev { name } => owns(Kind::Worker, name),
+        Step::Migrate { database, .. } | Step::WriteEmailConfig { database, .. } => db(database),
+        Step::SetMultipartLifecycle { bucket } => data(bucket),
+        Step::ConfigureBackupConsumer {
+            queue,
+            worker,
+            dead_letter,
+        } => {
+            owns(Kind::Worker, worker) && owns(Kind::Queue, queue) && owns(Kind::Queue, dead_letter)
+        }
+        Step::QueueBackupInventory { queue, .. } => owns(Kind::Queue, queue),
+        Step::AddBucketNotification { bucket, queue } => data(bucket) && owns(Kind::Queue, queue),
+        Step::MintPublisherToken { bucket, store } => {
+            owner.publisher_mint && data(bucket) && cloudflare_id(store)
+        }
+        Step::RevokePublisherToken { token, bucket } => {
+            // The caller's run step also checks the current instance's retired token ledger.
+            owner.publisher_mint && data(bucket) && cloudflare_id(token)
+        }
+        Step::RemovePublisherSlot { store, id, slot } => {
+            // The plan re-observes the exact provider ID for prior names in this namespace.
+            owner.publisher_mint
+                && cloudflare_id(store)
+                && cloudflare_id(id)
+                && slot
+                    .strip_prefix(&super::data_publisher::slot_prefix(&record.id))
+                    .is_some_and(|suffix| lowercase_hex(suffix, 24))
+        }
+        _ => false,
+    };
+    allowed.then_some(()).ok_or_else(|| {
+        "The incumbent plan needs an operation outside its existing owned footprint.".into()
+    })
+}
+
 pub async fn account_is_shared(env: &Env, account: &str) -> Result<bool> {
     Ok(group(env, account).await?.is_some())
 }
@@ -435,19 +765,13 @@ pub async fn require_bucket(env: &Env, record: &Instance, bucket: &str) -> Resul
         return Ok(());
     };
     let group = group(env, account).await?;
-    if !record.shared_sites {
-        return if group.is_some() {
-            Err(bad(
-                "This account is reserved for explicit Shared Sites tenants.",
-            ))
-        } else {
-            Ok(())
-        };
+    if !record.shared_sites && group.is_none() {
+        return Ok(());
     }
     let group = group.ok_or_else(|| bad("The shared account admission is missing."))?;
     let ledger = super::ledger(env, &record.id).await?;
     let approved = group.active.is_none()
-        && group.members.contains(&record.id)
+        && group.proof(record).is_ok()
         && ledger.buckets.iter().any(|existing| existing == bucket)
         && group
             .owner(&Resource::new(Kind::Bucket, bucket))

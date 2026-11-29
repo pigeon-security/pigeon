@@ -1,0 +1,38 @@
+# Sites account migration
+
+The first two phases keep the source instance, OAuth link, deployment, and
+hostnames active. A stage uses an approved source's published Site and a
+separate approved destination account. Its bucket and Worker names must be
+unused in the Cloudflare account and in Pigeon's ownership inventory.
+
+Use `site_migration_plan` with `source`, `destination`, `bucket`, and `worker`.
+The preview reads the source release inventory and checks destination names.
+Add `propose: true` to request approval of that exact stage. The approving
+Pigeon administrator uses their own destination OAuth link. Their grant
+must allow Cloudflare to confirm membership as an administrator in the
+destination account, using the optional **Memberships Read** permission.
+
+Approve the stage in the source instance's Inbox. The stage verifies both
+approved record versions, both OAuth link generations, the source release
+inventory, the prospective runtime, and the destination inventory revision.
+The Directory reserves the names before any provider write. When staging
+into an incumbent's account for the first time, its existing receipt-backed
+resources become the account inventory's incumbent claims. The staged names
+belong to the source instance. Its active record still points to its original
+account.
+
+A stage creates a new private R2 bucket, copies and verifies the reviewed
+release history and its referenced blobs, tests an alternate staged release
+and restores the reviewed active pointer in the destination only. It uploads
+a Worker with the new bucket binding and preview routes disabled. The
+approving administrator can open the expiring, console-authenticated preview
+to test the HTML and visual assets. Its sandbox disables scripts and forms.
+That preview serves the verified R2 release through Core. The source deployment and
+source release pointer stay active. If a stage is interrupted, its reserved
+names require reconciliation before reuse. Cloudflare administrators should
+avoid concurrent dashboard changes to the reserved names.
+
+Zone transfers, DNS changes, production routing, promotion, OAuth link
+reassignment, and source resource cleanup require subsequent decisions.
+Before moving a zone, review any mail routing, MX, or forwarding that
+currently uses it. The blog stage carries release assets and history.

@@ -360,3 +360,181 @@ fn shared_sites_admission_requires_the_exact_accepted_provider_administrator() {
     editor["roles"] = json!(["Workers Administrator"]);
     assert!(!provider_admin(&json!([editor]), "tenant-account"));
 }
+
+#[test]
+fn staged_sites_preserve_existing_data_and_jobs_ownership() {
+    use pigeon_capabilities::instances::tenancy::{Group, Kind, Resource};
+
+    let account = "f".repeat(32);
+    let mut value = serde_json::to_value(tenant(
+        "willow",
+        &account,
+        "willow",
+        "willow-site",
+        "willow.shared.example",
+    ))
+    .unwrap();
+    value["data"] = json!({"placement":"own_worker", "multipart_mint":true});
+    value["jobs"] = json!({"audit_bucket":"willow-private-audit"});
+    let incumbent: Instance = serde_json::from_value(value).unwrap();
+    let fingerprint = "a".repeat(64);
+    let slot = pigeon_capabilities::instances::data_publisher::slot_for("willow", &fingerprint);
+    let native = "1".repeat(32);
+    let owned = Ledger {
+        workers: vec![
+            ("willow".into(), "site-digest".into()),
+            ("willow-data".into(), "data-digest".into()),
+        ],
+        buckets: vec!["willow-site".into(), "willow-data".into()],
+        databases: vec!["willow-data".into()],
+        domains: vec!["willow.shared.example".into()],
+        multipart: Some(pigeon_capabilities::instances::data_mint::Minted {
+            token: native.clone(),
+            name: "existing-token".into(),
+            bucket: "willow-data".into(),
+            slot: slot.clone(),
+            fingerprint,
+            minted_ms: 1,
+            expires_ms: 2,
+        }),
+        ..Ledger::default()
+    };
+    assert!(Group::with_incumbent(&incumbent, &Ledger::default()).is_err());
+    let mut group = Group::with_incumbent(&incumbent, &owned).unwrap();
+    let audit = Resource {
+        kind: Kind::Bucket,
+        id: "willow-private-audit".into(),
+    };
+    assert_eq!(group.owner(&audit).unwrap().owner, "willow");
+    let incoming = [
+        Resource {
+            kind: Kind::Worker,
+            id: "source-stage".into(),
+        },
+        Resource {
+            kind: Kind::Bucket,
+            id: "source-stage-site".into(),
+        },
+    ];
+    assert!(
+        group
+            .reserve_stage("sibling", "source", &incoming, 0, "claim")
+            .is_err()
+    );
+    assert!(
+        group
+            .reserve_stage(
+                "willow",
+                "source",
+                &[incoming[0].clone(), audit],
+                0,
+                "claim"
+            )
+            .is_err()
+    );
+    group
+        .reserve_stage("willow", "source", &incoming, 0, "claim")
+        .unwrap();
+    assert!(!group.members.contains("source"));
+    assert!(group.prepare(&incumbent, &[]).is_err());
+    assert!(group.finish("claim"));
+    let maintenance = Step::Migrate {
+        database: "willow-data".into(),
+        migrations: vec!["0009-existing".into()],
+    };
+    assert!(group.prepare(&incumbent, &[maintenance]).is_ok());
+    assert!(
+        group
+            .prepare(
+                &incumbent,
+                &[Step::EnableWorkersDev {
+                    name: "source-stage".into()
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        group
+            .prepare(
+                &incumbent,
+                &[Step::CreateBucket {
+                    name: "willow-new".into(),
+                    jurisdiction: None,
+                    protected: true,
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        group
+            .prepare(
+                &incumbent,
+                &[Step::SetMultipartLifecycle {
+                    bucket: "willow-private-audit".into()
+                }]
+            )
+            .is_err()
+    );
+
+    let mut unready = owned.clone();
+    unready.multipart = None;
+    assert!(Group::with_incumbent(&incumbent, &unready).is_err());
+    assert!(
+        group
+            .prepare(
+                &incumbent,
+                &[Step::MintPublisherToken {
+                    bucket: "willow-data".into(),
+                    store: native.clone(),
+                }]
+            )
+            .is_ok()
+    );
+    assert!(
+        group
+            .prepare(
+                &incumbent,
+                &[Step::MintPublisherToken {
+                    bucket: "source-stage-site".into(),
+                    store: native.clone(),
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        group
+            .prepare(
+                &incumbent,
+                &[Step::RemovePublisherSlot {
+                    store: native.clone(),
+                    id: native.clone(),
+                    slot,
+                }]
+            )
+            .is_ok()
+    );
+    assert!(
+        group
+            .prepare(
+                &incumbent,
+                &[Step::RemovePublisherSlot {
+                    store: native.clone(),
+                    id: native,
+                    slot: "SIBLING_SLOT".into(),
+                }]
+            )
+            .is_err()
+    );
+
+    let mut changed = incumbent.clone();
+    changed.version += 1;
+    assert!(group.prepare(&changed, &[]).is_err());
+    let staged = shared(tenant(
+        "source",
+        &account,
+        "source-stage",
+        "source-stage-site",
+        "incoming.shared.example",
+    ));
+    assert!(group.prepare(&staged, &[]).is_err());
+}

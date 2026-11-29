@@ -22,9 +22,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 wasm-streams = "0.7"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+lol_html = { version = "2", default-features = false }
 
 [dev-dependencies]
-lol_html = { version = "2", default-features = false }
 pigeon-ai-agents = { path = "../ai-agents" }
 pigeon-blog = { path = "../blog" }
 pigeon-landing = { path = "../landing" }

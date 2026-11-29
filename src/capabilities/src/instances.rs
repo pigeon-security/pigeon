@@ -24,6 +24,8 @@ mod renaming;
 pub mod retire;
 mod retiring;
 pub mod site_mount;
+pub mod sites_migration;
+pub mod sites_migration_release;
 pub mod tenancy;
 pub mod tools;
 
@@ -883,7 +885,7 @@ impl Instances {
             }
         };
         let group = tenancy::group(env, &wanted).await?;
-        if instance.shared_sites != group.is_some() {
+        if instance.shared_sites && group.is_none() {
             return Err(bad(
                 "This record and account do not have a matching Shared Sites admission.",
             ));
@@ -1385,6 +1387,7 @@ impl Instances {
                 got["kind"] == "linked_plan"
                     && !retiring::is_retire(&got)
                     && !renaming::is_rename(&got)
+                    && !sites_migration::is_stage(&got["payload"])
             })
             .ok_or_else(|| bad(&format!("there is no plan approval {approval_id}")))?
             .to_string();
@@ -1812,6 +1815,14 @@ impl Capability for Instances {
         "instances"
     }
 
+    fn routes(&self) -> Vec<&'static str> {
+        vec![sites_migration::BROWSER_PATH]
+    }
+
+    fn fetch<'a>(&'a self, cx: &'a Context<'a>, req: worker::Request) -> crate::Serve<'a> {
+        Box::pin(sites_migration::serve(cx, &self.passkeys.host, req))
+    }
+
     fn versions(&self) -> Vec<pigeon_core::versions::Component> {
         use pigeon_core::versions::{Component, Kind};
         vec![
@@ -1836,6 +1847,31 @@ impl Capability for Instances {
                 "List the platform's instances: each one's account, zones, sites with their \
                  targets and subdomains, Worker, repository and version. Read-only.",
             ),
+            Tool {
+                name: sites_migration::PLAN,
+                description: "Preview copying the approved published Site into unused names in a second linked Cloudflare account. Set propose only to request a passkey-approved stage with no routes.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "source": {"type":"string"},
+                        "destination": {"type":"string"},
+                        "bucket": {"type":"string"},
+                        "worker": {"type":"string"},
+                        "propose": {"type":"boolean"}
+                    },
+                    "required": ["source","destination","bucket","worker"]
+                }),
+            },
+            Tool {
+                name: sites_migration::APPLY,
+                description: "Apply a passkey-approved Sites account stage once. Source and traffic stay in place.",
+                input_schema: json!({"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}),
+            },
+            Tool {
+                name: sites_migration::VERIFY,
+                description: "Privately verify a staged site path against the approved release. Returns status and file digest, without creating a public route.",
+                input_schema: json!({"type":"object","properties":{"plan":{"type":"string"},"path":{"type":"string"}},"required":["plan","path"]}),
+            },
             Tool {
                 name: manifest::TOOL,
                 description: "The console's navigation for one instance, as data: its areas in \
@@ -2014,6 +2050,15 @@ impl Capability for Instances {
                 }
                 "instance_propose" => self.propose(cx, args).await,
                 "instance_plan" => self.plan(cx, args).await,
+                sites_migration::PLAN => {
+                    sites_migration::plan(cx, &self.passkeys.host, &self.zone, args).await
+                }
+                sites_migration::APPLY => {
+                    sites_migration::apply(cx, &self.passkeys.host, &self.zone, args).await
+                }
+                sites_migration::VERIFY => {
+                    sites_migration::verify(cx, &self.passkeys.host, args).await
+                }
                 tenancy::STATUS => tenancy::status(cx.env, arg(args, "instance")?).await,
                 "instance_subdomains" => subdomains(cx.env, &self.zone).await,
                 "instance_apply" => self.apply(cx, args).await,

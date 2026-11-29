@@ -24,6 +24,8 @@ use worker::{DurableObject, Env, Error, Request, Response, Result, State, durabl
 
 use crate::{Call, Capability, Context, arg, to_value, unknown};
 
+mod sites_migration;
+
 /// The Directory's binding, and the one object of it.
 pub const BINDING: &str = "DIRECTORY";
 const OBJECT: &str = "directory";
@@ -649,15 +651,16 @@ impl Directory {
                 &siblings,
                 &self.linked_accounts(time)?,
             )
+        } else if let Some(group) = &group {
+            group.is_incumbent(&record.id) && group.prepare(&record, &[]).is_ok()
         } else {
             let siblings = self
                 .linked_accounts(time)?
                 .into_iter()
                 .filter(|(id, _)| id != &link.instance)
                 .collect::<Vec<_>>();
-            group.is_none()
-                && self.classify_linked_account(&link.instance, account, time, &siblings)?
-                    == AccountUse::Dedicated
+            self.classify_linked_account(&link.instance, account, time, &siblings)?
+                == AccountUse::Dedicated
         };
         if !allowed {
             return Err(bad(
@@ -787,6 +790,19 @@ impl Directory {
             if let Some(text) = self.setting_value(&instances::key(id), t)? {
                 stored.push(serde_json::from_str::<Instance>(&text)?);
             }
+        }
+        if let Some(current) = stored.iter().find(|record| record.id == next.id)
+            && let Some(account) = instances::tenancy::linked_id(current)
+            && self
+                .linked_group(account, t)?
+                .is_some_and(|group| group.is_incumbent(&current.id))
+        {
+            r.state = approval::State::Expired;
+            r.note = Some(
+                "The incumbent record is pinned while its shared staging footprint is reserved."
+                    .into(),
+            );
+            return Ok(());
         }
         let problems = instances::record::approval_problems(&next, &stored);
         if !problems.is_empty() {
@@ -1912,6 +1928,7 @@ impl Directory {
                 )?;
                 json!(true)
             }
+            "cf.tenancy.reserve_stage" => self.reserve_sites_stage(a, t)?,
             "cf.tenancy.reserve" | "cf.tenancy.finish" | "cf.tenancy.domain" => {
                 use crate::instances::{self, tenancy};
                 let proof: Option<tenancy::Proof> = if op == "cf.tenancy.reserve" {
@@ -1979,6 +1996,16 @@ impl Directory {
                 }
                 let next: instances::record::Instance = serde_json::from_str(s("record"))?;
                 use instances::tenancy;
+                if let Some(existing) = current.as_deref()
+                    && let Some(account) = tenancy::linked_id(existing)
+                    && self
+                        .linked_group(account, t)?
+                        .is_some_and(|group| group.is_incumbent(&existing.id))
+                {
+                    return Err(bad(
+                        "The incumbent record is pinned while its shared staging footprint is reserved.",
+                    ));
+                }
                 if let Some(previous) = current.as_deref().filter(|record| record.shared_sites) {
                     if !next.shared_sites || previous.account != next.account {
                         return Err(bad(
@@ -2031,10 +2058,18 @@ impl Directory {
                 let key = instances::key(s("instance"));
                 let prior = self.setting_value(&key, t)?;
                 let current = prior.as_deref().map(Stored::parse).transpose()?;
-                if matches!(&current, Some(Stored::Record(record)) if record.shared_sites) {
-                    return Err(bad(
-                        "Shared Sites accounts do not configure Jobs in this rollout.",
-                    ));
+                if let Some(Stored::Record(record)) = &current {
+                    let incumbent = if let Some(account) = instances::tenancy::linked_id(record) {
+                        self.linked_group(account, t)?
+                            .is_some_and(|group| group.is_incumbent(&record.id))
+                    } else {
+                        false
+                    };
+                    if record.shared_sites || incumbent {
+                        return Err(bad(
+                            "New Jobs configuration is outside the approved shared account footprint.",
+                        ));
+                    }
                 }
                 let link: Option<crate::linked::Link> = self
                     .setting_value(&crate::linked::key(s("instance")), t)?

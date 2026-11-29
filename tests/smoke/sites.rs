@@ -3907,3 +3907,188 @@ fn mounted_build_directory_uses_only_its_template_inputs() {
     assert_eq!(s.parts.site_toml, "template = \"blog\"");
     assert!(!split_at(files, "workloads/nope").unwrap().has_site_toml);
 }
+
+#[test]
+fn sites_migration_copies_exact_releases_and_verifies_private_preview() {
+    use super::core::token_block_on as run;
+    use pigeon_capabilities::instances::sites_migration_release::{
+        copy, drill, preview_file, snapshot,
+    };
+    use pigeon_core::{
+        r2,
+        site_publish::{self, Owner, Store},
+    };
+
+    let source = MemBucket::default();
+    let destination = MemBucket::default();
+    let owner = Owner {
+        instance: "noisypigeon",
+        site: "blog",
+        base_url: "https://noisypigeon.com",
+    };
+    let make_release = |hash: &str, page: &[u8]| {
+        run(site_publish::stage(
+        &source,
+        &json!({"instance": owner.instance, "site": owner.site, "base_url": owner.base_url, "commit": hash}),
+        vec![
+            ("/index.html".into(), page.to_vec(), "text/html".into()),
+            ("/404.html".into(), b"not found".to_vec(), "text/html".into()),
+            ("/assets/logo.svg".into(), b"<svg />".to_vec(), "image/svg+xml".into()),
+        ],
+        &mut |_| {},
+    )).unwrap().release
+    };
+    let historical = make_release("previous", b"previous body");
+    let active = make_release("current", b"current body");
+    // Preserve exact pointer bytes, including an existing newline.
+    run(source.put(r2::LIVE, "text/plain", format!("{active}\n").into_bytes())).unwrap();
+    let before = source.0.borrow().clone();
+    let reviewed = run(snapshot(&source, &owner)).unwrap();
+    assert_eq!(reviewed.live_release, active);
+    assert_eq!(reviewed.drill_release.as_deref(), Some(historical.as_str()));
+    assert_eq!(reviewed.releases, 2);
+    assert_eq!(reviewed.blobs, 4);
+    assert_eq!(
+        reviewed.bytes,
+        before.values().map(|body| body.len() as u64).sum::<u64>()
+    );
+    let report = run(copy(&source, &destination, &owner, &reviewed)).unwrap();
+    assert_eq!(report.written, before.len());
+    assert_eq!(report.reused, 0);
+    assert_eq!(&*destination.0.borrow(), &before);
+    assert_eq!(&*source.0.borrow(), &before);
+    let replay = run(copy(&source, &destination, &owner, &reviewed)).unwrap();
+    assert_eq!((replay.written, replay.reused), (0, before.len()));
+    assert!(run(site_publish::staged(&destination, &historical, &owner)).is_ok());
+
+    let root = run(preview_file(&destination, &owner, &active, "/"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.status, 200);
+    assert_eq!(root.commit.as_deref(), Some("current"));
+    assert_eq!(root.release, active);
+    assert_eq!(root.body, b"current body");
+    let drill_report = run(drill(&destination, &owner, &reviewed)).unwrap();
+    assert_eq!(drill_report.published, historical);
+    assert_eq!(drill_report.rollback, active);
+    assert_eq!(drill_report.rollback_root_sha256, root.entry.blob);
+    assert_ne!(drill_report.published_root_sha256, root.entry.blob);
+    assert_eq!(&*destination.0.borrow(), &before);
+    // The alternate manifest still resolves, but serving fails after the pointer
+    // moves when its root blob is missing. Restore the original pointer exactly.
+    let alternate_key = r2::blob_key(&drill_report.published_root_sha256);
+    destination.0.borrow_mut().remove(&alternate_key).unwrap();
+    let error = run(drill(&destination, &owner, &reviewed)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the reviewed pointer was restored")
+    );
+    assert_eq!(destination.0.borrow()[r2::LIVE], before[r2::LIVE]);
+    let unlisted = run(preview_file(&destination, &owner, &active, "/no-file"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (unlisted.status, unlisted.body),
+        (404, b"not found".to_vec())
+    );
+    assert!(run(preview_file(&destination, &owner, &historical, "/")).is_err());
+    destination
+        .0
+        .borrow_mut()
+        .insert(r2::blob_key(&root.entry.blob), b"wrong bytes".to_vec());
+    assert!(run(preview_file(&destination, &owner, &active, "/")).is_err());
+}
+
+#[test]
+fn sites_migration_refuses_stale_source_corrupt_blobs_and_conflicting_destination() {
+    use super::core::token_block_on as run;
+    use pigeon_capabilities::instances::sites_migration_release::{copy, snapshot};
+    use pigeon_core::{
+        r2,
+        site_publish::{self, Owner},
+    };
+
+    let source = MemBucket::default();
+    let owner = Owner {
+        instance: "noisypigeon",
+        site: "blog",
+        base_url: "https://noisypigeon.com",
+    };
+    let active = run(site_publish::stage(
+        &source,
+        &json!({"instance": owner.instance, "site": owner.site, "base_url": owner.base_url}),
+        vec![("/index.html".into(), b"right".to_vec(), "text/html".into())],
+        &mut |_| {},
+    ))
+    .unwrap()
+    .release;
+    run(site_publish::activate(&source, &active)).unwrap();
+    let reviewed = run(snapshot(&source, &owner)).unwrap();
+    let untouched = MemBucket::default();
+    let release_key = site_publish::release_key(&active);
+    let metadata = source.0.borrow_mut().remove(&release_key).unwrap();
+    assert!(run(copy(&source, &untouched, &owner, &reviewed)).is_err());
+    assert!(untouched.0.borrow().is_empty());
+    source
+        .0
+        .borrow_mut()
+        .insert(release_key.clone(), metadata.clone());
+
+    // Raw metadata drift changes the review even when it parses to the same release ID.
+    let mut reformatted = metadata.clone();
+    reformatted.push(b'\n');
+    source
+        .0
+        .borrow_mut()
+        .insert(release_key.clone(), reformatted);
+    assert!(run(copy(&source, &untouched, &owner, &reviewed)).is_err());
+    assert!(untouched.0.borrow().is_empty());
+    source.0.borrow_mut().insert(release_key, metadata);
+
+    let blob = source
+        .0
+        .borrow()
+        .keys()
+        .find(|key| key.starts_with("blobs/"))
+        .unwrap()
+        .clone();
+    source
+        .0
+        .borrow_mut()
+        .insert(blob.clone(), b"wrong".to_vec());
+    assert!(run(copy(&source, &untouched, &owner, &reviewed)).is_err());
+    assert!(!untouched.0.borrow().contains_key(r2::LIVE));
+    source
+        .0
+        .borrow_mut()
+        .insert(blob.clone(), b"right".to_vec());
+
+    let conflicted = MemBucket::default();
+    conflicted
+        .0
+        .borrow_mut()
+        .insert(blob.clone(), b"other".to_vec());
+    assert!(run(copy(&source, &conflicted, &owner, &reviewed)).is_err());
+    assert_eq!(conflicted.0.borrow()[&blob], b"other");
+    assert!(!conflicted.0.borrow().contains_key(r2::LIVE));
+}
+
+#[test]
+fn sites_migration_preview_rewrites_only_staged_site_paths() {
+    use pigeon_capabilities::instances::sites_migration::render_preview;
+
+    let html = render_preview(
+        "https://noisypigeon.com",
+        "/posts/example/",
+        "/site-stage-preview/review-id/",
+        r#"<html><base href="https://outside.example/"><meta http-equiv="refresh" content="0;url=/console"><script>crossOrigin()</script><link rel="stylesheet" href="/style.css"><img src="../../img.jpg" srcset="/outside.jpg 2x"><a href="https://noisypigeon.com/about/?q=1#start">About</a><a href="https://outside.example/track">External</a></html>"#,
+    )
+    .unwrap();
+    assert!(html.contains("href=\"/site-stage-preview/review-id/style.css\""));
+    assert!(html.contains("src=\"/site-stage-preview/review-id/img.jpg\""));
+    assert!(html.contains("href=\"/site-stage-preview/review-id/about/?q=1#start\""));
+    for removed in ["outside.example", "http-equiv", "srcset", "crossOrigin"] {
+        assert!(!html.contains(removed), "{html}");
+    }
+}
