@@ -1014,7 +1014,7 @@ fn with_mounts(module: String, mounts: &[super::site_mount::Mount]) -> String {
     pigeon_core::oauth::hash(
         &json!({
             "module": module,
-            "mount_module": super::site_mount::wrap(""),
+            "mount_module": super::site_mount::wrap(SITE_WORKER),
             "mounts": mounts,
         })
         .to_string(),
