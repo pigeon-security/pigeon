@@ -53,7 +53,7 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
     let Ok(command) = serde_json::from_slice(&body) else {
         return json_answer(400, json!({"error": "invalid Scaleway compute command"}));
     };
-    match command {
+    let answer = match command {
         ComputeCommand::Check { pin, region } => check(env, pin, &region).await,
         ComputeCommand::Launch { launch: request } => {
             let origin = req.url()?.origin().ascii_serialization();
@@ -64,7 +64,10 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
             run,
             absent_after_ms,
         } => observe(env, &run, Some(absent_after_ms)).await,
-    }
+    };
+    // An `Err` would leave the Worker as a bare 500, hiding why the broker refused.
+    // Its messages name no credential: those are read into values, never into errors.
+    answer.or_else(|e| json_answer(502, json!({ "error": e.to_string() })))
 }
 
 async fn check(env: &Env, pin: ComputePin, region: &str) -> Result<Response> {
