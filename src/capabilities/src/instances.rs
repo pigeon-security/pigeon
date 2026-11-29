@@ -626,17 +626,18 @@ async fn observe(
         }
         None => false,
     };
-    if instance.shared_sites && bucket_exists {
-        if let Some(site) = site {
-            r2::require_private_bucket(
-                account,
-                &r2::Bucket {
-                    name: site.bucket.clone(),
-                    jurisdiction: site.jurisdiction.clone(),
-                },
-            )
-            .await?;
-        }
+    if instance.shared_sites
+        && bucket_exists
+        && let Some(site) = site
+    {
+        r2::require_private_bucket(
+            account,
+            &r2::Bucket {
+                name: site.bucket.clone(),
+                jurisdiction: site.jurisdiction.clone(),
+            },
+        )
+        .await?;
     }
     let mut mount_buckets = Vec::new();
     for mount in site_mount::configured(instance) {
