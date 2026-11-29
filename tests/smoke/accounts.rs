@@ -2665,7 +2665,7 @@ fn linked_callbacks_share_only_with_explicit_account_opt_ins() {
     assert!(!shared_link_allowed(
         "primary",
         "account-a",
-        &[own.clone()],
+        std::slice::from_ref(&own),
         &[actual]
     ));
     assert!(!shared_link_allowed(
