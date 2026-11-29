@@ -11,6 +11,9 @@ pub const STATUS_PATH: &str = "/ingest/status";
 pub const MAX_RUNTIME_MS: i64 = 24 * 3_600_000;
 /// Less than the standard-4 container's disk so the binary, filesystem and runtime have room.
 pub const SPOOL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The ready reply's field, and its value, for a Data Worker that passes a source run grant
+/// ([`Start::managed_source`]) into its Container.
+pub const GRANTED_SOURCE: (&str, u64) = ("granted_source", 1);
 
 /// Reviewed runner image and the Git revision used to build that image.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -35,6 +38,12 @@ pub struct Start {
     /// A linked account's source binding. The start envelope carries only this reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_source: Option<crate::source_credentials::Reference>,
+    /// A run grant for a source the owning Data Worker reads on the runner's behalf (a
+    /// Scaleway connection, docs/plans/scaleway-on-container.md): the runner lists and fetches
+    /// through signed single-object URLs and never holds the provider key. A Data Worker that
+    /// predates this ignores it; the platform checks [`GRANTED_SOURCE`] in its ready reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_source: Option<crate::source_credentials::RunnerSource>,
     /// The exact revision approved by the operator and configured on the Worker deployment.
     /// Absent on historical requests to a manually deployed Data Worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,6 +60,7 @@ impl Start {
     /// Only a matching Backblaze source can be opened by this Container.
     pub fn owns_backblaze_source(&self, bound: &crate::source_credentials::Bound) -> bool {
         self.owned_source.as_ref() == Some(&bound.reference)
+            && self.managed_source.is_none()
             && self.request.source_keys.is_empty()
             && self.request.dest_keys.is_empty()
             && self.managed_destination.is_some()
@@ -65,6 +75,34 @@ impl Start {
                     && bound.bucket == *bucket && bound.region == *region
                     && prefix.starts_with(&bound.prefix)
                     && prefix.len() <= 1024 && !prefix.chars().any(char::is_control)
+            )
+    }
+
+    /// Whether `grant` (authenticated by the Data Worker) is a run grant this Container may
+    /// carry: a Scaleway S3 source at its regional endpoint, the grant for this very job's
+    /// instance, run and prefix, the Worker's managed destination at the same origin, no keys in
+    /// the envelope, and the run reporting to Jobs (docs/plans/scaleway-on-container.md).
+    pub fn grants_scaleway_source(&self, grant: &crate::source_credentials::RunGrant) -> bool {
+        let job = &self.request.job;
+        self.owned_source.is_none()
+            && self.request.source_keys.is_empty()
+            && self.request.dest_keys.is_empty()
+            && self.report_to_jobs
+            && matches!(
+                (&self.managed_source, &self.managed_destination),
+                (Some(source), Some(dest)) if source.origin == dest.origin
+                    && crate::managed_destination::valid_origin(&source.origin)
+            )
+            && grant.instance == job.instance
+            && grant.run == job.run
+            && matches!(
+                &job.source,
+                crate::manifest::SourceSpec::S3 { account, endpoint, region, prefix, .. }
+                if account.starts_with("scaleway:")
+                    && crate::scaleway::valid_region(region)
+                    && *endpoint == format!("https://s3.{region}.scw.cloud")
+                    && grant.prefix == *prefix
+                    && crate::source_credentials::valid_read_path(prefix)
             )
     }
 }

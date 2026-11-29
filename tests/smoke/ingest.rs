@@ -4479,6 +4479,198 @@ fn ingest_checkpoint_never_passes_an_unfinished_archive() {
     );
 }
 
+/// A named Scaleway connection runs on the Cloudflare Container only when the plan asks for it
+/// (docs/plans/scaleway-on-container.md): the same Scaleway S3 source an Instance run reads, a
+/// run grant the Data Worker checks against the job, and Scaleway egress in the estimate.
+#[test]
+fn ingest_scaleway_connection_runs_on_the_container_when_asked() {
+    use pigeon_capabilities::ingest::hosts;
+    use pigeon_capabilities::ingest::scaleway_source::{RunHost, Source, host_arg};
+    use pigeon_ingest::container_job::Start;
+    use pigeon_ingest::estimate::{
+        Host, SCALEWAY_EGRESS_FREE_GB, SCALEWAY_EGRESS_USD_PER_GB, Throughput, estimate_run,
+        read_scaleway_over_internet,
+    };
+    use pigeon_ingest::source_credentials::{Bound, Reference, RunGrant};
+    use serde_json::json;
+
+    // The host: the default is unchanged, and only a Scaleway connection takes the argument.
+    assert_eq!(
+        host_arg(Some("scaleway"), &json!({})),
+        Ok(RunHost::Instance)
+    );
+    assert_eq!(
+        host_arg(Some("scaleway"), &json!({"host": null})),
+        Ok(RunHost::Instance)
+    );
+    assert_eq!(
+        host_arg(Some("scaleway"), &json!({"host": "scaleway"})),
+        Ok(RunHost::Instance)
+    );
+    assert_eq!(
+        host_arg(Some("scaleway"), &json!({"host": "cloudflare"})),
+        Ok(RunHost::Container)
+    );
+    for provider in [Some("backblaze"), Some("digitalocean"), None] {
+        assert_eq!(host_arg(provider, &json!({})), Ok(RunHost::Instance));
+        for host in ["cloudflare", "scaleway"] {
+            assert!(host_arg(provider, &json!({"host": host})).is_err());
+        }
+    }
+    assert!(host_arg(Some("scaleway"), &json!({"host": "droplet"})).is_err());
+    assert!(host_arg(Some("scaleway"), &json!({"host": 1})).is_err());
+
+    // The source: exactly what an Instance run reads, narrowed within the approved prefix.
+    let config = Source {
+        project: "0474092e-2f42-4b73-885c-f7061da83469".into(),
+        region: "fr-par".into(),
+        bucket: "approved-source".into(),
+        prefix: "transfer/".into(),
+    };
+    let source = config
+        .bind("willowgraysen", Some("transfer/canary/"))
+        .unwrap();
+    let account = config.account("willowgraysen");
+    let instance_job = hosts::job_spec(&hosts::JobInputs {
+        instance: "willowgraysen",
+        account: &account,
+        bucket: &config.bucket,
+        prefix: "transfer/canary/",
+        dest_bucket: "willowgraysen-data",
+        account_id: "3fc9b528b7f9675254a15660a9ac78ed",
+        dry_run: true,
+        keep_archives: true,
+        fingerprints: false,
+        commit: &"b".repeat(40),
+        day: "20261129",
+        nonce: 7,
+    });
+    assert_eq!(source, instance_job.source);
+    assert!(matches!(
+        &source,
+        SourceSpec::S3 { account, endpoint, region, bucket, prefix }
+        if account.starts_with("scaleway:") && endpoint == "https://s3.fr-par.scw.cloud"
+            && region == "fr-par" && bucket == "approved-source" && prefix == "transfer/canary/"
+    ));
+    assert_eq!(
+        config.bind("willowgraysen", None).unwrap(),
+        config.bind("willowgraysen", Some("transfer/")).unwrap()
+    );
+    assert!(config.bind("willowgraysen", Some("elsewhere/")).is_err());
+
+    // The Container start: the run grant, never a key; the Data Worker checks it against the
+    // job's instance, run and prefix.
+    let origin = "https://willowgraysen-data.example.workers.dev";
+    let mut job = instance_job.clone();
+    job.run = "20261129-scw-0123456789abcdef0123456789abcdef".into();
+    job.source = source.clone();
+    job.threads = 32;
+    let mut start: Start = serde_json::from_value(json!({
+        "job": job,
+        "managed_destination": {"origin": origin, "grant": "write-grant"},
+        "managed_source": {"origin": origin, "grant": "read-grant"},
+        "report_to_jobs": true,
+    }))
+    .unwrap();
+    let reference = Reference {
+        name: "scaleway-approved-source".into(),
+        scope: "a".repeat(43),
+        generation: "b".repeat(43),
+    };
+    let grant = RunGrant {
+        instance: "willowgraysen".into(),
+        run: job.run.clone(),
+        reference: reference.clone(),
+        prefix: "transfer/canary/".into(),
+        issued_ms: 1,
+        expires_ms: 2,
+    };
+    assert!(start.grants_scaleway_source(&grant));
+    let wire = serde_json::to_value(&start).unwrap();
+    assert!(wire.get("owned_source").is_none());
+    assert!(wire.get("source_keys").is_none());
+    for wrong in [
+        RunGrant {
+            run: "20261129-scw-another".into(),
+            ..grant.clone()
+        },
+        RunGrant {
+            prefix: "transfer/".into(),
+            ..grant.clone()
+        },
+        RunGrant {
+            instance: "someone-else".into(),
+            ..grant.clone()
+        },
+    ] {
+        assert!(!start.grants_scaleway_source(&wrong));
+    }
+    start.request.source_keys = "AK:SK".into();
+    assert!(!start.grants_scaleway_source(&grant));
+    start.request.source_keys.clear();
+    start.managed_source.as_mut().unwrap().origin = "https://elsewhere.example.workers.dev".into();
+    assert!(!start.grants_scaleway_source(&grant));
+    start.managed_source.as_mut().unwrap().origin = origin.into();
+    start.owned_source = Some(reference.clone());
+    assert!(!start.grants_scaleway_source(&grant));
+    // Nor does a run grant pass as a Backblaze owned source.
+    let bound = Bound {
+        reference,
+        slot: "INGEST_SRC_example".into(),
+        provider: "scaleway".into(),
+        owner: Some(config.project.clone()),
+        region: "fr-par".into(),
+        bucket: "approved-source".into(),
+        prefix: "transfer/".into(),
+    };
+    assert!(!start.owns_backblaze_source(&bound));
+    start.owned_source = None;
+    let mut b2 = start.clone();
+    b2.request.job.source = SourceSpec::S3 {
+        account: "backblaze:history".into(),
+        endpoint: "https://s3.us-west-004.backblazeb2.com".into(),
+        region: "us-west-004".into(),
+        bucket: "approved-source".into(),
+        prefix: "transfer/canary/".into(),
+    };
+    assert!(!b2.grants_scaleway_source(&grant));
+
+    // The estimate: a Container's, plus Scaleway egress on every byte read past the allowance.
+    let bytes = 500_000_000_000u64;
+    let mut estimate = estimate_run(
+        Host::Cloudflare,
+        bytes,
+        100_000,
+        0.5,
+        &Throughput::new(Host::Cloudflare, 32),
+    );
+    let before = (estimate.egress_usd, estimate.total_usd);
+    read_scaleway_over_internet(&mut estimate);
+    let egress = (bytes as f64 / 1e9 - SCALEWAY_EGRESS_FREE_GB) * SCALEWAY_EGRESS_USD_PER_GB;
+    assert!((estimate.egress_usd - before.0 - egress).abs() < 1e-6);
+    assert!((estimate.total_usd - before.1 - egress).abs() < 1e-6);
+    assert_eq!(estimate.host, Host::Cloudflare);
+    assert!(!estimate.assumptions.iter().any(|a| a.starts_with("B2 to")));
+    assert!(
+        estimate
+            .assumptions
+            .iter()
+            .any(|a| a.contains("Scaleway Object Storage egress"))
+    );
+    assert!(estimate.assumptions.iter().any(|a| a.contains("16 GiB")));
+    // Under the allowance, no egress charge.
+    let mut small = estimate_run(
+        Host::Cloudflare,
+        1_000_000_000,
+        10,
+        1.0,
+        &Throughput::new(Host::Cloudflare, 32),
+    );
+    let egress = small.egress_usd;
+    read_scaleway_over_internet(&mut small);
+    assert_eq!(small.egress_usd, egress);
+}
+
 /// Runs that go silent (docs/plans/ingest-stall.md).
 #[path = "ingest_stall.rs"]
 mod stall;

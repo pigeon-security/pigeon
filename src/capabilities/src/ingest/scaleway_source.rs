@@ -58,6 +58,56 @@ impl Source {
     }
 }
 
+impl Source {
+    /// The run's S3 source for `instance`, narrowed to `narrowed_prefix` within the approved
+    /// one: the same source a Scaleway Instance run reads (`hosts::job_spec`).
+    pub fn bind(
+        &self,
+        instance: &str,
+        narrowed_prefix: Option<&str>,
+    ) -> Result<pigeon_ingest::manifest::SourceSpec, String> {
+        self.validate()?;
+        let prefix = narrowed_prefix.unwrap_or(&self.prefix);
+        if !valid_prefix(prefix) || !prefix.starts_with(&self.prefix) {
+            return Err("The Scaleway prefix must stay within the approved source.".into());
+        }
+        let account = self.account(instance);
+        Ok(pigeon_ingest::manifest::SourceSpec::S3 {
+            account: account.id(),
+            endpoint: account.endpoint,
+            region: account.region,
+            bucket: self.bucket.clone(),
+            prefix: prefix.into(),
+        })
+    }
+}
+
+/// Where a run executes, from `data_ingest_plan`'s `host` (docs/plans/scaleway-on-container.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunHost {
+    /// A Scaleway Instance in the bucket's region: the default for a Scaleway connection.
+    Instance,
+    /// The instance's Cloudflare Container, reading Scaleway over the internet.
+    Container,
+}
+
+/// The `host` argument for a plan whose named connection is from `provider` (None: no named
+/// connection). Only a Scaleway connection takes it; it defaults to the Scaleway Instance.
+pub fn host_arg(provider: Option<&str>, args: &Value) -> Result<RunHost, String> {
+    let host = match args.get("host") {
+        None | Some(Value::Null) => return Ok(RunHost::Instance),
+        Some(host) => host.as_str(),
+    };
+    if provider != Some("scaleway") {
+        return Err("host is for named Scaleway connections only.".into());
+    }
+    match host {
+        Some("scaleway") => Ok(RunHost::Instance),
+        Some("cloudflare") => Ok(RunHost::Container),
+        _ => Err("host must be \"scaleway\" (a Scaleway Instance) or \"cloudflare\" (a Cloudflare Container).".into()),
+    }
+}
+
 fn valid_prefix(prefix: &str) -> bool {
     prefix.len() <= 1024 && !prefix.chars().any(char::is_control)
 }

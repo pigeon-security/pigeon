@@ -1,5 +1,10 @@
 //! The instance-owned Backblaze data-ingest adapter. The source and its credential are
 //! independent of the backup connection and of legacy Storage accounts.
+//!
+//! It is also the Cloudflare Container adapter for a named Scaleway connection planned with
+//! `host: "cloudflare"` (docs/plans/scaleway-on-container.md): the same runner image, run
+//! controls and Jobs record, with a Scaleway S3 source read through the owning Data Worker's
+//! run grant. The approval's adapter stays `backblaze`, which routes start to this module.
 
 use pigeon_core::r2::{self, Bucket};
 use pigeon_core::s3::{self, Endpoint};
@@ -23,7 +28,7 @@ use crate::instances::{self, record::Instance};
 use crate::jobs_audit::{self, ExportStatus};
 use crate::{Context, to_value, users::directory};
 
-use super::{Ingest, KEPT_MS, KIND, PENDING_MS, RunRecord, bad, data_enabled};
+use super::{Ingest, KEPT_MS, KIND, PENDING_MS, RunRecord, bad, data_enabled, scaleway_source};
 use super::{connections, managed_destination, throughput};
 use super::{
     execution_binding, hosts, index_key, keep, net, now_ms, runs_of, save_run, secret_value,
@@ -202,6 +207,7 @@ struct Ready {
     revision: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ready(
     cap: &Ingest,
     record: &Instance,
@@ -210,10 +216,11 @@ async fn ready(
     max_minutes: u64,
     source_keys: String,
     scoped: Option<(connections::Pin, managed_destination::Reviewed, bool)>,
+    granted: bool,
 ) -> Result<Ready> {
     if data_store::inline(record) {
         return Err(bad(
-            "Backblaze ingest needs Data deployed in its own Worker with an ingest container attached.",
+            "Container ingest needs Data deployed in its own Worker with an ingest container attached.",
         ));
     }
     let account = cap.checked_link(env, record).await?;
@@ -224,7 +231,7 @@ async fn ready(
     let audit_bucket = jobs_audit::configured_bucket(record)
         .filter(|name| *name != bucket.name)
         .ok_or_else(|| {
-            bad("Set up a separate private Jobs audit bucket before planning Backblaze ingest.")
+            bad("Set up a separate private Jobs audit bucket before planning Container ingest.")
         })?;
     for name in [&bucket.name, audit_bucket] {
         r2::require_private_bucket(
@@ -306,8 +313,16 @@ async fn ready(
     if (connection.is_some() && runtime.is_none())
         || runtime.is_some_and(|expected| expected.image != image || expected.revision != revision)
     {
+        return Err(bad(if runtime.is_none() {
+            "This instance pins no ingest runner image: a Cloudflare Container runs the runner pinned on its Backblaze connections (runtime), and none has one."
+        } else {
+            "The Data Worker does not run the approved ingest container. Apply its instance plan first."
+        }));
+    }
+    let (field, version) = container_job::GRANTED_SOURCE;
+    if granted && reply[field].as_u64() != Some(version) {
         return Err(bad(
-            "The Data Worker does not run the approved Backblaze container. Apply its instance plan first.",
+            "The Data Worker cannot yet give a Cloudflare Container a Scaleway read grant. Apply the instance's plan to redeploy its Data Worker (no run may be live then).",
         ));
     }
     Ok(Ready {
@@ -379,11 +394,12 @@ pub(crate) async fn plan(
                     | "fingerprints"
                     | "shards"
                     | "revalidate"
+                    | "host"
             )
         })
     }) {
         return Err(bad(
-            "The Backblaze plan takes the approved source, prefix, size, object count, continue, only, dry-run, fingerprint, shards and revalidate options.",
+            "The Cloudflare Container plan takes the approved source, prefix, size, object count, continue, only, dry-run, fingerprint, shards, revalidate and host options.",
         ));
     }
     let shards = shards_arg(args)?;
@@ -404,7 +420,7 @@ pub(crate) async fn plan(
             let prior = prior
                 .as_str()
                 .filter(|run| container_job::valid_run(run))
-                .ok_or_else(|| bad("continue must be a Backblaze run id"))?;
+                .ok_or_else(|| bad("continue must be a Cloudflare Container run id"))?;
             if only.any() && shards > 1 {
                 return Err(bad("a pick-up is one run; it is not split"));
             }
@@ -467,7 +483,7 @@ pub(crate) async fn plan(
     let prefix = match (&continued, prefix) {
         (Some((job, _)), given) => {
             let SourceSpec::S3 { prefix: kept, .. } = &job.source else {
-                return Err(bad("the continued run has no Backblaze source"));
+                return Err(bad("the continued run has no S3 source"));
             };
             if given.is_some_and(|given| given != kept) {
                 return Err(bad("a continuation keeps the continued run's prefix"));
@@ -476,22 +492,51 @@ pub(crate) async fn plan(
         }
         (None, given) => given,
     };
+    let mut scaleway = None;
     let (approved, pin, creds, listing) = if let Some(name) = args["connection"].as_str() {
-        let connections::Binding::Backblaze(binding) = connections::binding(record, name)? else {
-            return Err(bad("the approved connection is not Backblaze"));
-        };
-        let approved = binding.bind(prefix).map_err(bad)?;
-        separate_backup(record, binding)?;
-        if let Some(pin) = connections::owned_reference(record, name)? {
-            let listing =
-                connections::owned_sample(env, record, &pin, prefix.unwrap_or(&binding.prefix))
+        match connections::binding(record, name)? {
+            connections::Binding::Backblaze(binding) => {
+                let approved = binding.bind(prefix).map_err(bad)?;
+                separate_backup(record, binding)?;
+                if let Some(pin) = connections::owned_reference(record, name)? {
+                    let listing = connections::owned_sample(
+                        env,
+                        record,
+                        &pin,
+                        prefix.unwrap_or(&binding.prefix),
+                    )
                     .await?;
-            (approved, Some((pin, true)), String::new(), listing)
-        } else {
-            let (pin, keys) = connections::open(env, record, name).await?;
-            let pair = format!("{}:{}", keys.access_key_id, keys.secret_access_key);
-            let listing = sample(&approved, &pair).await?;
-            (approved, Some((pin, false)), pair, listing)
+                    (approved, Some((pin, true)), String::new(), listing)
+                } else {
+                    let (pin, keys) = connections::open(env, record, name).await?;
+                    let pair = format!("{}:{}", keys.access_key_id, keys.secret_access_key);
+                    let listing = sample(&approved, &pair).await?;
+                    (approved, Some((pin, false)), pair, listing)
+                }
+            }
+            connections::Binding::Scaleway(config)
+                if scaleway_source::host_arg(Some("scaleway"), args)
+                    == Ok(scaleway_source::RunHost::Container) =>
+            {
+                // The Container never holds the Scaleway key: the owning Data Worker reads
+                // the source on the runner's behalf through a run grant.
+                let Some(pin) = connections::owned_reference(record, name)? else {
+                    return Err(bad(
+                        "A Scaleway connection runs on a Cloudflare Container only with its read key held in the owning account (Use owning account).",
+                    ));
+                };
+                let approved = config.bind(&record.id, prefix).map_err(bad)?;
+                let listing =
+                    connections::owned_sample(env, record, &pin, prefix.unwrap_or(&config.prefix))
+                        .await?;
+                scaleway = Some(config);
+                (approved, Some((pin, true)), String::new(), listing)
+            }
+            _ => {
+                return Err(bad(
+                    "the approved connection is not Backblaze, or Scaleway with host \"cloudflare\"",
+                ));
+            }
         }
     } else {
         let approved = connection(record)?.bind(prefix).map_err(bad)?;
@@ -547,6 +592,9 @@ pub(crate) async fn plan(
     let measured = throughput::measured(env, &linked, &store, &record.id, "cloudflare").await;
     let mut estimate =
         throughput::plan_estimate(Host::Cloudflare, total, objects, extrapolated, measured);
+    if scaleway.is_some() {
+        estimate::read_scaleway_over_internet(&mut estimate);
+    }
     estimate::split(&mut estimate, shards);
     let max_minutes = throughput::deadline(Host::Cloudflare, &estimate, None)?;
     let dry_run = match (&continued, args["dry_run"].as_bool()) {
@@ -608,12 +656,24 @@ pub(crate) async fn plan(
     };
     if shards > 1 && scoped.is_none() {
         return Ok(unready(
-            vec!["A sharded run needs a named Backblaze connection, so each shard gets its own share of the run's write grant.".into()],
+            vec!["A sharded run needs a named connection, so each shard gets its own share of the run's write grant.".into()],
             to_value(&estimate),
             sampled,
         ));
     }
-    let resolved = match ready(cap, record, env, approved, max_minutes, creds, scoped).await {
+    let granted = scaleway.is_some();
+    let resolved = match ready(
+        cap,
+        record,
+        env,
+        approved,
+        max_minutes,
+        creds,
+        scoped,
+        granted,
+    )
+    .await
+    {
         Ok(mut resolved) => {
             resolved.execution.shards = shards;
             resolved
@@ -636,12 +696,13 @@ pub(crate) async fn plan(
         ));
     }
     let SourceSpec::S3 { bucket, prefix, .. } = &source else {
-        return Err(bad("Backblaze requires an S3 source"));
+        return Err(bad("a Container run requires an S3 source"));
     };
     let nonce = pigeon_core::webauthn::random()?;
     let id = format!(
-        "{}-b2-{}",
+        "{}-{}-{}",
         today(),
+        if granted { "scw" } else { "b2" },
         &pigeon_core::sign::hex(nonce.as_bytes())[..32]
     );
     let containers = if shards > 1 {
@@ -657,9 +718,23 @@ pub(crate) async fn plan(
             resolved.revision
         )
     };
-    let mut lines = vec![
-        format!("Read Backblaze bucket {bucket}, prefix {prefix:?}, with its saved read-only key."),
-        containers,
+    let read = match scaleway {
+        Some(config) => format!(
+            "Run on a Cloudflare Container, not a Scaleway Instance: read Scaleway Object Storage bucket {bucket} ({}, project {}), prefix {prefix:?}, over the internet. The owning Data Worker lists it and signs one object URL at a time under a run grant; the Container never holds the Scaleway key.",
+            config.region, config.project
+        ),
+        None => format!(
+            "Read Backblaze bucket {bucket}, prefix {prefix:?}, with its saved read-only key."
+        ),
+    };
+    let mut lines = vec![read, containers];
+    if scaleway.is_some() {
+        lines.push(format!(
+            "Scaleway bills egress for every byte read: about ${:.2} in this estimate (75 GB a month free, then 0.01 euro a GB; assumed from Scaleway's pricing page). Scratch is 16 GiB, not the Instance's 200 GB: archives too large for it are kept whole, not opened.",
+            estimate.egress_usd
+        ));
+    }
+    lines.extend([
         format!(
             "{} in the private {} Data bucket; preserve archive containers, exact duplicates and portable manifests.",
             if dry_run {
@@ -673,7 +748,7 @@ pub(crate) async fn plan(
             "Confirm container exit and store the terminal audit in {}.",
             resolved.execution.audit_bucket
         ),
-    ];
+    ]);
     match (&picked, &continued) {
         (Some(p), _) => lines.insert(
             0,
@@ -806,9 +881,21 @@ struct ManagedRun {
     /// at its cap reads apart from it (docs/plans/jobs-unified.md). None on older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_requested_ms: Option<i64>,
+    /// A Scaleway connection's run on the Container (docs/plans/scaleway-on-container.md):
+    /// its Jobs audit is a Scaleway ingest's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scaleway: bool,
 }
 
 impl ManagedRun {
+    fn kind(&self) -> PipelineKind {
+        if self.scaleway {
+            PipelineKind::ScalewayIngest
+        } else {
+            PipelineKind::BackblazeIngest
+        }
+    }
+
     /// Whether `terminal` is the runner stopping itself at its cap, not a requested stop.
     fn capped(&self, terminal: &Terminal) -> bool {
         terminal.outcome == Outcome::Cancelled
@@ -926,15 +1013,21 @@ pub(crate) async fn start(
     else {
         return Err(bad("the approved Backblaze run has no source bucket"));
     };
+    let mut scaleway = false;
     let (source, source_keys, scoped) = match (&prior.connection, &prior.destination) {
         (Some(pin), Some(reviewed)) => {
-            let connections::Binding::Backblaze(binding) =
-                connections::binding(&record, &pin.name)?
-            else {
-                return Err(bad("the approved Backblaze connection changed"));
+            let source = match connections::binding(&record, &pin.name)? {
+                connections::Binding::Backblaze(binding) => {
+                    separate_backup(&record, binding)?;
+                    binding.bind(Some(prefix)).map_err(bad)?
+                }
+                // Only a run grant reaches the Container, so only an owned source.
+                connections::Binding::Scaleway(config) if prior.owned_source => {
+                    scaleway = true;
+                    config.bind(&record.id, Some(prefix)).map_err(bad)?
+                }
+                _ => return Err(bad("the approved connection changed")),
             };
-            separate_backup(&record, binding)?;
-            let source = binding.bind(Some(prefix)).map_err(bad)?;
             let owner = connections::owned_reference(&record, &pin.name)?;
             let keys = match (prior.owned_source, owner) {
                 (true, Some(owner)) if owner == *pin => {
@@ -972,6 +1065,7 @@ pub(crate) async fn start(
         prior.max_minutes,
         source_keys,
         scoped,
+        scaleway,
     )
     .await?;
     resolved.execution.shards = prior.shards;
@@ -1073,6 +1167,7 @@ pub(crate) async fn start(
                 .map(|s| s.parent.clone())
                 .filter(|_| sharded),
             stop_requested_ms: None,
+            scaleway,
         };
         keep(
             env,
@@ -1104,9 +1199,19 @@ pub(crate) async fn start(
             (None, None) => None,
             _ => return Err(bad("the approved Backblaze destination is incomplete")),
         };
+        // A Scaleway source: this part's own run grant, issued by the owning Data Worker's
+        // key and good until the run's deadline.
+        let managed_source = match (&prior.connection, scaleway) {
+            (Some(pin), true) => Some(
+                connections::owned_runner(env, &record, pin, &prior.worker, part, deadline_ms)
+                    .await?,
+            ),
+            _ => None,
+        };
         let body = serde_json::to_value(container_job::Start {
             managed_destination,
-            owned_source: owned_source.clone(),
+            owned_source: owned_source.clone().filter(|_| !scaleway),
+            managed_source,
             request: StartRequest {
                 job: part.clone(),
                 source_keys: resolved.source_keys.clone(),
@@ -1358,7 +1463,7 @@ pub async fn callback(env: &Env, host: &str, mut req: Request) -> Result<Respons
         host,
         &notice.instance,
         (&state.execution.account, &state.execution.audit_bucket),
-        PipelineKind::BackblazeIngest,
+        state.kind(),
         &pipeline_terminal(&terminal, state.capped(&terminal)),
     )
     .await;
@@ -1408,7 +1513,7 @@ async fn finish_sharded(
             host,
             instance,
             (&state.execution.account, &state.execution.audit_bucket),
-            PipelineKind::BackblazeIngest,
+            state.kind(),
             &pipeline_terminal(&terminal, state.capped(&terminal)),
         )
         .await;

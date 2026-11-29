@@ -60,6 +60,39 @@ fn is_one(n: &u32) -> bool {
     *n <= 1
 }
 
+/// Scaleway Object Storage's egress allowance, GB a month, and price after it, US dollars a GB
+/// (0.01 euro, taken as $0.011). From Scaleway's storage pricing page and FAQ as found on
+/// 2026-11-29; an assumption until checked against the live page.
+pub const SCALEWAY_EGRESS_FREE_GB: f64 = 75.0;
+pub const SCALEWAY_EGRESS_USD_PER_GB: f64 = 0.011;
+
+/// Turns a [`Host::Cloudflare`] estimate into one for a Container reading Scaleway Object
+/// Storage over the internet (docs/plans/scaleway-on-container.md): every byte read leaves
+/// Scaleway and is billed past the monthly allowance, and the B2 partner note does not apply.
+pub fn read_scaleway_over_internet(estimate: &mut Estimate) {
+    let gb = estimate.bytes as f64 / 1e9;
+    let egress = (gb - SCALEWAY_EGRESS_FREE_GB).max(0.0) * SCALEWAY_EGRESS_USD_PER_GB;
+    estimate.egress_usd += egress;
+    estimate.total_usd += egress;
+    estimate
+        .assumptions
+        .retain(|line| !line.starts_with("B2 to Cloudflare"));
+    estimate.assumptions.push(format!(
+        "Scaleway Object Storage egress: every byte read leaves Scaleway over the internet. \
+         {SCALEWAY_EGRESS_FREE_GB:.0} GB a month are free (shared with the Scaleway account's \
+         other egress), then 0.01 euro a GB (taken as ${SCALEWAY_EGRESS_USD_PER_GB}): about \
+         ${egress:.2} for {gb:.1} GB. Assumed from Scaleway's pricing page as of 2026-11-29; \
+         check it before a large run. A Scaleway Instance in the region reads for free."
+    ));
+    estimate.assumptions.push(
+        "Scratch: the Container spools at most 16 GiB (a Scaleway Instance has 200 GB). An \
+         archive's inflated tree is limited by the free spool, and an object larger than it is \
+         hashed while streaming and, when new, copied by a second read (its egress billed \
+         twice), never opened: large archives an Instance would open are kept whole here."
+            .to_string(),
+    );
+}
+
 /// Splits `estimate` over `shards` containers working at once: each takes about a shard's
 /// share of the time (the measured rate is one container's), and the host cost stays the
 /// total of their hours. A no-op for one shard.

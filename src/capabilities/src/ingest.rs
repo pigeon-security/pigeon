@@ -557,9 +557,14 @@ impl Ingest {
                     .ok_or_else(|| bad("Name an approved bucket connection."))
             })
             .transpose()?;
+        if connection.is_none() {
+            scaleway_source::host_arg(None, args).map_err(bad)?;
+        }
         let named_scaleway = match connection {
             Some(name) if record.capabilities.contains_key(NAME) => {
                 let binding = connections::binding(&record, name)?;
+                let run_host =
+                    scaleway_source::host_arg(Some(binding.provider()), args).map_err(bad)?;
                 if args.get("bucket").is_some()
                     || args
                         .get("source")
@@ -571,10 +576,20 @@ impl Ingest {
                 }
                 if throughput::only_arg(args)?.any()
                     && !matches!(binding, connections::Binding::Backblaze(_))
+                    && run_host != scaleway_source::RunHost::Container
                 {
-                    return Err(bad("only is for Backblaze connections."));
+                    return Err(bad(
+                        "only is for Backblaze connections and Scaleway connections on a Cloudflare Container.",
+                    ));
                 }
                 match binding {
+                    // A Scaleway connection on the Cloudflare Container: the Container plan,
+                    // with a Scaleway source (docs/plans/scaleway-on-container.md).
+                    connections::Binding::Scaleway(_)
+                        if run_host == scaleway_source::RunHost::Container =>
+                    {
+                        return backblaze::plan(self, cx, &record, args).await;
+                    }
                     connections::Binding::Scaleway(config) => Some(config),
                     connections::Binding::DigitalOcean(_) => {
                         return digitalocean::plan(cx, self.host_name(), &record, args).await;
@@ -1828,6 +1843,7 @@ impl Capability for Ingest {
                     "instance": instance,
                     "source": { "type": "string", "description": "Provider adapter for Data ingest, or a registered account for a legacy run." },
                     "connection": { "type": "string", "description": "Name of an approved bucket connection." },
+                    "host": { "type": "string", "enum": ["scaleway", "cloudflare"], "description": "Scaleway connections only: where the run executes. \"scaleway\" (the default) is a Scaleway Instance in the bucket's region; \"cloudflare\" is the instance's Cloudflare Container (the Backblaze runner image), reading Scaleway over the internet: Scaleway egress is billed and scratch is 16 GiB, not 200 GB. With \"cloudflare\" the Container options (shards, continue, only, revalidate) apply." },
                     "bucket": { "type": "string", "description": "The source bucket (a declared legacy target only)." },
                     "prefix": { "type": "string" },
                     "dry_run": { "type": "boolean", "description": "Default true: decide and record, copy nothing." },
@@ -1836,10 +1852,10 @@ impl Capability for Ingest {
                     "size_bytes": { "type": "integer", "description": "The source's whole size, for the estimate." },
                     "objects": { "type": "integer", "description": "The source's whole object count (from the provider's console), for the run time: small files make a run file-count-bound." },
                     "max_live_bytes": { "type": "integer", "description": "A live run's cap on declared source bytes (default 10 GB, at most 100 TB). Raising it is the person's call: it is shown in the approval." },
-                    "shards": { "type": "integer", "description": "Backblaze on a named connection only: split the run into 1 to 8 containers on disjoint keys (by the hash of each key), under one approval; each shard gets an equal share of the write grant. Continue a stopped shard by its own run id ({run}-s{i})." },
+                    "shards": { "type": "integer", "description": "A named Backblaze connection, or a Scaleway one with host \"cloudflare\", only: split the run into 1 to 8 containers on disjoint keys (by the hash of each key), under one approval; each shard gets an equal share of the write grant. Continue a stopped shard by its own run id ({run}-s{i})." },
                     "continue": { "type": "string", "description": "The id of a stopped run (by its deadline, a stop or a spent grant) to continue from its checkpoint, with the same source, prefix and dry-run setting. Needs a new approval; the continuation gets a new run id." },
-                    "only": { "description": "With continue naming an ended run: \"failed\" makes a new run that retries only the objects that failed in that run or the runs it continues (a sharded run: in any shard) and that no later run took, up to 2,000 at a time; \"too_large\" one that takes only the objects that live run skipped as too large (over 16 MiB), once large-file uploads pass data_ingest_multipart_check; [\"failed\", \"too_large\"] both. Backblaze connections only.", "anyOf": [ { "type": "string", "enum": ["failed", "too_large"] }, { "type": "array", "items": { "type": "string", "enum": ["failed", "too_large"] } } ] },
-                    "revalidate": { "type": "boolean", "description": "Backblaze only: read and hash every object, even those the index knows unchanged (same key, ETag and size as a stored sighting). Default false." },
+                    "only": { "description": "With continue naming an ended run: \"failed\" makes a new run that retries only the objects that failed in that run or the runs it continues (a sharded run: in any shard) and that no later run took, up to 2,000 at a time; \"too_large\" one that takes only the objects that live run skipped as too large (over 16 MiB), once large-file uploads pass data_ingest_multipart_check; [\"failed\", \"too_large\"] both. Backblaze connections, and Scaleway ones with host \"cloudflare\", only.", "anyOf": [ { "type": "string", "enum": ["failed", "too_large"] }, { "type": "array", "items": { "type": "string", "enum": ["failed", "too_large"] } } ] },
+                    "revalidate": { "type": "boolean", "description": "Cloudflare Container runs only (Backblaze, or Scaleway with host \"cloudflare\"): read and hash every object, even those the index knows unchanged (same key, ETag and size as a stored sighting). Default false." },
                     "commit": { "type": "string", "description": "A full commit id to build the runner from; default this Worker's own." },
                     "scratch_gib": { "type": "integer", "description": "Size of the dedicated DigitalOcean scratch volume (default 32 GiB)." },
                     "max_minutes": { "type": "integer", "description": "DigitalOcean only: override the computed deadline (1.5 times the slow estimate plus 10 minutes), 10 to 1440 minutes." },

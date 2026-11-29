@@ -58,6 +58,7 @@ impl DurableObject for IngestJob {
                     "image": self.image(),
                     "image_revision": self.image_revision(),
                     "jobs_origin": self.callback_origin(),
+                    (container_job::GRANTED_SOURCE.0): container_job::GRANTED_SOURCE.1,
                 }),
             ),
             "/start" => {
@@ -207,8 +208,36 @@ impl IngestJob {
             start.request.source_keys =
                 format!("{}:{}", keys.access_key_id, keys.secret_access_key);
         }
+        // A source the runner reads through this Worker's run grant (a Scaleway connection,
+        // docs/plans/scaleway-on-container.md): checked here, never opened into the Container.
+        let managed_source = match &start.managed_source {
+            Some(source) => {
+                let instance = self.env.var("INSTANCE")?.to_string();
+                let key = self.env.secret("DATA_KEY")?.to_string();
+                let grant = pigeon_ingest::source_credentials::authenticate(
+                    &source.grant,
+                    key.as_bytes(),
+                    &instance,
+                    now_ms(),
+                );
+                if start.request.job.instance != instance
+                    || !grant.is_some_and(|grant| start.grants_scaleway_source(&grant))
+                {
+                    return json_answer(
+                        403,
+                        json!({"error": "source grant does not match the approved job"}),
+                    );
+                }
+                Some(serde_json::to_string(source).map_err(|_| fail("invalid source grant"))?)
+            }
+            None => None,
+        };
         let mut env =
             protocol::start_env(&start.request).map_err(|_| fail("invalid ingest job"))?;
+        if let Some(raw) = managed_source {
+            env.retain(|(key, _)| key != "SOURCE_KEYS");
+            env.push((pigeon_ingest::source_credentials::RUN_ENV.into(), raw));
+        }
         if let Some(dest) = &start.managed_destination {
             env.retain(|(key, _)| key != "DEST_KEYS");
             let raw = serde_json::to_string(dest).map_err(|_| fail("invalid destination grant"))?;
