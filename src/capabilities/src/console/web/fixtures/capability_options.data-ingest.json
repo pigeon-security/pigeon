@@ -161,6 +161,20 @@
                 "sep": ":"
               },
               "label": "Read key",
+              "offers": [
+                {
+                  "hint": "Stages a slot for this key in the owning account's Secrets Store; pigeon's own copy is no longer used for this connection.",
+                  "id": "owning-account",
+                  "label": "Use owning account",
+                  "writes": [
+                    {
+                      "json": "kq3V0rZ8yX1bN4mT7cW2eH5jL9pA6sD0fG3hK8uQ1oE",
+                      "path": "source_generations.archive",
+                      "record_path": "data.ingest.source_generations.archive"
+                    }
+                  ]
+                }
+              ],
               "scope": "read-only, this bucket",
               "set": {
                 "action": "data-ingest-connection-key-set",
@@ -251,6 +265,20 @@
                 "sep": ":"
               },
               "label": "Read key",
+              "offers": [
+                {
+                  "hint": "Stages a slot for this key in the owning account's Secrets Store; pigeon's own copy is no longer used for this connection.",
+                  "id": "owning-account",
+                  "label": "Use owning account",
+                  "writes": [
+                    {
+                      "json": "Zt6Yb2Nc8Vd4Xe0Wf7Ug3Th9Si5Rj1Qk6Pl2Om8Nn4M",
+                      "path": "source_generations.archive-misc",
+                      "record_path": "data.ingest.source_generations.archive-misc"
+                    }
+                  ]
+                }
+              ],
               "scope": "read-only, this bucket",
               "set": {
                 "action": "data-ingest-connection-key-set",

@@ -177,7 +177,7 @@ pub enum ChoicesD {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConnectionD {
-    Credential(CredentialD),
+    Credential(Box<CredentialD>),
     Collection {
         id: String,
         path: String,
@@ -202,6 +202,40 @@ pub struct CredentialD {
     pub set: String,
     #[serde(default)]
     pub verify: Option<String>,
+    #[serde(default)]
+    pub held: Option<HeldD>,
+    #[serde(default)]
+    pub offers: Vec<OfferD>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HeldD {
+    pub at: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct OfferD {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+    pub when: String,
+    #[serde(default)]
+    pub writes: Vec<PutD>,
+}
+
+impl CredentialD {
+    /// The reads its offers write from ([`PutValueD::Answer`]).
+    fn offer_reads(&self) -> impl Iterator<Item = &String> {
+        self.offers
+            .iter()
+            .flat_map(|o| &o.writes)
+            .filter_map(|w| match &w.value {
+                PutValueD::Answer { tool, .. } => Some(tool),
+                _ => None,
+            })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -290,7 +324,7 @@ impl Decl {
 
     fn credentials(&self) -> impl Iterator<Item = &CredentialD> {
         self.connections.iter().flat_map(|c| match c {
-            ConnectionD::Credential(c) => std::slice::from_ref(c),
+            ConnectionD::Credential(c) => std::slice::from_ref(&**c),
             ConnectionD::Collection { credentials, .. } => credentials.as_slice(),
         })
     }
@@ -299,6 +333,7 @@ impl Decl {
     /// planned check's.
     pub fn probes(&self) -> Vec<String> {
         let mut out: Vec<String> = self.credentials().map(|c| c.status.tool.clone()).collect();
+        out.extend(self.credentials().flat_map(|c| c.offer_reads().cloned()));
         for check in &self.checks {
             match check {
                 CheckD::Planned { status, .. } => out.push(status.clone()),
@@ -412,7 +447,10 @@ pub fn validate_remote(capability: &str, sent: &Value) -> (Option<Value>, Vec<St
             ));
             ok = false;
         }
-        for read in std::iter::once(&c.status.tool).chain(c.verify.as_ref()) {
+        for read in std::iter::once(&c.status.tool)
+            .chain(c.verify.as_ref())
+            .chain(c.offer_reads())
+        {
             if !instance_read(read) {
                 why.push(format!(
                     "{capability}: credential {} names an unknown read {read}",
@@ -1217,10 +1255,24 @@ fn credential(
         Some(Change::Nothing) => json!({}),
         _ => Value::Null,
     };
-    let (set, why) = match write(f, &c.set, name, Some(&c.id), item_target, change) {
-        Ok(w) => (Some(w), None),
-        Err(why) => (None, Some(why)),
+    // Kept outside pigeon (the owning account's Secrets Store): the row says where, and there
+    // is no Set, since pigeon cannot write it.
+    let held = c.held.as_ref().and_then(|h| {
+        let value = text(at(found?, &h.at))?;
+        Some(h.text.replace("{value}", &value))
+    });
+    let (set, why) = match held {
+        Some(_) => (None, None),
+        None => match write(f, &c.set, name, Some(&c.id), item_target, change) {
+            Ok(w) => (Some(w), None),
+            Err(why) => (None, Some(why)),
+        },
     };
+    let offers = c
+        .offers
+        .iter()
+        .filter_map(|o| offer(f, name, c, o, found, item))
+        .collect();
     let verify = c.verify.as_ref().map(|op| {
         let mut args = json!({ "instance": f.record.id });
         if let Some(key) = item
@@ -1256,7 +1308,67 @@ fn credential(
         set,
         verify,
         why,
+        held,
+        offers,
     }
+}
+
+/// Offer `o` of credential `c`, resolved, when the server's answer says it applies now (a value
+/// at its `when` in the credential's entry `found`): each write's path with `{key}` replaced by
+/// the item's key, and its value. A write whose answer is not there yet drops the offer.
+fn offer(
+    f: &Facts,
+    name: &str,
+    c: &CredentialD,
+    o: &OfferD,
+    found: Option<&Value>,
+    item: Option<&str>,
+) -> Option<options::OfferAnswer> {
+    if !is_set(at(found?, &o.when)) {
+        return None;
+    }
+    let field = catalogue::field_of(name);
+    let writes = o
+        .writes
+        .iter()
+        .map(|w| {
+            let path = w.path.replace("{key}", item.unwrap_or_default());
+            let json = match &w.value {
+                PutValueD::Absent => Value::Null,
+                PutValueD::True => Value::Bool(true),
+                PutValueD::Text { text } => Value::String(text.clone()),
+                PutValueD::Answer { tool, at: dotted } => {
+                    // The credential's own entry in its probe's answer; another read's, by the
+                    // item's key there.
+                    let holder = if *tool == c.status.tool {
+                        found
+                    } else {
+                        let answer = f.probes.get(tool)?;
+                        match item {
+                            Some(key) => entry(answer, key),
+                            None => Some(answer),
+                        }
+                    };
+                    let v = at(holder?, dotted);
+                    if !is_set(v) {
+                        return None;
+                    }
+                    v.clone()
+                }
+            };
+            Some(options::PutAnswer {
+                record_path: join(&field, &path),
+                path,
+                json,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(options::OfferAnswer {
+        id: o.id.clone(),
+        label: o.label.clone(),
+        hint: o.hint.clone(),
+        writes,
+    })
 }
 
 /// A remote declaration's words as `&'static str`, kept once each (the answer's `Input` is
@@ -1321,6 +1433,8 @@ fn standing(f: &Facts, name: &str) -> Vec<CredentialAnswer> {
                 set: set_write,
                 verify: None,
                 why,
+                held: None,
+                offers: Vec::new(),
             }
         })
         .collect();
@@ -1339,6 +1453,8 @@ fn standing(f: &Facts, name: &str) -> Vec<CredentialAnswer> {
             why: Some(
                 "Re-link the instance from its Overview, allowing the scope it asks for.".into(),
             ),
+            held: None,
+            offers: Vec::new(),
         });
     }
     out

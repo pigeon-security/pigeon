@@ -6,11 +6,12 @@
 //! The steps of adding a connection are states `data_ingest_connections` answers per item
 //! (`missing`, `configured`, `scope_changed`, `legacy_spaces_key`, `owning_account`; for compute,
 //! `missing`, `ready`, `registered` under the provider's name), so the drawer only ever shows
-//! the next action for the state. Large-file uploads are `data`'s, not here.
+//! the next action for the state: an `owning_account` key shows the slot it is kept in, and a
+//! connection that may move there (`owning_account_generation`) offers "Use owning account". Large-file uploads are `data`'s, not here.
 
 use crate::console::options::{
-    Check, Connection, Credential, Input, On, Options, Pattern, Probe, Problem, Rule, State,
-    Summary, choice, hint, mono, optional_mono,
+    Check, Connection, Credential, Held, Input, Offer, On, Options, Pattern, Probe, Problem, Put,
+    PutValue, Rule, State, Summary, choice, hint, mono, optional_mono,
 };
 use crate::instances::record::Instance;
 
@@ -78,6 +79,26 @@ const KEY_STATES: &[(&str, State)] = &[
     ),
 ];
 
+/// "Use owning account": on a linked instance with a standalone Data Worker, a connection
+/// whose key pigeon keeps is offered a slot in the owning account's Secrets Store instead. It
+/// stages the generation `data_ingest_connections` answers for it at
+/// `source_generations.<name>` (docs/plans/ingest-bucket-connections.md); the listing then
+/// answers `owning_account`, with the slot to create.
+const USE_OWNING_ACCOUNT: Offer = Offer {
+    id: "owning-account",
+    label: "Use owning account",
+    hint: "Stages a slot for this key in the owning account's Secrets Store; pigeon's own copy \
+           is no longer used for this connection.",
+    when: connections::OWNING_ACCOUNT_GENERATION,
+    writes: &[Put {
+        path: "source_generations.{key}",
+        value: PutValue::Answer {
+            tool: connections::LIST,
+            at: connections::OWNING_ACCOUNT_GENERATION,
+        },
+    }],
+};
+
 /// How it says a connection's compute key stands, under `compute.<provider>`.
 const COMPUTE_STATES: &[(&str, State)] = &[
     ("registered", State::Saved),
@@ -104,6 +125,8 @@ const fn compute(
         },
         set,
         verify: None,
+        held: None,
+        offers: &[],
     }
 }
 
@@ -165,6 +188,13 @@ pub const OPTIONS: Options = Options {
                 },
                 set: connections::SET_KEY,
                 verify: Some(connections::VERIFY),
+                held: Some(Held {
+                    at: "slot",
+                    text: "Kept in the owning account's Secrets Store as {value}: create that \
+                           secret there as ACCESS_KEY_ID:SECRET_ACCESS_KEY, then review and \
+                           apply the Data plan.",
+                }),
+                offers: &[USE_OWNING_ACCOUNT],
             },
             compute(
                 "scaleway-compute",

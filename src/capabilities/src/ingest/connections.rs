@@ -21,6 +21,9 @@ use crate::{
 pub const LIST: &str = "data_ingest_connections";
 pub const VERIFY: &str = "data_ingest_connection_verify";
 pub const SET_KEY: &str = "data-ingest-connection-key-set";
+/// Where [`LIST`] answers, for a connection that may move its key to the owning account, the
+/// generation "Use owning account" stages at `source_generations.<name>`.
+pub const OWNING_ACCOUNT_GENERATION: &str = "owning_account_generation";
 pub(crate) const RESEAL: &str = "data-ingest.bucket.reseal";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -277,6 +280,17 @@ fn owning_account(record: &Instance) -> Option<&str> {
     };
     (crate::data_store::placement(record) == crate::catalogue::Placement::OwnWorker)
         .then_some(account.as_str())
+}
+
+/// Whether "Use owning account" applies to connection `name`: the instance has an owning
+/// account (linked, with a standalone Data Worker) and the connection is not already staged
+/// there.
+pub fn may_use_owning_account(record: &Instance, name: &str) -> bool {
+    owning_account(record).is_some()
+        && !record
+            .capabilities
+            .get(super::NAME)
+            .is_some_and(|settings| settings.source_generations.contains_key(name))
 }
 
 pub fn uses_owned_credentials(record: &Instance) -> bool {
@@ -701,10 +715,16 @@ pub(super) async fn listings(env: &Env, record: &Instance) -> Result<Value> {
             }
             None => "missing",
         };
-        result.push(json!({
+        let mut entry = json!({
             "name": name, "binding": binding, "state": state, "generation": stored.as_ref().map(generation),
             "reseal_pending": stored.as_ref().is_some_and(|saved| sealed(record, name, &saved.scope).ok() == Some(Sealed::Legacy)),
-        }));
+        });
+        // A fresh generation for "Use owning account" to stage, as the console once drew it:
+        // 32 random bytes, URL-safe. Nothing is kept until the record that names it is saved.
+        if may_use_owning_account(record, name) {
+            entry[OWNING_ACCOUNT_GENERATION] = json!(pigeon_core::webauthn::random()?);
+        }
+        result.push(entry);
     }
     Ok(json!({"instance": record.id, "version": record.version, "connections": result}))
 }

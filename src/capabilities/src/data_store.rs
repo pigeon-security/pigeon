@@ -328,6 +328,8 @@ pub const MULTIPART_CONNECTIONS: &[crate::console::options::Connection] =
             },
             set: crate::ingest::multipart::SET_KEY,
             verify: Some(crate::ingest::multipart::CHECK),
+            held: None,
+            offers: &[],
         },
     )];
 

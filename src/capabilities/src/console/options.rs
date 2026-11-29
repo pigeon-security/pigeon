@@ -334,6 +334,40 @@ pub struct Credential {
     pub set: &'static str,
     /// A read (in `ops.rs` READS, taking `instance`) that checks it works, if there is one.
     pub verify: Option<&'static str>,
+    /// Where the probe's answer says the credential is kept outside pigeon, if it can be: a
+    /// Data Ingest key in the owning account's Secrets Store. While the answer has text there,
+    /// the row says so and offers no Set (pigeon cannot write it).
+    pub held: Option<Held>,
+    /// Record changes the row offers beside Set, each staged into the drawer's record diff and
+    /// saved with it (`instance-put`): Data Ingest's "Use owning account".
+    pub offers: &'static [Offer],
+}
+
+/// Where a credential is kept outside pigeon, as its probe answers it.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// Dotted, in the credential's entry in its probe's answer: the slot's name.
+    pub at: &'static str,
+    /// The row's sentence, `{value}` replaced by the text at `at`: "Kept in the owning
+    /// account's Secrets Store as {value}."
+    pub text: &'static str,
+}
+
+/// A record change a credential's row offers ([`Credential::offers`]).
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Offer {
+    pub id: &'static str,
+    /// The button: "Use owning account".
+    pub label: &'static str,
+    /// What it does, for the row once it is chosen.
+    pub hint: &'static str,
+    /// Offered only while the credential's entry in its probe's answer has a value at this
+    /// dotted path (the server's word that the step applies now).
+    pub when: &'static str,
+    /// What it writes, each path under the capability's field with `{key}` replaced by the
+    /// item's key. A [`PutValue::Answer`]'s `at` is read in the credential's entry in `tool`'s
+    /// answer (the item's, for a collection's credential).
+    pub writes: &'static [Put],
 }
 
 /// How a credential's value is typed.
@@ -811,6 +845,23 @@ pub struct CredentialAnswer {
     pub set: Option<Write>,
     pub verify: Option<Read>,
     pub why: Option<String>,
+    /// Where it is kept outside pigeon, as a sentence ([`Credential::held`]); `set` is null
+    /// then. Omitted when pigeon keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// The record changes the row offers now ([`Credential::offers`]). Omitted when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<OfferAnswer>,
+}
+
+/// An offered record change, resolved: the client stages every `writes` entry into the
+/// drawer's record diff (as a mode's), and the drawer's `save` sends it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct OfferAnswer {
+    pub id: String,
+    pub label: String,
+    pub hint: String,
+    pub writes: Vec<PutAnswer>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]

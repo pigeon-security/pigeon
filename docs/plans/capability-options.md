@@ -104,3 +104,31 @@ build began, and how the build is split.
 | 4 | follow-up | `modes`, `multi`, each-checks, attention; data's large-file choice; Jobs audit on home |
 
 Phase 7 (platform settings: models, ai-agents, land) is not in this build.
+
+## Phase 7 and phase-5 gaps
+
+Phase-5 gaps (branch `claude/capability-options-p5-gaps`), all additive; a client that does not
+know a field draws nothing for it:
+
+- A credential may say where it is kept outside pigeon, and offer record changes beside Set.
+  Declaration (`Credential`, server-side and in a remote Worker's `options`): `held:
+  {at, text}` and `offers: [{id, label, hint, when, writes}]`, each write a mode's `Put`
+  (`{path, put, ...}`) whose `path` may name the item as `{key}` and whose `answer` `at` is read
+  in the credential's entry in `tool`'s answer (the item's entry, for a collection's credential).
+- Answer (`CredentialAnswer`), both omitted when empty:
+  - `held`: a sentence, the declaration's `text` with `{value}` replaced by the text at `at` in
+    the credential's entry ("Kept in the owning account's Secrets Store as INGEST_SRC_…: create
+    that secret there …"). While it is present `set` is null and `why` null: pigeon cannot write
+    the credential. The clients show the sentence in place of Set; Verify stays.
+  - `offers: [{id, label, hint, writes: [{path, record_path, json}]}]`: offered only while the
+    credential's entry has a value at the offer's `when`. A client draws each as a button on the
+    credential's row; choosing it stages every `writes` entry into the drawer's record diff
+    exactly as a chosen mode's (`json` null: write it absent), and the drawer's `save`
+    (`instance-put`) sends it. No new write action: the offer is a record change.
+- Data Ingest's read key uses both. `data_ingest_connections` answers, per connection, the new
+  `owning_account_generation` (43 URL-safe characters, 32 random bytes, as the old console
+  minted client-side) while the instance has an owning account (linked, with a standalone Data
+  Worker) and the connection is not staged there (`ingest::connections::may_use_owning_account`).
+  "Use owning account" writes it at `data.ingest.source_generations.<name>`; after the save the
+  listing answers `state: owning_account` with `slot`, and the row shows `held` with the slot to
+  create (state `saved`). Nothing is kept until the record is saved.

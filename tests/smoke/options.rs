@@ -139,7 +139,18 @@ fn walk_credential(name: &str, c: &Credential, out: &mut Vec<String>) {
             c.id, c.set
         ));
     }
-    for read in std::iter::once(c.status.tool).chain(c.verify) {
+    let offer_reads = c
+        .offers
+        .iter()
+        .flat_map(|o| o.writes)
+        .filter_map(|w| match w.value {
+            options::PutValue::Answer { tool, .. } => Some(tool),
+            _ => None,
+        });
+    for read in std::iter::once(c.status.tool)
+        .chain(c.verify)
+        .chain(offer_reads)
+    {
         if !instance_read(read) {
             out.push(format!(
                 "{name}: credential {} read {read} is not a console read taking instance",
@@ -318,6 +329,8 @@ const BROKEN: Options = Options {
         },
         set: "no-such-write",
         verify: Some("site_rollback"),
+        held: None,
+        offers: &[],
     })],
     checks: &[Check::Planned {
         id: "c",
@@ -541,8 +554,12 @@ fn data_probes(f: &mut Facts<'_>) {
     f.probes.insert(
         "data_ingest_connections".into(),
         json!({ "instance": "docs", "version": 4, "connections": [
-            { "name": "archive", "state": "configured", "generation": "g2", "reseal_pending": false },
-            { "name": "archive-misc", "state": "missing", "generation": null, "reseal_pending": false },
+            // The instance is linked with a store in its own Worker: each connection may move
+            // its key to the owning account, with the generation that would stage.
+            { "name": "archive", "state": "configured", "generation": "g2", "reseal_pending": false,
+              "owning_account_generation": "kq3V0rZ8yX1bN4mT7cW2eH5jL9pA6sD0fG3hK8uQ1oE" },
+            { "name": "archive-misc", "state": "missing", "generation": null, "reseal_pending": false,
+              "owning_account_generation": "Zt6Yb2Nc8Vd4Xe0Wf7Ug3Th9Si5Rj1Qk6Pl2Om8Nn4M" },
             { "name": "mail", "state": "configured", "generation": "g3", "reseal_pending": false,
               "compute": { "generation": null, "slot": "DATA_INGEST_SCW_DOCS_1",
                            "fingerprint": "c".repeat(43), "scaleway": "ready" } },
@@ -687,6 +704,42 @@ fn resolved_answers_have_the_fixtures_fields() {
             .and_then(|n| n.strip_suffix(".json"))
         {
             assert!(checked.contains(&name), "{file} is not checked");
+        }
+    }
+    // `PIGEON_RECORD_FIXTURES=data-ingest,list` re-records those drawers (`list`: the list)
+    // from the resolver, as docs/plans/capability-options.md asks (never hand-written), before
+    // checking them. A file keeps its own key order: the answer's fields in order, or sorted
+    // where it was recorded sorted.
+    if let Some(names) = std::env::var_os("PIGEON_RECORD_FIXTURES") {
+        let names = names.into_string().unwrap();
+        let write = |file: &str, answer: Value, ordered: String| {
+            let path = format!("{dir}/{file}");
+            let was = std::fs::read_to_string(&path).unwrap_or_default();
+            let sorted = serde_json::from_str::<Value>(&was)
+                .is_ok_and(|v| serde_json::to_string_pretty(&v).unwrap() == was.trim_end());
+            let text = if sorted {
+                serde_json::to_string_pretty(&answer).unwrap()
+            } else {
+                ordered
+            };
+            std::fs::write(path, text + "\n").unwrap();
+        };
+        for name in names.split(',') {
+            if name == "list" {
+                write(
+                    "capabilities_options.json",
+                    serde_json::to_value(list(&f)).unwrap(),
+                    serde_json::to_string_pretty(&list(&f)).unwrap(),
+                );
+                continue;
+            }
+            assert!(checked.contains(&name), "{name} is not a recorded drawer");
+            let d = drawer(&f, name).unwrap();
+            write(
+                &format!("capability_options.{name}.json"),
+                serde_json::to_value(&d).unwrap(),
+                serde_json::to_string_pretty(&d).unwrap(),
+            );
         }
     }
     for name in checked {
