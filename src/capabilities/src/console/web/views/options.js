@@ -17,7 +17,9 @@
  * - credentialRow(credential, ...): a credential's state, never its value; Set or Replace sends
  *   its declared `set` write through confirm({prepare}) (the digest at begin, the value at
  *   finish), or, when its change arrives filled in, approves it as it is; Verify runs its
- *   `verify` read.
+ *   `verify` read. Where it is kept outside pigeon (`held`), the row says so in place of Set.
+ *   Each of its `offers` is a button that stages the offer's `writes` into the drawer's record
+ *   diff, as a chosen mode's are, saved with the drawer's `save`.
  * - collection(connection, ...): items in the record (bucket connections), each with its own
  *   settings and credentials.
  * - checkRow(check, ...): a read check's answer, or a planned check's facts with Start/Cancel.
@@ -268,7 +270,8 @@
     saved: ["Saved · not verified", "warn"],
     verified: ["Saved · verified", "ok"],
   };
-  function credentialRow(c, { instance, onDone }) {
+  // `offer`: { staged(o), toggle(o) } for the row's offers, from the drawer's record diff.
+  function credentialRow(c, { instance, onDone, offer = null, disabled = false }) {
     const [text, tone] = c.state === "needs_action" ? [c.action || "Needs action", "warn"] : STATES[c.state] || STATES.missing;
     const status = el("small", { class: "muted", role: "status" });
     const verify = c.verify && c.state !== "missing" ? button("Verify", async () => {
@@ -286,12 +289,21 @@
       }
     }, { size: "sm" }) : null;
     const set = c.set ? button(c.state === "missing" ? "Set" : "Replace", () => setCredential(c, instance, onDone), { size: "sm" }) : null;
+    // An offer stages its record writes; staged, the row says what it does and offers Undo.
+    const offers = (c.offers || []).map((o) => {
+      const staged = Boolean(offer?.staged(o));
+      return {
+        note: staged ? el("small", { class: "muted", text: `${o.hint || o.label} Staged in the record diff below.` }) : null,
+        act: offer ? button(staged ? "Undo" : o.label, () => offer.toggle(o), { size: "sm", variant: staged ? "ghost" : null, disabled }) : null,
+      };
+    });
     return el("div", { class: "item", hidden: !c.shown },
       el("div", { class: "item-main" }, el("strong", { text: c.label }),
         el("small", { text: [c.scope && `Scope ${c.scope}`, c.expires_ms && `expires ${when(c.expires_ms)}`].filter(Boolean).join(" · ") }),
-        c.why ? el("small", { text: c.why }) : null, status),
+        c.held ? el("small", { text: c.held }) : null,
+        c.why ? el("small", { text: c.why }) : null, offers.map((o) => o.note), status),
       pill(text, tone),
-      el("div", { class: "item-acts" }, verify, set));
+      el("div", { class: "item-acts" }, verify, set, offers.map((o) => o.act)));
   }
   // A write's answer may say what comes next (a fingerprint to bind): shown once it is done.
   const doneWith = (onDone) => (done) => {
@@ -334,7 +346,7 @@
 
   // ---- 7. collection: items in the record, each with its own settings and credentials. Add,
   // Edit source and Remove change the drawer's record diff; credentials are their own writes.
-  function collection(conn, { instance, onDone, edit, disabled = false }) {
+  function collection(conn, { instance, onDone, edit, offerFor = () => null, disabled = false }) {
     function itemDialog(item) {
       const values = item ? item.values || {} : {};
       const key = input({ name: "key", mono: true, autocomplete: "off", spellcheck: "false", value: item?.key || "", disabled: Boolean(item) });
@@ -362,7 +374,7 @@
         el("div", { class: "item-acts" },
           button("Edit source", () => itemDialog(item), { size: "sm", disabled }),
           button("Remove", () => edit({ key: item.key, remove: true }), { size: "sm", variant: "ghost", disabled }))),
-      el("div", { class: "coll-creds" }, item.credentials.map((c) => credentialRow(c, { instance, onDone })))));
+      el("div", { class: "coll-creds" }, item.credentials.map((c) => credentialRow(c, { instance, onDone, offer: offerFor(c, item), disabled })))));
     return el("div", { class: "opt-stack" },
       el("div", { class: "toolbar" }, el("strong", { class: "grow", text: `${conn.items.length ? plural(conn.items.length, conn.noun) : `No ${conn.noun}s`}` }),
         button(`Add ${conn.noun}`, () => itemDialog(null), { size: "sm", disabled })),
@@ -586,6 +598,19 @@
       // Collection edits, by collection and item key: { conn, key, values, was, add } or
       // { conn, key, remove }.
       const itemEdits = new Map();
+      // Offers chosen on a credential row (`offers`), by connection, item, credential and
+      // offer id: each its resolved `writes`.
+      const offerEdits = new Map();
+      const offerFor = (conn, item) => (c) => ({
+        staged: (o) => offerEdits.has(`${conn}/${item ?? ""}/${c.id}/${o.id}`),
+        toggle: (o) => {
+          const k = `${conn}/${item ?? ""}/${c.id}/${o.id}`;
+          if (offerEdits.has(k)) offerEdits.delete(k);
+          else offerEdits.set(k, o.writes || []);
+          drawConnections();
+          update();
+        },
+      });
       const extras = () => Object.assign({}, ...controls.filter(({ s, f }) => s.shown_if == null || shownNow(s)).map(({ s, f }) =>
         (s.kind === "choice" || s.kind === "placement") && f.changed() ? (s.choices.find((c) => c.value === f.value())?.change || {}) : {}));
       const valueOf = (path) => {
@@ -626,6 +651,13 @@
             edits.setAt(out, at, item);
           }
         }
+        // An offer writes every path it names, absent where its value is null, as a mode does.
+        for (const writes of offerEdits.values()) {
+          for (const w of writes) {
+            if (w.json == null) edits.delAt(out, w.record_path);
+            else edits.setAt(out, w.record_path, w.json);
+          }
+        }
         // Off, with settings set: the field also gets what turns it on (`{state: "enabled"}`),
         // so setting a site, say, and approving enables the capability with it.
         const now = edits.getAt(out, answer.field);
@@ -643,7 +675,7 @@
       }
       bar = diffBar({
         readOnly: ro,
-        onDiscard: () => { staged.clear(); for (const { f } of controls) f.reset(); itemEdits.clear(); drawConnections(); update(); },
+        onDiscard: () => { staged.clear(); for (const { f } of controls) f.reset(); itemEdits.clear(); offerEdits.clear(); drawConnections(); update(); },
         onReview: () => {
           const target = next();
           edits.put({
@@ -685,9 +717,12 @@
         credRows.clear();
         const conns = answer.connections.map((c) => {
           if (c.kind === "collection") {
-            return collection(c, { instance: answer.instance, onDone: after, disabled: ro, edit: (e) => { itemEdits.set(`${c.id}/${e.key}`, { ...e, conn: c.id }); update(); } });
+            return collection(c, { instance: answer.instance, onDone: after, disabled: ro,
+              offerFor: (cred, item) => offerFor(c.id, item.key)(cred),
+              edit: (e) => { itemEdits.set(`${c.id}/${e.key}`, { ...e, conn: c.id }); update(); } });
           }
-          const node = credentialRow(c, { instance: answer.instance, onDone: modeCreds.has(c.id) ? savedKey(c.id) : after });
+          const node = credentialRow(c, { instance: answer.instance, onDone: modeCreds.has(c.id) ? savedKey(c.id) : after,
+            offer: offerFor(c.id, null)(c), disabled: ro });
           credRows.set(c, node);
           return node;
         });

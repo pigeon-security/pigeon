@@ -1133,12 +1133,6 @@ pub fn validate(instance: &Instance, others: &[Instance], rules: &Rules) -> Vec<
             .into_iter()
             .map(|p| p.message),
     );
-    // Jobs' own audit bucket is its declaration's rule (`jobs_audit::OPTIONS`).
-    for (capability, settings) in &instance.capabilities {
-        if settings.audit_bucket.is_some() && capability != crate::catalogue::JOBS {
-            problems.push("The audit bucket belongs only to Jobs on a linked instance and must be a valid R2 bucket name.".into());
-        }
-    }
     if let Some(pigeon_core::site_publish::Profile::Enabled { site }) = &instance.publishing {
         let named = instance.sites.iter().find(|record| record.name == *site);
         if named.is_none() {

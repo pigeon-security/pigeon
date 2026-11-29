@@ -118,6 +118,8 @@ pub const CREDENTIAL: Credential = Credential {
     },
     set: SET_KEY,
     verify: Some(VERIFY),
+    held: None,
+    offers: &[],
 };
 
 /// The binding, as `Binding::validate` checks it, for a problem its three settings' own

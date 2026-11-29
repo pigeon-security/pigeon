@@ -383,6 +383,40 @@ pub struct Credential {
     pub set: &'static str,
     /// A read (in `ops.rs` READS, taking `instance`) that checks it works, if there is one.
     pub verify: Option<&'static str>,
+    /// Where the probe's answer says the credential is kept outside pigeon, if it can be: a
+    /// Data Ingest key in the owning account's Secrets Store. While the answer has text there,
+    /// the row says so and offers no Set (pigeon cannot write it).
+    pub held: Option<Held>,
+    /// Record changes the row offers beside Set, each staged into the drawer's record diff and
+    /// saved with it (`instance-put`): Data Ingest's "Use owning account".
+    pub offers: &'static [Offer],
+}
+
+/// Where a credential is kept outside pigeon, as its probe answers it.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// Dotted, in the credential's entry in its probe's answer: the slot's name.
+    pub at: &'static str,
+    /// The row's sentence, `{value}` replaced by the text at `at`: "Kept in the owning
+    /// account's Secrets Store as {value}."
+    pub text: &'static str,
+}
+
+/// A record change a credential's row offers ([`Credential::offers`]).
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Offer {
+    pub id: &'static str,
+    /// The button: "Use owning account".
+    pub label: &'static str,
+    /// What it does, for the row once it is chosen.
+    pub hint: &'static str,
+    /// Offered only while the credential's entry in its probe's answer has a value at this
+    /// dotted path (the server's word that the step applies now).
+    pub when: &'static str,
+    /// What it writes, each path under the capability's field with `{key}` replaced by the
+    /// item's key. A [`PutValue::Answer`]'s `at` is read in the credential's entry in `tool`'s
+    /// answer (the item's, for a collection's credential).
+    pub writes: &'static [Put],
 }
 
 /// How a credential's value is typed.
@@ -882,6 +916,23 @@ pub struct CredentialAnswer {
     pub set: Option<Write>,
     pub verify: Option<Read>,
     pub why: Option<String>,
+    /// Where it is kept outside pigeon, as a sentence ([`Credential::held`]); `set` is null
+    /// then. Omitted when pigeon keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// The record changes the row offers now ([`Credential::offers`]). Omitted when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<OfferAnswer>,
+}
+
+/// An offered record change, resolved: the client stages every `writes` entry into the
+/// drawer's record diff (as a mode's), and the drawer's `save` sends it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct OfferAnswer {
+    pub id: String,
+    pub label: String,
+    pub hint: String,
+    pub writes: Vec<PutAnswer>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -983,12 +1034,13 @@ pub struct Need {
 // Validation.
 // ---------------------------------------------------------------------------------------------
 
-/// The problems declarations find in `record`: each declared setting of each capability the
-/// record has on, checked for its pattern, `max` and being set when required (and shown), then
-/// each declaration's `rules`. With [`DECLARED`] empty it finds none.
+/// The problems declarations find in `record`: a settings field no declaration of its
+/// capability names ([`misplaced`]); each declared setting of each capability the record has
+/// on, checked for its pattern, `max` and being set when required (and shown); then each
+/// declaration's `rules`.
 pub fn problems(record: &Instance) -> Vec<Problem> {
     let json = serde_json::to_value(record).unwrap_or(Value::Null);
-    let mut out = Vec::new();
+    let mut out = misplaced(record);
     for (name, options) in DECLARED {
         out.extend(problems_of(record, &json, name, options));
     }
@@ -1013,6 +1065,128 @@ pub fn problems_of(
     }
     for rule in options.rules {
         out.extend(rule(record));
+    }
+    out
+}
+
+/// Record fields a capability keeps that none of its settings draws: Data Ingest's
+/// owning-account generations (staged by its key's offer, at `source_generations.<name>`) and
+/// its single-source fields from before named connections; the data store's tier, backup and
+/// read location, set through `instance_propose`. [`misplaced`] accepts them beside the paths
+/// the declaration names.
+pub const KEPT: &[(&str, &[&str])] = &[
+    (
+        crate::ingest::NAME,
+        &["source_generations", "backblaze", "scaleway"],
+    ),
+    (crate::data_store::NAME, &["tier", "backup", "read"]),
+];
+
+/// The settings fields (each the first part of a path under the capability's field) that
+/// capability `name` may hold: those its declaration names, in a setting (a modes setting's
+/// writes, not its own path), a collection, or a credential's offer, and those it keeps
+/// ([`KEPT`]). `placement` is every capability's, checked by the catalogue. A capability with
+/// no declaration holds nothing else.
+pub fn named_fields(name: &str) -> Vec<&'static str> {
+    fn first(path: &'static str) -> &'static str {
+        path.split('.').next().unwrap_or(path)
+    }
+    let mut out = vec!["placement"];
+    if let Some(o) = declared(name) {
+        for s in o.settings {
+            match s.kind {
+                Kind::Modes { modes } => {
+                    out.extend(modes.iter().flat_map(|m| m.writes).map(|w| first(w.path)))
+                }
+                _ => out.push(first(s.path)),
+            }
+        }
+        for c in o.connections {
+            let credentials = match c {
+                Connection::Credential(c) => std::slice::from_ref(c),
+                Connection::Collection {
+                    path, credentials, ..
+                } => {
+                    out.push(first(path));
+                    credentials
+                }
+                // A saved group's values live outside the record: it names no record field.
+                Connection::Saved(_) => continue,
+            };
+            out.extend(
+                credentials
+                    .iter()
+                    .flat_map(|c| c.offers)
+                    .flat_map(|o| o.writes)
+                    .map(|w| first(w.path)),
+            );
+        }
+    }
+    for (kept, fields) in KEPT {
+        if *kept == name {
+            out.extend(*fields);
+        }
+    }
+    out.retain(|f| !f.is_empty());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// What a field holds, for a refusal's words; the messages the catalogue said before the
+/// declarations did.
+fn field_words(field: &str) -> &str {
+    match field {
+        "team_id" => "a team_id",
+        "spaces" => "a Spaces binding",
+        "droplet_health" => "Droplet health checks",
+        "multipart_publisher" | "multipart_mint" => "a Data multipart publisher",
+        "connections" | "source_generations" => "bucket connections",
+        "backblaze" => "a Backblaze source",
+        "scaleway" => "a Scaleway ingest source",
+        "federation" => "federation grants",
+        "audit_bucket" => "an audit bucket",
+        "tier" => "a tier",
+        "backup" => "a backup",
+        "read" => "read: it is the data store's (data.read)",
+        "domain" | "addresses" | "forward" => "a domain, addresses or forward",
+        other => other,
+    }
+}
+
+/// A settings field set on a capability that no declaration of it names ([`named_fields`]):
+/// refused at that field's path, for every capability the record lists, on or not. A name the
+/// catalogue does not know, or one every instance has, is the catalogue's to refuse; a field
+/// named more than once by the same words is said once.
+pub fn misplaced(record: &Instance) -> Vec<Problem> {
+    let mut out: Vec<Problem> = Vec::new();
+    for (name, settings) in &record.capabilities {
+        if crate::catalogue::find(name).is_none_or(|e| e.always) {
+            continue;
+        }
+        let Ok(Value::Object(fields)) = serde_json::to_value(settings) else {
+            continue;
+        };
+        let named = named_fields(name);
+        for field in fields.keys() {
+            if named.contains(&field.as_str()) {
+                continue;
+            }
+            let message = format!(
+                "The capability \"{name}\" does not accept {}.",
+                field_words(field)
+            );
+            if !out
+                .iter()
+                .any(|p| p.capability == *name && p.message == message)
+            {
+                out.push(Problem {
+                    capability: name.clone(),
+                    path: field.clone(),
+                    message,
+                });
+            }
+        }
     }
     out
 }

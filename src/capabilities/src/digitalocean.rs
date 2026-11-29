@@ -57,6 +57,8 @@ const COMPUTE: Cred = Cred {
     },
     set: health::SET_TOKEN,
     verify: None,
+    held: None,
+    offers: &[],
 };
 
 /// The runner check: [`health::plan`] reviewed, started with its fingerprint and a passkey,
@@ -134,6 +136,8 @@ pub const OPTIONS: Options = Options {
             },
             set: SET_TOKEN,
             verify: Some(VERIFY),
+            held: None,
+            offers: &[],
         }),
         Connection::Credential(spaces::CREDENTIAL),
         Connection::Credential(COMPUTE),

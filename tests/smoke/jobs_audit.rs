@@ -100,7 +100,7 @@ fn jobs_audit_destination_requires_a_linked_jobs_bucket() {
         .unwrap();
         validate(&record, &[], &rules)
             .into_iter()
-            .any(|problem| problem.contains("The audit bucket"))
+            .any(|problem| problem.contains("audit bucket"))
     };
     let linked = json!({"kind":"linked","account_id":"00000000000000000000000000000000"});
     let jobs = json!({"jobs":{"audit_bucket":"private-audit"}});
