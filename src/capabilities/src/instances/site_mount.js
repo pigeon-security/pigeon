@@ -38,11 +38,18 @@ export default {
     } catch {
       return plain(400, "Bad path.");
     }
+    if (relative === "/_pigeon" || relative.startsWith("/_pigeon/")) {
+      return plain(404, "Not found.");
+    }
     const bucket = env[mount.binding];
     if (!bucket) return plain(503, "The site's release bucket is unavailable.");
     const answer = await serveSite(request, bucket, relative);
     const response = new Response(answer.body, answer);
-    response.headers.set("content-security-policy", "sandbox allow-scripts");
+    // Public script can run only with an opaque origin. Private pages need their
+    // same-origin cookies to load CSS/images, so scripts stay disabled there.
+    response.headers.set("content-security-policy", mount.auth
+      ? "sandbox allow-same-origin"
+      : "sandbox allow-scripts");
     response.headers.set("x-content-type-options", "nosniff");
     if (mount.auth) {
       response.headers.set("cache-control", "private, no-store");

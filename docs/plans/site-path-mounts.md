@@ -34,11 +34,12 @@ R2 read. Passkeys use the hostname as the WebAuthn relying party and each mount
 keeps its own path-scoped session. Trusted sign-in endpoints are reserved
 under the mount's `_pigeon/` path.
 
-Mounted documents run in a browser sandbox with an opaque origin. Classic
-presentation scripts can run, subject to the browser's sandbox. Storage,
-same-origin fetches and module loading that depend on a same-origin document
-may be unavailable. Protected subresources can also be subject to browser
-credential and cross-origin resource rules.
+Public mounted documents run in a sandbox with an opaque origin. Classic
+presentation scripts can run, while same-origin storage, fetches, and module
+loading may be unavailable. Protected mounted pages keep their origin so the
+browser can send the path-scoped cookie for styles and images. Those pages are
+static because their sandbox disables scripts and forms. Use a dedicated
+hostname for a protected application that requires scripts.
 
 Publishers should use the declared mount base for navigation, assets, and any
 public canonical URL. Keep release object paths relative to the site. A
