@@ -15,6 +15,7 @@ pub mod ops;
 pub mod options;
 pub mod options_read;
 pub mod page;
+pub mod platform_settings;
 pub mod sections;
 pub mod session;
 pub mod write;

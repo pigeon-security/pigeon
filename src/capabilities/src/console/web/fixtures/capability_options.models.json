@@ -1,0 +1,1012 @@
+{
+  "about": "Call models through the model gateway",
+  "attention": null,
+  "capability": "models",
+  "checks": [],
+  "connections": [],
+  "danger": {
+    "also_remove_fields": [],
+    "also_removes": [],
+    "can_disable": false,
+    "effect": "Removes models from this instance's record and MCP tools. Nothing in the account is deleted."
+  },
+  "declared": true,
+  "enable": {},
+  "facts": [
+    [
+      "Placement",
+      "own_worker"
+    ],
+    [
+      "Worker",
+      "pigeon-model-gateway"
+    ]
+  ],
+  "field": "capabilities.models",
+  "instance": "pigeon.dev",
+  "on": true,
+  "on_kind": "entry",
+  "problems": [],
+  "read_only": true,
+  "reads": [
+    "capability_options",
+    "ai_agents_models"
+  ],
+  "save": null,
+  "saves": [
+    {
+      "hint": "What a run uses when it names no model. A bare provider name means its model for the slot's tier. A run can still choose its own.",
+      "id": "defaults",
+      "into": "change",
+      "label": "Model defaults",
+      "save": {
+        "action": "model-defaults",
+        "change": null,
+        "destructive": false,
+        "target": "models",
+        "title": "Set model defaults"
+      },
+      "settings": [
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "",
+          "key": null,
+          "kind": "choice",
+          "label": "Planner",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": false,
+          "path": "set.planner",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "anthropic/claude-opus-5-5"
+        },
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "",
+          "key": null,
+          "kind": "choice",
+          "label": "Executor",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": false,
+          "path": "set.executor",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "anthropic/claude-sonnet-5-5"
+        },
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "",
+          "key": null,
+          "kind": "choice",
+          "label": "Mechanical",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": false,
+          "path": "set.mechanical",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "anthropic/claude-haiku-5-5"
+        },
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "",
+          "key": null,
+          "kind": "choice",
+          "label": "Summary",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": false,
+          "path": "set.summary",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "anthropic/claude-haiku-5-5"
+        },
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "Unset: the planner default.",
+          "key": null,
+          "kind": "choice",
+          "label": "Integrate planner",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": true,
+          "path": "set.planner_integrate",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        },
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "Unset: the planner default.",
+          "key": null,
+          "kind": "choice",
+          "label": "Docs planner",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": true,
+          "path": "set.planner_docs",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "cf-anthropic/claude-sonnet-5-5"
+        },
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "Unset: the planner default.",
+          "key": null,
+          "kind": "choice",
+          "label": "Fix planner",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": true,
+          "path": "set.planner_fix",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        },
+        {
+          "choices": [
+            {
+              "json": "anthropic",
+              "label": "anthropic (the slot's tier)",
+              "value": "anthropic"
+            },
+            {
+              "json": "anthropic/claude-opus-5-5",
+              "label": "anthropic/claude-opus-5-5",
+              "value": "anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "anthropic/claude-sonnet-5-5",
+              "label": "anthropic/claude-sonnet-5-5",
+              "value": "anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "anthropic/claude-haiku-5-5",
+              "label": "anthropic/claude-haiku-5-5",
+              "value": "anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-anthropic",
+              "label": "cf-anthropic (the slot's tier)",
+              "value": "cf-anthropic"
+            },
+            {
+              "json": "cf-anthropic/claude-opus-5-5",
+              "label": "cf-anthropic/claude-opus-5-5",
+              "value": "cf-anthropic/claude-opus-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-sonnet-5-5",
+              "label": "cf-anthropic/claude-sonnet-5-5",
+              "value": "cf-anthropic/claude-sonnet-5-5"
+            },
+            {
+              "json": "cf-anthropic/claude-haiku-5-5",
+              "label": "cf-anthropic/claude-haiku-5-5",
+              "value": "cf-anthropic/claude-haiku-5-5"
+            },
+            {
+              "json": "cf-openai",
+              "label": "cf-openai (the slot's tier)",
+              "value": "cf-openai"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-astra",
+              "label": "cf-openai/gpt-6.2-astra",
+              "value": "cf-openai/gpt-6.2-astra"
+            },
+            {
+              "json": "cf-openai/gpt-6.2-sol",
+              "label": "cf-openai/gpt-6.2-sol",
+              "value": "cf-openai/gpt-6.2-sol"
+            },
+            {
+              "json": "cf-openai/gpt-6.1-terra",
+              "label": "cf-openai/gpt-6.1-terra",
+              "value": "cf-openai/gpt-6.1-terra"
+            },
+            {
+              "json": "cf-openai/gpt-6-luna",
+              "label": "cf-openai/gpt-6-luna",
+              "value": "cf-openai/gpt-6-luna"
+            },
+            {
+              "json": "openai",
+              "label": "openai (the slot's tier)",
+              "value": "openai"
+            },
+            {
+              "json": "openai/gpt-6.2-astra",
+              "label": "openai/gpt-6.2-astra",
+              "value": "openai/gpt-6.2-astra"
+            },
+            {
+              "json": "openai/gpt-6.2-sol",
+              "label": "openai/gpt-6.2-sol",
+              "value": "openai/gpt-6.2-sol"
+            },
+            {
+              "json": "openai/gpt-6.1-terra",
+              "label": "openai/gpt-6.1-terra",
+              "value": "openai/gpt-6.1-terra"
+            },
+            {
+              "json": "workers-ai",
+              "label": "workers-ai (the slot's tier)",
+              "value": "workers-ai"
+            },
+            {
+              "json": "workers-ai/@cf/zai-org/glm-5.3",
+              "label": "workers-ai/@cf/zai-org/glm-5.3",
+              "value": "workers-ai/@cf/zai-org/glm-5.3"
+            },
+            {
+              "json": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "label": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+              "value": "workers-ai/@cf/moonshotai/kimi-k2.7-code"
+            }
+          ],
+          "columns": [],
+          "hint": "Unset: the planner default.",
+          "key": null,
+          "kind": "choice",
+          "label": "Design planner",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": true,
+          "path": "set.planner_design",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": null
+        }
+      ],
+      "unavailable": null
+    }
+  ],
+  "settings": [],
+  "title": "Models",
+  "version": 9,
+  "writes": [
+    "model-defaults"
+  ]
+}

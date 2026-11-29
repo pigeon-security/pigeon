@@ -159,6 +159,11 @@ pub async fn approve(env: &Env, id: &str, person: &str) -> Result<Value> {
     lander(env, "approve", json!({ "id": id, "person": person })).await
 }
 
+/// Whether every landing waits for a person's approval: `{on, by, at}` (the console's read).
+pub async fn approval(env: &Env) -> Result<Value> {
+    lander(env, "approval_get", json!({})).await
+}
+
 /// Sets whether every landing waits for a person's approval, for `person`: the console's write.
 pub async fn set_approval(env: &Env, on: bool, person: &str) -> Result<Value> {
     lander(env, "approval_set", json!({ "on": on, "person": person })).await

@@ -133,7 +133,13 @@ pub const READS: &[(&str, &[&str])] = &[
     ("architecture_draw", &["instance", "mode", "width", "theme"]),
     ("ai_agents_models", &[]),
     ("ai_agents_config", &[]),
+    // Whether every landing waits for approval: the `land` drawer's value (capability options,
+    // phase 7). Its write is `land-approval`.
+    (LAND_APPROVAL, &[]),
 ];
+
+/// The console's read of the landing-approval setting.
+pub const LAND_APPROVAL: &str = "app_land_approval";
 
 /// The reads that are an instance tool's registration (`instances::tools`). Called with an
 /// `instance`, each is bound to that instance's approved record as the instance MCP endpoint
@@ -492,6 +498,7 @@ pub(super) async fn serve(
             "app_site_hosts" => site_access::site_hosts(host, cx.env, args).await,
             "app_site_visitors" => site_access::visitors(host, cx.env, args).await,
             "app_ingest_runs" => ingest_runs(&person_cx, args).await,
+            LAND_APPROVAL => crate::land::approval(cx.env).await,
             crate::digitalocean::STATUS
             | crate::digitalocean::VERIFY
             | crate::digitalocean::spaces::STATUS

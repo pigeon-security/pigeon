@@ -1,0 +1,114 @@
+{
+  "about": "Run and follow coding-agent sessions",
+  "attention": null,
+  "capability": "ai-agents",
+  "checks": [],
+  "connections": [],
+  "danger": {
+    "also_remove_fields": [],
+    "also_removes": [],
+    "can_disable": false,
+    "effect": "Removes ai-agents from this instance's record and MCP tools. Nothing in the account is deleted."
+  },
+  "declared": true,
+  "enable": {},
+  "facts": [
+    [
+      "Placement",
+      "own_worker"
+    ],
+    [
+      "Worker",
+      "pigeon-ai-agents"
+    ]
+  ],
+  "field": "capabilities.ai-agents",
+  "instance": "pigeon.dev",
+  "on": true,
+  "on_kind": "entry",
+  "problems": [],
+  "read_only": true,
+  "reads": [
+    "capability_options",
+    "ai_agents_config"
+  ],
+  "save": null,
+  "saves": [
+    {
+      "hint": "How many runs may be live at once. A run beyond a cap stays queued and starts as slots free.",
+      "id": "limits",
+      "into": "numbers",
+      "label": "Concurrency caps",
+      "save": {
+        "action": "agents-config",
+        "change": null,
+        "destructive": false,
+        "target": "limits",
+        "title": "Set AI agent limits"
+      },
+      "settings": [
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "Live runs of every role at once: 1 to 64.",
+          "key": null,
+          "kind": "text",
+          "label": "Live runs",
+          "map": false,
+          "max": 2,
+          "mono": true,
+          "optional": false,
+          "path": "max_live_runs",
+          "pattern": "^(?:[1-9]|[1-5][0-9]|6[0-4])$",
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "8"
+        },
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "Executors one planner may run at once: 1 to 16.",
+          "key": null,
+          "kind": "text",
+          "label": "Executors per planner",
+          "map": false,
+          "max": 2,
+          "mono": true,
+          "optional": false,
+          "path": "max_executors_per_planner",
+          "pattern": "^(?:[1-9]|1[0-6])$",
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "4"
+        },
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "Slots planners leave free for executors, less than live runs: 0 to 63.",
+          "key": null,
+          "kind": "text",
+          "label": "Executor reserve",
+          "map": false,
+          "max": 2,
+          "mono": true,
+          "optional": false,
+          "path": "executor_reserve",
+          "pattern": "^(?:[0-9]|[1-5][0-9]|6[0-3])$",
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": "3"
+        }
+      ],
+      "unavailable": null
+    }
+  ],
+  "settings": [],
+  "title": "AI agents",
+  "version": 9,
+  "writes": [
+    "agents-config"
+  ]
+}

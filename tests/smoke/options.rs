@@ -11,10 +11,11 @@ use pigeon_capabilities::console::options::{
     self, Check, Choices, Connection, Credential, DECLARED, Input, Kind, On, Options, Pattern,
     Probe, Setting, Summary, choice, mono, text, toggle,
 };
+use pigeon_capabilities::console::options::{SaveInto, Saved};
 use pigeon_capabilities::console::options_read::{
     self, Decl, Facts, drawer, list, names, validate_remote,
 };
-use pigeon_capabilities::console::write::action;
+use pigeon_capabilities::console::write::{Step, action};
 /// `digitalocean`, declared: the plan's worked example.
 use pigeon_capabilities::digitalocean::OPTIONS as DIGITALOCEAN;
 use pigeon_capabilities::instances::record::{self, Instance, Rules};
@@ -149,6 +150,81 @@ fn walk_credential(name: &str, c: &Credential, out: &mut Vec<String>) {
     }
 }
 
+/// A value a saved setting may hold: a text's smallest whole number its check passes (a
+/// limit's), a toggle's `true`, else a provider name.
+fn sample(s: &Setting) -> Value {
+    match s.kind {
+        Kind::Text {
+            pattern: Some(p), ..
+        } => (0..100)
+            .map(|n| n.to_string())
+            .find(|t| (p.check)(t))
+            .map_or(Value::Null, Value::String),
+        Kind::Toggle => json!(true),
+        _ => json!("anthropic"),
+    }
+}
+
+/// A saved group (phase 7): its write is an action and its read a console read taking no
+/// arguments, and the change its settings make (each at its path) passes the action's own
+/// check, so `begin` takes what the drawer sends unchanged.
+fn walk_saved(name: &str, g: &Saved, out: &mut Vec<String>) {
+    if !options_read::plain_read(g.read) {
+        out.push(format!(
+            "{name}: saved {} read {} is not a console read taking no arguments",
+            g.id, g.read
+        ));
+    }
+    let Some(a) = action(g.action) else {
+        out.push(format!(
+            "{name}: saved {} write {} is not a write",
+            g.id, g.action
+        ));
+        return;
+    };
+    for (path, _) in g.from {
+        if !g.settings.iter().any(|s| s.path == *path) {
+            out.push(format!("{name}: saved {} from {path} is no setting", g.id));
+        }
+    }
+    let (target, change) = match g.into {
+        SaveInto::Target => {
+            if g.settings.len() != 1 || !matches!(g.settings[0].kind, Kind::Toggle) {
+                out.push(format!(
+                    "{name}: saved {} into target is not one toggle",
+                    g.id
+                ));
+            }
+            (json!("on"), Value::Null)
+        }
+        into => {
+            let mut change = json!({});
+            for s in g.settings {
+                let mut v = sample(s);
+                if into == SaveInto::Numbers {
+                    v = json!(v.as_str().and_then(|t| t.parse::<u64>().ok()));
+                }
+                put(&mut change, s.path, v);
+            }
+            (
+                json!(match a.target {
+                    pigeon_capabilities::console::write::Target::Fixed(w) => w,
+                    _ => "",
+                }),
+                change,
+            )
+        }
+    };
+    if let Err(e) = a.target(&target) {
+        out.push(format!("{name}: saved {} target refused: {e}", g.id));
+    }
+    for step in [Step::Begin, Step::Finish] {
+        if let Err(e) = a.change(&change, step) {
+            out.push(format!("{name}: saved {} change refused: {e}", g.id));
+        }
+    }
+}
+
 /// What is wrong with declaration `o` of capability `name`: names that are no real read or
 /// write, paths not in the record, rows keys that are no column.
 fn walk(name: &str, o: &Options) -> Vec<String> {
@@ -174,6 +250,7 @@ fn walk(name: &str, o: &Options) -> Vec<String> {
                     walk_credential(name, c, &mut out);
                 }
             }
+            Connection::Saved(g) => walk_saved(name, g, &mut out),
         }
     }
     for c in o.checks {
@@ -305,20 +382,36 @@ const BROKEN: Options = Options {
             shown_if: None,
         },
     ],
-    connections: &[Connection::Credential(Credential {
-        id: "x",
-        label: "X",
-        scope: "",
-        input: Input::Single,
-        shown_if: None,
-        status: Probe {
-            tool: "no_such_read",
-            at: "state",
-            states: &[],
-        },
-        set: "no-such-write",
-        verify: Some("site_rollback"),
-    })],
+    connections: &[
+        Connection::Credential(Credential {
+            id: "x",
+            label: "X",
+            scope: "",
+            input: Input::Single,
+            shown_if: None,
+            status: Probe {
+                tool: "no_such_read",
+                at: "state",
+                states: &[],
+            },
+            set: "no-such-write",
+            verify: Some("site_rollback"),
+        }),
+        Connection::Saved(Saved {
+            id: "s",
+            label: "S",
+            hint: "",
+            action: "agents-config",
+            read: "digitalocean_status",
+            from: &[("nowhere", "x")],
+            into: SaveInto::Numbers,
+            home: true,
+            settings: &[
+                text("max_live_runs", "Live runs", ""),
+                text("no_such_cap", "Nope", ""),
+            ],
+        }),
+    ],
     checks: &[Check::Planned {
         id: "c",
         label: "C",
@@ -352,6 +445,9 @@ fn every_declaration_names_real_reads_writes_and_record_paths() {
         "read no_such_read is not a console read",
         "read site_rollback is not a console read",
         "write no-such-start is not a write",
+        "saved s read digitalocean_status is not a console read taking no arguments",
+        "saved s from nowhere is no setting",
+        "saved s change refused",
     ] {
         assert!(found.iter().any(|f| f.contains(part)), "{part}: {found:?}");
     }
@@ -664,6 +760,8 @@ fn fixture(name: &str) -> Value {
 fn resolved_answers_have_the_fixtures_fields() {
     let r = recorded();
     let f = facts(&r);
+    // Phase 7's drawers are home's: recorded from a home record.
+    let home_checked = ["models", "ai-agents", "land"];
     let checked = [
         "digitalocean",
         "redirects",
@@ -686,11 +784,27 @@ fn resolved_answers_have_the_fixtures_fields() {
             .strip_prefix("capability_options.")
             .and_then(|n| n.strip_suffix(".json"))
         {
-            assert!(checked.contains(&name), "{file} is not checked");
+            assert!(
+                checked.contains(&name) || home_checked.contains(&name),
+                "{file} is not checked"
+            );
         }
     }
     for name in checked {
         let ours = serde_json::to_value(drawer(&f, name).unwrap()).unwrap();
+        let mut out = Vec::new();
+        same_shape(
+            name,
+            &ours,
+            &fixture(&format!("capability_options.{name}.json")),
+            &mut out,
+        );
+        assert_eq!(out, Vec::<String>::new(), "{name}");
+    }
+    let h = home();
+    let hf = home_facts(&h);
+    for name in home_checked {
+        let ours = serde_json::to_value(drawer(&hf, name).unwrap()).unwrap();
         let mut out = Vec::new();
         same_shape(
             name,
@@ -1478,4 +1592,170 @@ fn follow_up_kinds_attention_and_visitors() {
     let (kept, why) = validate_remote("x", &sent);
     assert_eq!(kept.unwrap()["checks"], json!([]));
     assert!(why.iter().any(|w| w.contains("no_such_read")), "{why:?}");
+}
+
+// ---- phase 7: the platform's settings, saved through their own writes ----
+
+/// The home instance, as the phase-7 fixtures were recorded from.
+fn home() -> Instance {
+    record(json!({
+        "id": "pigeon.dev", "title": "pigeon", "version": 9,
+        "account": { "kind": "home" }, "zones": ["pigeon.dev"],
+    }))
+}
+
+/// What the saved groups' reads answer on home: the console's recorded `ai_agents_models` and
+/// `ai_agents_config`, and landing approval on.
+fn home_facts(r: &Instance) -> Facts<'_> {
+    let mut f = Facts::new(r);
+    let models = fixture("ai_agents_models.json");
+    f.sources
+        .insert("models".into(), options_read::model_choices(&models));
+    f.probes.insert("ai_agents_models".into(), models);
+    f.probes
+        .insert("ai_agents_config".into(), fixture("ai_agents_config.json"));
+    f.probes.insert(
+        "app_land_approval".into(),
+        json!({ "on": true, "by": "Ada", "at": 1795900000000u64 }),
+    );
+    f
+}
+
+#[test]
+fn platform_settings_save_through_their_own_writes() {
+    let h = home();
+    let f = home_facts(&h);
+
+    // Model defaults: each slot's value from the read, its choices from the catalog; the save
+    // is `model-defaults` with its fixed target, and the paths make a `{set}` change.
+    let d = serde_json::to_value(drawer(&f, "models").unwrap()).unwrap();
+    assert_eq!(d["declared"], true);
+    assert_eq!(d["settings"], json!([]));
+    assert_eq!(d["connections"], json!([]));
+    let g = &d["saves"][0];
+    assert_eq!(g["id"], "defaults");
+    assert_eq!(g["into"], "change");
+    assert_eq!(
+        g["save"],
+        json!({ "action": "model-defaults", "title": "Set model defaults", "destructive": false,
+                "target": "models", "change": null })
+    );
+    assert_eq!(g["settings"][0]["path"], "set.planner");
+    assert_eq!(g["settings"][0]["record_path"], "");
+    assert_eq!(g["settings"][0]["value"], "anthropic/claude-opus-5-5");
+    assert_eq!(g["settings"][4]["value"], Value::Null, "integrate: unset");
+    assert_eq!(g["settings"][5]["value"], "cf-anthropic/claude-sonnet-5-5");
+    let choices: Vec<&str> = g["settings"][0]["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["value"].as_str().unwrap())
+        .collect();
+    for c in [
+        "anthropic",
+        "anthropic/claude-haiku-5-5",
+        "cf-openai/gpt-6-luna",
+        "workers-ai",
+    ] {
+        assert!(choices.contains(&c), "{c}: {choices:?}");
+    }
+    assert!(
+        d["reads"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ai_agents_models"))
+    );
+    assert!(
+        d["writes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("model-defaults"))
+    );
+    // What the client sends from a changed slot passes the write's own check.
+    let a = action("model-defaults").unwrap();
+    assert!(
+        a.change(&json!({ "set": { "planner_docs": "openai" } }), Step::Begin)
+            .is_ok()
+    );
+
+    // AI agent limits: whole numbers, edited as text, sent as numbers.
+    let d = serde_json::to_value(drawer(&f, "ai-agents").unwrap()).unwrap();
+    let g = &d["saves"][0];
+    assert_eq!(g["into"], "numbers");
+    assert_eq!(g["save"]["action"], "agents-config");
+    assert_eq!(g["save"]["target"], "limits");
+    assert_eq!(g["settings"][0]["path"], "max_live_runs");
+    assert_eq!(g["settings"][0]["value"], "8");
+    assert_eq!(g["settings"][0]["kind"], "text");
+    assert!(g["settings"][0]["pattern"].is_string());
+    let a = action("agents-config").unwrap();
+    assert!(
+        a.change(&json!({ "max_live_runs": 12 }), Step::Begin)
+            .is_ok()
+    );
+
+    // Landing approval: one toggle, saved as the Switch target.
+    let d = serde_json::to_value(drawer(&f, "land").unwrap()).unwrap();
+    let g = &d["saves"][0];
+    assert_eq!(g["into"], "target");
+    assert_eq!(g["settings"][0]["kind"], "toggle");
+    assert_eq!(g["settings"][0]["value"], true);
+    assert_eq!(g["save"]["action"], "land-approval");
+    assert_eq!(g["save"]["target"], "on");
+    assert_eq!(g["save"]["change"], Value::Null);
+    let a = action("land-approval").unwrap();
+    assert!(a.target(&json!("off")).is_ok() && a.change(&Value::Null, Step::Begin).is_ok());
+    assert!(
+        d["reads"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("app_land_approval"))
+    );
+    assert!(
+        d["writes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("land-approval"))
+    );
+    // Never a secret: the land read's person is not in the answer.
+    assert!(!d.to_string().contains("Ada"));
+
+    // A read that failed: the group says so and offers no save.
+    let mut f = home_facts(&h);
+    f.probes.remove("ai_agents_config");
+    let d = serde_json::to_value(drawer(&f, "ai-agents").unwrap()).unwrap();
+    assert_eq!(d["saves"][0]["save"], Value::Null);
+    assert_eq!(
+        d["saves"][0]["unavailable"],
+        "Concurrency caps could not be read."
+    );
+    assert_eq!(d["saves"][0]["settings"][0]["value"], Value::Null);
+    assert!(
+        !d["writes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("agents-config"))
+    );
+
+    // Off home, the home-only groups are left out, and their reads and writes too.
+    let r = recorded();
+    let f = facts(&r);
+    for name in ["models", "ai-agents", "land"] {
+        let d = serde_json::to_value(drawer(&f, name).unwrap()).unwrap();
+        assert!(d.get("saves").is_none(), "{name}");
+        assert!(
+            !d["writes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().is_some_and(|w| [
+                    "model-defaults",
+                    "agents-config",
+                    "land-approval"
+                ]
+                .contains(&w)))
+        );
+    }
+    // Nothing in a record: validation finds no problem from them, on home or elsewhere.
+    assert!(options::problems(&home()).is_empty());
 }

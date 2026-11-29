@@ -51,6 +51,10 @@ pub const DECLARED: &[(&str, &Options)] = &[
     (crate::federation::NAME, &crate::federation::OPTIONS),
     (crate::email::NAME, &crate::email::OPTIONS),
     (crate::ingest::NAME, &crate::ingest::OPTIONS),
+    // Phase 7: the platform's settings, saved through their own writes (on home).
+    ("models", &super::platform_settings::MODELS),
+    ("ai-agents", &super::platform_settings::AI_AGENTS),
+    ("land", &super::platform_settings::LAND),
 ];
 
 /// The declaration for `capability`, if it has one.
@@ -300,6 +304,9 @@ pub enum Source {
     FederationTools,
     /// Jobs' audit bucket: "create a new one" or an existing bucket (`app_jobs_audit_plan`).
     JobsAuditBuckets,
+    /// The model catalog (`ai_agents_models`' tiers): each provider, and each
+    /// `provider/model` it lists.
+    Models,
 }
 
 /// A connection the capability needs.
@@ -317,6 +324,48 @@ pub enum Connection {
         item: &'static [Setting],
         credentials: &'static [Credential],
     },
+    /// Settings saved by one existing write, not the record ([`Saved`]). Answered in the
+    /// drawer's `saves`, not its `connections`.
+    Saved(Saved),
+}
+
+/// Settings whose values are not in the record and whose save is one existing write
+/// (phase 7: model defaults, AI agent limits, landing approval). Their current values are read
+/// from `read`; the drawer draws them as a group with its own "Save with passkey", which sends
+/// `action` with the change built from the group's values (never the record diff bar).
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Saved {
+    /// The group's id, unique in the declaration: `defaults`, `limits`, `approval`.
+    pub id: &'static str,
+    /// The group's heading in the drawer.
+    pub label: &'static str,
+    pub hint: &'static str,
+    /// The `write::ACTIONS` id that saves the group, such as `agents-config`.
+    pub action: &'static str,
+    /// A read in `ops.rs` READS taking no arguments, whose answer holds the current values.
+    pub read: &'static str,
+    /// Where each setting's value is in `read`'s answer, dotted, by setting path; a setting not
+    /// listed is at its own path.
+    pub from: &'static [(&'static str, &'static str)],
+    /// How the values go into the write.
+    pub into: SaveInto,
+    /// Offered on the home instance only (the write is the platform's).
+    pub home: bool,
+    /// The settings; each `path` is where its value goes in the write's change (`set.planner`,
+    /// `max_live_runs`), or for [`SaveInto::Target`] the one toggle's.
+    pub settings: &'static [Setting],
+}
+
+/// How a [`Saved`] group's values go into its write.
+#[derive(Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveInto {
+    /// Each changed value, as text, at its setting's dotted path in the change.
+    Change,
+    /// Each changed value, as a whole number, at its setting's dotted path in the change.
+    Numbers,
+    /// The one toggle as the write's target, `on` or `off`; the change is null.
+    Target,
 }
 
 /// A credential: set through an existing write, its state read through an existing read.
@@ -679,10 +728,32 @@ pub struct Drawer {
     /// How a settings change is saved: `instance-put` for this instance, with `change: null`
     /// (the client puts `{record}` there). Null when `read_only`.
     pub save: Option<Write>,
+    /// Settings saved by their own existing write, not the record ([`Saved`]), each group with
+    /// its own save. Omitted when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saves: Vec<SaveAnswer>,
     /// Every op and action name this answer uses, so the shell can allow exactly these beside
     /// its static lists.
     pub reads: Vec<String>,
     pub writes: Vec<String>,
+}
+
+/// A [`Saved`] group resolved: its settings' current values from its read, and its write.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SaveAnswer {
+    pub id: String,
+    pub label: String,
+    pub hint: String,
+    /// `change`, `numbers` or `target` ([`SaveInto`]).
+    pub into: SaveInto,
+    /// Each setting with its current value (`record_path` empty: nothing is in the record).
+    pub settings: Vec<SettingAnswer>,
+    /// The write, target resolved (for `target`, the current `on`/`off`, which the client
+    /// replaces), change null: the client fills it from the changed values. Null when
+    /// `unavailable`.
+    pub save: Option<Write>,
+    /// Why the values cannot be shown or saved (the read failed); null when they can.
+    pub unavailable: Option<String>,
 }
 
 /// A setting with its value and, for a choice, its options resolved.

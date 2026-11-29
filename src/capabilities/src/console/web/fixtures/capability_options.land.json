@@ -1,0 +1,74 @@
+{
+  "about": "Land branches on main and deploy them",
+  "attention": null,
+  "capability": "land",
+  "checks": [],
+  "connections": [],
+  "danger": {
+    "also_remove_fields": [],
+    "also_removes": [],
+    "can_disable": false,
+    "effect": "Removes land from this instance's record and MCP tools. Nothing in the account is deleted."
+  },
+  "declared": true,
+  "enable": {},
+  "facts": [
+    [
+      "Placement",
+      "inline"
+    ]
+  ],
+  "field": "capabilities.land",
+  "instance": "pigeon.dev",
+  "on": true,
+  "on_kind": "entry",
+  "problems": [],
+  "read_only": true,
+  "reads": [
+    "capability_options",
+    "app_land_approval"
+  ],
+  "save": null,
+  "saves": [
+    {
+      "hint": "Landings that change what the gate runs always wait for approval.",
+      "id": "approval",
+      "into": "target",
+      "label": "Landing approval",
+      "save": {
+        "action": "land-approval",
+        "change": null,
+        "destructive": false,
+        "target": "on",
+        "title": "Set whether landings wait for approval"
+      },
+      "settings": [
+        {
+          "choices": [],
+          "columns": [],
+          "hint": "After its tests, a landing waits for a person's passkey before it merges.",
+          "key": null,
+          "kind": "toggle",
+          "label": "Every landing waits for approval",
+          "map": false,
+          "max": 0,
+          "mono": false,
+          "optional": true,
+          "path": "on",
+          "pattern": null,
+          "record_path": "",
+          "shown": true,
+          "shown_if": null,
+          "value": true
+        }
+      ],
+      "unavailable": null
+    }
+  ],
+  "settings": [],
+  "title": "Land",
+  "version": 9,
+  "writes": [
+    "land-approval"
+  ]
+}

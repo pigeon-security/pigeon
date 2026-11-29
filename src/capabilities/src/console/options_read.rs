@@ -187,6 +187,35 @@ pub enum ConnectionD {
         #[serde(default)]
         credentials: Vec<CredentialD>,
     },
+    /// Settings saved by their own write ([`options::Saved`]).
+    Saved(SavedD),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SavedD {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+    pub action: String,
+    pub read: String,
+    #[serde(default)]
+    pub from: Vec<(String, String)>,
+    pub into: options::SaveInto,
+    #[serde(default)]
+    pub home: bool,
+    #[serde(default)]
+    pub settings: Vec<SettingD>,
+}
+
+impl SavedD {
+    /// Where setting `path`'s value is in the read's answer.
+    fn source_of<'p>(&'p self, path: &'p str) -> &'p str {
+        self.from
+            .iter()
+            .find(|(p, _)| p == path)
+            .map_or(path, |(_, at)| at.as_str())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -292,7 +321,27 @@ impl Decl {
         self.connections.iter().flat_map(|c| match c {
             ConnectionD::Credential(c) => std::slice::from_ref(c),
             ConnectionD::Collection { credentials, .. } => credentials.as_slice(),
+            ConnectionD::Saved(_) => &[],
         })
+    }
+
+    /// The declaration's [`SavedD`] groups.
+    fn saved(&self) -> impl Iterator<Item = &SavedD> {
+        self.connections.iter().filter_map(|c| match c {
+            ConnectionD::Saved(g) => Some(g),
+            _ => None,
+        })
+    }
+
+    /// The reads its saved groups take their values from (no arguments), for an instance:
+    /// only home's when a group is home-only.
+    pub fn saved_reads(&self, home: bool) -> Vec<String> {
+        dedup(
+            self.saved()
+                .filter(|g| home || !g.home)
+                .map(|g| g.read.clone())
+                .collect(),
+        )
     }
 
     /// Every read the resolver runs for this declaration: each credential's status, then each
@@ -365,8 +414,10 @@ impl Decl {
         let mut out = Vec::new();
         walk(&self.settings, &mut out);
         for c in &self.connections {
-            if let ConnectionD::Collection { item, .. } = c {
-                walk(item, &mut out);
+            match c {
+                ConnectionD::Collection { item, .. } => walk(item, &mut out),
+                ConnectionD::Saved(g) => walk(&g.settings, &mut out),
+                ConnectionD::Credential(_) => {}
             }
         }
         dedup(out)
@@ -386,6 +437,11 @@ fn dedup(items: Vec<String>) -> Vec<String> {
 /// Whether `tool` is a console read taking `instance` (`ops.rs` READS).
 fn instance_read(tool: &str) -> bool {
     super::ops::read_keys(tool).is_some_and(|keys| keys.contains(&"instance"))
+}
+
+/// Whether `tool` is a console read taking no arguments (`ops.rs` READS): a saved group's.
+pub fn plain_read(tool: &str) -> bool {
+    super::ops::read_keys(tool).is_some_and(|keys| keys.is_empty())
 }
 
 /// A remote Worker's declaration, checked as it is read: it must parse, and every write it
@@ -449,6 +505,21 @@ pub fn validate_remote(capability: &str, sent: &Value) -> (Option<Value>, Vec<St
                     item,
                     credentials,
                 });
+            }
+            ConnectionD::Saved(g) => {
+                if action(&g.action).is_none() {
+                    why.push(format!(
+                        "{capability}: saved {} names an unknown write {}",
+                        g.id, g.action
+                    ));
+                } else if !plain_read(&g.read) {
+                    why.push(format!(
+                        "{capability}: saved {} names an unknown read {}",
+                        g.id, g.read
+                    ));
+                } else {
+                    connections.push(ConnectionD::Saved(g));
+                }
             }
         }
     }
@@ -1351,59 +1422,63 @@ fn connections(f: &Facts, name: &str, decl: &Decl) -> Vec<ConnectionAnswer> {
     let gated = decl.mode_credentials(base);
     decl.connections
         .iter()
-        .map(|c| match c {
-            ConnectionD::Credential(c) => {
-                let mut answer = credential(f, name, c, base, None);
-                if let Some(on) = gated.get(&c.id) {
-                    answer.shown &= *on;
+        .filter_map(|c| {
+            Some(match c {
+                // Answered in the drawer's `saves`.
+                ConnectionD::Saved(_) => return None,
+                ConnectionD::Credential(c) => {
+                    let mut answer = credential(f, name, c, base, None);
+                    if let Some(on) = gated.get(&c.id) {
+                        answer.shown &= *on;
+                    }
+                    ConnectionAnswer::Credential(Box::new(answer))
                 }
-                ConnectionAnswer::Credential(Box::new(answer))
-            }
-            ConnectionD::Collection {
-                id,
-                path,
-                noun,
-                item,
-                credentials,
-            } => {
-                let raw = at(base, path);
-                let items = rows_of(raw, "name", raw.is_object())
-                    .into_iter()
-                    .filter_map(|row| {
-                        let key = text(&row["name"])?;
-                        // The key is the item's title, not one of its facts.
-                        let facts = item
-                            .iter()
-                            .filter(|s| s.path != "name")
-                            .filter_map(|s| Some((s.label.clone(), text(at(&row, &s.path))?)))
-                            .collect();
-                        let credentials = credentials
-                            .iter()
-                            .map(|c| credential(f, name, c, &row, Some(&key)))
-                            .collect();
-                        Some(ItemAnswer {
-                            key,
-                            facts,
-                            values: row,
-                            credentials,
+                ConnectionD::Collection {
+                    id,
+                    path,
+                    noun,
+                    item,
+                    credentials,
+                } => {
+                    let raw = at(base, path);
+                    let items = rows_of(raw, "name", raw.is_object())
+                        .into_iter()
+                        .filter_map(|row| {
+                            let key = text(&row["name"])?;
+                            // The key is the item's title, not one of its facts.
+                            let facts = item
+                                .iter()
+                                .filter(|s| s.path != "name")
+                                .filter_map(|s| Some((s.label.clone(), text(at(&row, &s.path))?)))
+                                .collect();
+                            let credentials = credentials
+                                .iter()
+                                .map(|c| credential(f, name, c, &row, Some(&key)))
+                                .collect();
+                            Some(ItemAnswer {
+                                key,
+                                facts,
+                                values: row,
+                                credentials,
+                            })
                         })
-                    })
-                    .collect();
-                ConnectionAnswer::Collection {
-                    id: id.clone(),
-                    path: path.clone(),
-                    record_path: join(&field, path),
-                    noun: noun.clone(),
-                    item: item
-                        .iter()
-                        .map(|s| SettingAnswer {
-                            value: Value::Null,
-                            ..setting(f, name, s, &Value::Null, "")
-                        })
-                        .collect(),
-                    items,
+                        .collect();
+                    ConnectionAnswer::Collection {
+                        id: id.clone(),
+                        path: path.clone(),
+                        record_path: join(&field, path),
+                        noun: noun.clone(),
+                        item: item
+                            .iter()
+                            .map(|s| SettingAnswer {
+                                value: Value::Null,
+                                ..setting(f, name, s, &Value::Null, "")
+                            })
+                            .collect(),
+                        items,
+                    }
                 }
-            }
+            })
         })
         .collect()
 }
@@ -1657,6 +1732,113 @@ fn summary(f: &Facts, name: &str, decl: Option<&Decl>) -> String {
     parts.join(" · ")
 }
 
+/// `value` put at dotted `path` of `v`, making objects on the way.
+fn put_at(v: &mut Value, path: &str, value: Value) {
+    let mut cur = v;
+    for key in path.split('.').filter(|k| !k.is_empty()) {
+        if !cur.is_object() {
+            *cur = json!({});
+        }
+        cur = cur
+            .as_object_mut()
+            .expect("an object")
+            .entry(key.to_string())
+            .or_insert(Value::Null);
+    }
+    *cur = value;
+}
+
+/// The model catalog's choices, from `ai_agents_models`' answer: each provider (its model for
+/// the slot's tier), then each `provider/model` it lists.
+pub fn model_choices(answer: &Value) -> Vec<ChoiceAnswer> {
+    let mut out: Vec<ChoiceAnswer> = Vec::new();
+    let mut add = |value: String, label: String| {
+        if !out.iter().any(|c| c.value == value) {
+            out.push(ChoiceAnswer::plain(value.clone(), label, json!(value)));
+        }
+    };
+    for (provider, tiers) in answer["tiers"].as_object().into_iter().flatten() {
+        add(provider.clone(), format!("{provider} (the slot's tier)"));
+        let named = ["top", "middle", "small"]
+            .iter()
+            .filter_map(|t| tiers[*t].as_str());
+        let other = tiers["other"].as_array().into_iter().flatten();
+        for model in named.chain(other.filter_map(Value::as_str)) {
+            let v = format!("{provider}/{model}");
+            add(v.clone(), v);
+        }
+    }
+    out
+}
+
+/// The drawer's saved groups for capability `name`: each setting's value from the group's read,
+/// and the write that saves it. A home-only group is left out elsewhere.
+fn saves(f: &Facts, name: &str, decl: &Decl) -> Vec<options::SaveAnswer> {
+    let home = catalogue::is_home(f.record);
+    decl.saved()
+        .filter(|g| home || !g.home)
+        .map(|g| {
+            let answer = f.probes.get(&g.read);
+            let mut base = json!({});
+            if let Some(a) = answer {
+                for s in &g.settings {
+                    let mut v = at(a, g.source_of(&s.path)).clone();
+                    // A whole number is edited as text.
+                    if g.into == options::SaveInto::Numbers
+                        && let Value::Number(n) = &v
+                    {
+                        v = Value::String(n.to_string());
+                    }
+                    if !v.is_null() {
+                        put_at(&mut base, &s.path, v);
+                    }
+                }
+            }
+            let settings: Vec<SettingAnswer> = g
+                .settings
+                .iter()
+                .map(|s| SettingAnswer {
+                    record_path: String::new(),
+                    ..setting(f, name, s, &base, "")
+                })
+                .collect();
+            let save = answer.and_then(|_| {
+                let a = action(&g.action)?;
+                let target = match a.target {
+                    // The one toggle's current value; the client puts the chosen one.
+                    Target::Switch => {
+                        let on = settings.first().is_some_and(|s| s.value == json!(true));
+                        json!(if on { "on" } else { "off" })
+                    }
+                    _ => {
+                        write(f, &g.action, name, None, None, Value::Null)
+                            .ok()?
+                            .target
+                    }
+                };
+                Some(Write {
+                    action: a.id.to_string(),
+                    title: a.title.to_string(),
+                    destructive: a.destructive,
+                    target,
+                    change: Value::Null,
+                })
+            });
+            options::SaveAnswer {
+                id: g.id.clone(),
+                label: g.label.clone(),
+                hint: g.hint.clone(),
+                into: g.into,
+                settings,
+                unavailable: save
+                    .is_none()
+                    .then(|| format!("{} could not be read.", g.label)),
+                save,
+            }
+        })
+        .collect()
+}
+
 /// `capability_options` for capability `name`, from `f`.
 pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
     if !known(name) && !f.remote.contains_key(name) {
@@ -1716,7 +1898,17 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
         .then(|| write(f, "instance-put", name, None, None, Value::Null).ok())
         .flatten();
     let mut reads = vec![DRAWER.to_string()];
+    let saves = decl.as_ref().map(|d| saves(f, name, d)).unwrap_or_default();
     let mut writes: Vec<String> = save.iter().map(|w| w.action.clone()).collect();
+    if let Some(d) = &decl {
+        reads.extend(d.saved_reads(catalogue::is_home(record)));
+    }
+    writes.extend(
+        saves
+            .iter()
+            .filter_map(|g| g.save.as_ref())
+            .map(|w| w.action.clone()),
+    );
     if f.slots.get(name).is_some_and(|s| !s.is_empty()) {
         reads.push(SECRETS_LIST.to_string());
         writes.push(SECRET_SET.to_string());
@@ -1772,6 +1964,7 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
         danger,
         problems,
         save,
+        saves,
         reads: dedup(reads),
         writes: dedup(writes),
     })
@@ -1911,6 +2104,31 @@ mod io {
         answer.ok()
     }
 
+    /// Runs a saved group's read `tool` (no arguments) as the caller, as `/app/op` would: the
+    /// console's own `app_land_approval` after its viewer check on home, any other through the
+    /// checked dispatch.
+    async fn saved_read(cx: &Context<'_>, tool: &str) -> Option<Value> {
+        let args = json!({});
+        if !super::super::ops::allowed(tool, &args) {
+            return None;
+        }
+        match tool {
+            super::super::ops::LAND_APPROVAL => {
+                let caller = cx.caller?;
+                crate::membership::require(
+                    cx.env,
+                    &caller.user,
+                    None,
+                    crate::membership::Role::Viewer,
+                )
+                .await
+                .ok()?;
+                crate::land::approval(cx.env).await.ok()
+            }
+            _ => dispatch_checked(cx, tool, &args).await.ok(),
+        }
+    }
+
     /// The hosted capabilities' console sections, their secret slots (on home, whose Secrets
     /// Store `secret-set` writes), and the checked declarations of those with no `DECLARED`
     /// line (a remote Worker's).
@@ -1979,6 +2197,15 @@ mod io {
                 f.probes.insert(tool, answer);
             }
         }
+        // A saved group's values, for one drawer: its read takes no arguments.
+        if names.len() == 1 {
+            let home = catalogue::is_home(record);
+            for tool in dedup(decls.iter().flat_map(|d| d.saved_reads(home)).collect()) {
+                if let Some(answer) = saved_read(cx, &tool).await {
+                    f.probes.insert(tool, answer);
+                }
+            }
+        }
         if slotted || decls.iter().any(|d| d.credentials().next().is_some()) {
             f.expiry = dispatch_checked(cx, "credentials_expiry", &json!({}))
                 .await
@@ -1994,6 +2221,7 @@ mod io {
                     .ok()
                     .map(|v| peers(record, &v)),
                 "members" => members(cx, record).await,
+                "models" => f.probes.get("ai_agents_models").map(model_choices),
                 // Only a linked instance has a Jobs audit bucket (`jobs_audit`'s rule).
                 "jobs_audit_buckets" if catalogue::is_home(record) => {
                     f.inapplicable.push(src.clone());

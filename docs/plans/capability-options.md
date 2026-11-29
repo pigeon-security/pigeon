@@ -103,4 +103,42 @@ build began, and how the build is split.
 | 3 | iOS | SwiftUI primitives and screens |
 | 4 | follow-up | `modes`, `multi`, each-checks, attention; data's large-file choice; Jobs audit on home |
 
-Phase 7 (platform settings: models, ai-agents, land) is not in this build.
+| 5 | 7, phase-5 gaps | platform settings in drawers (server + web), iOS; phase-5 gaps |
+
+## Phase 7 and phase-5 gaps
+
+Phase 7: settings whose value is not in any record and whose save is an existing write. All
+additive; a client that does not know `saves` draws nothing for them.
+
+- Declaration: `Connection::Saved(Saved)` (`"kind": "saved"` in `connections`), not a field on
+  `Setting` or `Options` (either would change every declaration's struct literal). `Saved {id,
+  label, hint, action, read, from, into, home, settings}`: `action` the `write::ACTIONS` id that
+  saves the group, `read` a console read (`ops.rs` READS) taking no arguments whose answer holds
+  the current values, `from` `[setting path, dotted path in read's answer]` pairs (a setting not
+  listed is at its own path), `home` (offered on home only), `settings` ordinary `Setting`s whose
+  `path` is where the value goes in the write's change. `into` says how:
+  - `change`: each changed value, as text, at its dotted path (`set.planner` → `{"set":
+    {"planner": "…"}}`, `Change::Models`);
+  - `numbers`: each changed value as a whole number at its path (`Change::Caps`);
+  - `target`: the one toggle as the write's target, `on`/`off`, change null (`Target::Switch`).
+  The smoke walker builds that change from sample values and runs the action's own `target` and
+  `change` checks, so `begin` takes what the drawer sends unchanged.
+- `Source::Models` (`"models"`): the model catalog from `ai_agents_models`' `tiers`, each
+  provider (`"anthropic"`, "its model for the slot's tier") then each `provider/model`.
+- Answer: `Drawer.saves` (omitted when empty), one `SaveAnswer {id, label, hint, into, settings,
+  save, unavailable}` per group. `settings` are `SettingAnswer`s with `record_path: ""` and
+  `value` from the read (a number as text for `numbers`). `save` is the write `{action, title,
+  destructive, target, change: null}` (for `target`, the current `on`/`off`, which the client
+  replaces with the chosen one); null with `unavailable` ("Concurrency caps could not be read.")
+  when the read failed. The client sends only the settings it changed, with the ConfirmDialog
+  and passkey, never through the record diff bar; it cannot write a slot absent (the write has
+  no unset), so an optional slot left unset is not sent. `reads` names `read`, `writes`
+  `action`, for shown groups only. `problems` never sees them (nothing is in a record).
+- Declared on `models` (`defaults`: eight slots, `model-defaults`), `ai-agents` (`limits`: the
+  three caps, text with a pattern and check, `agents-config`) and `land` (`approval`: one toggle,
+  `land-approval`), all home-only, in `console/platform_settings.rs`.
+- New read `app_land_approval` (no arguments; viewer on home): `{on, by, at}` from the Lander's
+  `approval_get`. There was no read of it before.
+- Recorded answers: `capability_options.{models,ai-agents,land}.json`, from a home record.
+- Web: Platform › Models keeps the providers' catalog tiers and key status (read-only facts) and
+  the defaults/caps tables, and its Edit buttons open the `models` and `ai-agents` drawers.
