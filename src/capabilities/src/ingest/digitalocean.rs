@@ -100,6 +100,10 @@ struct Run {
     terminal: Option<PipelineTerminal>,
     audit: ExportStatus,
     retrying: bool,
+    /// Why DigitalOcean refused a create (its HTTP status), when one did; shown as the run's
+    /// `last_error` so a failed launch says why instead of only "failed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
 }
 
 enum Computer {
@@ -834,6 +838,7 @@ pub(super) async fn start(
         terminal: None,
         audit: ExportStatus::Pending,
         retrying: false,
+        refused: None,
         plan: p,
     };
     super::keep(
@@ -1019,6 +1024,7 @@ pub(super) async fn read(
         "run":run_record(&job),"stage":job.stage,"status":details,"deadline_ms":job.deadline_ms,
         "volume":job.volume,"droplet_deleted_ms":job.droplet_deleted_ms,"volume_deleted_ms":job.volume_deleted_ms,
         "terminal":job.terminal,"audit_status":job.audit,"retrying":job.retrying,
+        "last_error":job.refused,
     })))
 }
 
@@ -1193,6 +1199,19 @@ pub async fn bootstrap(env: &Env, host: &str, mut request: Request) -> Result<Re
     Ok(response)
 }
 
+/// Why DigitalOcean refused to create `what`, by its HTTP status: the likely cause for each
+/// status the create treats as a refusal, never a provider body or token.
+pub fn refusal(what: &str, status: u16) -> String {
+    let cause = match status {
+        401 => "the compute token is not accepted",
+        403 => "the compute token lacks a create scope (block_storage, droplet or tag)",
+        404 => "the region or a resource was not found",
+        422 => "DigitalOcean rejected the request (a limit, quota or setting)",
+        _ => "the request was invalid",
+    };
+    format!("DigitalOcean refused to create {what} (HTTP {status}): {cause}.")
+}
+
 fn cleanup(job: &mut Run, outcome: PipelineOutcome) {
     job.boot_hash = None;
     job.outcome = Some(outcome);
@@ -1313,8 +1332,9 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                     job.volume = Some(id);
                     job.stage = Stage::QueueDroplet;
                 }
-                provider::Created::Rejected(_) => {
+                provider::Created::Rejected(status) => {
                     job.volume_attempt_ms = None;
+                    job.refused = Some(refusal("the scratch volume", status));
                     cleanup(job, PipelineOutcome::Failed);
                 }
                 provider::Created::Unknown => {}
@@ -1384,8 +1404,9 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                     job.droplet = Some(id);
                     job.stage = Stage::Running;
                 }
-                provider::Created::Rejected(_) => {
+                provider::Created::Rejected(status) => {
                     job.droplet_attempt_ms = None;
+                    job.refused = Some(refusal("the Droplet", status));
                     cleanup(job, PipelineOutcome::Failed);
                 }
                 provider::Created::Unknown => {}

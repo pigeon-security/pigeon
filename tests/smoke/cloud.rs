@@ -2151,3 +2151,17 @@ mod droplet_job_history {
         assert_eq!(history[1]["id"], (MAX_JOBS - 1).to_string());
     }
 }
+
+/// A DigitalOcean create refusal is named by its status and likely cause, never by a provider
+/// body, so a failed launch says why in the run's `last_error`.
+#[test]
+fn digitalocean_create_refusal_says_why() {
+    use pigeon_capabilities::ingest::digitalocean::refusal;
+    let scope = refusal("the scratch volume", 403);
+    assert!(
+        scope.contains("HTTP 403") && scope.contains("scope"),
+        "{scope}"
+    );
+    assert!(refusal("the Droplet", 422).contains("HTTP 422"));
+    assert!(refusal("the Droplet", 401).contains("not accepted"));
+}
