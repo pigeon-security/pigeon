@@ -50,10 +50,9 @@ pub fn applied_mount_matches(record: &Value, site: &Value, applied: &Value) -> b
             == Some(pigeon_core::site_publish::protected(record, site))
 }
 
-async fn require_applied_mount(env: &Env, record: &Value) -> Result<()> {
+async fn require_applied_mount(env: &Env, record: &Value, site: &Value) -> Result<()> {
     use pigeon_core::site_publish;
 
-    let site = site_publish::site(record).map_err(Error::RustError)?;
     let Some(target) = site["targets"]
         .as_array()
         .and_then(|targets| targets.iter().find(|target| target["kind"] == "path_mount"))
@@ -76,6 +75,15 @@ async fn require_applied_mount(env: &Env, record: &Value) -> Result<()> {
     Ok(())
 }
 
+async fn require_publishing_scope(env: &Env, record: &Instance, value: &Value) -> Result<()> {
+    let site = pigeon_core::site_publish::site(value).map_err(Error::RustError)?;
+    let bucket = site["bucket"]
+        .as_str()
+        .ok_or_else(|| Error::RustError("the approved publishing site needs a bucket".into()))?;
+    instances::tenancy::require_bucket(env, record, bucket).await?;
+    require_applied_mount(env, value, site).await
+}
+
 async fn read(env: &Env, request: &SitesScopeRequest) -> Result<Instance> {
     instances::one(env, request.instance())
         .await?
@@ -87,7 +95,7 @@ async fn read(env: &Env, request: &SitesScopeRequest) -> Result<Instance> {
 pub(crate) async fn handle(env: &Env, request: &SitesScopeRequest) -> Result<Value> {
     let record = read(env, request).await?;
     let value = approved_record(&record, request)?;
-    require_applied_mount(env, &value).await?;
+    require_publishing_scope(env, &record, &value).await?;
     let result = match request {
         SitesScopeRequest::Record { .. } => return Ok(value),
         SitesScopeRequest::Linked { instance, .. } => {
@@ -127,7 +135,8 @@ pub(crate) async fn handle(env: &Env, request: &SitesScopeRequest) -> Result<Val
     };
     // A provider request can take long enough for an approval to change. Never hand a
     // credential out when the exact approved publishing record no longer matches.
-    let value = approved_record(&read(env, request).await?, request)?;
-    require_applied_mount(env, &value).await?;
+    let latest = read(env, request).await?;
+    let value = approved_record(&latest, request)?;
+    require_publishing_scope(env, &latest, &value).await?;
     Ok(result)
 }
