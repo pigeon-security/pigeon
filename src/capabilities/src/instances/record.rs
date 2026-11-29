@@ -271,8 +271,7 @@ pub struct SiteRecord {
     /// Where the site is published.
     #[serde(default)]
     pub targets: Vec<Target>,
-    /// How visitors sign in: absent (public) or "passkey". Only a site on platform subdomains
-    /// may set it, as only pigeon-sites can gate those.
+    /// How visitors sign in: absent (public) or "passkey" on a supported target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
     /// Who may sign in when `auth` is set: user ids, or "site" for every site user of the host.
@@ -285,6 +284,13 @@ pub struct SiteRecord {
 }
 
 impl SiteRecord {
+    pub fn path_mount(&self) -> Option<(&str, &str)> {
+        self.targets.iter().find_map(|target| match target {
+            Target::PathMount { hostname, segment } => Some((hostname.as_str(), segment.as_str())),
+            _ => None,
+        })
+    }
+
     /// Whether the site is built from the landing template.
     pub fn landing(&self) -> bool {
         self.template.as_deref() == Some(LANDING_TEMPLATE)
@@ -313,6 +319,8 @@ pub enum Target {
         /// The full hostname.
         hostname: String,
     },
+    /// One segment on a linked instance hostname, with its own private release bucket.
+    PathMount { hostname: String, segment: String },
     /// A subdomain of the platform zone.
     Subdomain {
         /// The single DNS label.
@@ -587,7 +595,14 @@ fn check_bucket(
     if site.bucket_override {
         return;
     }
-    match bucket_for(instance) {
+    let expected = bucket_for(instance).map(|bucket| {
+        if site.path_mount().is_some() {
+            format!("{bucket}-{}", site.name)
+        } else {
+            bucket
+        }
+    });
+    match expected {
         Some(expected) if expected != *name => problems.push(format!(
             "The {path} \"{name}\" should be \"{expected}\", named after the instance like its Worker; set bucket_override to keep another name."
         )),
@@ -810,6 +825,42 @@ fn check_target(
                 ));
             }
         }
+        Target::PathMount { hostname, segment } => {
+            if instance.account == AccountRef::Home {
+                problems.push(format!("The {path} needs a linked account."));
+            }
+            if !dns_name(hostname) || !instance.zones.iter().any(|zone| in_zone(hostname, zone)) {
+                problems.push(format!(
+                    "The {path}.hostname must be in one of this instance's zones."
+                ));
+            }
+            if !pigeon_core::site_publish::valid_mount_segment(segment) {
+                problems.push(format!("The {path}.segment must be one lowercase path segment of letters, digits and dashes."));
+            }
+            if site_hosts(instance).contains(hostname) {
+                problems.push(format!("The {path}.hostname also serves a full-host site."));
+            }
+
+            if others
+                .iter()
+                .filter(|other| other.id != instance.id)
+                .any(|other| {
+                    site_hosts(other).contains(hostname)
+                        || other
+                            .sites
+                            .iter()
+                            .any(|site| site.path_mount().is_some_and(|(host, _)| host == hostname))
+                        || other
+                            .redirects
+                            .iter()
+                            .any(|redirect| redirect.host == *hostname)
+                })
+            {
+                problems.push(format!(
+                    "The {path}.hostname is already used by another instance."
+                ));
+            }
+        }
         Target::Subdomain { label: sub } => {
             if !label(sub) {
                 problems.push(format!(
@@ -857,10 +908,10 @@ fn check_auth(path: &str, site: &SiteRecord, problems: &mut Vec<String>) {
     if site
         .targets
         .iter()
-        .any(|t| !matches!(t, Target::Subdomain { .. }))
+        .any(|t| !matches!(t, Target::Subdomain { .. } | Target::PathMount { .. }))
     {
         problems.push(format!(
-            "The {path}.auth needs every target to be a platform subdomain; only pigeon-sites can gate those."
+            "The {path}.auth needs a platform subdomain or a linked path mount."
         ));
     }
 }
@@ -871,11 +922,17 @@ fn check_sites(
     rules: &Rules,
     problems: &mut Vec<String>,
 ) {
-    if instance.sites.len() > 1 && instance.sites.iter().any(|site| site.auth.is_some()) {
+    if instance.sites.len() > 1
+        && instance
+            .sites
+            .iter()
+            .any(|site| site.auth.is_some() && site.path_mount().is_none())
+    {
         problems.push("A protected origin needs a dedicated instance with one site.".into());
     }
     let mut names: BTreeSet<&str> = BTreeSet::new();
     let mut used_labels: Vec<String> = Vec::new();
+    let mut mounts = BTreeSet::new();
     for (i, site) in instance.sites.iter().enumerate() {
         let p = format!("sites[{i}]");
         if !label(&site.name) {
@@ -891,6 +948,28 @@ fn check_sites(
             ));
         }
         check_bucket(&format!("{p}.bucket"), site, instance, others, problems);
+        if let Some((host, segment)) = site.path_mount() {
+            if site.targets.len() != 1 {
+                problems.push(format!("The {p} path mount must be its only target."));
+            }
+            if !mounts.insert((host, segment)) {
+                problems.push(format!(
+                    "The {p} path mount /{segment}/ on {host} is already used."
+                ));
+            }
+            if instance
+                .sites
+                .iter()
+                .enumerate()
+                .any(|(position, other)| position != i && other.bucket == site.bucket)
+                || (crate::data_store::enabled(instance)
+                    && crate::data_store::store_name(instance) == site.bucket)
+                || crate::jobs_audit::configured_bucket(instance) == Some(site.bucket.as_str())
+            {
+                problems.push(format!("The {p} path mount needs a dedicated bucket."));
+            }
+        }
+
         if let Some(j) = &site.jurisdiction
             && j != "eu"
             && j != "fedramp"
@@ -1067,6 +1146,10 @@ fn check_redirects(
         }
         for other in others.iter().filter(|o| o.id != instance.id) {
             if site_hosts(other).contains(host)
+                || other.sites.iter().any(|site| {
+                    site.path_mount()
+                        .is_some_and(|(hostname, _)| hostname == host)
+                })
                 || other
                     .redirects
                     .iter()

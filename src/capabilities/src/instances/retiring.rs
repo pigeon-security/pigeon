@@ -139,7 +139,8 @@ impl Instances {
                 .iter()
                 .flat_map(|s| s.targets.iter())
                 .filter_map(|t| match t {
-                    record::Target::Domain { hostname } => Some(hostname.clone()),
+                    record::Target::Domain { hostname }
+                    | record::Target::PathMount { hostname, .. } => Some(hostname.clone()),
                     _ => None,
                 })
                 .chain(
@@ -149,6 +150,7 @@ impl Instances {
                         .map(|r| r.host.to_ascii_lowercase()),
                 )
                 .collect();
+            domain_hosts.sort();
             domain_hosts.dedup();
             for hostname in &domain_hosts {
                 let service = workers::custom_domains(account, hostname)

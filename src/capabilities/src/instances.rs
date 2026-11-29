@@ -23,6 +23,7 @@ pub mod rename;
 mod renaming;
 pub mod retire;
 mod retiring;
+pub mod site_mount;
 pub mod tools;
 
 use pigeon_core::mcp::Tool;
@@ -604,7 +605,10 @@ async fn subdomains(env: &Env, zone: &str) -> Result<Value> {
 async fn observe(account: &pigeon_core::Account, instance: &Instance) -> Result<plan::Observed> {
     use pigeon_core::cloudflare::call;
     use pigeon_core::{r2, workers};
-    let site = instance.sites.first();
+    let site = instance
+        .sites
+        .iter()
+        .find(|site| site.path_mount().is_none());
     let bucket_exists = match site {
         Some(s) => {
             r2::bucket_exists(
@@ -618,6 +622,17 @@ async fn observe(account: &pigeon_core::Account, instance: &Instance) -> Result<
         }
         None => false,
     };
+    let mut mount_buckets = Vec::new();
+    for mount in site_mount::configured(instance) {
+        let bucket = r2::Bucket {
+            name: mount.bucket,
+            jurisdiction: mount.jurisdiction,
+        };
+        if r2::bucket_exists(account, &bucket).await? {
+            r2::require_private_bucket(account, &bucket).await?;
+            mount_buckets.push(bucket.name);
+        }
+    }
     let token = account
         .bearer
         .as_deref()
@@ -653,7 +668,11 @@ async fn observe(account: &pigeon_core::Account, instance: &Instance) -> Result<
         .redirects
         .iter()
         .map(|r| r.host.to_ascii_lowercase());
-    for hostname in targets.chain(redirect_hosts) {
+    let mount_hosts = instance
+        .sites
+        .iter()
+        .filter_map(|site| site.path_mount().map(|(host, _)| host.to_owned()));
+    for hostname in targets.chain(redirect_hosts).chain(mount_hosts) {
         let hostname = &hostname;
         if domains
             .iter()
@@ -693,6 +712,8 @@ async fn observe(account: &pigeon_core::Account, instance: &Instance) -> Result<
     Ok(plan::Observed {
         account_id: account.id.clone(),
         bucket_exists,
+        mount_buckets,
+        applied_mounts: Vec::new(),
         worker_exists,
         workers_dev,
         account_subdomain,
@@ -776,6 +797,8 @@ async fn observe_home(
     Ok(plan::Observed {
         account_id: account.id.clone(),
         bucket_exists,
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         worker_exists: platform_worker,
         workers_dev: None,
         account_subdomain: None,
@@ -836,6 +859,13 @@ impl Instances {
             )));
         }
         let mut seen = observe(&account, &instance).await?;
+        for mount in site_mount::configured(&instance) {
+            let key = site_mount::applied_key(&mount.hostname, &mount.segment);
+            let found = directory(env, "setting.get", json!({ "key": &key })).await?;
+            if found.as_str() == Some(mount.applied_value(id).as_str()) {
+                seen.applied_mounts.push(key);
+            }
+        }
         seen.subdomains = self.observe_subdomains(cx, &instance).await?;
         let owned = self.owned(cx, &instance);
         let kept = ledger(env, id).await?;
@@ -1405,6 +1435,7 @@ impl Instances {
                     origin,
                     redirects,
                     data,
+                    mounts,
                     ..
                 } => {
                     let mut bindings = Vec::new();
@@ -1453,6 +1484,48 @@ impl Instances {
                             redirects::wrap(&module)
                         }
                         None => module,
+                    };
+                    let module = if mounts.is_empty() {
+                        module
+                    } else {
+                        let signing = if mounts.iter().any(|mount| mount.auth.is_some()) {
+                            bindings.push(workers::Binding::Text {
+                                name: site_mount::AUTH_ORIGIN.into(),
+                                text: format!("https://{}", self.passkeys.host),
+                            });
+                            Some(pigeon_core::secrets_store::site_key(cx.env).await?)
+                        } else {
+                            None
+                        };
+                        for mount in mounts {
+                            if let (Some(secret), Some(key)) = (&mount.auth, &signing) {
+                                bindings.push(workers::Binding::Secret {
+                                    name: secret.clone(),
+                                    text: pigeon_core::site_auth::mount_secret(
+                                        key,
+                                        id,
+                                        &mount.site,
+                                        &mount.hostname,
+                                        &mount.segment,
+                                    ),
+                                });
+                            }
+                            let bucket = r2::Bucket {
+                                name: mount.bucket.clone(),
+                                jurisdiction: mount.jurisdiction.clone(),
+                            };
+                            r2::require_private_bucket(account, &bucket).await?;
+                            bindings.push(workers::Binding::R2 {
+                                name: mount.binding.clone(),
+                                bucket: bucket.name,
+                                jurisdiction: bucket.jurisdiction,
+                            });
+                        }
+                        bindings.push(workers::Binding::Text {
+                            name: site_mount::BINDING.into(),
+                            text: serde_json::to_string(mounts)?,
+                        });
+                        site_mount::wrap(&module)
                     };
                     match data {
                         // The store inline: the site module beside the data Worker's build.
@@ -1513,6 +1586,20 @@ impl Instances {
                         .await
                         .map_err(|e| bad(&crate::linked::explain(id, "secrets", &e.to_string())))?;
                     format!("created the Secrets Store {name}")
+                }
+                plan::Step::RegisterSiteMount { mount } => {
+                    let key = site_mount::applied_key(&mount.hostname, &mount.segment);
+                    let value = mount.applied_value(id);
+                    directory(
+                        cx.env,
+                        "setting.put",
+                        json!({ "key": key, "value": value, "ttl_ms": KEPT_MS }),
+                    )
+                    .await?;
+                    format!(
+                        "registered https://{}/{}/ for site {}",
+                        mount.hostname, mount.segment, mount.site
+                    )
                 }
                 plan::Step::AttachDomain {
                     hostname,

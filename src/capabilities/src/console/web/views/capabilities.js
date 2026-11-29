@@ -117,7 +117,7 @@
     { cap: "publishing", field: "site.publishing", component: "sites", adds: ["Site › Sites", "Site › Deployments"],
       what: "Publish one of the instance’s sites from its repository" },
     { cap: "site_passkeys", field: "site.passkeys", component: "site_passkeys", adds: ["Site › Visitors"],
-      what: "Gate a site’s platform subdomains behind visitor passkeys",
+      what: "Require visitor passkeys for a platform subdomain or path mount",
       on: (r) => passkeySites(r).length > 0 && on(r, capNamed("publishing")),
       remove: (r) => delAt(r, "site.passkeys") },
     { cap: "data-read", field: "data.read", component: "data", adds: ["Storage › Buckets"],
@@ -532,7 +532,7 @@
       field({ label: "Repository", hint: "github:owner/name or artifacts:namespace/repo; empty for none.", control: repo }),
       field({ label: "Worker", hint: "The one Worker that serves the instance’s sites; empty for the default.", control: worker }),
       el("label", { class: "toolbar" }, override, el("span", { class: "ink2", text: "The Worker’s name may differ from the default" })),
-      el("p", { class: "muted", text: `Sites (${(r.sites || []).length}) are edited as JSON.` }));
+      el("p", { class: "muted", text: `Sites (${(r.sites || []).length}) are edited as JSON. A path mount uses a path_mount target with hostname and segment.` }));
     const json = el("textarea", { class: "input", rows: "14", spellcheck: "false", "aria-label": "Instance record JSON, without its capabilities" });
     json.value = JSON.stringify(editable(r), null, 2);
     json.hidden = true;

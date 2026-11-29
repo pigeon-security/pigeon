@@ -2,26 +2,28 @@
 // Layout: `live` holds a release ID; `deploys/{id}.json` maps "/path" to {blob, content_type,
 // size}; `blobs/{sha256}` holds each file. Until the first deploy it answers 503.
 const RECHECK_MS = 30_000;
-let state = null; // { release, commit, manifest, checked }
+const siteStates = new WeakMap(); // bucket -> { release, commit, manifest, checked }
 
-async function current(env) {
+async function current(bucket) {
+  let state = siteStates.get(bucket);
+  const remember = value => { siteStates.set(bucket, value); return value; };
   const now = Date.now();
   if (state && now - state.checked < RECHECK_MS) return state;
-  const live = await env.SITE.get("live");
-  if (!live) return (state = { commit: null, manifest: null, checked: now });
+  const live = await bucket.get("live");
+  if (!live) return remember({ commit: null, manifest: null, checked: now });
   const release = (await live.text()).trim();
   // Only immutable releases are served. A `live` that names anything else (such as a commit
   // from before releases) serves nothing until the next publish moves it to a release.
-  if (!release.startsWith("release-")) return (state = { commit: null, manifest: null, checked: now });
+  if (!release.startsWith("release-")) return remember({ commit: null, manifest: null, checked: now });
   if (state && state.release === release && state.manifest) {
     state.checked = now;
     return state;
   }
-  const m = await env.SITE.get(`deploys/${release}.json`);
-  if (!m) return (state = { commit: null, manifest: null, checked: now });
-  const meta = await env.SITE.get(`release-meta/${release}.json`);
+  const m = await bucket.get(`deploys/${release}.json`);
+  if (!m) return remember({ commit: null, manifest: null, checked: now });
+  const meta = await bucket.get(`release-meta/${release}.json`);
   const commit = meta ? (await meta.json()).commit : null;
-  return (state = { release, commit, manifest: await m.json(), checked: now });
+  return remember({ release, commit, manifest: await m.json(), checked: now });
 }
 
 function resolve(manifest, path) {
@@ -55,7 +57,12 @@ export default {
     } catch {
       return plain(400, "Bad path.");
     }
-    const s = await current(env);
+    return serveSite(request, env.SITE, path);
+  },
+};
+
+async function serveSite(request, bucket, path) {
+    const s = await current(bucket);
     if (!s.manifest) return plain(503, "Nothing is deployed here yet.");
 
     let key = resolve(s.manifest, path);
@@ -79,8 +86,7 @@ export default {
     if (status === 200 && request.headers.get("if-none-match") === etag) {
       return new Response(null, { status: 304, headers });
     }
-    const obj = await env.SITE.get(`blobs/${entry.blob}`);
+    const obj = await bucket.get(`blobs/${entry.blob}`);
     if (!obj) return plain(502, "This file is missing from the deploy.");
     return new Response(request.method === "HEAD" ? null : obj.body, { status, headers });
-  },
-};
+}

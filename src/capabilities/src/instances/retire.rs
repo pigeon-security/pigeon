@@ -178,9 +178,9 @@ pub fn hosts(instance: &Instance, zone: &str) -> Vec<String> {
         .flat_map(|s| s.targets.iter())
         .filter_map(|t| match t {
             Target::Subdomain { label } => Some(super::record::subdomain_host(label, zone)),
-            Target::Domain { hostname } | Target::Zone { hostname, .. } => {
-                Some(hostname.to_ascii_lowercase())
-            }
+            Target::Domain { hostname }
+            | Target::Zone { hostname, .. }
+            | Target::PathMount { hostname, .. } => Some(hostname.to_ascii_lowercase()),
             Target::Preview => None,
         })
         .collect();

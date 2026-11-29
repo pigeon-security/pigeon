@@ -1148,7 +1148,15 @@ pub fn instance_model(
                 routes.push(route.clone());
                 hostname.clone()
             }
-            Target::Domain { hostname } => hostname.clone(),
+            Target::PathMount { hostname, .. }
+                if record
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.host == *hostname) =>
+            {
+                continue;
+            }
+            Target::Domain { hostname } | Target::PathMount { hostname, .. } => hostname.clone(),
             Target::Subdomain { label } => match platform_zone {
                 Some(zone) => crate::instances::record::subdomain_host(label, zone),
                 None => continue,

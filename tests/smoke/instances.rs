@@ -2092,6 +2092,8 @@ fn instance_plans_touch_only_what_pigeon_made() {
     .unwrap();
     let seen = |bucket: bool, worker: bool, dev: Option<bool>, sub: Option<&str>| Observed {
         account_id: "a".repeat(32),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         bucket_exists: bucket,
         worker_exists: worker,
         workers_dev: dev,
@@ -2849,6 +2851,8 @@ fn protected_origins_require_dedicated_resources_and_bind_to_the_site_bucket() {
 
     let mut observed = Observed {
         account_id: "fixture".into(),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         bucket_exists: false,
         worker_exists: false,
         workers_dev: None,
@@ -3110,6 +3114,7 @@ fn instance_retire_removes_only_what_pigeon_made() {
             origin: None,
             redirects: None,
             data: None,
+            mounts: Vec::new(),
         },
         ApplyStep::AttachDomain {
             hostname: "canary.example".into(),
@@ -3527,6 +3532,8 @@ fn home_instance_guard_rails() {
     };
     let seen = Observed {
         account_id: "h".repeat(32),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         bucket_exists: false,
         worker_exists: true,
         workers_dev: Some(false),
@@ -3803,6 +3810,8 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
     assert_eq!(owned.apex, "pigeon.dev");
     let seen = Observed {
         account_id: "h".repeat(32),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         bucket_exists: false,
         worker_exists: true,
         workers_dev: None,
@@ -3950,6 +3959,7 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
             origin: None,
             redirects: None,
             data: None,
+            mounts: Vec::new(),
         },
         Step::EnableWorkersDev {
             name: "landing".into(),
@@ -5480,6 +5490,8 @@ fn redirects_answered_by_the_instance_worker() {
     // The plan: willowgraysen's shape, nothing there yet.
     let seen = |worker: bool, served: Option<&str>| Observed {
         account_id: "b".repeat(32),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         bucket_exists: worker,
         worker_exists: worker,
         workers_dev: worker.then_some(true),
@@ -5687,6 +5699,8 @@ fn protected_origins_replan_once_their_key_moves_to_site_key() {
     .unwrap();
     let observed = Observed {
         account_id: "fixture".into(),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         bucket_exists: true,
         worker_exists: true,
         workers_dev: Some(true),
@@ -6301,6 +6315,8 @@ fn data_and_email_on_linked_instances() {
     // The site Worker's plan is the redirect's as before: no data rides on it.
     let observed = Observed {
         account_id: "3fc9b528b7f9675254a15660a9ac78ed".into(),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
         bucket_exists: false,
         worker_exists: false,
         workers_dev: None,

@@ -1,0 +1,45 @@
+# Sites on a linked hostname path
+
+In **Overview → Edit record → JSON**, add a separate site with one target of kind
+`path_mount`. The target's hostname must be in one of the linked instance's
+zones. Its segment uses lowercase letters, digits, and hyphens, without a leading
+or trailing hyphen. This example illustrates the record fields.
+
+```json
+{
+  "name": "housing-instability",
+  "bucket": "willowgraysen-site-housing-instability",
+  "build": "workloads/housing-instability",
+  "targets": [
+    {"kind": "path_mount", "hostname": "willowgraysen.com", "segment": "housing-instability"}
+  ]
+}
+```
+
+Use a separate private R2 bucket for each mounted site. A path-mounted site's
+release has one canonical base URL, so the mount is its only target. Use
+**Capabilities → Site passkeys** to protect a mount and choose who can sign in.
+Review and approve the instance plan to bind the bucket and register the mount.
+Then publish a release through **Site → Sites**. The release lives in the
+instance's linked Cloudflare account.
+
+The linked Worker matches the first path segment literally. A request to a
+mount without its trailing slash redirects to the canonical URL and keeps the
+query. Descendants and missing files stay inside that mount. On
+`willowgraysen.com` the existing redirect to `noisypigeon.com` still handles
+the root and paths outside configured mounts.
+
+Protecting a mount gates its HTML, direct assets and error pages before any
+R2 read. Passkeys use the hostname as the WebAuthn relying party and each mount
+keeps its own path-scoped session. Trusted sign-in endpoints are reserved
+under the mount's `_pigeon/` path.
+
+Mounted documents run in a browser sandbox with an opaque origin. Classic
+presentation scripts can run, subject to the browser's sandbox. Storage,
+same-origin fetches and module loading that depend on a same-origin document
+may be unavailable. Protected subresources can also be subject to browser
+credential and cross-origin resource rules.
+
+Publishers should use the declared mount base for navigation, assets, and any
+public canonical URL. Keep release object paths relative to the site. A
+mounted custom build must acknowledge the mount base.

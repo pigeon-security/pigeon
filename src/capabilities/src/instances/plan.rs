@@ -84,6 +84,10 @@ pub fn ledger_key(id: &str) -> String {
 pub struct Observed {
     pub account_id: String,
     pub bucket_exists: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_buckets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_mounts: Vec<String>,
     pub worker_exists: bool,
     /// Whether the Worker's workers.dev address is on; `None` when there is no Worker.
     pub workers_dev: Option<bool>,
@@ -169,6 +173,12 @@ pub enum Step {
         /// otherwise, so plans without an inline store read as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<InlineData>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mounts: Vec<super::site_mount::Mount>,
+    },
+    /// Record that the linked Worker now serves this exact mount.
+    RegisterSiteMount {
+        mount: super::site_mount::Mount,
     },
     /// Turn on the Worker's workers.dev address, the preview.
     EnableWorkersDev {
@@ -396,6 +406,7 @@ impl Step {
             self,
             Step::CreateBucket { .. }
                 | Step::UploadWorker { .. }
+                | Step::RegisterSiteMount { .. }
                 | Step::CreateSecretsStore { .. }
                 | Step::CreateDatabase { .. }
                 | Step::Migrate { .. }
@@ -661,15 +672,88 @@ fn wanted(
     let Some(worker) = instance.worker.as_deref() else {
         return Vec::new();
     };
+    let mounts = super::site_mount::configured(instance);
+    if mounts.is_empty() {
+        return wanted_site(instance, worker, seen, ledger, owned, data, &[]);
+    }
+    if owned.is_some() {
+        return vec![Step::Blocked {
+            why: "path mounts require a linked account".into(),
+        }];
+    }
+    let mut steps: Vec<_> = mounts.iter().map(|mount| {
+        let name = mount.bucket.clone();
+        if !seen.mount_buckets.contains(&name) {
+            Step::CreateBucket { name, jurisdiction: mount.jurisdiction.clone(), protected: true }
+        } else if ledger.protected_buckets.contains(&name) {
+            Step::Ok { what: "private mount bucket".into(), name }
+        } else {
+            Step::Conflict { what: "path mount bucket".into(), name,
+                why: "a bucket with this name exists, and pigeon did not create it for a private site".into() }
+        }
+    }).collect();
+    steps.extend(wanted_site(
+        instance, worker, seen, ledger, owned, data, &mounts,
+    ));
+    let mut hosts = std::collections::BTreeSet::new();
+    for mount in &mounts {
+        if !instance
+            .redirects
+            .iter()
+            .any(|redirect| redirect.host == mount.hostname)
+            && hosts.insert(&mount.hostname)
+        {
+            steps.push(domain_step(seen, &mount.hostname, worker));
+        }
+    }
+    steps.extend(
+        mounts
+            .into_iter()
+            .filter(|mount| {
+                !seen
+                    .applied_mounts
+                    .contains(&super::site_mount::applied_key(
+                        &mount.hostname,
+                        &mount.segment,
+                    ))
+            })
+            .map(|mount| Step::RegisterSiteMount { mount }),
+    );
+    steps
+}
+
+fn wanted_site(
+    instance: &Instance,
+    worker: &str,
+    seen: &Observed,
+    ledger: &Ledger,
+    owned: Option<&PlatformOwned>,
+    data: Option<&InlineData>,
+    mounts: &[super::site_mount::Mount],
+) -> Vec<Step> {
     let redirects = super::redirects::config(instance);
-    let Some(site) = instance.sites.first() else {
-        return match redirects {
-            Some(map) => redirect_only(instance, worker, map, seen, ledger, owned, data),
-            None => Vec::new(),
+    let Some(site) = instance
+        .sites
+        .iter()
+        .find(|site| site.path_mount().is_none())
+    else {
+        return if redirects.is_some() || !mounts.is_empty() {
+            redirect_only(
+                instance,
+                worker,
+                redirects.unwrap_or_else(|| "{}".into()),
+                seen,
+                ledger,
+                owned,
+                data,
+                mounts,
+            )
+        } else {
+            Vec::new()
         };
     };
     let protected = site.auth.as_deref() == Some("passkey");
-    if instance.sites.iter().any(|site| site.auth.is_some()) && instance.sites.len() != 1 {
+    if protected && instance.sites.len() != 1 {
         return vec![Step::Blocked {
             why: "a protected origin needs a dedicated instance with one site".into(),
         }];
@@ -736,7 +820,7 @@ fn wanted(
     };
     let module = with_redirects(Some(&module), redirects.as_deref());
     let module = with_services(&module, &services(instance));
-    let module = with_inline(&module, data);
+    let module = with_mounts(with_inline(&module, data), mounts);
     let uploaded = ledger
         .workers
         .iter()
@@ -752,6 +836,7 @@ fn wanted(
             origin: origin.clone(),
             redirects: redirects.clone(),
             data: data.cloned(),
+            mounts: mounts.to_vec(),
         },
         (true, Some(d)) if d == module => Step::Ok {
             what: "worker".into(),
@@ -766,6 +851,7 @@ fn wanted(
             origin,
             redirects: redirects.clone(),
             data: data.cloned(),
+            mounts: mounts.to_vec(),
         },
         (true, None) => Step::Conflict {
             what: "worker".into(),
@@ -921,6 +1007,21 @@ pub fn with_redirects(site: Option<&str>, redirects: Option<&str>) -> String {
 
 /// The plan of an instance with redirects and no site: its Worker, answering only its
 /// redirects (no bucket, no preview), and each redirect host as a custom domain of it.
+fn with_mounts(module: String, mounts: &[super::site_mount::Mount]) -> String {
+    if mounts.is_empty() {
+        return module;
+    }
+    pigeon_core::oauth::hash(
+        &json!({
+            "module": module,
+            "mount_module": super::site_mount::wrap(""),
+            "mounts": mounts,
+        })
+        .to_string(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn redirect_only(
     instance: &Instance,
     worker: &str,
@@ -929,6 +1030,7 @@ fn redirect_only(
     ledger: &Ledger,
     owned: Option<&PlatformOwned>,
     data: Option<&InlineData>,
+    mounts: &[super::site_mount::Mount],
 ) -> Vec<Step> {
     if owned.is_some() {
         return vec![Step::Blocked {
@@ -937,7 +1039,7 @@ fn redirect_only(
     }
     let module = with_redirects(None, Some(&map));
     let module = with_services(&module, &services(instance));
-    let module = with_inline(&module, data);
+    let module = with_mounts(with_inline(&module, data), mounts);
     let uploaded = ledger
         .workers
         .iter()
@@ -952,6 +1054,7 @@ fn redirect_only(
         origin: None,
         redirects: Some(map.clone()),
         data: data.cloned(),
+        mounts: mounts.to_vec(),
     };
     let mut steps = vec![match (seen.worker_exists, uploaded) {
         (false, _) => upload(false),
@@ -1283,6 +1386,7 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 origin,
                 redirects,
                 data,
+                mounts,
                 ..
             } => {
                 let inline = data
@@ -1312,6 +1416,11 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                     .as_deref()
                     .map(|h| format!("; it answers {h} with its redirect first"))
                     .unwrap_or_default();
+                if !mounts.is_empty() {
+                    let paths = mounts.iter().map(|mount| format!("https://{}/{}/", mount.hostname, mount.segment))
+                        .collect::<Vec<_>>().join(", ");
+                    return json!(format!("{verb} Worker {name} with private site buckets for {paths}{inline}"));
+                }
                 match bucket {
                     Some(bucket) => json!(format!(
                         "{verb} {}Worker {name}, reading bucket {bucket} as {SITE_BINDING}; it \
@@ -1329,6 +1438,10 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                     )),
                 }
             }
+            Step::RegisterSiteMount { mount } => json!(format!(
+                "register https://{}/{}/ as site {}",
+                mount.hostname, mount.segment, mount.site,
+            )),
             Step::EnableWorkersDev { name } => {
                 json!(format!("turn on {name}'s workers.dev address"))
             }
