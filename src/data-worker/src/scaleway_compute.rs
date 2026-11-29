@@ -1,5 +1,5 @@
 //! Instance-owned Scaleway compute broker. Its provider credential is never returned.
-use pigeon_cloud::scaleway_ingest;
+use pigeon_cloud::scaleway_ingest::{self, ServerCreate};
 use pigeon_core::secrets_store;
 use pigeon_ingest::{
     protocol,
@@ -80,13 +80,13 @@ async fn check(env: &Env, pin: ComputePin, region: &str) -> Result<Response> {
             json!({"error": "the approved Scaleway credential is not bound"}),
         );
     };
-    if scaleway_ingest::check_project(&secret, &scaleway::zone(region), &pin.project)
-        .await
-        .is_err()
+    // Its errors name the refused API and status only, never the credential.
+    if let Err(e) =
+        scaleway_ingest::check_project(&secret, &scaleway::zone(region), &pin.project).await
     {
         return json_answer(
             409,
-            json!({"error": "the credential cannot list the Scaleway project"}),
+            json!({"error": format!("the credential cannot list the Scaleway project: {e}")}),
         );
     }
     json_answer(
@@ -176,21 +176,53 @@ async fn launch(env: &Env, request: BrokerLaunch, origin: &str, key: &[u8]) -> R
             json!({"error": "this Scaleway run was already admitted"}),
         );
     }
-    let resources = scaleway_ingest::scw_create(
+    let image = scaleway_ingest::scw_local_image(&secret, &zone).await?;
+    // The Instance API cannot make an empty SBS volume: make the scratch volume through Block
+    // Storage first, and own it before the server exists. A lost answer here is recovered by
+    // cleanup through the volume's run-owned name.
+    let volume = scaleway_ingest::scw_create_volume(
         &secret,
         &zone,
-        &scaleway::scaleway_server_body(job, &owned.pin.project),
+        &scaleway::scaleway_scratch_volume_body(job, &owned.pin.project),
     )
     .await?;
-    owned.server = Some(resources.server.clone());
-    owned.volumes = resources.volumes;
+    let scratch = scaleway::scaleway_scratch_volume_id(&volume, job, &owned.pin.project, &zone)
+        .ok_or_else(|| fail("Scaleway answered no matching scratch volume"))?;
+    owned.volumes.push(scratch.clone());
     data.put(&marker, serde_json::to_vec(&owned)?)
         .execute()
         .await?;
-    let scratch = resources
-        .scratch_volume
-        .as_deref()
-        .ok_or_else(|| fail("missing approved Scaleway scratch volume"))?;
+    wait_available(&secret, &zone, &scratch).await?;
+    let created = scaleway_ingest::scw_create(
+        &secret,
+        &zone,
+        &scaleway::scaleway_server_body(job, &owned.pin.project, &image, &scratch),
+    )
+    .await?;
+    let resources = match created {
+        ServerCreate::Created(resources) => resources,
+        ServerCreate::Refused(e) => {
+            // No server was made, so the scratch volume is free now. Its ID stays owned
+            // either way, and cleanup confirms its absence.
+            let _ = scaleway_ingest::scw_remove_volume(&secret, &zone, &scratch).await;
+            return Err(e);
+        }
+    };
+    owned.server = Some(resources.server.clone());
+    for id in resources.volumes {
+        if !owned.volumes.contains(&id) {
+            owned.volumes.push(id);
+        }
+    }
+    data.put(&marker, serde_json::to_vec(&owned)?)
+        .execute()
+        .await?;
+    if resources.scratch_volume.as_deref() != Some(scratch.as_str()) {
+        return Err(fail(
+            "the Scaleway server did not attach its scratch volume",
+        ));
+    }
+    let scratch = scratch.as_str();
     let source_json = serde_json::to_string(&request.source)?;
     let destination_json = serde_json::to_string(&request.destination)?;
     let bootstrap = scaleway::owned_bootstrap(job, scratch, &source_json, &destination_json);
@@ -212,6 +244,34 @@ async fn launch(env: &Env, request: BrokerLaunch, origin: &str, key: &[u8]) -> R
             gone: false,
         })?,
     )
+}
+
+/// Wait for a new Block Storage volume to leave `creating` before attaching it.
+async fn wait_available(secret: &str, zone: &str, volume: &str) -> Result<()> {
+    for attempt in 0..20 {
+        match scaleway_ingest::scw_volume_status(secret, zone, volume)
+            .await?
+            .as_deref()
+        {
+            Some("available") => return Ok(()),
+            Some("creating") => {}
+            Some(other) => {
+                return Err(fail(format!(
+                    "the Scaleway scratch volume is {}",
+                    other
+                        .chars()
+                        .filter(char::is_ascii_lowercase)
+                        .take(20)
+                        .collect::<String>()
+                )));
+            }
+            None => return Err(fail("the Scaleway scratch volume disappeared")),
+        }
+        if attempt < 19 {
+            worker::Delay::from(std::time::Duration::from_millis(1_000)).await;
+        }
+    }
+    Err(fail("the Scaleway scratch volume is still being created"))
 }
 
 async fn observe(env: &Env, run: &str, cleanup_after: Option<i64>) -> Result<Response> {
@@ -261,7 +321,17 @@ async fn observe(env: &Env, run: &str, cleanup_after: Option<i64>) -> Result<Res
             scaleway_ingest::scw_find_created(&secret, &zone, &owned.pin.project, run).await?
     {
         owned.server = Some(found.server);
-        owned.volumes = found.volumes;
+        for id in found.volumes {
+            if !owned.volumes.contains(&id) {
+                owned.volumes.push(id);
+            }
+        }
+        // The SBS root volume takes no run-owned name, so once cleanup deletes the server
+        // only this record knows its ID: keep what the recovery found.
+        env.bucket("DATA")?
+            .put(scaleway::broker_run_key(run), serde_json::to_vec(&owned)?)
+            .execute()
+            .await?;
     }
     let state = match &owned.server {
         Some(server) => scaleway_ingest::scw_state(&secret, &zone, server).await?,

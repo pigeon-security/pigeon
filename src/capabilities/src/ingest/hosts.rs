@@ -10,10 +10,12 @@ use serde_json::{Value, json};
 use crate::data_read::{Account, Provider};
 
 pub use pigeon_ingest::scaleway::{
-    REPO_URL, SCW_IMAGE, SCW_TYPE, SCW_VOLUME_BYTES, TAG, scaleway_action_path,
-    scaleway_cloud_init, scaleway_managed_cloud_init, scaleway_parts, scaleway_poweroff,
-    scaleway_poweron, scaleway_run_tag, scaleway_server_body, scaleway_servers_path,
-    scaleway_terminate, scaleway_user_data_path, scaleway_volume_names, vm_name, zone,
+    REPO_URL, SCW_BOOT_BYTES, SCW_IMAGE, SCW_IMAGE_TYPE, SCW_TYPE, SCW_VOLUME_BYTES, TAG,
+    scaleway_action_path, scaleway_cloud_init, scaleway_image_path, scaleway_local_image,
+    scaleway_managed_cloud_init, scaleway_parts, scaleway_poweroff, scaleway_poweron,
+    scaleway_run_tag, scaleway_scratch_volume_body, scaleway_scratch_volume_id,
+    scaleway_server_body, scaleway_servers_path, scaleway_terminate, scaleway_user_data_path,
+    scaleway_volume_names, scaleway_volumes_path, vm_name, zone,
 };
 /// The DigitalOcean Droplet size.
 pub const DO_SIZE: &str = "s-4vcpu-8gb";
@@ -205,20 +207,39 @@ pub fn scaleway_managed_host_request(job: &JobSpec, region: &str) -> Value {
     )
 }
 
+/// The placeholder for the resolved `instance_sbs` image ID in a reviewed plan.
+pub const SCW_IMAGE_PLACEHOLDER: &str = "<ubuntu_noble instance_sbs image id>";
+/// The placeholder for the scratch volume ID in a reviewed plan.
+pub const SCW_SCRATCH_PLACEHOLDER: &str = "<approved-scratch-volume-id>";
+
+/// The provider requests the broker makes, in order: the image lookup, the scratch volume
+/// (Block Storage), then the server with that volume attached by ID.
+fn scaleway_provider_requests(job: &JobSpec, zone: &str) -> Value {
+    json!({
+        "image": { "method": "GET", "path": scaleway_image_path(zone) },
+        "volume": { "method": "POST", "path": scaleway_volumes_path(zone),
+            "body": scaleway_scratch_volume_body(job, REDACTED) },
+        "create": { "method": "POST", "path": scaleway_servers_path(zone),
+            "body": scaleway_server_body(job, REDACTED, SCW_IMAGE_PLACEHOLDER, SCW_SCRATCH_PLACEHOLDER) },
+    })
+}
+
 pub fn scaleway_broker_host_request(job: &JobSpec, region: &str) -> Value {
     json!({
         "host": "scaleway", "method": "POST", "path": pigeon_ingest::scaleway::BROKER_PATH,
         "body": { "operation": "launch", "job": job, "region": region, "source": REDACTED, "destination": REDACTED },
-        "provider": scaleway_server_body(job, REDACTED),
+        "provider": scaleway_provider_requests(job, &zone(region)),
     })
 }
 
 fn scaleway_host_request(job: &JobSpec, region: &str, user_data: String) -> Value {
     let zone = zone(region);
+    let provider = scaleway_provider_requests(job, &zone);
     json!({
         "host": "scaleway", "zone": zone,
-        "create": { "method": "POST", "path": scaleway_servers_path(&zone),
-            "body": scaleway_server_body(job, REDACTED) },
+        "image": provider["image"],
+        "volume": provider["volume"],
+        "create": provider["create"],
         "user_data": { "method": "PATCH", "path": scaleway_user_data_path(&zone, "<server>"),
             "body": user_data },
         "poweron": { "method": "POST", "path": scaleway_action_path(&zone, "<server>"),

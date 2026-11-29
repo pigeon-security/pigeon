@@ -10,10 +10,13 @@ pub const REPO_URL: &str = "https://github.com/pigeon-security/pigeon.git";
 pub const TAG: &str = "pigeon-ingest";
 /// The Scaleway instance type.
 pub const SCW_TYPE: &str = "POP2-4C-16G";
-/// The Scaleway image.
+/// The Scaleway image label. A label alone does not say which root volume type the image is
+/// for, so [`scaleway_image_path`] resolves it to the local image that boots from SBS.
 pub const SCW_IMAGE: &str = "ubuntu_noble";
-/// The Scaleway boot volume, used by Ubuntu and the container image build.
-const SCW_BOOT_BYTES: u64 = 40_000_000_000;
+/// The Marketplace local-image type of an image whose root volume is SBS.
+pub const SCW_IMAGE_TYPE: &str = "instance_sbs";
+/// The SBS root volume, made from the image at this size: Ubuntu and the container image build.
+pub const SCW_BOOT_BYTES: u64 = 40_000_000_000;
 /// The separate block device mounted as the ingest spool.
 pub const SCW_VOLUME_BYTES: u64 = 200_000_000_000;
 /// Leave headroom for the filesystem and temporary writes.
@@ -145,32 +148,82 @@ pub fn scaleway_volume_names(run: &str) -> [String; 2] {
     [format!("{tag}-boot"), format!("{tag}-scratch")]
 }
 
-/// The Scaleway `POST .../servers` body, with separate boot and scratch volumes.
-pub fn scaleway_server_body(job: &JobSpec, project: &str) -> Value {
-    let name = vm_name(&job.run);
-    let [boot, scratch] = scaleway_volume_names(&job.run);
+/// The Block Storage `POST .../volumes` body of the empty scratch volume. The Instance API
+/// cannot create an empty SBS volume inline, so it is made first and attached by ID. Its name
+/// and tags are the ones cleanup and recovery look up.
+pub fn scaleway_scratch_volume_body(job: &JobSpec, project: &str) -> Value {
+    let [_, scratch] = scaleway_volume_names(&job.run);
     json!({
-        "name": name,
+        "name": scratch,
+        "project_id": project,
+        "from_empty": { "size": SCW_VOLUME_BYTES },
+        "tags": [TAG, scaleway_run_tag(&job.run)],
+    })
+}
+
+/// The Scaleway `POST .../servers` body. The root volume is made from `image` (an
+/// `instance_sbs` local image ID) at [`SCW_BOOT_BYTES`]; it takes no name. The scratch
+/// volume, already made through the Block Storage API, is attached by its ID.
+pub fn scaleway_server_body(job: &JobSpec, project: &str, image: &str, scratch: &str) -> Value {
+    json!({
+        "name": vm_name(&job.run),
         "commercial_type": SCW_TYPE,
-        "image": SCW_IMAGE,
+        "image": image,
         "project": project,
         "tags": [TAG, scaleway_run_tag(&job.run)],
         "dynamic_ip_required": true,
         "volumes": {
-            "0": {
-                "name": boot,
-                "boot": true,
-                "size": SCW_BOOT_BYTES,
-                "volume_type": "sbs_volume",
-            },
-            "1": {
-                "name": scratch,
-                "boot": false,
-                "size": SCW_VOLUME_BYTES,
-                "volume_type": "sbs_volume",
-            },
+            "0": { "size": SCW_BOOT_BYTES, "volume_type": "sbs_volume" },
+            "1": { "id": scratch, "volume_type": "sbs_volume" },
         },
     })
+}
+
+/// The Marketplace lookup of [`SCW_IMAGE`]'s SBS-root local images in `zone`.
+pub fn scaleway_image_path(zone: &str) -> String {
+    format!(
+        "/marketplace/v2/local-images?image_label={SCW_IMAGE}&zone={zone}&type={SCW_IMAGE_TYPE}&page_size=100"
+    )
+}
+
+/// From a [`scaleway_image_path`] answer, the local image ID that boots [`SCW_TYPE`] from an
+/// SBS root in `zone`.
+pub fn scaleway_local_image(answer: &Value, zone: &str) -> Option<String> {
+    answer["local_images"]
+        .as_array()?
+        .iter()
+        .filter(|image| {
+            image["label"] == SCW_IMAGE
+                && image["zone"] == zone
+                && image["type"] == SCW_IMAGE_TYPE
+                && image["compatible_commercial_types"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|t| t == SCW_TYPE))
+        })
+        .find_map(|image| image["id"].as_str().filter(|id| valid_project(id)))
+        .map(str::to_string)
+}
+
+/// The path of the Block Storage volumes in `zone`.
+pub fn scaleway_volumes_path(zone: &str) -> String {
+    format!("/block/v1/zones/{zone}/volumes")
+}
+
+/// What one Block Storage volume answer must show to be the run's empty scratch volume.
+pub fn scaleway_scratch_volume_id(
+    volume: &Value,
+    job: &JobSpec,
+    project: &str,
+    zone: &str,
+) -> Option<String> {
+    let [_, name] = scaleway_volume_names(&job.run);
+    let ok = volume["name"] == name.as_str()
+        && volume["project_id"] == project
+        && volume["zone"] == zone
+        && volume["size"] == SCW_VOLUME_BYTES;
+    ok.then(|| volume["id"].as_str().filter(|id| valid_project(id)))
+        .flatten()
+        .map(str::to_string)
 }
 
 /// The path of Scaleway's servers in `zone`.

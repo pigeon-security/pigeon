@@ -2695,9 +2695,11 @@ fn core_ingest_plans_hosts_and_estimates() {
 
     // Scaleway's bodies.
     let scw_job = inputs(&scw_acct, true, commit);
-    let server = hosts::scaleway_server_body(&scw_job, "proj-1");
+    let image = "5d2ea5a6-2b2a-4c1e-9d0b-2d7c5d1e0a11";
+    let volume = "0474092e-2f42-4b73-885c-f7061da83469";
+    let server = hosts::scaleway_server_body(&scw_job, "proj-1", image, volume);
     assert_eq!(server["commercial_type"], "POP2-4C-16G");
-    assert_eq!(server["image"], "ubuntu_noble");
+    assert_eq!(server["image"], image);
     assert_eq!(server["project"], "proj-1");
     assert_eq!(
         server["tags"],
@@ -2707,10 +2709,14 @@ fn core_ingest_plans_hosts_and_estimates() {
         hosts::scaleway_run_tag(&scw_job.run),
         hosts::scaleway_run_tag(&job.run)
     );
-    assert_eq!(server["volumes"]["0"]["boot"], true);
-    assert_eq!(server["volumes"]["1"]["boot"], false);
-    assert_eq!(server["volumes"]["1"]["size"], 200_000_000_000u64);
-    let volume = "0474092e-2f42-4b73-885c-f7061da83469";
+    // The root comes from the image at its size; the scratch volume is attached by ID.
+    assert_eq!(
+        server["volumes"],
+        json!({
+            "0": { "size": 40_000_000_000u64, "volume_type": "sbs_volume" },
+            "1": { "id": volume, "volume_type": "sbs_volume" },
+        })
+    );
     let script = hosts::scaleway_cloud_init(&scw_job, volume, src, dst);
     assert!(script.contains(&format!("mount_spool '{volume}' 200000000000")));
     assert!(script.contains("/dev/disk/by-id/scsi-0SCW_sbs_volume-"));
@@ -6646,16 +6652,12 @@ fn rotation_retains_the_bindings_for_outstanding_runs() {
     assert!(registration.change(&json!({}), Step::Finish).is_ok());
 }
 
-#[test]
-fn scaleway_owned_workflow_keeps_runner_grants_out_of_review_and_legacy_keys_out_of_guest() {
-    use pigeon_capabilities::ingest::hosts;
+fn scaleway_canary_job() -> pigeon_ingest::manifest::JobSpec {
     use pigeon_ingest::{
         archive::Limits,
         manifest::{DestSpec, JobSpec, SourceSpec},
-        scaleway,
     };
-
-    let job = JobSpec {
+    JobSpec {
         run: "scaleway-canary".into(),
         instance: "example".into(),
         source: SourceSpec::S3 {
@@ -6682,7 +6684,15 @@ fn scaleway_owned_workflow_keeps_runner_grants_out_of_review_and_legacy_keys_out
         only_over: None,
         only_keys: None,
         revalidate: false,
-    };
+    }
+}
+
+#[test]
+fn scaleway_owned_workflow_keeps_runner_grants_out_of_review_and_legacy_keys_out_of_guest() {
+    use pigeon_capabilities::ingest::hosts;
+    use pigeon_ingest::scaleway;
+
+    let job = scaleway_canary_job();
     let scoped = scaleway::owned_bootstrap(
         &job,
         "scratch-id",
@@ -6697,4 +6707,140 @@ fn scaleway_owned_workflow_keeps_runner_grants_out_of_review_and_legacy_keys_out
     assert!(reviewed.contains(scaleway::BROKER_PATH));
     assert!(!reviewed.contains("temporary-reader"));
     assert!(!reviewed.contains("temporary-writer"));
+}
+
+/// Scaleway's Instance API cannot make an empty SBS volume inline: the broker makes the
+/// scratch volume through Block Storage, owns it, then creates the server from the
+/// `instance_sbs` image with that volume attached by ID.
+#[test]
+fn scaleway_scratch_volume_is_made_and_owned_before_the_server() {
+    use pigeon_capabilities::ingest::hosts;
+    use pigeon_ingest::scaleway;
+    use serde_json::json;
+
+    let job = scaleway_canary_job();
+    let project = "bc9df11a-e8f8-44d7-86ad-0d9111122333";
+    let zone = "fr-par-1";
+    let [_, scratch_name] = scaleway::scaleway_volume_names(&job.run);
+    let tag = scaleway::scaleway_run_tag(&job.run);
+
+    // The Block Storage body: the run-owned name and tags cleanup looks up, empty at 200 GB.
+    assert_eq!(
+        scaleway::scaleway_volumes_path(zone),
+        "/block/v1/zones/fr-par-1/volumes"
+    );
+    assert_eq!(
+        scaleway::scaleway_scratch_volume_body(&job, project),
+        json!({
+            "name": scratch_name,
+            "project_id": project,
+            "from_empty": { "size": 200_000_000_000u64 },
+            "tags": ["pigeon-ingest", tag],
+        })
+    );
+
+    // Its answer is the run's scratch volume only when name, project, zone and size match.
+    let id = "0474092e-2f42-4b73-885c-f7061da83469";
+    let answer = json!({
+        "id": id, "name": scratch_name, "project_id": project, "zone": zone,
+        "size": 200_000_000_000u64, "type": "sbs_5k", "status": "creating",
+    });
+    assert_eq!(
+        scaleway::scaleway_scratch_volume_id(&answer, &job, project, zone).as_deref(),
+        Some(id)
+    );
+    for (key, value) in [
+        ("name", json!("someone-else")),
+        ("project_id", json!("00000000-0000-0000-0000-000000000000")),
+        ("zone", json!("nl-ams-1")),
+        ("size", json!(100_000_000_000u64)),
+        ("id", json!("not-a-uuid")),
+    ] {
+        let mut wrong = answer.clone();
+        wrong[key] = value;
+        assert_eq!(
+            scaleway::scaleway_scratch_volume_id(&wrong, &job, project, zone),
+            None,
+            "{key}"
+        );
+    }
+
+    // The image label resolves to the SBS local image compatible with the runner type.
+    assert_eq!(
+        scaleway::scaleway_image_path(zone),
+        "/marketplace/v2/local-images?image_label=ubuntu_noble&zone=fr-par-1&type=instance_sbs&page_size=100"
+    );
+    let sbs = "5d2ea5a6-2b2a-4c1e-9d0b-2d7c5d1e0a11";
+    let image = |id: &str, kind: &str, types: &[&str]| {
+        json!({ "id": id, "label": "ubuntu_noble", "zone": zone, "type": kind,
+            "arch": "x86_64", "compatible_commercial_types": types })
+    };
+    let listing = json!({ "local_images": [
+        image("11111111-1111-1111-1111-111111111111", "instance_local", &["POP2-4C-16G"]),
+        image("22222222-2222-2222-2222-222222222222", "instance_sbs", &["COPARM1-2C-8G"]),
+        image(sbs, "instance_sbs", &["DEV1-S", "POP2-4C-16G"]),
+    ]});
+    assert_eq!(
+        scaleway::scaleway_local_image(&listing, zone).as_deref(),
+        Some(sbs)
+    );
+    assert_eq!(scaleway::scaleway_local_image(&listing, "nl-ams-1"), None);
+    assert_eq!(scaleway::scaleway_local_image(&json!({}), zone), None);
+
+    // The server body: the SBS root from that image, no name or raw size for the scratch.
+    let server = scaleway::scaleway_server_body(&job, project, sbs, id);
+    assert_eq!(server["image"], sbs);
+    assert_eq!(
+        server["volumes"],
+        json!({
+            "0": { "size": 40_000_000_000u64, "volume_type": "sbs_volume" },
+            "1": { "id": id, "volume_type": "sbs_volume" },
+        })
+    );
+    // The bootstrap mounts that same Block Storage ID by its SBS serial.
+    let boot = scaleway::owned_bootstrap(&job, id, "{}", "{}");
+    assert!(boot.contains(&format!("mount_spool '{id}' 200000000000")));
+    assert!(boot.contains("/dev/disk/by-id/scsi-0SCW_sbs_volume-$volume_id"));
+
+    // The reviewed plan shows each provider request, without the project.
+    let reviewed = hosts::scaleway_broker_host_request(&job, "fr-par");
+    assert_eq!(
+        reviewed["provider"]["volume"]["path"],
+        "/block/v1/zones/fr-par-1/volumes"
+    );
+    assert_eq!(
+        reviewed["provider"]["volume"]["body"]["project_id"],
+        hosts::REDACTED
+    );
+    assert_eq!(
+        reviewed["provider"]["create"]["body"]["volumes"]["1"]["id"],
+        hosts::SCW_SCRATCH_PLACEHOLDER
+    );
+    assert_eq!(
+        reviewed["provider"]["image"]["path"],
+        scaleway::scaleway_image_path(zone)
+    );
+
+    // The broker's order: image, then the volume, owned in the record before the server
+    // exists and available before it is attached, then the server.
+    let broker = include_str!("../../src/data-worker/src/scaleway_compute.rs");
+    let launch = &broker[broker.find("async fn launch(").unwrap()
+        ..broker.find("async fn wait_available(").unwrap()];
+    let at = |needle: &str| {
+        launch
+            .find(needle)
+            .unwrap_or_else(|| panic!("launch no longer calls {needle}"))
+    };
+    let claimed = at("etag_does_not_match");
+    let image = at("scw_local_image(");
+    let volume = at("scw_create_volume(");
+    let owned = at("owned.volumes.push(scratch.clone())");
+    let recorded = owned + launch[owned..].find("data.put(&marker").unwrap();
+    let ready = at("wait_available(");
+    let server = at("scw_create(");
+    assert!(claimed < image && image < volume && volume < owned);
+    assert!(owned < recorded && recorded < ready && ready < server);
+    // A refused create frees the unattached volume; the record still owns its ID.
+    assert!(launch[server..].contains("ServerCreate::Refused"));
+    assert!(launch[server..].contains("scw_remove_volume(&secret, &zone, &scratch)"));
 }

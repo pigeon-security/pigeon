@@ -130,15 +130,83 @@ pub async fn check_project(secret: &str, zone: &str, project: &str) -> Result<()
         None,
     )
     .await?;
+    if status != 200 {
+        return Err(failed("Scaleway project check", status));
+    }
+    // The scratch volume is made through Block Storage: the key needs that permission too.
+    let (status, _) = http(
+        Method::Get,
+        &format!(
+            "{SCW_API}{}?project_id={project}&page_size=1",
+            hosts::scaleway_volumes_path(zone)
+        ),
+        &scw_auth(secret),
+        None,
+    )
+    .await?;
     if status == 200 {
         Ok(())
     } else {
-        Err(failed("Scaleway project check", status))
+        Err(failed("Scaleway Block Storage project check", status))
     }
 }
 
-/// Creates the server and answers the ids of its owned resources.
-pub async fn scw_create(secret: &str, zone: &str, body: &Value) -> Result<ScalewayCreated> {
+/// The `instance_sbs` local image of the runner's image label for the runner type in `zone`.
+pub async fn scw_local_image(secret: &str, zone: &str) -> Result<String> {
+    let url = format!("{SCW_API}{}", hosts::scaleway_image_path(zone));
+    let (status, body) = http(Method::Get, &url, &scw_auth(secret), None).await?;
+    if status != 200 {
+        return Err(failed_with("looking up the Scaleway image", status, &body));
+    }
+    hosts::scaleway_local_image(&parse(&body), zone)
+        .ok_or_else(|| bad("Scaleway has no SBS image of the runner's label for its type"))
+}
+
+/// Creates a Block Storage volume and answers its JSON.
+pub async fn scw_create_volume(secret: &str, zone: &str, body: &Value) -> Result<Value> {
+    let url = format!("{SCW_API}{}", hosts::scaleway_volumes_path(zone));
+    let (status, text) = http(
+        Method::Post,
+        &url,
+        &scw_auth(secret),
+        Some(("application/json", body.to_string())),
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(failed_with("creating the scratch volume", status, &text));
+    }
+    Ok(parse(&text))
+}
+
+/// A Block Storage volume's status, or none when it is gone.
+pub async fn scw_volume_status(secret: &str, zone: &str, id: &str) -> Result<Option<String>> {
+    if !scw_uuid(id) {
+        return Err(bad("the Scaleway volume id is invalid"));
+    }
+    let url = format!("{SCW_API}{}/{id}", hosts::scaleway_volumes_path(zone));
+    let (status, body) = http(Method::Get, &url, &scw_auth(secret), None).await?;
+    match status {
+        404 => Ok(None),
+        200 => Ok(Some(
+            parse(&body)["status"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string(),
+        )),
+        _ => Err(failed("reading the scratch volume", status)),
+    }
+}
+
+/// How a server create ended when Scaleway answered it.
+pub enum ServerCreate {
+    Created(ScalewayCreated),
+    /// Scaleway refused the request (a 4xx): no server was made.
+    Refused(Error),
+}
+
+/// Creates the server and answers the ids of its owned resources. An `Err` is ambiguous: a
+/// server may exist.
+pub async fn scw_create(secret: &str, zone: &str, body: &Value) -> Result<ServerCreate> {
     let url = format!("{SCW_API}{}", hosts::scaleway_servers_path(zone));
     let (s, t) = http(
         Method::Post,
@@ -147,10 +215,17 @@ pub async fn scw_create(secret: &str, zone: &str, body: &Value) -> Result<Scalew
         Some(("application/json", body.to_string())),
     )
     .await?;
+    if (400..500).contains(&s) {
+        return Ok(ServerCreate::Refused(failed_with(
+            "creating the server",
+            s,
+            &t,
+        )));
+    }
     if !(200..300).contains(&s) {
         return Err(failed_with("creating the server", s, &t));
     }
-    scw_resources(&parse(&t)["server"])
+    scw_resources(&parse(&t)["server"]).map(ServerCreate::Created)
 }
 
 fn scw_resources(server: &Value) -> Result<ScalewayCreated> {
@@ -164,12 +239,13 @@ fn scw_resources(server: &Value) -> Result<ScalewayCreated> {
         .filter(|id| scw_uuid(id))
         .map(str::to_string)
         .collect();
+    // An attached SBS volume's size is not always in the server answer: the scratch size was
+    // checked on the Block Storage answer that made it.
     let scratch = &server["volumes"]["1"];
     let scratch_attached = volumes.len() == 2
         && volumes[0] != volumes[1]
-        && scratch["size"] == hosts::SCW_VOLUME_BYTES
         && scratch["volume_type"] == "sbs_volume"
-        && scratch["boot"] == false;
+        && scratch["boot"] != true;
     let scratch_volume = scratch_attached.then(|| volumes[1].clone());
     Ok(ScalewayCreated {
         server: id.to_string(),
@@ -315,7 +391,8 @@ pub async fn scw_find_volume(
         return Err(bad("invalid Scaleway volume recovery scope"));
     }
     let url = format!(
-        "{SCW_API}/block/v1/zones/{zone}/volumes?project_id={project}&name={name}&page_size=2"
+        "{SCW_API}{}?project_id={project}&name={name}&page_size=2",
+        hosts::scaleway_volumes_path(zone)
     );
     let (status, body) = http(Method::Get, &url, &scw_auth(secret), None).await?;
     if status != 200 {
@@ -356,7 +433,7 @@ pub async fn scw_remove_volume(secret: &str, zone: &str, id: &str) -> Result<boo
     if !scw_uuid(id) {
         return Err(bad("the saved Scaleway volume id is invalid"));
     }
-    let url = format!("{SCW_API}/block/v1/zones/{zone}/volumes/{id}");
+    let url = format!("{SCW_API}{}/{id}", hosts::scaleway_volumes_path(zone));
     let (status, _) = http(Method::Delete, &url, &scw_auth(secret), None).await?;
     if status == 404 {
         return Ok(true);
