@@ -67,6 +67,7 @@ pub struct Target {
     pub repo: String,
     pub bucket: Bucket,
     pub base_url: String,
+    pub mount_directory: Option<String>,
     pub site: String,
     pub account_id: String,
     pub protected: bool,
@@ -93,6 +94,10 @@ pub fn target(record: &Value, platform_zone: &str) -> std::result::Result<Target
     let base_url = site_publish::base_url(site, platform_zone)
         .ok_or_else(|| format!("instance {id}'s site has no canonical public target"))?;
     let protected = site_publish::protected(record, site);
+    let mount_directory = site_publish::mount_prefix(&base_url)
+        .and_then(|_| site["build"].as_str())
+        .filter(|directory| *directory != ".")
+        .map(str::to_owned);
     Ok(Target {
         repo,
         account_id: account_id.into(),
@@ -102,6 +107,7 @@ pub fn target(record: &Value, platform_zone: &str) -> std::result::Result<Target
             jurisdiction: site["jurisdiction"].as_str().map(str::to_string),
         },
         base_url,
+        mount_directory,
         site: site["name"]
             .as_str()
             .ok_or_else(|| format!("instance {id}'s site has no name"))?
@@ -402,9 +408,17 @@ async fn publish(
         receipt.check_commit(&commit).map_err(bad)?;
     }
     let year = tarball::year_of(archive.mtime);
-    let s = templates::split(archive.files).map_err(bad)?;
+    let s = match t.mount_directory.as_deref() {
+        Some(directory) => templates::split_at(archive.files, directory),
+        None => templates::split(archive.files),
+    }
+    .map_err(bad)?;
     if !s.has_site_toml {
-        return Err(bad("the repository has no .pigeon/site.toml"));
+        let why = t.mount_directory.as_deref().map_or_else(
+            || "the repository has no .pigeon/site.toml".into(),
+            |directory| format!("the mounted build directory {directory} has no .pigeon/site.toml"),
+        );
+        return Err(bad(why));
     }
     let parts = templates::Parts {
         base_url: t.base_url.clone(),

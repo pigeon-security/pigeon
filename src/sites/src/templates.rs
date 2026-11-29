@@ -231,6 +231,20 @@ pub struct Split {
     pub statics: Vec<(String, Vec<u8>)>,
 }
 
+/// Read a mounted site's template and static files relative to its approved directory.
+pub fn split_at(files: Vec<(String, Vec<u8>)>, directory: &str) -> Result<Split, String> {
+    let prefix = format!("{directory}/");
+    split(
+        files
+            .into_iter()
+            .filter_map(|(name, bytes)| {
+                let relative = name.strip_prefix(&prefix)?;
+                Some((relative.to_owned(), bytes))
+            })
+            .collect(),
+    )
+}
+
 /// A repository's files (paths relative to its root) sorted by the template its
 /// `.pigeon/site.toml` names. An error when a file the template reads is not UTF-8 text.
 pub fn split(files: Vec<(String, Vec<u8>)>) -> Result<Split, String> {

@@ -3884,3 +3884,26 @@ fn mounted_publishing_checks_the_applied_access_mode_and_bucket() {
     assert!(!applied_mount_matches(&public, &site, &old));
     assert!(!applied_mount_matches(&public, &site, &Value::Null));
 }
+
+#[test]
+fn mounted_build_directory_uses_only_its_template_inputs() {
+    use crate::sites_templates::split_at;
+    let files = vec![
+        (
+            ".pigeon/site.toml".into(),
+            b"template = \"landing\"".to_vec(),
+        ),
+        (
+            "workloads/notes/.pigeon/site.toml".into(),
+            b"template = \"blog\"".to_vec(),
+        ),
+        (
+            "workloads/notes-old/.pigeon/site.toml".into(),
+            b"template = \"timeline\"".to_vec(),
+        ),
+    ];
+    let s = split_at(files.clone(), "workloads/notes").unwrap();
+    assert!(s.has_site_toml);
+    assert_eq!(s.parts.site_toml, "template = \"blog\"");
+    assert!(!split_at(files, "workloads/nope").unwrap().has_site_toml);
+}

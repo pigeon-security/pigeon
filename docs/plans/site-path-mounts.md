@@ -42,6 +42,8 @@ browser can send the path-scoped cookie for styles and images. Those pages are
 static because their sandbox disables scripts and forms. Use a dedicated
 hostname for a protected application that requires scripts.
 
-Publishers should use the declared mount base for navigation, assets, and any
-public canonical URL. Keep release object paths relative to the site. A
-mounted custom build must acknowledge the mount base.
+A mount's optional `build` field selects a directory in the approved repository.
+The directory contains its own `.pigeon/site.toml` and template inputs. Without
+`build`, Sites reads the repository root. Generated navigation and assets use the
+mount's base URL. Handwritten assets should use that base or relative links.
+Release object paths stay relative to the site.
