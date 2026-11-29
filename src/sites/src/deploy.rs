@@ -71,6 +71,7 @@ pub struct Target {
     pub site: String,
     pub account_id: String,
     pub protected: bool,
+    pub shared_sites: bool,
 }
 
 /// Reads [`Target`] from an approved record, as core's `sites_scope` answers it: the site its `publishing` profile names. Pure.
@@ -102,6 +103,7 @@ pub fn target(record: &Value, platform_zone: &str) -> std::result::Result<Target
         repo,
         account_id: account_id.into(),
         protected,
+        shared_sites: record["shared_sites"] == true,
         bucket: Bucket {
             name: bucket.to_string(),
             jurisdiction: site["jurisdiction"].as_str().map(str::to_string),
@@ -287,7 +289,10 @@ pub async fn rollback(
         )
         .await?;
     }
-    if target.protected || site_publish::mount_prefix(&target.base_url).is_some() {
+    if target.protected
+        || target.shared_sites
+        || site_publish::mount_prefix(&target.base_url).is_some()
+    {
         r2::require_private_bucket(&account, &target.bucket).await?;
     }
     site_publish::activate(&store, release).await?;
@@ -455,7 +460,7 @@ async fn publish(
         )
         .await?;
     }
-    if t.protected || site_publish::mount_prefix(&t.base_url).is_some() {
+    if t.protected || t.shared_sites || site_publish::mount_prefix(&t.base_url).is_some() {
         r2::require_private_bucket(&account, &t.bucket).await?;
     }
     publish_stage(&mut started, "storage_preflight");

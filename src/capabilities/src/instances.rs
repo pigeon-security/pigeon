@@ -626,6 +626,18 @@ async fn observe(
         }
         None => false,
     };
+    if instance.shared_sites && bucket_exists {
+        if let Some(site) = site {
+            r2::require_private_bucket(
+                account,
+                &r2::Bucket {
+                    name: site.bucket.clone(),
+                    jurisdiction: site.jurisdiction.clone(),
+                },
+            )
+            .await?;
+        }
+    }
     let mut mount_buckets = Vec::new();
     for mount in site_mount::configured(instance) {
         let bucket = r2::Bucket {
@@ -1532,6 +1544,16 @@ impl Instances {
                     }
                     let mut bindings = Vec::new();
                     if let Some(bucket) = bucket {
+                        if shared_token.is_some() {
+                            r2::require_private_bucket(
+                                account,
+                                &r2::Bucket {
+                                    name: bucket.clone(),
+                                    jurisdiction: jurisdiction.clone(),
+                                },
+                            )
+                            .await?;
+                        }
                         bindings.push(workers::Binding::R2 {
                             name: plan::SITE_BINDING.into(),
                             bucket: bucket.clone(),

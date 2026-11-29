@@ -343,3 +343,20 @@ fn shared_sites_provider_inventory_requires_confirmed_ownership_and_exact_attach
     assert!(!group.record_domain(&south.id, "south-apply", sibling, "attachment-1"));
     assert!(group.record_domain(&south.id, "south-apply", sibling, "attachment-2"));
 }
+
+#[test]
+fn shared_sites_admission_requires_the_exact_accepted_provider_administrator() {
+    use pigeon_capabilities::instances::tenancy::provider_admin;
+    use serde_json::json;
+
+    let admin = json!({"account":{"id":"tenant-account"},"status":"accepted",
+        "roles":["Super Administrator - All Privileges"]});
+    assert!(provider_admin(&json!([admin.clone()]), "tenant-account"));
+    assert!(!provider_admin(&json!([admin.clone()]), "sibling-account"));
+    let mut pending = admin.clone();
+    pending["status"] = json!("pending");
+    assert!(!provider_admin(&json!([pending]), "tenant-account"));
+    let mut editor = admin;
+    editor["roles"] = json!(["Workers Administrator"]);
+    assert!(!provider_admin(&json!([editor]), "tenant-account"));
+}

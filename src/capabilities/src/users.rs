@@ -2023,6 +2023,11 @@ impl Directory {
                 let key = instances::key(s("instance"));
                 let prior = self.setting_value(&key, t)?;
                 let current = prior.as_deref().map(Stored::parse).transpose()?;
+                if matches!(&current, Some(Stored::Record(record)) if record.shared_sites) {
+                    return Err(bad(
+                        "Shared Sites accounts do not configure Jobs in this rollout.",
+                    ));
+                }
                 let link: Option<crate::linked::Link> = self
                     .setting_value(&crate::linked::key(s("instance")), t)?
                     .filter(|text| !text.is_empty())
