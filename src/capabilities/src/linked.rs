@@ -447,6 +447,13 @@ async fn saved_link(env: &Env, instance: &str) -> Result<Option<String>> {
         .filter(|text| !text.is_empty()))
 }
 
+pub(crate) async fn unlink_digest(env: &Env, instance: &str) -> Result<Option<String>> {
+    Ok(saved_link(env, instance)
+        .await?
+        .as_deref()
+        .map(pigeon_core::oauth::hash))
+}
+
 /// The link for `instance`, if there is one.
 pub async fn link(env: &Env, instance: &str) -> Result<Option<Link>> {
     Ok(saved_link(env, instance)
@@ -516,9 +523,21 @@ fn kept_grant(instance: &str, usage: AccountUse) -> String {
 /// Unlinks only the selected instance. Revocation requires confirmed exclusive account use
 /// both before removing the exact link and immediately before the provider call.
 pub(crate) async fn forget(env: &Env, host: &str, instance: &str) -> Result<String> {
+    forget_matching(env, host, instance, None).await
+}
+
+async fn forget_matching(
+    env: &Env,
+    host: &str,
+    instance: &str,
+    expected: Option<&str>,
+) -> Result<String> {
     let Some(prior) = saved_link(env, instance).await? else {
         return Ok(format!("{instance} was not linked."));
     };
+    if expected.is_some_and(|expected| expected != pigeon_core::oauth::hash(&prior)) {
+        return Err(bad("the approved link changed; review unlink again"));
+    }
     let link: Link = serde_json::from_str(&prior)?;
     let usage = account_use(env, instance, &link.account_id)
         .await
@@ -926,8 +945,17 @@ impl Linked {
     }
 
     /// The passkey-approved unlink of this instance's exact link.
-    async fn unlink(&self, cx: &Context<'_>, instance: &str) -> Result<Value> {
-        Ok(json!({ "message": forget(cx.env, &self.host, instance).await? }))
+    async fn unlink(
+        &self,
+        cx: &Context<'_>,
+        w: &crate::console::write::Write<'_>,
+    ) -> Result<Value> {
+        let digest = w.change["link_digest"]
+            .as_str()
+            .ok_or_else(|| bad("the approved instance link is missing"))?;
+        Ok(json!({
+            "message": forget_matching(cx.env, &self.host, w.text(), Some(digest)).await?,
+        }))
     }
 
     async fn serve(&self, cx: &Context<'_>, mut req: Request) -> Result<Response> {
@@ -1160,6 +1188,10 @@ impl Capability for Linked {
     ) -> Call<'a> {
         Box::pin(async move {
             let instance = w.text();
+            if unlink_digest(cx.env, instance).await?.as_deref() != w.change["link_digest"].as_str()
+            {
+                return Err(bad("the instance link changed; review unlink again"));
+            }
             let link = link(cx.env, instance)
                 .await?
                 .ok_or_else(|| bad("this instance is already unlinked"))?;
@@ -1182,7 +1214,7 @@ impl Capability for Linked {
     ) -> Call<'a> {
         Box::pin(async move {
             match w.action.id {
-                "linked-unlink" => self.unlink(cx, w.text()).await,
+                "linked-unlink" => self.unlink(cx, w).await,
                 other => Err(bad(&format!("linked makes no write `{other}`"))),
             }
         })

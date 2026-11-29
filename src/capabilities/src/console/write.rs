@@ -1193,7 +1193,11 @@ async fn bind(
     step: Step,
 ) -> Result<(Value, Value, Value, String)> {
     let target = action.target(target).map_err(bad)?;
-    let change = action.change(change, step).map_err(bad)?;
+    let mut change = action.change(change, step).map_err(bad)?;
+    if action.id == "linked-unlink" {
+        let instance = target.as_str().unwrap_or_default();
+        change["link_digest"] = json!(crate::linked::unlink_digest(cx.env, instance).await?);
+    }
     let bound = action.bound(&change);
     let anchor = match action.policy {
         Policy::Approval => {
