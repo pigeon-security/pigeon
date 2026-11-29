@@ -128,9 +128,13 @@ impl RunGrant {
     }
 }
 
+/// A key or prefix a grant may name: at most 1024 bytes, no `.`/`..` segment, and no ASCII
+/// control character (C0 or DEL, so no CR, LF or NUL). C1 controls (U+0080 to U+009F) are
+/// allowed: keys written through Windows-1252 carry them (U+0092 for a curly apostrophe), and
+/// signed paths percent-encode every non-ASCII byte.
 pub fn valid_read_path(value: &str) -> bool {
     value.len() <= 1024
-        && !value.chars().any(char::is_control)
+        && !value.chars().any(|c| c.is_ascii_control())
         && !value
             .split('/')
             .any(|segment| matches!(segment, "." | ".."))

@@ -4762,3 +4762,30 @@ fn ingest_scaleway_connection_runs_on_the_container_when_asked() {
 /// Runs that go silent (docs/plans/ingest-stall.md).
 #[path = "ingest_stall.rs"]
 mod stall;
+
+/// A managed source key may carry C1 controls (Windows-1252 text read as Latin-1: U+0092 for a
+/// curly apostrophe), which the signed path percent-encodes; ASCII controls and dot segments are
+/// still refused.
+#[test]
+fn managed_source_keys_allow_c1_but_not_ascii_controls() {
+    use pigeon_ingest::source_credentials::valid_read_path;
+    let c1 = "jpg/Avis_de_livraison_pour_l\u{92}article_1.jpg";
+    assert!(valid_read_path(c1));
+    assert!(valid_read_path("a/\u{80}\u{9f}.txt"));
+    assert_eq!(
+        pigeon_core::s3::object_path("b", c1),
+        "/b/jpg/Avis_de_livraison_pour_l%C2%92article_1.jpg"
+    );
+    for refused in [
+        "a/line\nbreak",
+        "a/carriage\rreturn",
+        "a/nul\0",
+        "a/del\u{7f}",
+        "a/tab\t",
+        "a/../b",
+        "./b",
+    ] {
+        assert!(!valid_read_path(refused), "{refused:?}");
+    }
+    assert!(!valid_read_path(&"k".repeat(1025)));
+}
