@@ -71,16 +71,16 @@ button.tl-key:disabled { cursor: default; }
 .tl-events time { font: 400 12px/1.45 var(--tl-mono); color: var(--tl-muted); white-space: nowrap; }
 
 /* Groups: a ground over their months, a footer in the month they began, their children inside.
- * A group with children is outlined dashed in its track's colour, and the time no child covers
- * is hatched in grey; a group without children is a plain card. A nested spans track runs down the
+ * A group with children is outlined dashed in grey, and the time no child covers is finely
+ * hatched in grey (its label alone carries the track's colour); a group without children is a plain card. A nested spans track runs down the
  * right half, continuous across group edges, beneath the footers. */
 .tl-ground { margin: 4px 0 16px; border: 1px solid var(--tl-line); border-radius: 6px; background: var(--tl-surface); }
-.tl-ground:not(.tl-solo) { border: 1px dashed var(--c);
-  background: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--tl-muted) 45%, var(--tl-line-strong)) 7px 8px), var(--tl-surface); }
-.tl-edge { align-self: start; z-index: 5; height: 0; margin: 4px 6px 0; border-top: 1px dashed var(--c); pointer-events: none; }
+.tl-ground:not(.tl-solo) { border: 1px dashed var(--tl-line-strong);
+  background: repeating-linear-gradient(135deg, transparent 0 7px, var(--tl-line) 7px 8px), var(--tl-surface); }
+.tl-edge { align-self: start; z-index: 5; height: 0; margin: 4px 6px 0; border-top: 1px dashed var(--tl-line-strong); pointer-events: none; }
 .tl-gfoot { position: relative; z-index: 4; align-self: stretch; margin: 0 1px 17px; padding: 8px 12px 10px; border-radius: 0 0 5px 5px; background: var(--tl-surface); }
 .tl-gfoot:not(.tl-solo) { border-top: 1px solid var(--tl-line); }
-.tl-gfoot.tl-gap:not(.tl-solo) { background: var(--tl-raised); border-top: 1px dashed color-mix(in srgb, var(--c) 50%, var(--tl-line-strong)); }
+.tl-gfoot.tl-gap:not(.tl-solo) { background: var(--tl-raised); border-top: 1px dashed var(--tl-line-strong); }
 .tl-gfoot .lab { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; align-items: baseline; }
 .tl-gfoot .t { font-weight: 500; white-space: nowrap; }
 .tl-gfoot .r { font: 400 12px/1.45 var(--tl-mono); color: var(--tl-muted); white-space: nowrap; }
@@ -99,7 +99,11 @@ button.tl-key:disabled { cursor: default; }
 .tl-bar .r { font: 400 11px/1.35 var(--tl-mono); color: var(--tl-muted); white-space: nowrap; }
 .tl-bar.short .lab { padding: 3px 8px; }
 .tl-bar.short .sub, .tl-bar.short .r { display: none; }
-.tl-child { z-index: 1; margin: 10px 10px 4px; border-left-width: 1px; }
+.tl-child { z-index: 1; margin: 10px 10px 4px; border-left: 1px solid var(--tl-line); }
+.tl-child .lab { grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; row-gap: 6px; align-items: baseline; padding: 8px 12px; }
+.tl-child .t { font-weight: 500; }
+.tl-child .r { grid-column: 2; grid-row: 1; font-size: 12px; }
+.tl-child .sub, .tl-child .cl { grid-column: 1 / -1; }
 .tl-child.tl-l:not(.tl-full) { margin-right: calc(50% + 2px); }
 .tl-nest { margin: 4px 10px 4px calc(50% + 2px); border: 0; border-left: 3px solid var(--c); border-radius: 3px; background: color-mix(in srgb, var(--c) 12%, var(--tl-surface)); }
 .tl-nest.tl-full { margin-left: 10px; }

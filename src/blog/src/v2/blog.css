@@ -29,7 +29,7 @@
   }
 }
 /* The timeline follows the blog's palette: names in the accent, posts orange, places green. */
-.b2 .tl { --tl-bg: var(--bg); --tl-accent: var(--accent); --tl-orange: var(--orange); --tl-green: var(--green); --tl-multi: var(--ink); }
+.b2 .tl { --tl-bg: var(--bg); --tl-accent: var(--accent); --tl-orange: var(--orange); --tl-green: var(--green); --tl-multi: var(--accent); }
 
 *, *::before, *::after { box-sizing: border-box; }
 html { background: var(--bg); }

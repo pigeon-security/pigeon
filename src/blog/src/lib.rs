@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 pub const TEMPLATE: &str = "blog@2";
 
 /// The newest exact version this build carries. A deploy records the one it used.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.0.1";
 
 /// `blog@1`'s name.
 pub const TEMPLATE_V1: &str = "blog@1";
@@ -137,6 +137,12 @@ pub struct Change {
 
 /// The template's changelog, newest first.
 pub const CHANGELOG: &[Change] = &[
+    Change {
+        version: "2.0.1",
+        breaking: false,
+        summary: "A month with more than one thing on the timeline is marked in the accent colour; carries timeline@1 1.0.1 (quieter group outline and hatching, plainer name boxes).",
+        migration: None,
+    },
     Change {
         version: "2.0.0",
         breaking: true,

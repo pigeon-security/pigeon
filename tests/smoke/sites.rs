@@ -899,7 +899,7 @@ fn blog2_renders_hero_and_timeline() {
 
     let input = blog2_site();
     let out = render(&input).expect("renders");
-    assert_eq!((out.template, out.version), ("blog@2", "2.0.0"));
+    assert_eq!((out.template, out.version), ("blog@2", "2.0.1"));
     assert_eq!(out.digest, pigeon_blog::digest());
     assert_eq!(render(&input).unwrap(), out, "the same bytes");
     for p in [
@@ -1052,7 +1052,7 @@ fn blog2_renders_hero_and_timeline() {
         pinned("^1")
             .unwrap_err()
             .iter()
-            .any(|p| p.message.contains("blog@2 versions 2.0.0")
+            .any(|p| p.message.contains("blog@2 versions 2.0.1")
                 && p.message.contains("pin allows none"))
     );
 
@@ -1060,14 +1060,14 @@ fn blog2_renders_hero_and_timeline() {
     let t = &pigeon_blog::TEMPLATES;
     assert_eq!(
         (t[0].name, t[0].version, t[1].name, t[1].version),
-        ("blog@2", "2.0.0", "blog@1", "1.0.0")
+        ("blog@2", "2.0.1", "blog@1", "1.0.0")
     );
     assert_eq!(
         pigeon_blog::template_digest(&t[0]),
-        "962622668de7d028bcaa8e56609cd167d1715f01442ea43aef72d25e36ac1cf9",
+        "5ffa26ab828d6fa26dcee2a13003f08dcdf40d849c177d404f35179671cb99a3",
         "blog@2 changed its files: add a version and a CHANGELOG line in src/blog/src/lib.rs, then pin its digest here"
     );
-    let c = &pigeon_blog::CHANGELOG[0];
+    let c = &pigeon_blog::CHANGELOG[1];
     assert!(
         c.version == "2.0.0"
             && c.breaking
@@ -1126,7 +1126,7 @@ fn blog2_renders_hero_and_timeline() {
         commit_year: with.commit_year,
         ..s.parts
     };
-    let via = crate::sites_templates::render(&parts, &|t, v| t == Template::Blog && v == "2.0.0")
+    let via = crate::sites_templates::render(&parts, &|t, v| t == Template::Blog && v == "2.0.1")
         .expect("renders");
     assert_eq!(
         (via.kind, via.template, via.files),
@@ -1455,7 +1455,7 @@ child_label = "Common name"
     );
     assert!(!html.contains("<span>November</span>"));
     // The group's word replaces an equal sublabel; a solo group still shows it.
-    assert!(html.contains("<span class=\"t\">Sam Placeholder</span><span class=\"r\">2016 – now</span><span class=\"gl\">Legal name</span>"), "{html}");
+    assert!(html.contains("<span class=\"t\">Sam Placeholder</span><span class=\"r\">2016 – present</span><span class=\"gl\">Legal name</span>"), "{html}");
     assert!(html.contains("<span class=\"t\">Robin Sample</span><span class=\"r\">Mar 2012 – Nov 2016</span><span class=\"gl\">Legal name</span>"));
     assert!(pigeon_timeline::CSS.contains(".tl-gfoot:not(.tl-solo) .gl { color: var(--c); }"));
     let ps = parse(
@@ -3091,10 +3091,11 @@ fn timeline_renders_rows_tracks_and_privacy() {
     assert!(html.contains("title=\"Mill Lane lock-up · Exampleton · Nov 2016 – Jan 2021\""));
     assert!(html.contains("data-hand=\"1\""));
     assert!(html.contains("class=\"tl-ground tl-gap tl-c-pink\""));
-    // A group with children: outlined dashed in its colour, the time no child covers hatched;
+    // A group with children: outlined dashed in grey, the time no child covers finely hatched;
     // a group without children: a plain card.
     assert!(
-        pigeon_timeline::CSS.contains(".tl-ground:not(.tl-solo) { border: 1px dashed var(--c);")
+        pigeon_timeline::CSS
+            .contains(".tl-ground:not(.tl-solo) { border: 1px dashed var(--tl-line-strong);")
     );
     assert!(pigeon_timeline::CSS.contains("repeating-linear-gradient(135deg, transparent 0 7px,"));
     assert!(html.contains("class=\"tl-ground tl-solo tl-c-pink\""));
@@ -3341,7 +3342,7 @@ fn timeline_template_renders_a_site() {
     use pigeon_timeline::{render, render_pinned};
 
     let out = render(&timeline_site()).expect("renders");
-    assert_eq!((out.template, out.version), ("timeline@1", "1.0.0"));
+    assert_eq!((out.template, out.version), ("timeline@1", "1.0.1"));
     assert_eq!(out.digest, pigeon_timeline::digest());
     assert_eq!(render(&timeline_site()), Ok(out.clone()), "pure");
     assert_eq!(
@@ -3440,11 +3441,11 @@ fn timeline_template_renders_a_site() {
             .message
             .contains("carries no timeline@2")
     );
-    let pinned = render_pinned(&timeline_site(), &|v| v == "1.0.1").unwrap_err();
+    let pinned = render_pinned(&timeline_site(), &|v| v == "1.0.2").unwrap_err();
     assert!(
         pinned[0]
             .message
-            .contains("carries timeline@1 versions 1.0.0; the instance's pin allows none")
+            .contains("carries timeline@1 versions 1.0.1; the instance's pin allows none")
     );
     let mut named = timeline_site();
     named.site_toml = named
@@ -3470,8 +3471,8 @@ fn timeline_template_renders_a_site() {
     // The digest covers every file the template serves as it is, tied to its version here: a
     // change to the stylesheet or script is a new version with a changelog line.
     let pinned = [(
-        "1.0.0",
-        "be9cc076585508f8324c5471bb7c9dd5d39f18f62236c1c76a120574b2b6aff1",
+        "1.0.1",
+        "353faa127d64a4dd5650c0512d65c9edfa6a920ad644d8e804246b2d5c0b7dfc",
     )];
     assert_eq!(pigeon_timeline::TEMPLATES.len(), pinned.len());
     for (t, (version, digest)) in pigeon_timeline::TEMPLATES.iter().zip(pinned) {
@@ -3556,11 +3557,11 @@ fn sites_template_dispatch_timeline() {
         commit: site.commit.clone(),
         ..s.parts
     };
-    let only = |t: Template, v: &str| t == Template::Timeline && v == "1.0.0";
+    let only = |t: Template, v: &str| t == Template::Timeline && v == "1.0.1";
     let out = render(&parts, &only).expect("renders");
     assert_eq!(
         (out.kind, out.template, out.version),
-        (Template::Timeline, "timeline@1", "1.0.0")
+        (Template::Timeline, "timeline@1", "1.0.1")
     );
     assert_eq!(out.renderer_digest, pigeon_timeline::renderer_digest());
     let alone = pigeon_timeline::render(&pigeon_timeline::Input {

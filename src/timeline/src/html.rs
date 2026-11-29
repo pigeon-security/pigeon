@@ -52,6 +52,12 @@ fn attr(s: &str, redact: &Option<String>) -> String {
 /// A span's dates for people: `Jul – Sep 2015`, `Mar 2015 – Jan 2016`, `2012 – now`,
 /// `until 2006`; years only when it hides its months.
 pub(crate) fn range(s: &Span) -> String {
+    range_open(s, "now")
+}
+
+/// [`range`], with `open` as the word for an ongoing end: `now` for a span, `present` for a
+/// group, nothing (`2026 –`) for a group's child.
+fn range_open(s: &Span, open: &str) -> String {
     let h = s.hide_month;
     match (s.from, s.to) {
         (Some(f), Some(t)) => {
@@ -66,7 +72,7 @@ pub(crate) fn range(s: &Span) -> String {
                 format!("{a} – {b}")
             }
         }
-        (Some(f), None) => format!("{} – now", f.text(h)),
+        (Some(f), None) => format!("{} – {open}", f.text(h)).trim_end().to_string(),
         (None, Some(t)) => format!("until {}", t.text(h)),
         (None, None) => String::new(),
     }
@@ -112,7 +118,11 @@ fn same(a: &str, b: &str) -> bool {
 /// with its class); and the same as one line for `title`. The sublabel is left out when it
 /// says what the word says.
 fn label(s: &Span, kind: Option<(&str, &str)>) -> (String, String) {
-    let r = range(s);
+    let r = match kind {
+        Some(("gl", _)) => range_open(s, "present"),
+        Some(("cl", _)) => range_open(s, ""),
+        _ => range(s),
+    };
     let sub = s
         .sublabel
         .as_deref()

@@ -41,7 +41,7 @@ pub use model::{
 pub const TEMPLATE: &str = "timeline@1";
 
 /// The newest exact version this build carries. A deploy records the one it used.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.0.1";
 
 /// Where a `timeline@1` repository keeps its timeline.
 pub const DATA: &str = "content/timeline.toml";
@@ -151,12 +151,20 @@ pub struct Change {
 }
 
 /// The template's changelog, newest first.
-pub const CHANGELOG: &[Change] = &[Change {
-    version: "1.0.0",
-    breaking: false,
-    summary: "The first version: one timeline from content/timeline.toml (events, spans and groups of spans with optional group and child labels, fixed and switchable tracks, hidden months and redactions), readable with no script.",
-    migration: None,
-}];
+pub const CHANGELOG: &[Change] = &[
+    Change {
+        version: "1.0.1",
+        breaking: false,
+        summary: "Quieter groups: a grey dashed outline and fine grey hatching; child spans drop their coloured edge and put the label and years on one line; an open group ends \"present\" and an open child shows only its start and a dash.",
+        migration: None,
+    },
+    Change {
+        version: "1.0.0",
+        breaking: false,
+        summary: "The first version: one timeline from content/timeline.toml (events, spans and groups of spans with optional group and child labels, fixed and switchable tracks, hidden months and redactions), readable with no script.",
+        migration: None,
+    },
+];
 
 /// What a deploy hands the renderer.
 #[derive(Clone, Debug, Default)]
