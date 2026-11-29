@@ -159,10 +159,12 @@ impl Stages {
         }
     }
 
-    /// What the counters say now, for a session of `elapsed_ms` on `threads` worker threads.
-    pub fn snapshot(&self, threads: u32, elapsed_ms: u64) -> Timings {
+    /// What the counters say now, for a session of `elapsed_ms` of a job of `threads` run on
+    /// `workers` worker threads.
+    pub fn snapshot(&self, threads: u32, workers: u32, elapsed_ms: u64) -> Timings {
         let mut t = Timings {
             threads,
+            workers,
             elapsed_ms,
             list: self.time(Stage::List),
             source_open: self.time(Stage::SourceOpen),
@@ -185,7 +187,7 @@ impl Stages {
             worker_busy_share: 0.0,
             bottleneck: String::new(),
         };
-        let workers = [
+        let stages = [
             ("source_open", t.source_open.ms),
             ("source_read", t.source_read.ms),
             ("spool_write", t.spool_write.ms),
@@ -193,12 +195,12 @@ impl Stages {
             ("upload", t.upload.ms),
             ("archive_walk", t.archive_walk.ms),
         ];
-        let busy: u64 = workers.iter().map(|(_, ms)| ms).sum();
-        let capacity = u64::from(threads.max(1)).saturating_mul(elapsed_ms);
+        let busy: u64 = stages.iter().map(|(_, ms)| ms).sum();
+        let capacity = u64::from(workers.max(1)).saturating_mul(elapsed_ms);
         if capacity > 0 {
             t.worker_busy_share = busy as f64 / capacity as f64;
         }
-        if let Some((name, ms)) = workers.iter().max_by_key(|(_, ms)| *ms)
+        if let Some((name, ms)) = stages.iter().max_by_key(|(_, ms)| *ms)
             && *ms > 0
         {
             t.bottleneck = (*name).to_string();
@@ -272,6 +274,10 @@ fn max_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timings {
     pub threads: u32,
+    /// Worker threads run: more than `threads` when small objects may use extra ones
+    /// (docs/plans/ingest-fast-small.md, slice 2b). `worker_busy_share` is over these.
+    #[serde(default)]
+    pub workers: u32,
     pub elapsed_ms: u64,
     pub list: StageTime,
     pub source_open: StageTime,
@@ -315,6 +321,7 @@ impl Timings {
     /// the worse).
     pub fn merge(&mut self, other: &Timings) {
         self.threads += other.threads;
+        self.workers += other.workers;
         self.elapsed_ms = self.elapsed_ms.max(other.elapsed_ms);
         for (a, b) in [
             (&mut self.list, &other.list),

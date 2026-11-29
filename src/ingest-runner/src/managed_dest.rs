@@ -45,8 +45,8 @@ impl ManagedDest {
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(20))
                 .timeout(Duration::from_secs(90))
-                .max_idle_connections(256)
-                .max_idle_connections_per_host(128)
+                .max_idle_connections(2 * crate::POOL_PER_HOST)
+                .max_idle_connections_per_host(crate::POOL_PER_HOST)
                 .build(),
             parts: Default::default(),
         })

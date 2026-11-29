@@ -3031,6 +3031,94 @@ fn ingest_multipart_chain_refuses_parts_that_do_not_follow() {
     assert!(old.completion_xml().is_some());
 }
 
+/// Counts the opens in progress at once: each waits until `target` are in progress together, or
+/// `wait` passes, once, so the peak shows how many reads the engine runs at once.
+struct Crowd<'a> {
+    inner: &'a MemSource,
+    target: usize,
+    wait: std::time::Duration,
+    /// Opens in progress, the most at once, and whether the meeting is over.
+    now: Mutex<(usize, usize, bool)>,
+    met: std::sync::Condvar,
+}
+
+impl Source for Crowd<'_> {
+    fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error> {
+        self.inner.list(after, token)
+    }
+    fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+        let mut now = self.now.lock().unwrap();
+        now.0 += 1;
+        now.1 = now.1.max(now.0);
+        if now.0 >= self.target {
+            now.2 = true;
+            self.met.notify_all();
+        }
+        let deadline = std::time::Instant::now() + self.wait;
+        while !now.2 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                // Once is enough: the rest of the run goes at full speed.
+                now.2 = true;
+                self.met.notify_all();
+                break;
+            }
+            now = self.met.wait_timeout(now, left).unwrap().0;
+        }
+        now.0 -= 1;
+        drop(now);
+        self.inner.open(key)
+    }
+}
+
+/// docs/plans/ingest-fast-small.md, slice 2b: a job of 4 threads reads 16 small objects at once
+/// (latency bound: they need no more CPU or memory), but still no more than 4 over
+/// `SMALL_BYTES`; the report and the blobs stored are the serial engine's.
+#[test]
+fn ingest_small_objects_use_extra_workers_and_big_ones_do_not() {
+    use pigeon_ingest::engine::{SMALL_BYTES, workers};
+    assert_eq!(workers(1), 1);
+    assert_eq!(workers(4), 16);
+    assert_eq!(workers(64), 256);
+    assert_eq!(workers(256), 256);
+    // Small ones meet 16 at once; big ones wait a moment for a fifth that never comes.
+    for (count, size, target, wait_ms, peak) in [
+        (64, 2_000, 16, 2_000, 16),
+        (16, SMALL_BYTES as usize + 1, 5, 300, 4),
+    ] {
+        let objs: BTreeMap<String, Vec<u8>> = (0..count)
+            .map(|i| {
+                let mut body = vec![b'x'; size];
+                body[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                (format!("s/{i:04}"), body)
+            })
+            .collect();
+        let inner = MemSource {
+            objs,
+            page: 1000,
+            jitter_us: 0,
+        };
+        let crowd = Crowd {
+            inner: &inner,
+            target,
+            wait: std::time::Duration::from_millis(wait_ms),
+            now: Mutex::new((0, 0, false)),
+            met: std::sync::Condvar::new(),
+        };
+        let parallel = MemDest::default();
+        let report = go(&job("burst", false, 4), &crowd, &parallel);
+        assert_eq!(crowd.now.lock().unwrap().1, peak, "objects of {size} bytes");
+        let serial = MemDest::default();
+        let alone = go(&job("burst", false, 1), &inner, &serial);
+        assert_eq!(report.counters.listed, count as u64);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            serde_json::to_value(&alone).unwrap()
+        );
+        assert_eq!(stored(&parallel, "blobs/"), stored(&serial, "blobs/"));
+    }
+}
+
 /// A change another request makes to a [`MemSlot`].
 type SlotHook = Box<dyn FnOnce(&MemSlot)>;
 

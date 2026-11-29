@@ -10,9 +10,9 @@ parts), [ingest-retry.md](ingest-retry.md) (5xx and transport retries),
 
 | Slice | What | Needs | State |
 | --- | --- | --- | --- |
-| 1 | A `multipart-start` that finds its slot left starting reclaims it after a lease; the runner waits a pending initiation out | Data Worker (willowgraysen plan/apply, no run live) + runner image | built, landing |
-| 2a | Connection reuse: the runner's B2 and Data Worker agents keep and pool connections sized to the thread count | runner image | planned |
-| 2b | More threads when recent objects are small and CPU idle, bounded in memory and large files in flight | runner image | planned |
+| 1 | A `multipart-start` that finds its slot left starting reclaims it after a lease; the runner waits a pending initiation out | Data Worker (willowgraysen plan/apply, no run live) + runner image | landing (`1SnBAKZQN7kB8FQM`) |
+| 2a | Connection reuse: checked (already pooled); pools sized to the most worker threads | runner image | built, lands with 2b |
+| 2b | Up to 4× worker threads (256 at most) for objects up to 256 KiB; bigger ones keep the job's threads and window | runner image | built, landing |
 | 2c | `put-many`: several small payloads in one signed Data Worker request, per-item results, fallback to single puts | Data Worker + runner image | planned |
 
 ## Why
@@ -75,3 +75,45 @@ charge free the slot.
 a new runner image and its approved pin. Either half alone is safe: an older runner gets the
 reclaim on its next start after the lease; a newer runner against an older Data Worker waits
 ~52 s and then fails as before.
+
+## Slice 2a: connection reuse (checked)
+
+The runner's four ureq agents (the S3 client, the Data Worker destination, the owning-account
+signer and the signed downloads) already keep idle connections per host, and every hot path
+reads its reply to the end, which is when ureq hands a connection back. ureq's TLS config is
+one process-wide rustls config, so TLS sessions resume. Measured against a local server
+(64 threads, 3,200 small POSTs, a fifth of them refused with 404, same agent settings):
+64 connections with the pool, 65 when refused replies are dropped unread, 1,198 with ureq's
+default of one idle connection. So the ~0.7 s per tiny file is the round trips themselves, not
+handshakes.
+
+The one change: each agent kept at most 128 idle connections per host, fewer than the 256
+worker threads slice 2b can run, so past 128 threads connections would be closed and reopened.
+The pools are now sized to `engine::MAX_THREADS` per host (twice that in all).
+
+## Slice 2b: more workers for small objects
+
+The parallel engine runs `workers(threads)` = 4 × the job's threads (256 at most) worker
+threads. The job's threads still bound everything that costs CPU, memory or bandwidth:
+
+- A read or upload of an object over `SMALL_BYTES` (256 KiB) holds one of `threads` gate
+  permits, so those run at most `threads` at once as before; small ones need none.
+- The window of objects holding resources grows to `workers × 4`, but objects over
+  `SMALL_BYTES` may fill only `threads × 4` of it, as before; large ones (over one multipart
+  part) stay bounded at 8. The memory budget, the spool and archive members' credits are as
+  before.
+- Archive walks need no permit (one runs at a time), so a member's upload never waits on a walk
+  holding one.
+
+So a stretch of ~2 KB files keeps four times as many round trips in flight from one container
+(64 threads → 256 workers), where CPU was ~8 % and memory per small object is a few KB.
+`timings.workers` reports the workers run, and `worker_busy_share` is over them. The Data
+Worker sees up to four times the requests per container: with many shards it saturates sooner
+(8 shards at 512 threads already showed upload p95 5 s); the 5xx/transport retries absorb that,
+and slice 2c cuts its requests.
+
+**Tests.** `ingest_small_objects_use_extra_workers_and_big_ones_do_not`: a job of 4 threads has
+16 small objects open at once, but never a fifth object over `SMALL_BYTES`; the report and blobs
+equal the serial engine's. The existing serial/parallel equivalence tests run at 256 workers.
+
+**Going live.** A new runner image and its approved pin.

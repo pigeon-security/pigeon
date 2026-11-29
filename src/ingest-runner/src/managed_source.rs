@@ -42,7 +42,7 @@ pub struct ManagedSource {
     batches: AtomicBool,
 }
 
-/// An agent that keeps up to 128 idle connections per host for the engine's threads (ureq keeps
+/// An agent that keeps an idle connection per host for each of the engine's threads (ureq keeps
 /// one by default, so most requests would open a new TLS connection).
 fn agent(read: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -50,8 +50,8 @@ fn agent(read: Duration) -> ureq::Agent {
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(read)
         .timeout_write(read)
-        .max_idle_connections(256)
-        .max_idle_connections_per_host(128)
+        .max_idle_connections(2 * crate::POOL_PER_HOST)
+        .max_idle_connections_per_host(crate::POOL_PER_HOST)
         .build()
 }
 

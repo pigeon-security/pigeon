@@ -5,6 +5,12 @@
 
 pub use pigeon_ingest;
 
+/// Idle connections each HTTP agent keeps per host: one for every worker thread the engine may
+/// run, so a thread finds a connection (and its TLS session) to reuse rather than opening one
+/// for each request (docs/plans/ingest-fast-small.md, slice 2a). ureq keeps one by default.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const POOL_PER_HOST: usize = pigeon_ingest::engine::MAX_THREADS;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod app;
 #[cfg(not(target_arch = "wasm32"))]

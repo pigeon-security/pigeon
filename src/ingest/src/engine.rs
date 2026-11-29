@@ -415,7 +415,25 @@ pub const LARGE_BYTES: u64 = crate::immutable_multipart::PART_BYTES;
 /// Most large objects staged or uploading at once.
 const MAX_LARGE: usize = 8;
 /// Most worker threads.
-const MAX_THREADS: usize = 256;
+pub const MAX_THREADS: usize = 256;
+/// Objects up to this size are small: reading and uploading one is a few round trips and
+/// almost no bytes, so its time is latency, not CPU, memory or bandwidth.
+pub const SMALL_BYTES: u64 = 256 * 1024;
+/// Worker threads the parallel engine runs per job thread, up to [`MAX_THREADS`]. The job's
+/// `threads` bound the objects over [`SMALL_BYTES`] in flight as before; the extra threads only
+/// add room for small ones, so a stretch of tiny files keeps more round trips in flight
+/// (docs/plans/ingest-fast-small.md, slice 2b).
+const SMALL_BURST: usize = 4;
+
+/// Worker threads the engine runs for a job of `threads` ([`SMALL_BURST`]); one when serial.
+pub fn workers(threads: u32) -> usize {
+    let threads = (threads as usize).min(MAX_THREADS);
+    if threads > 1 {
+        (threads * SMALL_BURST).clamp(threads, MAX_THREADS)
+    } else {
+        1
+    }
+}
 /// Most blob keys in one batched existence check.
 const HEAD_BATCH: usize = 500;
 /// Most existence-check threads (and batches in flight) of the parallel engine.
@@ -1144,6 +1162,57 @@ impl Credits {
     }
 }
 
+/// Room for the job's own `threads` among the [`workers`]: a read or upload of an object over
+/// [`SMALL_BYTES`] holds one, so those run at most `threads` at once, as before the extra
+/// workers; small ones need none. A walk needs none either (one runs at a time), so a member's
+/// upload never waits on a walk holding room.
+struct Gate {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Gate {
+    fn new(room: usize) -> Self {
+        Self {
+            free: Mutex::new(room.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Runs `f`, holding room when `big`; none when the run is cancelled while it waits.
+    fn run<T>(&self, big: bool, cancel: &AtomicBool, f: impl FnOnce() -> T) -> Option<T> {
+        if !big {
+            return Some(f());
+        }
+        {
+            let mut free = self.free.lock().ok()?;
+            while *free == 0 {
+                if cancel.load(Ordering::SeqCst) {
+                    return None;
+                }
+                free = self
+                    .freed
+                    .wait_timeout(free, Duration::from_millis(100))
+                    .ok()?
+                    .0;
+            }
+            *free -= 1;
+        }
+        // Given back even if `f` panics (it is caught by the caller's `unpanicked`).
+        struct Back<'g>(&'g Gate);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut free) = self.0.free.lock() {
+                    *free += 1;
+                }
+                self.0.freed.notify_one();
+            }
+        }
+        let _back = Back(self);
+        Some(f())
+    }
+}
+
 /// The walk of one listed archive, on a worker thread (docs/plans/ingest-archives.md): the
 /// extraction and hashing of [`Engine::open_zip`], in the same order and charging the same
 /// [`Budget`], with each member sent to the coordinator to be decided instead of decided here.
@@ -1375,6 +1444,7 @@ fn worker(
     done: mpsc::Sender<Done>,
     cancel: &AtomicBool,
     credits: &Credits,
+    gate: &Gate,
 ) {
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -1386,10 +1456,14 @@ fn worker(
         };
         let Ok(task) = task else { return };
         let out = match task {
-            Task::Stage { seq, key, size } => Done::Staged {
-                seq,
-                result: retry(|| unpanicked("reading the object", || stage(r, sh, &key, size))),
-            },
+            Task::Stage { seq, key, size } => {
+                let Some(result) = gate.run(size > SMALL_BYTES, cancel, || {
+                    retry(|| unpanicked("reading the object", || stage(r, sh, &key, size)))
+                }) else {
+                    return;
+                };
+                Done::Staged { seq, result }
+            }
             Task::Put {
                 id,
                 key,
@@ -1398,9 +1472,13 @@ fn worker(
                 reopen,
                 keep,
             } => {
-                let result = unpanicked("uploading the object", || {
-                    put(r, sh, &key, &mut file, &metrics, reopen.as_deref())
-                });
+                let Some(result) = gate.run(metrics.size > SMALL_BYTES, cancel, || {
+                    unpanicked("uploading the object", || {
+                        put(r, sh, &key, &mut file, &metrics, reopen.as_deref())
+                    })
+                }) else {
+                    return;
+                };
                 Done::Put {
                     id,
                     result,
@@ -1461,6 +1539,8 @@ struct Slots {
     active: HashSet<u64>,
     /// The large ones among them.
     large: HashSet<u64>,
+    /// The ones over [`SMALL_BYTES`] (the large ones included).
+    big: HashSet<u64>,
 }
 
 impl Slots {
@@ -1468,6 +1548,7 @@ impl Slots {
     fn release(&mut self, seq: u64) {
         self.active.remove(&seq);
         self.large.remove(&seq);
+        self.big.remove(&seq);
     }
 }
 
@@ -2691,6 +2772,7 @@ impl<'r, 'a> Engine<'r, 'a> {
     fn coordinate(
         &mut self,
         window: usize,
+        big_window: usize,
         large: usize,
         backlog: usize,
         tasks: mpsc::Sender<Task>,
@@ -2805,6 +2887,11 @@ impl<'r, 'a> Engine<'r, 'a> {
                 if is_large && flow.slots.large.len() >= large {
                     break;
                 }
+                // Only small objects use the room past the job's own window.
+                let is_big = obj.size > SMALL_BYTES;
+                if is_big && flow.slots.big.len() >= big_window {
+                    break;
+                }
                 flow.tasks
                     .send(Task::Stage {
                         seq,
@@ -2815,6 +2902,9 @@ impl<'r, 'a> Engine<'r, 'a> {
                 flow.slots.active.insert(seq);
                 if is_large {
                     flow.slots.large.insert(seq);
+                }
+                if is_big {
+                    flow.slots.big.insert(seq);
                 }
                 unsent.pop_front();
             }
@@ -2900,8 +2990,9 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
     }
 
-    /// [`Engine::drive`] over `threads` worker threads.
+    /// [`Engine::drive`] for a job of `threads`, over [`workers`] worker threads.
     fn drive_parallel(&mut self, threads: usize) -> Result<bool, Error> {
+        let workers = workers(threads as u32);
         let r = self.r;
         let after = self.after_key.clone();
         let (task_tx, task_rx) = mpsc::channel::<Task>();
@@ -2911,18 +3002,20 @@ impl<'r, 'a> Engine<'r, 'a> {
         let (page_tx, page_rx) = mpsc::sync_channel::<Listed>(1);
         let (lookup_tx, lookup_rx) = mpsc::channel::<Vec<String>>();
         let lookup_rx = Mutex::new(lookup_rx);
-        let lookup_threads = (threads / 8).clamp(2, MAX_LOOKUPS);
+        let lookup_threads = (workers / 8).clamp(2, MAX_LOOKUPS);
         let cancel = AtomicBool::new(false);
         let sh = self.sh;
-        let window = threads * WINDOW_PER_THREAD;
+        let window = workers * WINDOW_PER_THREAD;
+        let big_window = threads * WINDOW_PER_THREAD;
         let large = (threads / 4).clamp(1, MAX_LARGE);
-        // Archive members extracted and not yet finished share the window's bounds.
-        let credits = Credits::new(window, large);
+        // Archive members extracted and not yet finished share the job's window's bounds.
+        let credits = Credits::new(big_window, large);
+        let gate = Gate::new(threads);
         std::thread::scope(|scope| {
-            for _ in 0..threads {
+            for _ in 0..workers {
                 let done = done_tx.clone();
-                let (tasks, cancel, credits) = (&task_rx, &cancel, &credits);
-                scope.spawn(move || worker(r, sh, tasks, done, cancel, credits));
+                let (tasks, cancel, credits, gate) = (&task_rx, &cancel, &credits, &gate);
+                scope.spawn(move || worker(r, sh, tasks, done, cancel, credits, gate));
             }
             for _ in 0..lookup_threads {
                 let done = done_tx.clone();
@@ -2976,6 +3069,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             };
             let ended = self.coordinate(
                 window,
+                big_window,
                 large,
                 (threads * BACKLOG_PER_THREAD).min(MAX_BACKLOG),
                 task_tx,
@@ -3030,10 +3124,11 @@ impl<'r, 'a> Engine<'r, 'a> {
     fn timings(&self) -> crate::timing::Timings {
         let r = self.r;
         let elapsed = r.clock.now_us().saturating_sub(self.started_us) / 1000;
-        let mut t = self
-            .sh
-            .stages
-            .snapshot(r.job.threads.clamp(1, MAX_THREADS as u32), elapsed);
+        let mut t = self.sh.stages.snapshot(
+            r.job.threads.clamp(1, MAX_THREADS as u32),
+            workers(r.job.threads) as u32,
+            elapsed,
+        );
         t.parts_in_flight_max = r.dest.parts_in_flight_max();
         t
     }

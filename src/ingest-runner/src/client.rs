@@ -52,8 +52,8 @@ impl Client {
             .timeout_read(Duration::from_secs(300))
             .timeout_write(Duration::from_secs(300))
             // Keep connections for the engine's worker threads (docs/plans/ingest-throughput.md).
-            .max_idle_connections(256)
-            .max_idle_connections_per_host(128)
+            .max_idle_connections(2 * crate::POOL_PER_HOST)
+            .max_idle_connections_per_host(crate::POOL_PER_HOST)
             .build();
         Self {
             endpoint: Endpoint {
