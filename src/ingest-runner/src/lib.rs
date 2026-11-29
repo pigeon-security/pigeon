@@ -26,6 +26,8 @@ mod r2;
 #[cfg(not(target_arch = "wasm32"))]
 mod s3_source;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod source_signing;
+#[cfg(not(target_arch = "wasm32"))]
 mod spool;
 
 #[cfg(not(target_arch = "wasm32"))]

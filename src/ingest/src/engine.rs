@@ -50,6 +50,10 @@ pub trait Source: Sync {
     fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error>;
     /// The object's bytes, streamed.
     fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error>;
+    /// Diagnostics provided by sources with separate URL-signing and download phases.
+    fn managed_source_timings(&self) -> Option<crate::timing::ManagedSourceTimings> {
+        None
+    }
     /// The object's bytes from `offset` on, streamed: how a read that stalled or broke part way
     /// through a large object carries on (docs/plans/ingest-stall.md). A source without ranged
     /// reads answers [`Error::NotBuilt`] past offset 0, and such a read starts over instead.
@@ -3130,6 +3134,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             elapsed,
         );
         t.parts_in_flight_max = r.dest.parts_in_flight_max();
+        t.managed_source = r.source.managed_source_timings();
         t
     }
 

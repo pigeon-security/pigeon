@@ -39,9 +39,21 @@ pub enum Stage {
     /// An archive's walk waiting: for room for another member, or for whether to open a
     /// nested zip.
     ArchiveWait,
+    /// Acquiring a signed source URL, including any queue wait and signing request.
+    SourceUrlAcquire,
+    /// Waiting for another batch or a bounded signing slot.
+    SourceSignerWait,
+    /// An actual Data Worker signing RPC, measured once per request.
+    SourceSigningRpc,
+    /// Source URL acquisitions satisfied by a URL already returned by a signer.
+    SourceUrlCacheHit,
+    /// A provider GET through receipt of its response headers.
+    SourceProviderHeaders,
+    /// Provider response headers through the first successful body read.
+    SourceFirstBody,
 }
 
-const STAGES: usize = 13;
+const STAGES: usize = 19;
 
 /// A high-water mark of a run (docs/plans/ingest-head-of-line.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +80,11 @@ impl Stage {
             Stage::SourceOpen => Some(0),
             Stage::Lookup => Some(1),
             Stage::Upload => Some(2),
+            Stage::SourceUrlAcquire => Some(3),
+            Stage::SourceSignerWait => Some(4),
+            Stage::SourceSigningRpc => Some(5),
+            Stage::SourceProviderHeaders => Some(6),
+            Stage::SourceFirstBody => Some(7),
             _ => None,
         }
     }
@@ -84,7 +101,7 @@ pub struct Stages {
     count: [AtomicU64; STAGES],
     us: [AtomicU64; STAGES],
     bytes: [AtomicU64; STAGES],
-    histogram: [[AtomicU64; BUCKETS]; 3],
+    histogram: [[AtomicU64; BUCKETS]; 8],
     peaks: [AtomicU64; PEAKS],
 }
 
@@ -159,6 +176,17 @@ impl Stages {
         }
     }
 
+    pub fn managed_source(&self) -> ManagedSourceTimings {
+        ManagedSourceTimings {
+            url_acquire: self.time(Stage::SourceUrlAcquire),
+            signer_wait: self.time(Stage::SourceSignerWait),
+            signing_rpc: self.time(Stage::SourceSigningRpc),
+            url_cache_hits: self.time(Stage::SourceUrlCacheHit).count,
+            provider_headers: self.time(Stage::SourceProviderHeaders),
+            first_body: self.time(Stage::SourceFirstBody),
+        }
+    }
+
     /// What the counters say now, for a session of `elapsed_ms` of a job of `threads` run on
     /// `workers` worker threads.
     pub fn snapshot(&self, threads: u32, workers: u32, elapsed_ms: u64) -> Timings {
@@ -168,6 +196,7 @@ impl Stages {
             elapsed_ms,
             list: self.time(Stage::List),
             source_open: self.time(Stage::SourceOpen),
+            managed_source: None,
             source_read: self.time(Stage::SourceRead),
             spool_write: self.time(Stage::SpoolWrite),
             hash: self.time(Stage::Hash),
@@ -270,6 +299,29 @@ fn max_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
+/// Breakdown of managed-source opens; intervals deliberately overlap the aggregate
+/// source-open measurement and must not be counted twice in worker utilisation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ManagedSourceTimings {
+    pub url_acquire: StageTime,
+    pub signer_wait: StageTime,
+    pub signing_rpc: StageTime,
+    pub url_cache_hits: u64,
+    pub provider_headers: StageTime,
+    pub first_body: StageTime,
+}
+
+impl ManagedSourceTimings {
+    fn merge(&mut self, other: &Self) {
+        self.url_acquire.merge(&other.url_acquire);
+        self.signer_wait.merge(&other.signer_wait);
+        self.signing_rpc.merge(&other.signing_rpc);
+        self.url_cache_hits += other.url_cache_hits;
+        self.provider_headers.merge(&other.provider_headers);
+        self.first_body.merge(&other.first_body);
+    }
+}
+
 /// `timings` in `status.json` and `report.json`: this session's stages.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timings {
@@ -281,6 +333,8 @@ pub struct Timings {
     pub elapsed_ms: u64,
     pub list: StageTime,
     pub source_open: StageTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_source: Option<ManagedSourceTimings>,
     pub source_read: StageTime,
     pub spool_write: StageTime,
     pub hash: StageTime,
@@ -339,6 +393,11 @@ impl Timings {
             (&mut self.archive_wait, &other.archive_wait),
         ] {
             a.merge(b);
+        }
+        if let Some(managed) = &other.managed_source {
+            self.managed_source
+                .get_or_insert_with(Default::default)
+                .merge(managed);
         }
         // Shards run at once: their peaks add up.
         self.large_in_flight_max += other.large_in_flight_max;

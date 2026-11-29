@@ -77,7 +77,7 @@ worker stages should take most of `threads × elapsed`).
 | Stage | What is timed |
 | --- | --- |
 | `list` | each listing page (a Worker call and a provider listing) |
-| `source_open` | `Source::open` up to the response headers: signing plus B2 time to first byte |
+| `source_open` | `Source::open` up to the response headers: signing plus provider response headers |
 | `source_read` | reading the body (bytes = bytes transferred) |
 | `spool_write` | writing a file over the memory limit to the disk spool |
 | `hash` | SHA-256, BLAKE3 and the kind sniff |
@@ -93,7 +93,14 @@ Each stage has `count`, `ms` (summed over threads), `bytes`, and, for the per-ob
 reader turn summed milliseconds into a share of worker time, and `timings.bottleneck` names the
 worker stage with the largest share (or `window` when the coordinator mostly waited with the
 window full). The clock is a monotonic microsecond clock (`Clock::now_us`), zero by default, so
-tests and older clocks are unaffected.
+tests and older clocks are unaffected. Histogram values are upper bounds. A source-open
+percentile of 5,000 ms represents the 2,000–4,999 ms bucket.
+
+Managed sources report `timings.managed_source` with URL acquisition, signer wait,
+signing RPCs, cache hits, provider headers, and the interval from headers through
+the first body read. Signing RPC counts are per request, not per key. The existing
+`source_open` remains the combined interval. The first-body interval can also include
+work done just before reading, such as creating the spool file.
 
 **Fixes** (runner image; the Data Worker items need an instance plan):
 
@@ -104,14 +111,14 @@ tests and older clocks are unaffected.
    uploading does. A failed batch falls back to single HEADs on the lookup thread. The decisions
    are unchanged (the answer is the same hint the batched check already gave), and the smoke
    suite's serial-equals-parallel test still holds.
-2. **Keep connections** (owning-account sources). The signing and download agents keep up to
-   128 idle connections per host, like the destination: one TLS handshake per thread, not per
-   object.
-3. **Sign ahead** (owning-account sources). The source asks the Data Worker for up to 64
-   presigned URLs at once (`get_many`, the next keys of the listing), cached for 40 seconds (they
-   last 60). A Data Worker without `get_many` answers 400 and the runner falls back to one `get`
-   per object for the rest of the run. One Secrets Store read and one Worker request per 64
-   objects.
+2. **Keep connections** (owning-account sources). The provider agent keeps idle
+   connections available across engine workers. The separate signer agent limits its idle
+   pool to eight signing slots plus the listing connection.
+3. **Sign ahead** (owning-account sources). Up to eight disjoint signing requests run at once,
+   each with up to 64 keys and the existing key-byte limit. Callers for a key already in a
+   batch share its result. A cached URL is used for at most 40 seconds from RPC start, or
+   its provider-signed lifetime minus two seconds if shorter. A Data Worker without
+   `get_many` falls back to single-key signing within the same concurrency bound.
 4. **No disk round trip for files up to 16 MiB.** Files up to the spool's memory limit (16 MiB
    on the runner, the single-write limit) are staged in memory within a memory budget (3 GiB on
    the runner, `SPOOL_MEMORY_BYTES`); past the budget they go to the disk spool as before. The

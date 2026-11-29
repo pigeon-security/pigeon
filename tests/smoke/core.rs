@@ -3725,3 +3725,189 @@ fn immutable_multipart_completion_is_signed_by_the_parent_key_and_maps_r2_answer
     );
     assert_eq!(Completion::of(502, "").detail(), "502");
 }
+
+#[test]
+fn managed_source_signing_batches_overlap_without_duplicate_keys() {
+    use pigeon_ingest_runner::source_signing::{PARALLEL, Signed, SigningQueue};
+    use std::{
+        collections::BTreeSet,
+        sync::{
+            Barrier, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    // Compare a single signing slot with the production limit using fixed RPC latency.
+    // Distinct contiguous runs correspond to the next keys in a provider listing.
+    fn run(limit: usize) -> (usize, u128) {
+        let queue = SigningQueue::new(limit);
+        let objects: Vec<String> = (0..1024).map(|n| format!("key-{n:04}")).collect();
+        queue.listed(objects.iter().map(String::as_str));
+        let requested: Vec<&str> = (0..1024).step_by(64).map(|i| objects[i].as_str()).collect();
+        let begin = Barrier::new(requested.len());
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let signed = Mutex::new(BTreeSet::new());
+        let started = Instant::now();
+        thread::scope(|threads| {
+            for key in requested {
+                let begin = &begin;
+                let active = &active;
+                let peak = &peak;
+                let signed = &signed;
+                let queue = &queue;
+                threads.spawn(move || {
+                    begin.wait();
+                    let url = queue
+                        .url(key, |keys, batch| {
+                            assert!(batch);
+                            assert_eq!(keys.len(), 64);
+                            peak.fetch_max(
+                                active.fetch_add(1, Ordering::SeqCst) + 1,
+                                Ordering::SeqCst,
+                            );
+                            for key in keys {
+                                assert!(
+                                    signed.lock().unwrap().insert(key.clone()),
+                                    "duplicate signing {key}"
+                                );
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            Ok(Signed::Urls(
+                                keys.iter()
+                                    .map(|key| {
+                                        format!("https://example.com/{key}?X-Amz-Expires=60")
+                                    })
+                                    .collect(),
+                            ))
+                        })
+                        .expect("a URL for the requested key");
+                    assert!(url.contains(key));
+                });
+            }
+        });
+        assert_eq!(signed.lock().unwrap().len(), 1024);
+        let metrics = queue.stages().managed_source();
+        assert_eq!(metrics.signing_rpc.count, 16);
+        assert_eq!(metrics.url_acquire.count, 16);
+        assert!(metrics.signer_wait.count > 0);
+        (peak.load(Ordering::SeqCst), started.elapsed().as_millis())
+    }
+
+    let (serial, serial_ms) = run(1);
+    let (parallel, parallel_ms) = run(PARALLEL);
+    assert_eq!(serial, 1);
+    assert!((2..=PARALLEL).contains(&parallel));
+    eprintln!(
+        "local simulated signer, 16 × 64 keys, 20 ms/RPC: serial {serial_ms} ms, bounded {parallel_ms} ms (peak {parallel})"
+    );
+}
+
+#[test]
+fn managed_source_signing_coalesces_and_checks_short_urls() {
+    use pigeon_ingest_runner::source_signing::{PARALLEL, Signed, SigningQueue};
+    use std::{
+        sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
+
+    let queue = SigningQueue::new(PARALLEL);
+    let begin = Barrier::new(12);
+    let calls = AtomicUsize::new(0);
+    thread::scope(|threads| {
+        for _ in 0..12 {
+            threads.spawn(|| {
+                begin.wait();
+                let url = queue
+                    .url("same", |keys, batch| {
+                        assert!(batch);
+                        assert_eq!(keys, ["same"]);
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(20));
+                        Ok(Signed::Urls(vec![
+                            "https://example.com/same?X-Amz-Expires=60".into(),
+                        ]))
+                    })
+                    .unwrap();
+                assert!(url.contains("/same"));
+            });
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(queue.stages().managed_source().url_cache_hits, 11);
+
+    // Older signing workers refuse batches. Later misses go straight to their single-key RPC.
+    assert!(
+        queue
+            .url("compat", |_, batch| Ok(if batch {
+                Signed::Unsupported
+            } else {
+                Signed::Urls(vec!["https://example.com/compat?X-Amz-Expires=60".into()])
+            }))
+            .is_ok()
+    );
+
+    let short = queue.url("short", |_, batch| {
+        assert!(!batch);
+        thread::sleep(Duration::from_millis(1100));
+        Ok(Signed::Urls(vec![
+            "https://example.com/short?X-Amz-Expires=3".into(),
+        ]))
+    });
+    assert!(
+        short.is_err(),
+        "the RPC already consumed the usable lifetime"
+    );
+    assert!(
+        queue
+            .url("short", |_, batch| {
+                assert!(!batch);
+                Ok(Signed::Urls(vec![
+                    "https://example.com/short?X-Amz-Expires=60".into(),
+                ]))
+            })
+            .is_ok(),
+        "an exhausted URL must not be cached"
+    );
+
+    use pigeon_ingest::source_credentials::{REQUEST_MAX, Read};
+    let escaped = SigningQueue::new(PARALLEL);
+    let keys: Vec<String> = (0..64)
+        .map(|n| format!("key-{n:02}-{}", "\\".repeat(400)))
+        .collect();
+    escaped.listed(keys.iter().map(String::as_str));
+    escaped
+        .url(&keys[0], |keys, batch| {
+            assert!(batch);
+            let body = serde_json::to_vec(&Read::GetMany {
+                keys: keys.to_vec(),
+            })
+            .unwrap();
+            assert!(body.len() <= REQUEST_MAX);
+            assert!(
+                keys.len() < 64,
+                "escaped keys need fewer than 64 signatures per RPC"
+            );
+            Ok(Signed::Urls(
+                keys.iter()
+                    .map(|key| format!("https://example.com/{key}?X-Amz-Expires=60"))
+                    .collect(),
+            ))
+        })
+        .unwrap();
+
+    use pigeon_ingest::timing::{Stage, Stages};
+    let stages = Stages::new();
+    stages.add(Stage::SourceOpen, 2_000_000, 0);
+    stages.add(Stage::SourceOpen, 4_999_999, 0);
+    let stat = stages.snapshot(1, 1, 10_000);
+    assert_eq!(stat.source_open.p50_ms, Some(5000.0));
+    assert_eq!(stat.source_open.p95_ms, Some(5000.0));
+}

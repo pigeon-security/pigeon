@@ -4,11 +4,8 @@
 //! threads, and downloads are signed ahead in batches of the listing's next keys
 //! (docs/plans/ingest-bytes.md): one Worker request per batch rather than per object.
 
-use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
-use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pigeon_core::s3::{self, Listing};
@@ -17,13 +14,10 @@ use pigeon_ingest::{
     engine::{Object, Page, Source},
     managed_destination::valid_origin,
     source_credentials as wire,
+    timing::{ManagedSourceTimings, Stage, Stages},
 };
 
-/// How long a URL signed ahead is used: presigned URLs last at most
-/// [`wire::GET_MAX_SECONDS`], so leave room for the request to start.
-const FRESH: Duration = Duration::from_secs(40);
-/// Most URLs kept signed ahead.
-const CACHE: usize = 4096;
+use crate::source_signing::{PARALLEL, Signed, SigningQueue};
 
 pub struct ManagedSource {
     signer: String,
@@ -32,26 +26,19 @@ pub struct ManagedSource {
     bucket: String,
     control: ureq::Agent,
     download: ureq::Agent,
-    /// Listed keys not yet signed, for signing ahead.
-    upcoming: Mutex<BTreeSet<String>>,
-    /// URLs signed ahead, by key, with when they were signed.
-    signed: Mutex<HashMap<String, (String, Instant)>>,
-    /// One batch is signed at a time, so threads that need the same keys wait for it.
-    signing: Mutex<()>,
-    /// The Data Worker signs batches; cleared when it does not know `get_many`.
-    batches: AtomicBool,
+    signing: SigningQueue,
 }
 
 /// An agent that keeps an idle connection per host for each of the engine's threads (ureq keeps
 /// one by default, so most requests would open a new TLS connection).
-fn agent(read: Duration) -> ureq::Agent {
+fn agent(read: Duration, pool: usize) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(read)
         .timeout_write(read)
-        .max_idle_connections(2 * crate::POOL_PER_HOST)
-        .max_idle_connections_per_host(crate::POOL_PER_HOST)
+        .max_idle_connections(2 * pool)
+        .max_idle_connections_per_host(pool)
         .build()
 }
 
@@ -69,12 +56,9 @@ impl ManagedSource {
             grant: source.grant,
             provider: endpoint.to_owned(),
             bucket: bucket.to_owned(),
-            control: agent(Duration::from_secs(90)),
-            download: agent(Duration::from_secs(90)),
-            upcoming: Mutex::new(BTreeSet::new()),
-            signed: Mutex::new(HashMap::new()),
-            signing: Mutex::new(()),
-            batches: AtomicBool::new(true),
+            control: agent(Duration::from_secs(90), PARALLEL + 1),
+            download: agent(Duration::from_secs(90), crate::POOL_PER_HOST),
+            signing: SigningQueue::new(PARALLEL),
         })
     }
 
@@ -113,82 +97,52 @@ impl ManagedSource {
         })
     }
 
-    /// A URL for `key` signed ahead and still fresh, taken from the cache.
-    fn take(&self, key: &str) -> Option<String> {
-        let mut signed = self.signed.lock().ok()?;
-        let (url, at) = signed.remove(key)?;
-        (at.elapsed() < FRESH).then_some(url)
+    fn sign(&self, keys: &[String], batch: bool) -> Result<Signed, Error> {
+        let invalid = |_| Error::Source("invalid Data Worker source download".into());
+        if batch {
+            match self.call(&wire::Read::GetMany {
+                keys: keys.to_vec(),
+            }) {
+                Ok(body) => serde_json::from_slice::<wire::Downloads>(&body)
+                    .map(|downloads| Signed::Urls(downloads.urls))
+                    .map_err(invalid),
+                Err(Some(400)) => Ok(Signed::Unsupported),
+                Err(_) => Err(Error::Source(
+                    "cannot sign a batch of source downloads".into(),
+                )),
+            }
+        } else {
+            let body = self.read(wire::Read::Get {
+                key: keys[0].clone(),
+            })?;
+            serde_json::from_slice::<wire::Download>(&body)
+                .map(|download| Signed::Urls(vec![download.url]))
+                .map_err(invalid)
+        }
     }
+}
 
-    /// Signs `key` and the listing's next unsigned keys in one request; answers `key`'s URL, or
-    /// none when the batch was not signed (the caller signs `key` alone).
-    fn sign_ahead(&self, key: &str) -> Option<String> {
-        let _one = self.signing.lock().ok()?;
-        if let Some(url) = self.take(key) {
-            return Some(url);
-        }
-        let mut keys = vec![key.to_string()];
-        if let Ok(mut upcoming) = self.upcoming.lock() {
-            upcoming.remove(key);
-            let mut bytes = key.len();
-            let next: Vec<String> = upcoming
-                .range::<str, _>((Excluded(key), Unbounded))
-                .take_while(|k| {
-                    bytes += k.len();
-                    bytes <= wire::GET_MANY_KEY_BYTES
-                })
-                .take(wire::GET_MANY - 1)
-                .cloned()
-                .collect();
-            for k in &next {
-                upcoming.remove(k);
-            }
-            keys.extend(next);
-        }
-        if !wire::valid_batch(&keys) {
-            return None;
-        }
-        let at = Instant::now();
-        let urls = match self.call(&wire::Read::GetMany { keys: keys.clone() }) {
-            Ok(body) => serde_json::from_slice::<wire::Downloads>(&body).ok()?.urls,
-            // An older Data Worker does not know `get_many`: sign one at a time from now on.
-            Err(Some(400)) => {
-                self.batches.store(false, Ordering::SeqCst);
-                return None;
-            }
-            Err(_) => return None,
-        };
-        if urls.len() != keys.len() {
-            return None;
-        }
-        let mut pairs = keys.into_iter().zip(urls);
-        let (_, mine) = pairs.next()?;
-        if let Ok(mut signed) = self.signed.lock() {
-            if signed.len() > CACHE {
-                signed.retain(|_, (_, at)| at.elapsed() < FRESH);
-            }
-            for (k, url) in pairs {
-                signed.insert(k, (url, at));
-            }
-        }
-        Some(mine)
-    }
+struct FirstBody {
+    inner: Box<dyn Read + Send>,
+    headers: Option<Instant>,
+    stages: Arc<Stages>,
+}
 
-    /// A presigned download URL for `key`.
-    fn url(&self, key: &str) -> Result<String, Error> {
-        if let Some(url) = self.take(key) {
-            return Ok(url);
-        }
-        if self.batches.load(Ordering::SeqCst)
-            && let Some(url) = self.sign_ahead(key)
+impl Read for FirstBody {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let bytes = self.inner.read(buffer)?;
+        if !buffer.is_empty()
+            && let Some(headers) = self.headers.take()
         {
-            return Ok(url);
+            self.stages
+                .add(Stage::SourceFirstBody, elapsed_us(headers), bytes as u64);
         }
-        let body = self.read(wire::Read::Get { key: key.into() })?;
-        let download: wire::Download = serde_json::from_slice(&body)
-            .map_err(|_| Error::Source("invalid Data Worker source download".into()))?;
-        Ok(download.url)
+        Ok(bytes)
     }
+}
+
+fn elapsed_us(start: Instant) -> u64 {
+    start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
 }
 
 impl Source for ManagedSource {
@@ -199,11 +153,8 @@ impl Source for ManagedSource {
         })?;
         let listing: Listing = serde_json::from_slice(&body)
             .map_err(|_| Error::Source("invalid Data Worker source listing".into()))?;
-        if self.batches.load(Ordering::SeqCst)
-            && let Ok(mut upcoming) = self.upcoming.lock()
-        {
-            upcoming.extend(listing.objects.iter().map(|o| o.key.clone()));
-        }
+        self.signing
+            .listed(listing.objects.iter().map(|object| object.key.as_str()));
         Ok(Page {
             objects: listing
                 .objects
@@ -223,10 +174,16 @@ impl Source for ManagedSource {
         self.open_at(key, 0)
     }
 
+    fn managed_source_timings(&self) -> Option<ManagedSourceTimings> {
+        Some(self.signing.stages().managed_source())
+    }
+
     /// The object from `offset` on: a `Range` request on a freshly signed URL (the range is not
     /// part of the signature), answered 206 from exactly that byte.
     fn open_at(&self, key: &str, offset: u64) -> Result<Box<dyn Read + Send>, Error> {
-        let url = self.url(key)?;
+        let url = self
+            .signing
+            .url(key, |keys, batch| self.sign(keys, batch))?;
         let path = s3::object_path(&self.bucket, key);
         let expected = format!("{}{path}?", self.provider);
         if !url.starts_with(&expected) {
@@ -238,7 +195,13 @@ impl Source for ManagedSource {
         if offset > 0 {
             request = request.set("range", &format!("bytes={offset}-"));
         }
-        let response = request.call().map_err(|e| {
+        let requested = Instant::now();
+        let response = request.call();
+        self.signing
+            .stages()
+            .add(Stage::SourceProviderHeaders, elapsed_us(requested), 0);
+        let headers = Instant::now();
+        let response = response.map_err(|e| {
             Error::Source(match e {
                 ureq::Error::Status(code, _) => {
                     format!("the source provider refused the signed download: HTTP {code}")
@@ -262,6 +225,10 @@ impl Source for ManagedSource {
                 response.status()
             )));
         }
-        Ok(Box::new(response.into_reader()))
+        Ok(Box::new(FirstBody {
+            inner: response.into_reader(),
+            headers: Some(headers),
+            stages: Arc::clone(self.signing.stages()),
+        }))
     }
 }
