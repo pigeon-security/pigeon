@@ -34,6 +34,7 @@
   function targetText(t) {
     if (t.kind === "subdomain") return `${t.label}.${platformZone()}`;
     if (t.kind === "preview") return "Preview";
+    if (t.kind === "path_mount") return `${t.hostname}/${t.segment}/`;
     return t.hostname || "—";
   }
   function sites(ctx) {

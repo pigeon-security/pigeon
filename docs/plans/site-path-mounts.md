@@ -20,7 +20,8 @@ Use a separate private R2 bucket for each mounted site. A path-mounted site's
 release has one canonical base URL, so the mount is its only target. Use
 **Capabilities → Site passkeys** to protect a mount and choose who can sign in.
 Review and approve the instance plan to bind the bucket and register the mount.
-Then publish a release through **Site → Sites**. The release lives in the
+Select the mounted site in **Capabilities → Publishing**, then publish through
+**Site → Deployments**. The release lives in the
 instance's linked Cloudflare account.
 
 The linked Worker matches the first path segment literally. A request to a
