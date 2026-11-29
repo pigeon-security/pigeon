@@ -532,6 +532,11 @@ pub(crate) async fn review(
     let account_id = target["account"]
         .as_str()
         .ok_or_else(|| bad("Select an account."))?;
+    if account_id == cx.account.id {
+        return Err(bad(
+            "The platform account cannot be admitted as a shared linked account.",
+        ));
+    }
     let link = crate::linked::link(cx.env, instance)
         .await?
         .filter(|link| link.linked_by == write.person.id)
