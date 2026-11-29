@@ -920,10 +920,15 @@ impl Instances {
         if backup.is_some() || crate::data_store::mail_import_audit_bucket(instance).is_some() {
             crate::data_store::verify_data_jobs_audit(account, instance).await?;
         }
-        let secrets_store = if backup.is_some() {
+        // The linked store is read for the B2 backup key and for source keys kept in the
+        // owning account; without its id the slot lookups find nothing.
+        let owned_sources = !crate::ingest::connections::owned_bindings(instance)?.is_empty();
+        let secrets_store = if backup.is_some() || owned_sources {
             crate::secrets::linked_store(account)
                 .await?
-                .ok_or_else(|| bad("Set up the linked instance's Secrets Store for Data backup."))?
+                .ok_or_else(|| {
+                    bad("Set up the linked instance's Secrets Store for its Data keys.")
+                })?
         } else {
             String::new()
         };
@@ -1343,7 +1348,8 @@ impl Instances {
         } else {
             None
         };
-        let secrets_store = if crate::data_store::backup(instance).is_some()
+        let secrets_store = if (crate::data_store::backup(instance).is_some()
+            || !crate::ingest::connections::owned_bindings(instance)?.is_empty())
             && steps
                 .iter()
                 .any(|s| matches!(s, plan::Step::UploadDataWorker { .. }))
