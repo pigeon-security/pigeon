@@ -4,7 +4,7 @@ use worker::Result;
 use super::Directory;
 use crate::{
     instances::{
-        self,
+        self, data_ingest_runtime,
         plan::{self, Ledger},
         record::Instance,
         sites_migration::{Identity, Request, resources},
@@ -18,6 +18,8 @@ impl Directory {
         let source: Identity = serde_json::from_value(args["source"].clone())?;
         let destination: Identity = serde_json::from_value(args["destination"].clone())?;
         let request: Request = serde_json::from_value(args["request"].clone())?;
+        let runtime: Option<data_ingest_runtime::Ownership> =
+            serde_json::from_value(args["destination_runtime"].clone())?;
         let Some(token) = args["token"].as_str() else {
             return Ok(json!(false));
         };
@@ -63,13 +65,23 @@ impl Directory {
                 ));
             };
             let ledger: Ledger = serde_json::from_str(&raw)?;
-            match Group::with_incumbent(&destination_record, &ledger) {
+            match Group::with_incumbent(&destination_record, &ledger, runtime.clone()) {
                 Ok(group) => group,
                 Err(reason) => return Ok(json!(reason)),
             }
         };
         if group.account_id != destination.account {
             return Ok(json!("The destination account inventory does not match."));
+        }
+        if group
+            .incumbent
+            .as_ref()
+            .and_then(|owner| owner.runtime.as_ref())
+            != runtime.as_ref()
+        {
+            return Ok(json!(
+                "The destination Container identity changed since review."
+            ));
         }
         if let Err(reason) = group.prepare(&destination_record, &[]) {
             return Ok(json!(reason));

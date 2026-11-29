@@ -111,6 +111,8 @@ pub struct Incumbent {
     pub resources: Vec<Resource>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publisher_mint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<super::data_ingest_runtime::Ownership>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -174,7 +176,11 @@ impl Group {
     }
 
     /// Capture the destination's existing ledger without adopting any new resources.
-    pub fn with_incumbent(record: &Instance, ledger: &Ledger) -> std::result::Result<Self, String> {
+    pub fn with_incumbent(
+        record: &Instance,
+        ledger: &Ledger,
+        runtime: Option<super::data_ingest_runtime::Ownership>,
+    ) -> std::result::Result<Self, String> {
         let account = linked_id(record).ok_or("The destination needs an exact linked account.")?;
         if record.shared_sites {
             return Err("An incoming Sites tenant cannot become the destination incumbent.".into());
@@ -218,8 +224,22 @@ impl Group {
             );
         }
 
-        if super::data_ingest_runtime::configured(record).is_some() {
-            return Err("The destination's container runtime needs a reviewed ownership plan before shared staging.".into());
+        if let Some(reason) = super::data_ingest_runtime::record_problem(record) {
+            return Err(reason.into());
+        }
+        let worker = crate::data_store::store_name(record);
+        match (
+            super::data_ingest_runtime::configured(record),
+            runtime.as_ref(),
+        ) {
+            (None, None) => (),
+            (Some(configured), Some(owner))
+                if owner.matches(account, &worker, configured)
+                    && footprint.contains(&Resource::new(Kind::Worker, &worker)) => {}
+            _ => return Err(
+                "The destination's configured Container runtime lacks matching applied ownership."
+                    .into(),
+            ),
         }
         if crate::data_store::enabled(record) {
             let data = crate::data_store::store_name(record);
@@ -281,6 +301,7 @@ impl Group {
             record_version: record.version,
             resources,
             publisher_mint,
+            runtime,
         });
         Ok(group)
     }
@@ -693,6 +714,7 @@ fn permit_incumbent_step(
                 && owns(Kind::Worker, name)
                 && data(bucket)
                 && db(database)
+                && owner.runtime.is_none()
                 && ingest_runtime.is_none()
                 && publisher.as_ref().is_none_or(|publisher| {
                     publisher.account == proof.account_id && publisher.bucket == *bucket

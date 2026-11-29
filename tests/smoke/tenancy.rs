@@ -399,8 +399,8 @@ fn staged_sites_preserve_existing_data_and_jobs_ownership() {
         }),
         ..Ledger::default()
     };
-    assert!(Group::with_incumbent(&incumbent, &Ledger::default()).is_err());
-    let mut group = Group::with_incumbent(&incumbent, &owned).unwrap();
+    assert!(Group::with_incumbent(&incumbent, &Ledger::default(), None).is_err());
+    let mut group = Group::with_incumbent(&incumbent, &owned, None).unwrap();
     let audit = Resource {
         kind: Kind::Bucket,
         id: "willow-private-audit".into(),
@@ -478,7 +478,7 @@ fn staged_sites_preserve_existing_data_and_jobs_ownership() {
 
     let mut unready = owned.clone();
     unready.multipart = None;
-    assert!(Group::with_incumbent(&incumbent, &unready).is_err());
+    assert!(Group::with_incumbent(&incumbent, &unready, None).is_err());
     assert!(
         group
             .prepare(
@@ -537,4 +537,109 @@ fn staged_sites_preserve_existing_data_and_jobs_ownership() {
         "incoming.shared.example",
     ));
     assert!(group.prepare(&staged, &[]).is_err());
+}
+
+#[test]
+fn staged_sites_pin_existing_container_binding_without_allowing_reprovision() {
+    use pigeon_capabilities::instances::{
+        data_ingest_runtime::{self, Ownership},
+        tenancy::Group,
+    };
+    use pigeon_ingest::container_job::Runtime;
+
+    let account = "a".repeat(32);
+    let mut record = serde_json::to_value(tenant(
+        "willow",
+        &account,
+        "willow",
+        "willow-site",
+        "willow.shared.example",
+    ))
+    .unwrap();
+    let runtime = Runtime {
+        image: format!(
+            "registry.cloudflare.com/{account}/pigeon-ingest-runner@sha256:{}",
+            "b".repeat(64)
+        ),
+        revision: "c".repeat(40),
+    };
+    record["data"] = json!({
+        "placement":"own_worker",
+        "ingest": {"connections":{"archive":{
+            "provider":"backblaze","name":"archive","region":"ca-east-006",
+            "bucket":"existing-archive","runtime":runtime
+        }}}
+    });
+    let record: Instance = serde_json::from_value(record).unwrap();
+    assert_eq!(data_ingest_runtime::configured(&record), Some(&runtime));
+    let ledger = Ledger {
+        workers: vec![
+            ("willow".into(), "site".into()),
+            ("willow-data".into(), "data".into()),
+        ],
+        buckets: vec!["willow-site".into(), "willow-data".into()],
+        databases: vec!["willow-data".into()],
+        domains: vec!["willow.shared.example".into()],
+        ..Ledger::default()
+    };
+    let owner = Ownership {
+        worker: "willow-data".into(),
+        namespace: "4".repeat(32),
+        application: "willow-data-ingest".into(),
+        runtime: runtime.clone(),
+    };
+    let mut settings = json!({"bindings":[
+        {"name":"INGEST_JOB","type":"durable_object_namespace","namespace_id":owner.namespace},
+        {"name":"INGEST_IMAGE_REVISION","type":"plain_text","text":runtime.revision}
+    ]});
+    assert!(data_ingest_runtime::settings_match(
+        &settings,
+        &owner.namespace,
+        &runtime
+    ));
+    assert!(!data_ingest_runtime::settings_match(
+        &settings,
+        &"5".repeat(32),
+        &runtime
+    ));
+    settings["bindings"][1]["text"] = json!("d".repeat(40));
+    assert!(!data_ingest_runtime::settings_match(
+        &settings,
+        &owner.namespace,
+        &runtime
+    ));
+
+    assert!(Group::with_incumbent(&record, &ledger, None).is_err());
+    let mut foreign = owner.clone();
+    foreign.worker = "sibling-data".into();
+    assert!(Group::with_incumbent(&record, &ledger, Some(foreign)).is_err());
+    let mut changed = owner.clone();
+    changed.runtime.revision = "a".repeat(40);
+    assert!(Group::with_incumbent(&record, &ledger, Some(changed)).is_err());
+    let group = Group::with_incumbent(&record, &ledger, Some(owner.clone())).unwrap();
+    assert_eq!(
+        group.incumbent.as_ref().unwrap().runtime.as_ref(),
+        Some(&owner)
+    );
+    assert!(
+        group
+            .prepare(
+                &record,
+                &[Step::Migrate {
+                    database: "willow-data".into(),
+                    migrations: vec!["maintenance".into()]
+                }]
+            )
+            .is_ok()
+    );
+    let upload = |runtime| {
+        serde_json::from_value(json!({
+            "step":"upload_data_worker", "name":"willow-data", "artifact":"a",
+            "bucket":"willow-data", "database":"willow-data", "module":"b",
+            "replaces":true, "ingest_runtime":runtime
+        }))
+        .unwrap()
+    };
+    assert!(group.prepare(&record, &[upload(Some(runtime))]).is_err());
+    assert!(group.prepare(&record, &[upload(None)]).is_err());
 }

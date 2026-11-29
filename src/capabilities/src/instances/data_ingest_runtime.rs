@@ -3,6 +3,7 @@
 
 use pigeon_core::cloudflare::call;
 use pigeon_ingest::container_job::Runtime;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 use worker::{Delay, Method, Result};
@@ -191,6 +192,79 @@ async fn application(
         ));
     }
     Ok(app)
+}
+
+/// The applied Container belongs to exactly the incumbent's configured Data Worker.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ownership {
+    pub worker: String,
+    pub namespace: String,
+    pub application: String,
+    pub runtime: Runtime,
+}
+
+impl Ownership {
+    pub fn matches(&self, account: &str, worker: &str, runtime: &Runtime) -> bool {
+        self.worker == worker
+            && picker_id(&self.namespace)
+            && self.application == application_name(worker)
+            && &self.runtime == runtime
+            && runtime.valid_for(account)
+    }
+}
+
+/// Providers return the deployed Worker binding and revision separately from the Container.
+pub fn settings_match(settings: &Value, namespace: &str, runtime: &Runtime) -> bool {
+    settings["bindings"].as_array().is_some_and(|bindings| {
+        let mut job = bindings.iter().filter(|binding| binding["name"] == BINDING);
+        let mut revision = bindings
+            .iter()
+            .filter(|binding| binding["name"] == "INGEST_IMAGE_REVISION");
+        job.next().is_some_and(|binding| {
+            binding["type"] == "durable_object_namespace" && binding["namespace_id"] == namespace
+        }) && job.next().is_none()
+            && revision.next().is_some_and(|binding| {
+                binding["type"] == "plain_text" && binding["text"] == runtime.revision
+            })
+            && revision.next().is_none()
+    })
+}
+
+pub async fn observe_owned(
+    token: &str,
+    account: &str,
+    worker: &str,
+    runtime: &Runtime,
+) -> Result<Ownership> {
+    if !runtime.valid_for(account) || !pigeon_core::workers::valid_segment(worker) {
+        return Err(bad(
+            "The existing runtime settings are outside the destination account.",
+        ));
+    }
+    let namespace = namespace(token, account, worker)
+        .await?
+        .ok_or_else(|| bad("The destination Data Worker has no applied ingest namespace."))?;
+    application(token, account, worker, &namespace)
+        .await?
+        .ok_or_else(|| bad("The destination Data Worker's Container application is missing."))?;
+    let settings = get(
+        token,
+        &format!("/accounts/{account}/workers/scripts/{worker}/settings"),
+    )
+    .await?
+    .ok_or_else(|| bad("The destination Data Worker settings are missing."))?;
+    if !settings_match(&settings, &namespace, runtime) {
+        return Err(bad(
+            "The deployed Data Worker binding or runner revision does not match the approved runtime.",
+        ));
+    }
+    Ok(Ownership {
+        worker: worker.into(),
+        namespace,
+        application: application_name(worker),
+        runtime: runtime.clone(),
+    })
 }
 
 pub async fn installed(token: &str, account: &str, worker: &str) -> Result<bool> {

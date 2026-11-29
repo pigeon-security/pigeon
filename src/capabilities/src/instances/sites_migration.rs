@@ -14,7 +14,7 @@ mod browser;
 pub use browser::{BROWSER_PATH, render as render_preview, serve};
 
 use super::{
-    Context, one,
+    Context, data_ingest_runtime, one,
     sites_migration_release::{self as releases, MigrationStore, StoreMode},
     take, tenancy,
 };
@@ -63,6 +63,8 @@ pub struct Review {
     pub base_url: String,
     pub source_bucket: Bucket,
     pub snapshot: super::sites_migration_release::Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_runtime: Option<data_ingest_runtime::Ownership>,
 }
 
 pub fn is_stage(payload: &Value) -> bool {
@@ -247,14 +249,44 @@ async fn reviewed(
                 "Could not review the source R2 release inventory: {error}"
             ))
         })?;
+    let destination_runtime =
+        if let Some(runtime) = data_ingest_runtime::configured(&destination_record) {
+            let bearer = to
+                .bearer
+                .as_deref()
+                .ok_or_else(|| bad("The destination link closed."))?;
+            let worker = crate::data_store::store_name(&destination_record);
+            Some(
+                data_ingest_runtime::observe_owned(bearer, &destination.account, &worker, runtime)
+                    .await
+                    .map_err(|error| {
+                        bad(&format!(
+                            "Could not verify the destination Container runtime: {error}"
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
     let mut group = match tenancy::group(cx.env, &destination.account).await? {
         Some(group) => group,
         None => tenancy::Group::with_incumbent(
             &destination_record,
             &super::ledger(cx.env, &destination_record.id).await?,
+            destination_runtime.clone(),
         )
         .map_err(|reason| bad(&reason))?,
     };
+    if group
+        .incumbent
+        .as_ref()
+        .and_then(|owner| owner.runtime.as_ref())
+        != destination_runtime.as_ref()
+    {
+        return Err(bad(
+            "The destination Container identity changed since it was reserved.",
+        ));
+    }
     group
         .prepare(&destination_record, &[])
         .map_err(|reason| bad(&reason))?;
@@ -285,6 +317,7 @@ async fn reviewed(
             base_url,
             source_bucket,
             snapshot,
+            destination_runtime,
         },
         from,
         to,
@@ -321,6 +354,7 @@ pub async fn plan(
         "account_id": review.destination.account,
         "source_account": review.source.account,
         "destination_instance": review.destination.instance,
+        "destination_runtime": review.destination_runtime,
         "site": review.site,
         "live_site": review.base_url,
         "source_bucket": review.source_bucket,
@@ -405,6 +439,7 @@ pub async fn apply(
             json!({
                 "source":review.source, "destination":review.destination,
                 "request":review.request,"revision":review.revision,"token":token,
+                "destination_runtime":review.destination_runtime,
             }),
         )
         .await?,

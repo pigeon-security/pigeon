@@ -17,7 +17,12 @@ approved record versions, both OAuth link generations, the source release
 inventory, the prospective runtime, and the destination inventory revision.
 The Directory reserves the names before any provider write. When staging
 into an incumbent's account for the first time, its existing receipt-backed
-resources become the account inventory's incumbent claims. The staged names
+resources become the account inventory's incumbent claims. For an incumbent
+with an existing ingest Container, the stage verifies the approved account
+registry pin, deployed Data Worker binding and revision, SQLite namespace,
+and the Container application that serves it. The existing runtime can
+continue serving jobs. A Data Worker upload that could recreate the runtime
+requires a separate plan. The staged names
 belong to the source instance. Its active record still points to its original
 account.
 
