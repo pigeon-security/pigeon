@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 pigeon-blog = { path = "../blog" }
 pigeon-landing = { path = "../landing" }
+pigeon-timeline = { path = "../timeline" }
 pigeon-contract = { path = "../contract" }
 pigeon-core = { path = "../core" }
 serde_json = "1"

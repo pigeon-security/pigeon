@@ -6,6 +6,9 @@ the design and the extra fields (through the parent session). Branch
 `claude/blog`. Preview: https://claude.ai/artifact/JQPrj9GRS8WaQWoGMijnBk (home page and one post,
 rendered by a Rust spike from the real content).
 
+`blog@2` (a hero and a timeline home page, on `pigeon-timeline`) is built alongside `blog@1`; see
+[`blog@2`](#blog2-a-hero-and-a-timeline-home-page) below and [timeline.md](timeline.md).
+
 ## Goal
 
 The person's words: "build a blog capability that brings over the static site and design of the
@@ -309,6 +312,87 @@ Zola rule it follows. I read every line, run fmt, clippy and the smoke suite, an
     Worker, the tree and blobs are read through the GitHub App, and there is no record change.
     They move the content into noisypigeon/noisypigeon with the `site.toml` schema above.
     `/pages/names/` stays an alias on `lineage.md`.
+
+## `blog@2`: a hero and a timeline home page
+
+Status: **built** on `claude/clever-bardeen-ofc39d` (2026-11-29), not landed. `blog@1` renders
+byte for byte as before (a `content/timeline.toml` beside it is ignored), and its digest is
+unchanged. `pigeon-blog` carries both: `TEMPLATES` is `[blog@2 2.0.0, blog@1 1.0.0]`, and the
+changelog's 2.0.0 entry is breaking, with its migration. A site moves by changing `template`;
+an instance whose blog pin is `^1` stays on `blog@1`.
+
+- **Kept from `blog@1`:** posts, pages, aliases, tags, the feed, the sitemap, `robots.txt`, the
+  manifest and the 404 page, at the same URLs, from the same content and front matter.
+- **New:** pigeon's look (`/assets/pigeon/blog.css`: the console's r5 tokens with an accent
+  purple, orange posts and green places, light and dark by the system theme, system fonts); no
+  top bar; a hero on the home page; the home page is one timeline; posts and pages lead home
+  by a breadcrumb, with a byline, RSS and back buttons and links to the newer and older post; the
+  footer is `© {author} {year} • RSS` left and "Powered by [mark] Pigeon" right, on the page
+  column's edges.
+
+```toml
+template = "blog@2"
+features = ["tags"]          # optional: feed (default on), tags, math; "no-feed" turns feed off
+
+[site]
+title = "Sam Placeholder"
+description = "Notes from a made-up life."
+short_name = "sam"           # optional, as in blog@1: short_name, social_preview, author_page,
+author_page = "/pages/about" # author_name, alternate_names, [[site.icons]], [site.labels],
+                             # [site.theme_color], [site.og_image_size]
+
+[site.hero]
+image = "/assets/sam.png"    # a site path; static/assets/sam.png must exist
+image_alt = "Sam, smiling"
+headline = "Hi, I'm Sam. This is my digital notebook and"
+line_break_after = "digital" # optional: the word that ends the first line on wide screens
+typed = ["time capsule", "portfolio", "proof I was here."]   # optional
+bio = "I fix old bicycles in [Exampleton](https://example.org/town)."   # optional, Markdown
+
+[[site.hero.link]]           # optional, in order: squarish buttons
+title = "Code"
+href = "https://code.example.org/sam"   # a site path, #fragment, http(s) or mailto URL
+```
+
+`intro`, `avatar`, `nav`, `look` and `banner` are `blog@1`'s and refused here, as is every
+unknown key. A problem names its file and line (`.pigeon/site.toml: line 10: site.hero.image
+`/assets/gone.png` is not under static/: add static/assets/gone.png`).
+
+- **The headline** is an `<h1>`: the text up to `line_break_after` never wraps above 620px (below
+  it, the text wraps naturally), then the rest, then the typed words, whose last entry is in the
+  HTML. The script shows the first at once, deletes it, types the next, and stops on the last;
+  the cursor keeps blinking. With reduced motion or no script, the last one shows. The `<h1>`'s
+  `aria-label` is the final sentence (`headline` + last entry); the drawn text is
+  `aria-hidden`.
+- **The bio** wraps just short of the headline's first line (the script measures it; else 36em).
+  Its raw HTML is shown as text, and a link or image whose address is not a site path,
+  #fragment, `http(s)` or `mailto` URL keeps only its words.
+- **The template name** is read once (`site::major_of`): `blog@N` with `N` written plainly;
+  `blog@02` or `blog@+2` names no template and is refused.
+- **The links** sit top right beside the headline from 1000px, else under the bio, left-aligned.
+  `http(s)` ones open in a new tab with an arrow and are the JSON-LD person's `sameAs`.
+- **The timeline.** The posts are an events track built in code (`id = "posts"`, "Posts",
+  orange, `fixed`, each linking to its post). When `content/timeline.toml` exists (the format
+  `pigeon_timeline::parse` reads, as for `timeline@1`), its tracks follow, for instance a
+  `groups` track of names (accent, `fixed`) and a `spans` track of places `inside` it (green,
+  `toggle = "off"`). The combined timeline is checked with `pigeon_timeline::validate`; a data
+  track may not take the id `posts`; a redacted text may not appear on the home page, where
+  the timeline is drawn, and the item's text as written that holds it (a label such as
+  `Quinn Doe` for `redact = "Quinn"`) may not appear in any other file the blog generates
+  (posts, pages, feed, sitemap, manifest, tags, aliases), so a post may quote another `Quinn`
+  (see timeline.md for how it reads them).
+  Without the file the home page is the posts on the spine; with no posts and no file, a line
+  says there is nothing yet.
+- **The switch row** ("Show on the timeline", drawn by the blog through
+  `pigeon_timeline::render_fragment_with_key`, when there is more than one track): the side
+  tracks on the left, a short stretch of spine, the events tracks at the right edge; fixed tracks
+  are labels, the others switches the timeline's script runs and remembers. It is drawn when
+  there is more than one track or any track is a switch. The blog's script
+  lines the stretch of spine up with the timeline's (CSS estimates it without a script).
+- **Files it serves as they are** (the template digest, pinned in the smoke suite):
+  `/assets/pigeon/{blog.css, blog.js, timeline.css, timeline.js, mark.webp}`. The favicons are
+  `blog@1`'s, under `static/`.
+- **Smoke:** `blog2_renders_hero_and_timeline`, `blog2_problems_name_file_and_line`.
 
 ## Instance publishing profiles and immutable releases
 

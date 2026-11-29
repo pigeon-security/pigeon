@@ -180,3 +180,46 @@ pub fn render(text: &str, path: &str) -> String {
     html::push_html(&mut s, out.into_iter());
     s
 }
+
+/// Renders short Markdown that is not the site's prose (`blog@2`'s hero bio) with no way out
+/// of its box: raw HTML is shown as text, and a link or image whose address is not a site path,
+/// a #fragment, or an `http(s)` or `mailto` URL ([`pigeon_timeline::safe_link`]) keeps only its
+/// text.
+pub fn render_safe(text: &str) -> String {
+    // For each open link and image: whether it was dropped (its end is dropped too).
+    let (mut links, mut images): (Vec<bool>, Vec<bool>) = (Vec::new(), Vec::new());
+    let mut out: Vec<Event> = Vec::new();
+    for e in Parser::new_ext(text, options()) {
+        match e {
+            Event::Html(h) | Event::InlineHtml(h) => out.push(Event::Text(h)),
+            Event::Start(Tag::Link { ref dest_url, .. }) => {
+                let ok = pigeon_timeline::safe_link(dest_url);
+                links.push(ok);
+                if ok {
+                    out.push(e);
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if links.pop().unwrap_or(true) {
+                    out.push(e);
+                }
+            }
+            Event::Start(Tag::Image { ref dest_url, .. }) => {
+                let ok = pigeon_timeline::safe_link(dest_url);
+                images.push(ok);
+                if ok {
+                    out.push(e);
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                if images.pop().unwrap_or(true) {
+                    out.push(e);
+                }
+            }
+            e => out.push(e),
+        }
+    }
+    let mut s = String::new();
+    html::push_html(&mut s, out.into_iter());
+    s
+}

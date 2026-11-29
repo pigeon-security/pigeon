@@ -2,39 +2,91 @@
 //! `content/posts`, `content/pages`, `static/`) in, a static site out. See `docs/plans/blog.md`.
 //!
 //! Its own crate (`pigeon-blog`), owned by the `pigeon-sites` Worker's lane
-//! (docs/plans/workers-split.md); it uses only `serde`, `serde_json`, `toml`, `sha2` and
-//! `pulldown-cmark`, and builds natively for the smoke suite.
+//! (docs/plans/workers-split.md); it uses only `serde`, `serde_json`, `toml`, `sha2`,
+//! `pulldown-cmark` and `pigeon-timeline`, and builds natively for the smoke suite.
 //!
 //! Pure: no I/O, no clock, no environment. The same [`Input`] always renders the same bytes. The
 //! renderer never sees a static file's bytes, only its path: the deploy copies `static/x` to `/x`.
 //!
-//! `blog@1` is noisypigeon's Zola theme `site-template-blog` at 1.0.5 (see `v1/UPSTREAM.md`),
-//! with its templates written as Rust functions ([`pages`], [`feeds`]) and its Markdown rendered
-//! as Zola 0.23.6 renders it ([`markdown`]). Its URLs are Zola's, so links to a site built by the
-//! theme keep working.
+//! Two majors, chosen by `site.toml`'s `template`:
+//! - `blog@1` is noisypigeon's Zola theme `site-template-blog` at 1.0.5 (see `v1/UPSTREAM.md`),
+//!   with its templates written as Rust functions ([`pages`], [`feeds`]) and its Markdown
+//!   rendered as Zola 0.23.6 renders it ([`markdown`]). Its URLs are Zola's, so links to a site
+//!   built by the theme keep working.
+//! - `blog@2` ([`v2`], [`pages2`]) keeps those URLs, content and feeds, with pigeon's look: a hero
+//!   (picture, a headline that types its last words, a bio, link buttons) and a home page that is
+//!   one timeline ([`pigeon_timeline`]) of the posts and, from `content/timeline.toml`, the other
+//!   threads of a life.
 
 pub mod content;
 pub mod feeds;
 pub mod markdown;
 pub mod pages;
+pub mod pages2;
 pub mod repo;
 pub mod site;
+pub mod v2;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
 /// The newest template a consumer can name in `site.toml`.
-pub const TEMPLATE: &str = "blog@1";
+pub const TEMPLATE: &str = "blog@2";
 
 /// The newest exact version this build carries. A deploy records the one it used.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 
-/// The newest template's stylesheets, byte copies of upstream 1.0.5's, served at `/assets/css/`.
+/// `blog@1`'s name.
+pub const TEMPLATE_V1: &str = "blog@1";
+
+/// `blog@1`'s stylesheets, byte copies of upstream 1.0.5's, served at `/assets/css/`.
 pub const CSS: [(&str, &str); 3] = [
     ("main.css", include_str!("v1/main.css")),
     ("tokens.css", include_str!("v1/tokens.css")),
     ("pigeon.css", include_str!("v1/pigeon.css")),
+];
+
+/// `blog@2`'s stylesheet: the console's r5 tokens with the blog's palette (accent purple, posts
+/// orange, places green), the hero, the pages and the "Show on the timeline" row.
+pub const CSS_V2: &str = include_str!("v2/blog.css");
+
+/// `blog@2`'s script: the headline's typing, the bio's width and the switch row's alignment.
+pub const JS_V2: &str = include_str!("v2/blog.js");
+
+/// The pigeon mark in `blog@2`'s footer.
+pub const MARK: &[u8] = include_bytes!("../../core/assets/mark-head.webp");
+
+/// Where `blog@2` serves its files, without the leading slash.
+pub const CSS_V2_PATH: &str = "assets/pigeon/blog.css";
+/// `blog@2`'s script.
+pub const JS_V2_PATH: &str = "assets/pigeon/blog.js";
+/// The timeline's stylesheet ([`pigeon_timeline::CSS`]).
+pub const TIMELINE_CSS_PATH: &str = "assets/pigeon/timeline.css";
+/// The timeline's script ([`pigeon_timeline::JS`]).
+pub const TIMELINE_JS_PATH: &str = "assets/pigeon/timeline.js";
+/// The footer's pigeon mark.
+pub const MARK_PATH: &str = "assets/pigeon/mark.webp";
+
+/// The files `blog@2` serves as they are: site path, bytes, content type.
+const FILES_V2: [(&str, &[u8], &str); 5] = [
+    (CSS_V2_PATH, CSS_V2.as_bytes(), "text/css; charset=utf-8"),
+    (
+        JS_V2_PATH,
+        JS_V2.as_bytes(),
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        TIMELINE_CSS_PATH,
+        pigeon_timeline::CSS.as_bytes(),
+        "text/css; charset=utf-8",
+    ),
+    (
+        TIMELINE_JS_PATH,
+        pigeon_timeline::JS.as_bytes(),
+        "text/javascript; charset=utf-8",
+    ),
+    (MARK_PATH, MARK, "image/webp"),
 ];
 
 /// One template version this build carries.
@@ -46,17 +98,29 @@ pub struct Template {
     pub major: u64,
     /// The exact version, `MAJOR.MINOR.PATCH`.
     pub version: &'static str,
-    /// The stylesheets this version serves: file name and text.
+    /// The stylesheets this version serves at `/assets/css/`: file name and text (`blog@1`).
     pub css: &'static [(&'static str, &'static str)],
+    /// Other files this version serves as they are: site path, bytes, content type (`blog@2`).
+    pub files: &'static [(&'static str, &'static [u8], &'static str)],
 }
 
 /// Every template version this build carries, newest first.
-pub const TEMPLATES: &[Template] = &[Template {
-    name: TEMPLATE,
-    major: 1,
-    version: VERSION,
-    css: &CSS,
-}];
+pub const TEMPLATES: &[Template] = &[
+    Template {
+        name: TEMPLATE,
+        major: 2,
+        version: VERSION,
+        css: &[],
+        files: &FILES_V2,
+    },
+    Template {
+        name: TEMPLATE_V1,
+        major: 1,
+        version: "1.0.0",
+        css: &CSS,
+        files: &[],
+    },
+];
 
 /// One line of the template's changelog.
 #[derive(Clone, Copy, Debug)]
@@ -72,12 +136,22 @@ pub struct Change {
 }
 
 /// The template's changelog, newest first.
-pub const CHANGELOG: &[Change] = &[Change {
-    version: "1.0.0",
-    breaking: false,
-    summary: "The state when versions began (docs/plans/versioning.md).",
-    migration: None,
-}];
+pub const CHANGELOG: &[Change] = &[
+    Change {
+        version: "2.0.0",
+        breaking: true,
+        summary: "blog@2: pigeon's look (console tokens; purple, orange and green; light and dark), a hero (picture, a headline that types its last words, a bio, link buttons) and a home page that is a timeline of the posts plus the optional content/timeline.toml. Posts, pages, aliases, tags, the feed and the sitemap keep their URLs.",
+        migration: Some(
+            "In .pigeon/site.toml: set `template = \"blog@2\"`; replace `intro`, `avatar` and `[[site.nav]]` with `[site.hero]` (`image`, a file under static/, `image_alt`, `headline`, optional `line_break_after`, `typed` and `bio`) and `[[site.hero.link]]` (`title`, `href`); remove `look` and `banner`, and every feature but `feed`, `tags` and `math`. The home page is now a timeline of the posts instead of a list: add content/timeline.toml (timeline@1's format) for tracks beside them. An instance whose blog pin is `^1` stays on blog@1 until the pin moves.",
+        ),
+    },
+    Change {
+        version: "1.0.0",
+        breaking: false,
+        summary: "The state when versions began (docs/plans/versioning.md).",
+        migration: None,
+    },
+];
 
 /// What a deploy hands the renderer.
 #[derive(Clone, Debug, Default)]
@@ -88,6 +162,9 @@ pub struct Input {
     pub posts: Vec<(String, String)>,
     /// `content/pages/*.md`: file name and text.
     pub pages: Vec<(String, String)>,
+    /// `content/timeline.toml`, if the repository has one: `blog@2`'s home page draws its tracks
+    /// beside the posts. `blog@1` ignores it.
+    pub timeline: Option<String>,
     /// Every path under `static/`, relative to it, such as `assets/images/site/avatar.png`.
     pub statics: BTreeSet<String>,
     /// Where the site is canonically served, without a trailing slash, such as
@@ -138,6 +215,26 @@ pub fn render(input: &Input) -> Result<Output, Vec<Problem>> {
 /// Renders with the newest carried template of the major `site.toml` names whose version
 /// `allows` accepts, or lists everything wrong.
 pub fn render_pinned(input: &Input, allows: &dyn Fn(&str) -> bool) -> Result<Output, Vec<Problem>> {
+    if v2::names_v2(&input.site_toml) {
+        return v2::render_pinned(input, allows);
+    }
+    // A name that is no carried major (`blog@3`, or `blog@02`, which is not how a major is
+    // written) is refused before blog@1 reads the rest as its own.
+    let named = toml::from_str::<toml::Table>(&input.site_toml)
+        .ok()
+        .and_then(|t| t.get("template")?.as_str().map(str::to_string));
+    if let Some(name) = named
+        && !site::major_of(&name).is_some_and(|m| TEMPLATES.iter().any(|t| t.major == m))
+    {
+        let carried: Vec<&str> = TEMPLATES.iter().map(|t| t.name).collect();
+        return Err(vec![Problem {
+            file: site::FILE.into(),
+            message: format!(
+                "template is `{name}`; this pigeon carries {}",
+                carried.join(", ")
+            ),
+        }]);
+    }
     let mut problems = Vec::new();
     let settings = site::parse_major(&input.site_toml, &mut problems);
     let posts = content::parse_all(content::Kind::Post, &input.posts, &mut problems);
@@ -177,7 +274,7 @@ pub fn render_pinned(input: &Input, allows: &dyn Fn(&str) -> bool) -> Result<Out
             );
         }
     }
-    let template_name = chosen.map_or(TEMPLATE, |t| t.name);
+    let template_name = chosen.map_or(TEMPLATE_V1, |t| t.name);
     for path in files.keys() {
         if input.statics.contains(path) {
             problems.push(Problem {
@@ -218,6 +315,13 @@ pub fn template_digest(t: &Template) -> String {
         h.update(name.as_bytes());
         h.update(css.as_bytes());
     }
+    // blog@1 has no such files, so its digest is as it was before blog@2.
+    for (path, bytes, kind) in t.files {
+        h.update(path.as_bytes());
+        h.update(kind.as_bytes());
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -227,6 +331,8 @@ pub fn renderer_digest() -> String {
     for source in [
         include_str!("lib.rs"),
         include_str!("pages.rs"),
+        include_str!("pages2.rs"),
+        include_str!("v2.rs"),
         include_str!("feeds.rs"),
         include_str!("site.rs"),
         include_str!("content.rs"),

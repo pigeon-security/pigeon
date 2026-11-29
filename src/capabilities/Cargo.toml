@@ -27,6 +27,7 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 pigeon-ai-agents = { path = "../ai-agents" }
 pigeon-blog = { path = "../blog" }
 pigeon-landing = { path = "../landing" }
+pigeon-timeline = { path = "../timeline" }
 pigeon-email = { path = "../email" }
 pigeon-ingest-runner = { path = "../ingest-runner" }
 rsa = { version = "0.9", default-features = false, features = ["std"] }

@@ -1,11 +1,12 @@
 //! Template dispatch: which template renders a repository, chosen by the prefix of
-//! `.pigeon/site.toml`'s `template` (`blog@1` is [`Template::Blog`], `landing@1` is
-//! [`Template::Landing`]), and one rendering path for both, used by `site_render` and
-//! `site_deploy`. Each template is its own crate ([`pigeon_blog`], [`pigeon_landing`]) with its
-//! own versions, pin and renderer digest.
+//! `.pigeon/site.toml`'s `template` (`blog@1` and `blog@2` are [`Template::Blog`], `landing@1` is
+//! [`Template::Landing`], `timeline@1` is [`Template::Timeline`]), and one rendering path for
+//! all, used by `site_render` and `site_deploy`. Each template is its own crate
+//! ([`pigeon_blog`], [`pigeon_landing`], [`pigeon_timeline`]) with its own versions, pin and
+//! renderer digest.
 //!
-//! Anything that does not name `landing@…` goes to the blog renderer exactly as before, so a
-//! blog site, and every problem the blog renderer reports, is unchanged.
+//! Anything that does not name `landing@…` or `timeline@…` goes to the blog renderer exactly as
+//! before, so a blog site, and every problem the blog renderer reports, is unchanged.
 //!
 //! Pure, and free of `crate::` paths, so the smoke suite compiles this file natively.
 
@@ -18,6 +19,8 @@ pub enum Template {
     Blog,
     /// `landing@N`: [`pigeon_landing`].
     Landing,
+    /// `timeline@N`: [`pigeon_timeline`].
+    Timeline,
 }
 
 impl Template {
@@ -27,18 +30,20 @@ impl Template {
         match self {
             Template::Blog => "blog",
             Template::Landing => "landing",
+            Template::Timeline => "timeline",
         }
     }
 
-    /// The template `site_toml` names. Only a `template` starting `landing@` is the landing;
-    /// everything else, an unreadable file included, is the blog, which reports its own
-    /// problems.
+    /// The template `site_toml` names. Only a `template` starting `landing@` is the landing and
+    /// only one starting `timeline@` the timeline; everything else, an unreadable file included,
+    /// is the blog, which reports its own problems.
     pub fn of(site_toml: &str) -> Template {
         let named = toml::from_str::<toml::Table>(site_toml)
             .ok()
             .and_then(|t| t.get("template")?.as_str().map(str::to_string));
         match named.as_deref().and_then(|n| n.split_once('@')) {
             Some(("landing", _)) => Template::Landing,
+            Some(("timeline", _)) => Template::Timeline,
             _ => Template::Blog,
         }
     }
@@ -48,6 +53,7 @@ impl Template {
         match self {
             Template::Blog => pigeon_blog::renderer_digest(),
             Template::Landing => pigeon_landing::renderer_digest(),
+            Template::Timeline => pigeon_timeline::renderer_digest(),
         }
     }
 }
@@ -63,6 +69,8 @@ pub struct Parts {
     pub pages: Vec<(String, String)>,
     /// `content/index.toml` (landing).
     pub index: Option<String>,
+    /// `content/timeline.toml` (timeline; blog@2's optional tracks beside its posts).
+    pub timeline: Option<String>,
     /// Every path under `static/`, relative to it.
     pub statics: BTreeSet<String>,
     /// Where the site is canonically served, without a trailing slash.
@@ -120,6 +128,7 @@ pub fn render(
                 site_toml: parts.site_toml.clone(),
                 posts: parts.posts.clone(),
                 pages: parts.pages.clone(),
+                timeline: parts.timeline.clone(),
                 statics: parts.statics.clone(),
                 base_url: parts.base_url.clone(),
                 commit: parts.commit.clone(),
@@ -171,6 +180,37 @@ pub fn render(
                         .collect()
                 })
         }
+        Template::Timeline => {
+            let input = pigeon_timeline::Input {
+                site_toml: parts.site_toml.clone(),
+                timeline: parts.timeline.clone(),
+                statics: parts.statics.clone(),
+                base_url: parts.base_url.clone(),
+                commit: parts.commit.clone(),
+            };
+            pigeon_timeline::render_pinned(&input, &|v| allows(kind, v))
+                .map(|o| Rendered {
+                    kind,
+                    files: o.files,
+                    statics: o.statics,
+                    template: o.template,
+                    version: o.version,
+                    digest: o.digest,
+                    renderer_digest: kind.renderer_digest(),
+                })
+                .map_err(|ps| {
+                    ps.into_iter()
+                        .map(|p| Problem {
+                            // The line, when known, leads the message: `line 12: …`.
+                            message: match p.line {
+                                Some(l) => format!("line {l}: {}", p.message),
+                                None => p.message,
+                            },
+                            file: p.file,
+                        })
+                        .collect()
+                })
+        }
     }
 }
 
@@ -200,6 +240,7 @@ pub fn split(files: Vec<(String, Vec<u8>)>) -> Result<Split, String> {
                 site_toml: s.site_toml.clone().unwrap_or_default(),
                 posts: s.posts,
                 pages: s.pages,
+                timeline: s.timeline,
                 statics: s.statics.iter().map(|(p, _)| p.clone()).collect(),
                 ..Parts::default()
             };
@@ -215,6 +256,20 @@ pub fn split(files: Vec<(String, Vec<u8>)>) -> Result<Split, String> {
                 site_toml: s.site_toml.clone().unwrap_or_default(),
                 index: s.index,
                 pages: s.pages,
+                statics: s.statics.iter().map(|(p, _)| p.clone()).collect(),
+                ..Parts::default()
+            };
+            Split {
+                has_site_toml: s.site_toml.is_some(),
+                parts,
+                statics: s.statics,
+            }
+        }
+        Template::Timeline => {
+            let s = pigeon_timeline::repo::split(files)?;
+            let parts = Parts {
+                site_toml: s.site_toml.clone().unwrap_or_default(),
+                timeline: s.timeline,
                 statics: s.statics.iter().map(|(p, _)| p.clone()).collect(),
                 ..Parts::default()
             };

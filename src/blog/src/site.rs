@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-use super::{Problem, TEMPLATE, TEMPLATES};
+use super::{Problem, TEMPLATE_V1, TEMPLATES};
 
 pub(crate) const FILE: &str = ".pigeon/site.toml";
 
@@ -253,6 +253,17 @@ impl Features {
     }
 }
 
+/// The major a `template` names: `blog@N`, with `N` written plainly (digits, no sign, no
+/// leading zero), so `blog@02` and `blog@+2` name none. The one reading of a template's name,
+/// for both majors' parsers and for choosing between them.
+pub fn major_of(template: &str) -> Option<u64> {
+    let n = template.strip_prefix("blog@")?;
+    let plain = !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && (n.len() == 1 || !n.starts_with('0'));
+    if plain { n.parse().ok() } else { None }
+}
+
 /// Parses `site.toml`, adding a problem for everything wrong with it. Answers the settings
 /// whenever the file parses, so the rest of the site is still checked.
 pub fn parse(text: &str, problems: &mut Vec<Problem>) -> Option<(Settings, Features)> {
@@ -283,11 +294,8 @@ pub fn parse_major(
             message,
         });
     };
-    let major = file
-        .template
-        .strip_prefix("blog@")
-        .and_then(|n| n.parse::<u64>().ok())
-        .filter(|n| TEMPLATES.iter().any(|t| t.major == *n));
+    // blog@2 files never reach here (they are `v2`'s); this parser reads blog@1 alone.
+    let major = major_of(&file.template).filter(|n| *n == 1);
     if major.is_none() {
         let carried: Vec<&str> = TEMPLATES.iter().map(|t| t.name).collect();
         problem(format!(
@@ -305,7 +313,7 @@ pub fn parse_major(
         match features.flag(name) {
             Some(flag) => *flag = on,
             None => problem(format!(
-                "features: `{f}` is not a feature of {TEMPLATE}; known: {} (or `no-` before one)",
+                "features: `{f}` is not a feature of {TEMPLATE_V1}; known: {} (or `no-` before one)",
                 FEATURES.join(", ")
             )),
         }

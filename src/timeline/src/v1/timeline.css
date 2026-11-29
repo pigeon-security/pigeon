@@ -1,0 +1,125 @@
+/* pigeon-timeline v1 (src/timeline). One spine: a marker per year, a dot per month in which
+ * something starts or happens; events beside it; spans and groups in side columns to its left.
+ * The tokens are the console's r5 values (src/core/src/home.css), light and dark, as --tl-* on
+ * .tl so a host page may override them. Track colours are roles: accent, orange (--warn),
+ * green (--ok), blue (--info), pink and grey (--muted); a dot with more than one shown track in
+ * it is ink. A change here is a new template version (the smoke suite pins the digest). */
+.tl {
+  --tl-bg: #FFFFFF; --tl-surface: #FFFFFF; --tl-raised: #FAF9FB; --tl-hover: #F3F1F5;
+  --tl-line: #E4E2E8; --tl-line-strong: #CFCCD6; --tl-ink: #1D1B21; --tl-ink-2: #47434F; --tl-muted: #6E6A76;
+  --tl-accent: #B03A6A; --tl-orange: #8F5600; --tl-green: #1F7A4D; --tl-blue: #2C5E9E; --tl-pink: #A8458F; --tl-grey: #6E6A76;
+  --tl-multi: #1D1B21;
+  --tl-font: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --tl-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --tl-spine: 104px;
+  color: var(--tl-ink); font: 400 13px/1.5 var(--tl-font);
+}
+@media (prefers-color-scheme: dark) {
+  .tl {
+    --tl-bg: #141418; --tl-surface: #18181D; --tl-raised: #1D1D23; --tl-hover: #212128;
+    --tl-line: #2A2A31; --tl-line-strong: #3B3B44; --tl-ink: #ECEAE6; --tl-ink-2: #C3C0C8; --tl-muted: #98949F;
+    --tl-accent: #E07FA8; --tl-orange: #E8B04A; --tl-green: #6CCB93; --tl-blue: #8DB6F0; --tl-pink: #E290D2; --tl-grey: #98949F;
+    --tl-multi: #ECEAE6;
+  }
+}
+.tl *, .tl *::before, .tl *::after { box-sizing: border-box; }
+.tl [hidden] { display: none !important; }
+.tl-c-accent { --c: var(--tl-accent); } .tl-c-orange { --c: var(--tl-orange); } .tl-c-green { --c: var(--tl-green); }
+.tl-c-blue { --c: var(--tl-blue); } .tl-c-pink { --c: var(--tl-pink); } .tl-c-grey { --c: var(--tl-grey); } .tl-c-multi { --c: var(--tl-multi); }
+.tl-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.tl-redact { display: inline-block; width: 3.2em; height: .95em; margin-right: .25em; vertical-align: -.1em; border-radius: 2px; background: var(--tl-muted); }
+.tl-head { display: grid; gap: 8px; padding-block: 32px 16px; }
+.tl-head h1 { margin: 0; font: 600 24px/1.2 var(--tl-font, inherit); }
+.tl-intro { margin: 0; max-width: 40em; color: var(--tl-ink-2, inherit); font-size: 15px; line-height: 1.6; }
+
+/* The key: fixed tracks are labels, the others switches. */
+.tl-keys { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+.tl-key { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 12px 0 10px; border: 1px solid var(--tl-line-strong); border-radius: 999px;
+  background: var(--tl-surface); color: var(--tl-ink-2); font: 500 12px/1 var(--tl-font); }
+.tl-key::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
+.tl-key.fixed { border-color: var(--tl-line); background: transparent; }
+button.tl-key { appearance: none; cursor: pointer; }
+button.tl-key:hover:not(:disabled) { border-color: var(--tl-ink-2); color: var(--tl-ink); }
+button.tl-key[aria-pressed="false"]::before { background: transparent; box-shadow: inset 0 0 0 1.5px var(--tl-line-strong); }
+button.tl-key:disabled { cursor: default; }
+
+/* The grid: side columns, the spine, the events. */
+.tl-grid { display: grid; column-gap: 12px; position: relative; }
+.tl-rail { justify-self: start; width: 2px; margin: 18px 0 0 7px; border-radius: 1px; background: var(--tl-line-strong); }
+.tl-dot { position: absolute; z-index: 1; left: 4px; top: 13px; width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--tl-muted)); }
+.tl-dot.tl-hollow { background: var(--tl-bg); box-shadow: inset 0 0 0 1.5px var(--tl-muted); }
+.tl-year { position: relative; margin: 0; padding: 16px 0 8px 28px; font: 600 18px/1.2 var(--tl-font); color: var(--tl-ink); font-variant-numeric: tabular-nums; }
+.tl-year .tl-dot { left: 1px; top: 18px; width: 14px; height: 14px; background: var(--tl-bg); border: 2px solid var(--tl-ink-2); }
+.tl-month { position: relative; align-self: start; display: flex; align-items: center; min-height: 34px; padding-left: 28px; font: 500 12px/1.2 var(--tl-font); color: var(--tl-ink-2); }
+.tl-month::after { content: ""; flex: 1; min-width: 8px; height: 1px; margin-left: 8px; margin-right: -12px; background: var(--tl-line-strong); visibility: hidden; }
+.tl-month.tl-to-ev::after { visibility: visible; }
+/* A month whose shown content starts in the side columns: a line left from the dot, under the
+ * item that starts there in the next column (items sit above it). */
+.tl-month.tl-to-side::before { content: ""; position: absolute; top: 17px; left: -22px; width: 26px; height: 1px; background: var(--tl-line-strong); }
+.tl-month.tl-quiet::after, .tl-month.tl-quiet::before { visibility: hidden; }
+/* A month only hidden tracks mark takes no room and shows no dot. */
+.tl-month.tl-off { min-height: 0; height: 0; padding-block: 0; overflow: visible; visibility: hidden; }
+
+/* Events. */
+.tl-events { align-self: start; list-style: none; margin: 0 0 8px; padding: 0; border: 1px solid var(--tl-line); border-radius: 6px; background: var(--tl-surface); overflow: hidden; }
+.tl-events:not(:has(> li:not([hidden]))) { display: none; }
+.tl-events li + li { border-top: 1px solid var(--tl-line); }
+.tl-events li > * { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: baseline; padding: 7px 12px 7px 24px; color: var(--tl-ink); text-decoration: none; }
+.tl-events li > *::before { content: ""; position: absolute; left: 10px; top: 14px; width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+.tl-events a:hover { background: var(--tl-hover); }
+.tl-events .t { font-weight: 500; line-height: 1.45; }
+.tl-events time { font: 400 12px/1.45 var(--tl-mono); color: var(--tl-muted); white-space: nowrap; }
+
+/* Groups: a ground over their months, a footer in the month they began, their children inside.
+ * A group with children is outlined dashed in its track's colour, and the time no child covers
+ * is hatched in grey; a group without children is a plain card. A nested spans track runs down the
+ * right half, continuous across group edges, beneath the footers. */
+.tl-ground { margin: 4px 0 16px; border: 1px solid var(--tl-line); border-radius: 6px; background: var(--tl-surface); }
+.tl-ground:not(.tl-solo) { border: 1px dashed var(--c);
+  background: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--tl-muted) 45%, var(--tl-line-strong)) 7px 8px), var(--tl-surface); }
+.tl-edge { align-self: start; z-index: 5; height: 0; margin: 4px 6px 0; border-top: 1px dashed var(--c); pointer-events: none; }
+.tl-gfoot { position: relative; z-index: 4; align-self: stretch; margin: 0 1px 17px; padding: 8px 12px 10px; border-radius: 0 0 5px 5px; background: var(--tl-surface); }
+.tl-gfoot:not(.tl-solo) { border-top: 1px solid var(--tl-line); }
+.tl-gfoot.tl-gap:not(.tl-solo) { background: var(--tl-raised); border-top: 1px dashed color-mix(in srgb, var(--c) 50%, var(--tl-line-strong)); }
+.tl-gfoot .lab { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; align-items: baseline; }
+.tl-gfoot .t { font-weight: 500; white-space: nowrap; }
+.tl-gfoot .r { font: 400 12px/1.45 var(--tl-mono); color: var(--tl-muted); white-space: nowrap; }
+.tl-gfoot .sub, .tl-gfoot .k, .tl-gfoot .gl { grid-column: 1 / -1; }
+.tl .gl, .tl .cl { font: 500 10px/1.3 var(--tl-font); letter-spacing: .05em; text-transform: uppercase; color: var(--tl-muted); }
+.tl-gfoot:not(.tl-solo) .gl { color: var(--c); }
+.tl-bar.short .cl { display: none; }
+.tl-gfoot .sub { font-size: 12px; color: var(--tl-ink-2); }
+.tl-gfoot .k { font: 500 10px/1.3 var(--tl-font); letter-spacing: .05em; text-transform: uppercase; color: color-mix(in srgb, var(--c) 55%, var(--tl-muted)); }
+
+/* Bars: spans and children. The script sets their margins so they start and end on their dots. */
+.tl-bar { position: relative; z-index: 2; min-width: 0; margin: 4px 0; border: 1px solid var(--tl-line); border-left: 3px solid var(--c); border-radius: 6px; background: var(--tl-surface); }
+.tl-bar .lab { position: sticky; top: 12px; display: grid; gap: 1px; padding: 6px 10px; }
+.tl-bar .t { font-weight: 600; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-bar .sub { font-size: 11px; line-height: 1.35; color: var(--tl-ink-2); }
+.tl-bar .r { font: 400 11px/1.35 var(--tl-mono); color: var(--tl-muted); white-space: nowrap; }
+.tl-bar.short .lab { padding: 3px 8px; }
+.tl-bar.short .sub, .tl-bar.short .r { display: none; }
+.tl-child { z-index: 1; margin: 10px 10px 4px; border-left-width: 1px; }
+.tl-child.tl-l:not(.tl-full) { margin-right: calc(50% + 2px); }
+.tl-nest { margin: 4px 10px 4px calc(50% + 2px); border: 0; border-left: 3px solid var(--c); border-radius: 3px; background: color-mix(in srgb, var(--c) 12%, var(--tl-surface)); }
+.tl-nest.tl-full { margin-left: 10px; }
+
+/* Phone: one column in date order; side items become cards between the events, no rails. */
+@media (max-width: 860px) {
+  .tl-grid { display: flex; flex-direction: column; }
+  .tl-grid::before { content: ""; position: absolute; left: 7px; top: 18px; bottom: 0; width: 2px; border-radius: 1px; background: var(--tl-line-strong); }
+  .tl-rail, .tl-ground, .tl-edge, .tl-month::after, .tl-month::before, .tl-month.tl-off { display: none; }
+  .tl-month { min-height: 0; padding: 10px 0 4px 28px; }
+  .tl-month .tl-dot { top: 14px; }
+  .tl-month.tl-quiet { padding-block: 6px 0; }
+  .tl-events { align-self: stretch; margin: 4px 0 8px 28px; }
+  .tl-bar, .tl-gfoot { z-index: auto; margin: 6px 0 8px 28px !important; }
+  .tl-child { margin-left: 44px !important; }
+  .tl-bar .lab { position: static; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; align-items: baseline; }
+  .tl-bar .t { white-space: normal; }
+  .tl-bar .sub { grid-column: 1 / -1; grid-row: 2; }
+  .tl-bar.short .lab { padding: 6px 10px; }
+  .tl-bar.short .sub, .tl-bar.short .r { display: block; }
+  .tl-gfoot, .tl-gfoot:not(.tl-solo), .tl-gfoot.tl-gap:not(.tl-solo) { padding: 6px 0 6px 12px; border: 0; border-left: 2px solid color-mix(in srgb, var(--c) 50%, var(--tl-line-strong)); border-radius: 0; background: none; }
+}
+@media (prefers-reduced-motion: no-preference) { button.tl-key { transition: border-color .12s; } }

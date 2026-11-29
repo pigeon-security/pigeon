@@ -886,6 +886,7 @@ dependencies = [
 name = "pigeon-blog"
 version = "0.1.0"
 dependencies = [
+ "pigeon-timeline",
  "pulldown-cmark",
  "pulldown-cmark-escape",
  "serde",
@@ -913,6 +914,7 @@ dependencies = [
  "pigeon-landing",
  "pigeon-models",
  "pigeon-proxies",
+ "pigeon-timeline",
  "rand",
  "rsa",
  "rusqlite",
@@ -1127,9 +1129,19 @@ dependencies = [
  "pigeon-contract",
  "pigeon-core",
  "pigeon-landing",
+ "pigeon-timeline",
  "serde_json",
  "toml",
  "worker",
+]
+
+[[package]]
+name = "pigeon-timeline"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+ "toml",
 ]
 
 [[package]]

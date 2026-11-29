@@ -46,6 +46,7 @@ fn main() -> ExitCode {
         site_toml: fs::read_to_string(repo.join(".pigeon/site.toml")).unwrap_or_default(),
         posts: markdown_files(&repo.join("content/posts")),
         pages: markdown_files(&repo.join("content/pages")),
+        timeline: fs::read_to_string(repo.join("content/timeline.toml")).ok(),
         statics,
         base_url: args
             .get(2)

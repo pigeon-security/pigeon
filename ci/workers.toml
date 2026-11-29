@@ -90,13 +90,19 @@ test_job = "test"
 deploy_job = "deploy"
 after = ["architecture", "portal_sync"]
 
-# The sites Worker: the blog and landing renderers and instance site deploys. A capability
+# The sites Worker: the blog, landing and timeline renderers and instance site deploys. A capability
 # Worker behind core (docs/plans/workers-split.md, phase 2).
 [[worker]]
 name = "sites"
 script = "pigeon-sites"
 dir = "src/sites"
-paths = ["src/sites/*", "src/blog/*", "src/landing/*", "ci/deploy/deploy-sites.sh"]
+paths = [
+    "src/sites/*",
+    "src/blog/*",
+    "src/landing/*",
+    "src/timeline/*",
+    "ci/deploy/deploy-sites.sh",
+]
 test_job = "test"
 deploy_job = "deploy-sites"
 after = ["portal_sync"]

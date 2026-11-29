@@ -554,6 +554,7 @@ type = "image/png"
             "about.md".into(),
             "+++\ntitle = \"About\"\naliases = [\"pages/names\"]\n+++\nMe.\n".into(),
         )],
+        timeline: None,
         statics: statics.clone(),
         base_url: "https://example.com/".into(),
         commit: "abc1234".into(),
@@ -738,7 +739,10 @@ fn blog_template_versions_selected_by_pin() {
         let out = pinned("blog@1", pin).expect("renders");
         assert_eq!(out.version, "1.0.0");
         assert_eq!(out.template, "blog@1");
-        assert_eq!(out.digest, pigeon_blog::digest());
+        assert_eq!(
+            out.digest,
+            pigeon_blog::template_digest(&pigeon_blog::TEMPLATES[1])
+        );
     }
     for pin in ["^2", "=1.0.1"] {
         let problems = pinned("blog@1", pin).expect_err("the pin allows none");
@@ -749,11 +753,10 @@ fn blog_template_versions_selected_by_pin() {
             "{problems:#?}"
         );
     }
-    let problems = render(&input("blog@2")).expect_err("blog@2 is not carried");
+    let problems = render(&input("blog@3")).expect_err("blog@3 is not carried");
     assert!(
-        problems
-            .iter()
-            .any(|p| p.file == ".pigeon/site.toml" && p.message.contains("blog@1")),
+        problems.iter().any(|p| p.file == ".pigeon/site.toml"
+            && p.message.contains("this pigeon carries blog@2, blog@1")),
         "{problems:#?}"
     );
     assert_eq!(
@@ -773,7 +776,811 @@ fn blog_template_versions_selected_by_pin() {
         })
         .collect();
     assert_eq!(blog.problems(), Vec::<String>::new());
-    assert_eq!(blog.changelog[0].summary, pigeon_core::versions::BEGAN);
+    assert_eq!(
+        blog.changelog.last().map(|e| e.summary.as_str()),
+        Some(pigeon_core::versions::BEGAN)
+    );
+}
+
+/// A fictional `blog@2` site: the hero, two posts, a page, and the statics it names.
+const BLOG2_TOML: &str = r#"template = "blog@2"
+features = ["tags"]
+
+[site]
+title = "Sam Placeholder"
+description = "Notes from a made-up life."
+author_page = "/pages/about"
+
+[site.hero]
+image = "/assets/sam.png"
+image_alt = "Sam, smiling"
+headline = "Hi, I'm Sam. This is my digital notebook and"
+line_break_after = "digital"
+typed = ["time capsule", "portfolio", "proof I was here."]
+bio = "I fix old bicycles in [Exampleton](https://example.org/town)."
+
+[[site.hero.link]]
+title = "Code"
+href = "https://code.example.org/sam"
+
+[[site.hero.link]]
+title = "About"
+href = "/pages/about"
+"#;
+
+/// Names and places beside the posts, and a switchable events track. Fictional.
+const BLOG2_TIMELINE: &str = r#"[[track]]
+id = "names"
+label = "Names"
+kind = "groups"
+colour = "accent"
+toggle = "fixed"
+
+  [[track.group]]
+  label = "Sam Placeholder"
+  from = "2019-04"
+
+  [[track.group]]
+  label = "Robin Sample"
+  from = "2015-01"
+  to = "2019-04"
+
+[[track]]
+id = "places"
+label = "Places"
+kind = "spans"
+colour = "green"
+toggle = "off"
+inside = "names"
+
+  [[track.span]]
+  label = "Exampleton"
+  from = "2020-09"
+
+[[track]]
+id = "trips"
+label = "Trips"
+kind = "events"
+colour = "blue"
+toggle = "on"
+
+  [[track.event]]
+  title = "Ferry to Sampleford"
+  date = "2023-05"
+"#;
+
+fn blog2_site() -> pigeon_blog::Input {
+    let post = |date: &str, title: &str| {
+        format!(
+            "+++\ntitle = \"{title}\"\ndate = {date}\n[taxonomies]\ntags = [\"Bikes\"]\n+++\nA post.\n"
+        )
+    };
+    pigeon_blog::Input {
+        site_toml: BLOG2_TOML.into(),
+        posts: vec![
+            (
+                "2025-09-10-road-bike.md".into(),
+                post("2025-09-10", "Rebuilding a road bike"),
+            ),
+            (
+                "2022-03-07-tubeless.md".into(),
+                post("2022-03-07", "Tubeless tyres"),
+            ),
+        ],
+        pages: vec![(
+            "about.md".into(),
+            "+++\ntitle = \"About\"\naliases = [\"pages/me\"]\n+++\nI am **Sam**.\n".into(),
+        )],
+        timeline: None,
+        statics: [
+            "assets/sam.png",
+            "assets/images/site/favicon-32x32.png",
+            "assets/images/site/favicon-16x16.png",
+            "assets/images/site/apple-touch-icon.png",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        base_url: "https://sam.example.org/".into(),
+        commit: "abc1234".into(),
+        commit_year: 2026,
+    }
+}
+
+/// `blog@2`: the hero (headline with its first line's break, typed words with the last one in
+/// the HTML and the whole sentence for screen readers, bio, link buttons), the home page as a
+/// timeline of the posts (fixed, orange, linked) plus the optional `content/timeline.toml`
+/// tracks with their switch row, posts and pages in the new look, blog@1's other files at the
+/// same URLs, the digest tied to the version, the pin, and dispatch through pigeon-sites.
+/// `blog@1` renders exactly as before, a timeline file or not.
+#[test]
+fn blog2_renders_hero_and_timeline() {
+    use pigeon_blog::{Input, render, render_pinned};
+
+    let input = blog2_site();
+    let out = render(&input).expect("renders");
+    assert_eq!((out.template, out.version), ("blog@2", "2.0.0"));
+    assert_eq!(out.digest, pigeon_blog::digest());
+    assert_eq!(render(&input).unwrap(), out, "the same bytes");
+    for p in [
+        "index.html",
+        "posts/road-bike/index.html",
+        "posts/tubeless/index.html",
+        "pages/about/index.html",
+        "pages/me/index.html",
+        "tags/index.html",
+        "tags/bikes/index.html",
+        "posts/posts_feed.xml",
+        "sitemap.xml",
+        "robots.txt",
+        "manifest.json",
+        "404.html",
+        "assets/pigeon/blog.css",
+        "assets/pigeon/blog.js",
+        "assets/pigeon/timeline.css",
+        "assets/pigeon/timeline.js",
+        "assets/pigeon/mark.webp",
+    ] {
+        assert!(out.files.contains_key(p), "{p}");
+    }
+    assert!(!out.files.contains_key("assets/css/main.css"));
+    let file =
+        |out: &pigeon_blog::Output, p: &str| String::from_utf8(out.files[p].0.clone()).unwrap();
+
+    // The hero.
+    let home = file(&out, "index.html");
+    assert!(home.contains(
+        "<h1 class=\"ed-head\" aria-label=\"Hi, I&#39;m Sam. This is my digital notebook and proof I was here.\"><span aria-hidden=\"true\"><span class=\"l1\">Hi, I&#39;m Sam. This is my digital</span><br class=\"l1br\"> notebook and <em class=\"typed\" data-typed=\"[&quot;time capsule&quot;,&quot;portfolio&quot;,&quot;proof I was here.&quot;]\">proof I was here.</em><span class=\"caret\"></span></span></h1>"
+    ), "{home}");
+    assert!(home.contains("<img class=\"ed-pic\" src=\"/assets/sam.png\" alt=\"Sam, smiling\""));
+    assert!(home.contains("<div class=\"ed-bio\"><p>I fix old bicycles in <a href=\"https://example.org/town\">Exampleton</a>.</p>"));
+    assert!(home.contains("<a class=\"cbtn\" href=\"https://code.example.org/sam\" target=\"_blank\" rel=\"noopener\"><span class=\"v\">Code</span><span class=\"k\" aria-hidden=\"true\">↗</span></a><a class=\"cbtn\" href=\"/pages/about\"><span class=\"v\">About</span></a>"));
+    assert!(home.contains("\"sameAs\": [\"https://code.example.org/sam\"]"));
+    // The posts on the spine, fixed and orange, newest first; no switch row for one track.
+    let tl = &home[home.find("<section class=\"tl\"").expect("the timeline")..];
+    let (newer, older) = (
+        tl.find("href=\"/posts/road-bike/\"").unwrap(),
+        tl.find("href=\"/posts/tubeless/\"").unwrap(),
+    );
+    assert!(newer < older);
+    assert!(
+        tl.contains(
+            "<li class=\"tl-c-orange\" data-track=\"posts\"><a href=\"/posts/road-bike/\">"
+        )
+    );
+    assert!(!home.contains("class=\"layers\"") && !home.contains("<nav class=\"top"));
+    // The scripts and stylesheets, and the footer on the page's edges.
+    for asset in [
+        "<link rel=\"stylesheet\" href=\"/assets/pigeon/blog.css\">",
+        "<link rel=\"stylesheet\" href=\"/assets/pigeon/timeline.css\">",
+        "<script src=\"/assets/pigeon/timeline.js\" defer></script>",
+        "<script src=\"/assets/pigeon/blog.js\" defer></script>",
+    ] {
+        assert!(home.contains(asset), "{asset}");
+    }
+    assert!(home.contains("<span class=\"foot-line\">© Sam Placeholder 2026 <span class=\"dot\" aria-hidden=\"true\">•</span> <a href=\"/posts/posts_feed.xml\">RSS</a></span>"));
+    assert!(home.contains("Powered by <a class=\"pigeon\" href=\"https://pigeon.dev\"><img src=\"/assets/pigeon/mark.webp\" alt=\"\" width=\"18\" height=\"18\">Pigeon</a>"));
+    assert_eq!(
+        out.files["assets/pigeon/mark.webp"],
+        (
+            include_bytes!("../../src/core/assets/mark-head.webp").to_vec(),
+            "image/webp"
+        )
+    );
+    let css = file(&out, "assets/pigeon/blog.css");
+    for token in [
+        "--accent: #6A4C9C;",
+        "--accent: #A992D9;",
+        "--orange: #A9521D;",
+        "--orange: #E28B4E;",
+        "--green: #2F7A4F;",
+        "--green: #6CCB93;",
+    ] {
+        assert!(css.contains(token), "{token}");
+    }
+    let js = file(&out, "assets/pigeon/blog.js");
+    assert!(js.contains("prefers-reduced-motion: reduce") && js.len() < 4096);
+
+    // A post and a page: breadcrumb home, byline, RSS and back links, the next post.
+    let post = file(&out, "posts/road-bike/index.html");
+    assert!(
+        post.contains("<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/\">Home</a>")
+    );
+    assert!(
+        post.contains("By <a class=\"p-author h-card\" href=\"/pages/about\">Sam Placeholder</a>")
+    );
+    assert!(post.contains("<time class=\"dt-published\" datetime=\"2025-09-10T00:00:00+00:00\">10 September 2025</time>"));
+    assert!(post.contains("<a class=\"btn btn-primary\" href=\"/posts/posts_feed.xml\">Subscribe via RSS</a><a class=\"btn\" href=\"/\">Back to all posts</a>"));
+    assert!(
+        post.contains(
+            "<a class=\"r\" href=\"/posts/tubeless/\"><span class=\"label\">Older</span>"
+        )
+    );
+    assert!(post.contains("<a href=\"/tags/bikes/\">#Bikes</a>"));
+    assert!(
+        post.contains("<link rel=\"canonical\" href=\"https://sam.example.org/posts/road-bike/\">")
+    );
+    assert!(!post.contains("timeline.js"));
+    let page = file(&out, "pages/about/index.html");
+    assert!(
+        page.contains("<p>I am <strong>Sam</strong>.</p>")
+            && page.contains("<a href=\"/\">Home</a>")
+    );
+    assert!(file(&out, "pages/me/index.html").contains("const target = \"/pages/about/\";"));
+    assert!(file(&out, "posts/posts_feed.xml").contains("pigeon blog@2</generator>"));
+    assert!(
+        file(&out, "sitemap.xml").contains("<loc>https://sam.example.org/posts/tubeless/</loc>")
+    );
+    assert_eq!(file(&out, "404.html"), pigeon_blog::pages::not_found());
+
+    // The data file's tracks beside the posts: names fixed (a label), places off and trips on
+    // (switches), the side tracks left of the spine, the events tracks at the right edge.
+    let with = Input {
+        timeline: Some(BLOG2_TIMELINE.into()),
+        ..input.clone()
+    };
+    let out2 = render(&with).expect("renders with the timeline");
+    let home2 = file(&out2, "index.html");
+    let row = &home2[home2.find("<div class=\"layers\"").expect("the switch row")..];
+    let row = &row[..row.find("</div>").unwrap()];
+    assert!(row.contains("<span class=\"lbl\" id=\"layers-lbl\">Show on the timeline</span><span class=\"lgrp\"><span class=\"tl-key fixed tl-c-accent\" data-track=\"names\" data-colour=\"accent\" title=\"Always shown\">Names</span><button type=\"button\" class=\"tl-key tl-c-green\" data-track=\"places\" data-colour=\"green\" aria-pressed=\"false\" disabled>Places</button></span><span class=\"lspine\" aria-hidden=\"true\"></span><span class=\"lev\"><span class=\"tl-key fixed tl-c-orange\" data-track=\"posts\" data-colour=\"orange\" title=\"Always shown\">Posts</span><button type=\"button\" class=\"tl-key tl-c-blue\" data-track=\"trips\" data-colour=\"blue\" aria-pressed=\"true\" disabled>Trips</button></span>"), "{row}");
+    assert!(
+        row.contains("style=\"--lside:calc(1 * 14rem + 1 * 12px)\""),
+        "{row}"
+    );
+    assert!(
+        !home2.contains("tl-keys"),
+        "the blog's row replaces the timeline's key"
+    );
+    assert!(home2.contains("data-track=\"places\"") && home2.contains(">Exampleton<"));
+    assert!(home2.contains("data-track=\"places\" data-col=\"0\" data-partner=\"names\""));
+    assert!(home2.contains("Ferry to Sampleford") && home2.contains(">Robin Sample<"));
+    assert_eq!(
+        out2.files["posts/road-bike/index.html"],
+        out.files["posts/road-bike/index.html"]
+    );
+
+    // The pin: blog@2 is its own major.
+    let pinned = |pin: &str| {
+        let req = pigeon_core::versions::Requirement::parse(pin).unwrap();
+        render_pinned(&input, &|v| {
+            pigeon_core::versions::Version::parse(v).is_ok_and(|v| req.matches(&v))
+        })
+    };
+    assert_eq!(pinned("^2").unwrap(), out);
+    assert!(
+        pinned("^1")
+            .unwrap_err()
+            .iter()
+            .any(|p| p.message.contains("blog@2 versions 2.0.0")
+                && p.message.contains("pin allows none"))
+    );
+
+    // The digest covers every file blog@2 serves as it is, tied to its version here.
+    let t = &pigeon_blog::TEMPLATES;
+    assert_eq!(
+        (t[0].name, t[0].version, t[1].name, t[1].version),
+        ("blog@2", "2.0.0", "blog@1", "1.0.0")
+    );
+    assert_eq!(
+        pigeon_blog::template_digest(&t[0]),
+        "962622668de7d028bcaa8e56609cd167d1715f01442ea43aef72d25e36ac1cf9",
+        "blog@2 changed its files: add a version and a CHANGELOG line in src/blog/src/lib.rs, then pin its digest here"
+    );
+    let c = &pigeon_blog::CHANGELOG[0];
+    assert!(
+        c.version == "2.0.0"
+            && c.breaking
+            && c.migration
+                .is_some_and(|m| m.contains("[site.hero]") && m.contains("content/timeline.toml"))
+    );
+
+    // blog@1 ignores a timeline file: the same bytes.
+    let mut v1 = input.clone();
+    v1.site_toml =
+        "template = \"blog@1\"\n\n[site]\ntitle = \"Sam\"\ndescription = \"Notes.\"\n".into();
+    let a = render(&v1).expect("blog@1 renders");
+    v1.timeline = Some(BLOG2_TIMELINE.into());
+    assert_eq!(render(&v1).unwrap(), a);
+    assert_eq!(a.digest, pigeon_blog::template_digest(&t[1]));
+
+    // Through pigeon-sites: split picks up the data file, and the render is the blog's.
+    use crate::sites_templates::{Parts, Template, split};
+    let s = split(vec![
+        (".pigeon/site.toml".into(), BLOG2_TOML.as_bytes().to_vec()),
+        (
+            "content/timeline.toml".into(),
+            BLOG2_TIMELINE.as_bytes().to_vec(),
+        ),
+        (
+            "content/posts/2025-09-10-road-bike.md".into(),
+            with.posts[0].1.clone().into_bytes(),
+        ),
+        (
+            "content/posts/2022-03-07-tubeless.md".into(),
+            with.posts[1].1.clone().into_bytes(),
+        ),
+        (
+            "content/pages/about.md".into(),
+            with.pages[0].1.clone().into_bytes(),
+        ),
+        ("static/assets/sam.png".into(), vec![1]),
+        (
+            "static/assets/images/site/favicon-32x32.png".into(),
+            vec![1],
+        ),
+        (
+            "static/assets/images/site/favicon-16x16.png".into(),
+            vec![1],
+        ),
+        (
+            "static/assets/images/site/apple-touch-icon.png".into(),
+            vec![1],
+        ),
+    ])
+    .expect("sorted");
+    assert_eq!(s.parts.timeline.as_deref(), Some(BLOG2_TIMELINE));
+    let parts = Parts {
+        base_url: with.base_url.clone(),
+        commit: with.commit.clone(),
+        commit_year: with.commit_year,
+        ..s.parts
+    };
+    let via = crate::sites_templates::render(&parts, &|t, v| t == Template::Blog && v == "2.0.0")
+        .expect("renders");
+    assert_eq!(
+        (via.kind, via.template, via.files),
+        (Template::Blog, "blog@2", out2.files)
+    );
+}
+
+/// What `blog@2` refuses, each with its file and line: unknown keys, a hero image not under
+/// static/, unsafe links, a line break at no word, blog@1's features, bad timeline data, a data
+/// track that takes the posts' id, a redaction named on the home page, and files it generates.
+#[test]
+fn blog2_problems_name_file_and_line() {
+    use pigeon_blog::render;
+
+    let problems = |input: &pigeon_blog::Input| -> Vec<String> {
+        render(input)
+            .expect_err("refused")
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    let has = |ps: &[String], want: &str| ps.iter().any(|p| p.contains(want));
+    let with_toml = |toml: String| pigeon_blog::Input {
+        site_toml: toml,
+        ..blog2_site()
+    };
+
+    let ps = problems(&with_toml(
+        BLOG2_TOML.replace("bio =", "colour = \"red\"\nbio ="),
+    ));
+    assert!(
+        has(&ps, ".pigeon/site.toml: line 15: unknown field `colour`"),
+        "{ps:#?}"
+    );
+    let ps = problems(&with_toml(
+        BLOG2_TOML
+            .replace("/assets/sam.png", "/assets/gone.png")
+            .replace("https://code.example.org/sam", "javascript:alert(1)")
+            .replace(
+                "line_break_after = \"digital\"",
+                "line_break_after = \"digi\"",
+            )
+            .replace("features = [\"tags\"]", "features = [\"tags\", \"fonts\"]"),
+    ));
+    for want in [
+        ".pigeon/site.toml: line 10: site.hero.image `/assets/gone.png` is not under static/: add static/assets/gone.png",
+        ".pigeon/site.toml: line 19: site.hero.link: `href` `javascript:alert(1)` must be",
+        ".pigeon/site.toml: line 13: site.hero.line_break_after `digi` is not a word of the headline",
+        ".pigeon/site.toml: line 2: features: `fonts` is not a feature of blog@2",
+    ] {
+        assert!(has(&ps, want), "{want}: {ps:#?}");
+    }
+    let ps = problems(&with_toml(BLOG2_TOML.replace("[site.hero]\n", "")));
+    assert!(has(&ps, ".pigeon/site.toml: line"), "{ps:#?}");
+
+    let data = |text: String| pigeon_blog::Input {
+        timeline: Some(text),
+        ..blog2_site()
+    };
+    let ps = problems(&data(BLOG2_TIMELINE.replace("2023-05", "2023-5")));
+    assert!(
+        has(
+            &ps,
+            "content/timeline.toml: line 36: `date`: `2023-5` is not a date"
+        ),
+        "{ps:#?}"
+    );
+    let ps = problems(&data(
+        BLOG2_TIMELINE.replace("id = \"trips\"", "id = \"posts\""),
+    ));
+    assert!(
+        has(
+            &ps,
+            "content/timeline.toml: line 29: track id `posts` is the blog's own"
+        ),
+        "{ps:#?}"
+    );
+    assert!(
+        render(&data(BLOG2_TIMELINE.replace(
+            "label = \"Robin Sample\"",
+            "label = \"Robin Sample\"\n  redact = \"Robin\""
+        )))
+        .is_ok(),
+        "a redaction named nowhere else renders"
+    );
+    let mut named = data(BLOG2_TIMELINE.replace(
+        "label = \"Robin Sample\"",
+        "label = \"Robin Sample\"\n  redact = \"Robin\"",
+    ));
+    named.site_toml = BLOG2_TOML.replace("I fix old bicycles", "Robin fixes old bicycles");
+    let ps = problems(&named);
+    assert!(
+        has(
+            &ps,
+            "content/timeline.toml: line 12: the text this item redacts appears in /index.html"
+        ),
+        "{ps:#?}"
+    );
+    assert!(
+        !ps.iter().any(|p| p.contains("Robin")),
+        "problems leave the redacted text out"
+    );
+    let mut clash = blog2_site();
+    clash.statics.insert("assets/pigeon/blog.css".into());
+    let ps = problems(&clash);
+    assert!(
+        has(
+            &ps,
+            "static/assets/pigeon/blog.css: /assets/pigeon/blog.css is generated by blog@2"
+        ),
+        "{ps:#?}"
+    );
+}
+
+/// `blog@2`'s safety: a template name is read one way (`blog@02` and `blog@+2` name nothing,
+/// and never render blog@1's pages as blog@2); the bio's raw HTML is text and its unsafe links
+/// keep only their words; a redaction holds on the home page, JSON-escaped, and its item's
+/// label on every other file, split by markup; a single switchable track still gets its switch.
+#[test]
+fn blog2_template_names_bio_and_redactions() {
+    use pigeon_blog::{Input, render};
+
+    for name in ["blog@02", "blog@+2", "blog@2.0", "blog@ 2"] {
+        assert!(!pigeon_blog::v2::names_v2(&format!(
+            "template = \"{name}\"\n"
+        )));
+        let input = Input {
+            site_toml: BLOG2_TOML.replace("\"blog@2\"", &format!("\"{name}\"")),
+            ..blog2_site()
+        };
+        let ps = render(&input).expect_err("not a carried template");
+        assert!(
+            ps.iter().any(|p| p.message.contains(&format!(
+                "template is `{name}`; this pigeon carries blog@2, blog@1"
+            ))),
+            "{name}: {ps:?}"
+        );
+    }
+    assert_eq!(pigeon_blog::site::major_of("blog@2"), Some(2));
+    assert_eq!(pigeon_blog::site::major_of("blog@10"), Some(10));
+    assert_eq!(pigeon_blog::site::major_of("blog@01"), None);
+
+    // The bio: raw HTML as text, an unsafe link as its words, safe links kept.
+    let input = Input {
+        site_toml: BLOG2_TOML.replace(
+            "bio = \"I fix old bicycles in [Exampleton](https://example.org/town).\"",
+            "bio = \"Hi <script>alert(1)</script> [Click](javascript:alert(1)) and [home](/pages/about) ![x](javascript:y)\"",
+        ),
+        ..blog2_site()
+    };
+    let home = String::from_utf8(
+        render(&input).expect("renders").files["index.html"]
+            .0
+            .clone(),
+    )
+    .unwrap();
+    let bio = &home[home.find("<div class=\"ed-bio\">").unwrap()..];
+    let bio = &bio[..bio.find("</div>").unwrap()];
+    assert_eq!(
+        bio,
+        "<div class=\"ed-bio\"><p>Hi &lt;script&gt;alert(1)&lt;/script&gt; Click and <a href=\"/pages/about\">home</a> x</p>\n"
+    );
+
+    // The home page refuses the redacted text in JSON-LD's escaped form; another file refuses the
+    // item's label as written, split by markup.
+    let quoted = BLOG2_TIMELINE.replace(
+        "label = \"Robin Sample\"",
+        "label = \"Bo \\\"Q\\\" Sample\"\n  redact = \"Bo \\\"Q\\\"\"",
+    );
+    let mut json = Input {
+        timeline: Some(quoted.clone()),
+        ..blog2_site()
+    };
+    assert!(render(&json).is_ok(), "named nowhere else");
+    json.site_toml = BLOG2_TOML.replace(
+        "author_page = \"/pages/about\"",
+        "author_page = \"/pages/about\"\nalternate_names = [\"Bo \\\"Q\\\"\"]",
+    );
+    let ps = render(&json).expect_err("the JSON-LD names it");
+    assert!(
+        ps.iter().any(|p| p.file == "content/timeline.toml"
+            && p.message
+                .starts_with("line 12: the text this item redacts appears in /index.html")),
+        "{ps:?}"
+    );
+    let robin = BLOG2_TIMELINE.replace(
+        "label = \"Robin Sample\"",
+        "label = \"Robin Sample\"\n  redact = \"Robin Sample\"",
+    );
+    let mut split = Input {
+        timeline: Some(robin),
+        ..blog2_site()
+    };
+    split.posts[1].1 = split.posts[1].1.replace("A post.", "I met *Robin* Sample.");
+    let ps = render(&split).expect_err("a post names it");
+    assert!(
+        ps.iter()
+            .any(|p| p.message.contains("appears in /posts/tubeless/index.html")),
+        "{ps:?}"
+    );
+    assert!(
+        !ps.iter().any(|p| p.message.contains("Robin")),
+        "never printed"
+    );
+
+    // One switchable track and no posts: its switch is drawn.
+    let lone = Input {
+        posts: Vec::new(),
+        timeline: Some(
+            "[[track]]\nid = \"trips\"\nlabel = \"Trips\"\nkind = \"events\"\ncolour = \"blue\"\n\n  [[track.event]]\n  title = \"Ferry\"\n  date = \"2023-05\"\n"
+                .into(),
+        ),
+        ..blog2_site()
+    };
+    let home = String::from_utf8(
+        render(&lone).expect("renders").files["index.html"]
+            .0
+            .clone(),
+    )
+    .unwrap();
+    assert!(home.contains("<div class=\"layers\"") && home.contains("data-track=\"trips\" data-colour=\"blue\" aria-pressed=\"true\" disabled>Trips</button>"));
+}
+
+/// `blog@2`'s redaction scope: the home page, where the timeline is drawn, must not name the
+/// redacted text at all; every other file must not name the item as written, so a post may
+/// quote someone else who shares the redacted first name.
+#[test]
+fn blog2_redaction_scope() {
+    use pigeon_blog::{Input, render};
+
+    let quinn = Input {
+        timeline: Some(BLOG2_TIMELINE.replace(
+            "label = \"Robin Sample\"",
+            "label = \"Quinn Doe\"\n  redact = \"Quinn\"",
+        )),
+        ..blog2_site()
+    };
+    let in_post = |text: &str| {
+        let mut input = quinn.clone();
+        input.posts[1].1 = input.posts[1].1.replace("A post.", text);
+        input
+    };
+
+    // Someone else of the same first name, in a post: not the item, so it renders.
+    let out = render(&in_post("\"Patch it twice.\" — Quinn Adams")).expect("renders");
+    assert!(
+        String::from_utf8_lossy(&out.files["posts/tubeless/index.html"].0).contains("Quinn Adams")
+    );
+
+    // The item's label as written, in a post (in its text, split by markup): refused, naming
+    // the post, and never printing the label.
+    for text in ["I met Quinn Doe.", "I met *Quinn* Doe."] {
+        let ps = render(&in_post(text)).expect_err("a post names the item");
+        assert!(
+            ps.iter().any(|p| p.file == "content/timeline.toml"
+                && p.message.starts_with("line 12: ")
+                && p.message.contains("appears in /posts/tubeless/index.html")),
+            "{text}: {ps:?}"
+        );
+        assert!(
+            !ps.iter()
+                .any(|p| p.message.contains("Quinn") || p.message.contains("Doe")),
+            "never printed: {ps:?}"
+        );
+    }
+
+    // The home page still refuses the bare fragment.
+    let mut home = quinn.clone();
+    home.site_toml = BLOG2_TOML.replace("I fix old bicycles", "Quinn fixes old bicycles");
+    let ps = render(&home).expect_err("the home page names the fragment");
+    assert!(
+        ps.iter().any(|p| p.file == "content/timeline.toml"
+            && p.message
+                .starts_with("line 12: the text this item redacts appears in /index.html")),
+        "{ps:?}"
+    );
+    assert!(
+        !ps.iter().any(|p| p.message.contains("/posts/")),
+        "only the home page names the bare fragment: {ps:?}"
+    );
+}
+
+/// The timeline's privacy and safety: a group's hidden months stay hidden in its children's
+/// inherited dates; group and child labels (deduplicated against a sublabel); dates built in
+/// code are checked and never panic; a span of more than 200 years is refused; overlap
+/// messages honour `hide_month`; a redaction naming the timeline's own words says so; links
+/// with a backslash are refused; JSON-escaped text counts as a leak.
+#[test]
+fn timeline_privacy_labels_and_safety() {
+    use pigeon_timeline::{
+        Colour, Date, Event, Items, Timeline, Toggle, Track, parse, redact, render_fragment,
+        safe_link, validate,
+    };
+
+    let names = r#"[[track]]
+id = "names"
+label = "Names"
+kind = "groups"
+colour = "accent"
+toggle = "fixed"
+group_label = "Legal name"
+child_label = "Common name"
+
+  [[track.group]]
+  label = "Sam Placeholder"
+  sublabel = "legal name"
+  from = "2016-11"
+  hide_month = true
+
+    [[track.group.span]]
+    label = "Sammy"
+    to = "2018-05"
+
+  [[track.group]]
+  label = "Robin Sample"
+  from = "2012-03"
+  to = "2016-11"
+"#;
+    let t = parse("t.toml", names).expect("parses");
+    let html = render_fragment(&t).html;
+    // The child inherits Nov 2016 from its hidden-month group: years only, and no month label.
+    assert!(html.contains("<span class=\"t\">Sammy</span><span class=\"r\">2016 – 2018</span><span class=\"cl\">Common name</span>"), "{html}");
+    assert!(
+        html.contains("title=\"Sammy · 2016 – 2018 · Common name\""),
+        "{html}"
+    );
+    assert!(!html.contains("<span>November</span>"));
+    // The group's word replaces an equal sublabel; a solo group still shows it.
+    assert!(html.contains("<span class=\"t\">Sam Placeholder</span><span class=\"r\">2016 – now</span><span class=\"gl\">Legal name</span>"), "{html}");
+    assert!(html.contains("<span class=\"t\">Robin Sample</span><span class=\"r\">Mar 2012 – Nov 2016</span><span class=\"gl\">Legal name</span>"));
+    assert!(pigeon_timeline::CSS.contains(".tl-gfoot:not(.tl-solo) .gl { color: var(--c); }"));
+    let ps = parse(
+        "t.toml",
+        &names
+            .replace("kind = \"groups\"", "kind = \"spans\"")
+            .replace("[[track.group]]", "[[track.span]]")
+            .replace(
+                "    [[track.group.span]]\n    label = \"Sammy\"\n    to = \"2018-05\"\n",
+                "",
+            ),
+    )
+    .unwrap_err();
+    assert!(
+        ps.iter().any(|p| p
+            .message
+            .contains("`group_label` and `child_label` belong to a groups track")),
+        "{ps:?}"
+    );
+
+    // Overlaps and inverted spans print years only for hidden months.
+    let ps = parse(
+        "t.toml",
+        &names.replace(
+            "to = \"2018-05\"",
+            "from = \"2019-07\"\n    to = \"2018-05\"",
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        ps.iter().any(|p| p
+            .message
+            .contains("(`to = \"2018\"`) before it begins (`from = \"2019\"`)")),
+        "{ps:?}"
+    );
+
+    // Dates built in code: checked, and rendering never panics.
+    let event = |date: Date| Track {
+        id: "e".into(),
+        label: "E".into(),
+        colour: Colour::Blue,
+        toggle: Toggle::Fixed,
+        items: Items::Events(vec![Event {
+            title: "x".into(),
+            date,
+            href: None,
+            hide_month: false,
+            redact: None,
+            line: None,
+        }]),
+        group_label: None,
+        child_label: None,
+        line: None,
+    };
+    let bad = Timeline {
+        tracks: vec![event(Date {
+            year: 2020,
+            month: Some(13),
+            day: Some(40),
+        })],
+    };
+    let _ = render_fragment(&bad);
+    assert!(
+        validate("x", &bad)
+            .iter()
+            .any(|p| p.message.contains("there is no month 13"))
+    );
+    let empty = Timeline {
+        tracks: vec![Track {
+            items: Items::Events(Vec::new()),
+            ..event(Date {
+                year: 2020,
+                month: None,
+                day: None,
+            })
+        }],
+    };
+    assert!(
+        render_fragment(&empty)
+            .html
+            .contains("<div class=\"tl-grid\" data-cols=\"0\"></div>")
+    );
+    let wide = Timeline {
+        tracks: vec![
+            event(Date {
+                year: 1700,
+                month: None,
+                day: None,
+            }),
+            Track {
+                id: "f".into(),
+                ..event(Date {
+                    year: 2020,
+                    month: None,
+                    day: None,
+                })
+            },
+        ],
+    };
+    assert!(
+        validate("x", &wide)
+            .iter()
+            .any(|p| p.message.contains("spans 320 years (1700 to 2020)")),
+        "{:?}",
+        validate("x", &wide)
+    );
+
+    // A redaction that is the timeline's own words says so; JSON escapes count.
+    let own = names.replace(
+        "label = \"Robin Sample\"",
+        "label = \"Robin Always shown\"\n  redact = \"Always shown\"",
+    );
+    let ps = parse("t.toml", &own).unwrap_err();
+    assert!(
+        ps.iter()
+            .any(|p| p.message.contains("words the timeline prints itself")),
+        "{ps:?}"
+    );
+    assert!(redact::leaks(
+        "<script>{\"n\": \"Bo \\\"Q\\\"\"}</script>",
+        "Bo \"Q\""
+    ));
+    assert!(redact::leaks("<p>Bo <b>Q</b></p>", "Bo Q"));
+    assert!(!redact::leaks("<p title=\"Always\">x</p>", "Al"));
+    assert!(!safe_link("/\\evil.example") && !safe_link("/a\\b") && safe_link("/a/b"));
 }
 
 /// A record with one site on the platform subdomain `notes`, for the sign-in scenarios.
@@ -2041,5 +2848,764 @@ fn sites_and_core_derive_protected_site_keys_from_site_key() {
             upstream
         ),
         origin_key(key, "fixture", "preview", "fixture-site", upstream)
+    );
+}
+
+// ---- the timeline (src/timeline, docs/plans/timeline.md) ----
+
+/// A fictional car's history as `content/timeline.toml`: service visits (fixed), trips (on), its
+/// keepers as groups (fixed) with a loan inside one, and the garages it was kept in (off), drawn
+/// inside the keepers' column. One keeper's month is hidden and part of a name redacted.
+const TIMELINE_TOML: &str = r#"# The Example Motors Wren, from new. Fictional.
+
+[[track]]
+id = "service"
+label = "Service"
+kind = "events"
+colour = "green"
+toggle = "fixed"
+
+  [[track.event]]
+  title = "Timing belt and water pump"
+  date = "2024-05-14"
+  href = "/notes/timing-belt"
+
+  [[track.event]]
+  title = "MOT passed"
+  date = "2024-05-02"
+
+  [[track.event]]
+  title = "Bodywork after a hailstorm"
+  date = "2018-07-09"
+  hide_month = true
+
+  [[track.event]]
+  title = "Recall: seat-belt latch"
+  date = "2019"
+
+  [[track.event]]
+  title = "First service"
+  date = "2017-04-03"
+
+[[track]]
+id = "trips"
+label = "Trips"
+kind = "events"
+colour = "orange"
+toggle = "on"
+
+  [[track.event]]
+  title = "Coast road, 900 miles"
+  date = "2021-08-20"
+
+  [[track.event]]
+  title = "Ferry to the islands"
+  date = "2024-05-20"
+
+[[track]]
+id = "keepers"
+label = "Keepers"
+kind = "groups"
+colour = "pink"
+toggle = "fixed"
+
+  [[track.group]]
+  label = "Robin Sample"
+  from = "2020-03"
+  gap_label = "Driven by the keeper"
+
+    [[track.group.span]]
+    label = "Lent to Sam Placeholder"
+    from = "2022-06"
+    to = "2023-02"
+
+  [[track.group]]
+  label = "Quillon Doe"
+  from = "2016-11"
+  to = "2020-03"
+  hide_month = true
+  redact = "Quillon"
+
+[[track]]
+id = "garages"
+label = "Garages"
+kind = "spans"
+colour = "blue"
+toggle = "off"
+inside = "keepers"
+
+  [[track.span]]
+  label = "Mill Lane lock-up"
+  sublabel = "Exampleton"
+  from = "2016-11"
+  to = "2021-01"
+
+  [[track.span]]
+  label = "Harbour car park"
+  from = "2021-01"
+"#;
+
+/// The `timeline@1` site around [`TIMELINE_TOML`].
+fn timeline_site() -> pigeon_timeline::Input {
+    pigeon_timeline::Input {
+        site_toml: "template = \"timeline@1\"\n\n[site]\ntitle = \"The Wren\"\ndescription = \"A car's life.\"\nintro = \"Every keeper, garage and service.\"\n\n[[links]]\ntitle = \"Source\"\nlink = \"https://example.org/wren\"\n".into(),
+        timeline: Some(TIMELINE_TOML.into()),
+        base_url: "https://wren.example.org/".into(),
+        commit: "abc1234".into(),
+        ..pigeon_timeline::Input::default()
+    }
+}
+
+/// The marker row of the spine (`tl-year` or `tl-month`) that `needle` is in, as written.
+fn timeline_row<'a>(html: &'a str, needle: &str) -> &'a str {
+    let at = html.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    let start = html[..at]
+        .rfind("<div class=\"tl-month")
+        .expect("a month row");
+    let end = start + html[start..].find("</div>").unwrap();
+    &html[start..end]
+}
+
+/// The timeline's data file and its rows: every year from the earliest date to the latest, a
+/// month only where something starts or happens, dots coloured by the shown tracks in them (ink
+/// for more than one), fixed tracks as labels and the others as switches, hidden months, and
+/// redactions that leave no trace in the HTML. Pure and deterministic.
+#[test]
+fn timeline_renders_rows_tracks_and_privacy() {
+    use pigeon_timeline::{Colour, Items, Toggle, parse, render_fragment};
+
+    let t = parse("content/timeline.toml", TIMELINE_TOML).expect("parses");
+    let kinds: Vec<(&str, &str, Colour, Toggle)> = t
+        .tracks
+        .iter()
+        .map(|t| (t.id.as_str(), t.items.kind(), t.colour, t.toggle))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("service", "events", Colour::Green, Toggle::Fixed),
+            ("trips", "events", Colour::Orange, Toggle::On),
+            ("keepers", "groups", Colour::Pink, Toggle::Fixed),
+            ("garages", "spans", Colour::Blue, Toggle::Off),
+        ]
+    );
+    assert!(
+        matches!(&t.tracks[3].items, Items::Spans { inside: Some(p), spans } if p == "keepers" && spans.len() == 2)
+    );
+    assert_eq!(t.tracks[0].line, Some(3), "items know their lines");
+
+    let f = render_fragment(&t);
+    assert_eq!(
+        render_fragment(&t),
+        f,
+        "the same timeline renders the same bytes"
+    );
+    assert_eq!(
+        parse("content/timeline.toml", TIMELINE_TOML).map(|t| render_fragment(&t)),
+        Ok(f.clone())
+    );
+    let html = &f.html;
+    assert_eq!((f.css, f.js), (pigeon_timeline::CSS, pigeon_timeline::JS));
+
+    // Every year from 2016 to 2024, newest first, empty ones (2023) as their marker alone.
+    let years: Vec<usize> = (2016..=2024)
+        .rev()
+        .map(|y| {
+            html.find(&format!("></i>{y}</h2>"))
+                .unwrap_or_else(|| panic!("{y}"))
+        })
+        .collect();
+    assert!(years.windows(2).all(|w| w[0] < w[1]), "newest first");
+    assert_eq!(html.matches("class=\"tl-year\"").count(), 9);
+    // Months only where something starts or happens: May 2024, June 2022, August and January
+    // 2021, March 2020, April 2017, November 2016; a year-dated event and a hidden month get an
+    // unlabelled row. An end alone (February 2023) makes none.
+    let months: Vec<&str> = html
+        .match_indices("<div class=\"tl-month")
+        .map(|(i, _)| {
+            let row = &html[i..i + html[i..].find("</div>").unwrap()];
+            row.split("<span>")
+                .nth(1)
+                .map_or("-", |s| s.trim_end_matches("</span>"))
+        })
+        .collect();
+    assert_eq!(
+        months,
+        [
+            "May", "June", "August", "January", "March", "-", "-", "April", "November"
+        ]
+    );
+    assert!(!html.contains("February") && !html.contains("December"));
+
+    // Dots: one shown track takes its colour; two shown tracks, ink; only hidden ones, hollow;
+    // and every row names its tracks for the switches to repaint.
+    let row = |needle: &str| timeline_row(html, needle);
+    assert!(row("<span>May</span>").contains("data-tracks=\"service trips\""));
+    assert!(row("<span>May</span>").contains("tl-dot tl-c-multi"));
+    assert!(row("<span>June</span>").contains("tl-dot tl-c-pink"));
+    assert!(row("<span>August</span>").contains("tl-dot tl-c-orange"));
+    assert!(row("<span>January</span>").contains("data-tracks=\"garages\""));
+    assert!(
+        row("<span>January</span>").contains("tl-dot tl-hollow"),
+        "garages are off"
+    );
+    assert!(row("<span>November</span>").contains("data-tracks=\"keepers garages\""));
+    assert!(row("<span>November</span>").contains("tl-dot tl-c-pink"));
+    // A month only hidden tracks mark is left out (the script brings it back with its track);
+    // a month's line points right to its shown events and left to what shown starts beside it.
+    assert!(row("<span>January</span>").starts_with("<div class=\"tl-month tl-off\""));
+    assert!(row("<span>May</span>").starts_with("<div class=\"tl-month tl-to-ev\""));
+    assert!(row("<span>June</span>").starts_with("<div class=\"tl-month tl-to-side\""));
+    assert!(
+        row("<span>November</span>").starts_with("<div class=\"tl-month tl-to-side\"")
+            && row("<span>November</span>").contains("data-ev=\"\" data-side=\"keepers garages\"")
+    );
+
+    // Fixed tracks are labels; the others are switches (disabled until the script runs), shown
+    // or hidden as their toggle says.
+    assert!(html.contains("<span class=\"tl-key fixed tl-c-green\" data-track=\"service\" data-colour=\"green\" title=\"Always shown\">Service</span>"));
+    assert!(html.contains("<span class=\"tl-key fixed tl-c-pink\" data-track=\"keepers\""));
+    assert!(html.contains("<button type=\"button\" class=\"tl-key tl-c-orange\" data-track=\"trips\" data-colour=\"orange\" aria-pressed=\"true\" disabled>Trips</button>"));
+    assert!(html.contains("<button type=\"button\" class=\"tl-key tl-c-blue\" data-track=\"garages\" data-colour=\"blue\" aria-pressed=\"false\" disabled>Garages</button>"));
+    assert!(!html.contains("<button type=\"button\" class=\"tl-key tl-c-green\""));
+    let tagged = |id: &str| -> Vec<&str> {
+        html.split('<')
+            .filter(|tag| tag.contains(&format!("data-track=\"{id}\"")) && !tag.contains("tl-key"))
+            .collect()
+    };
+    assert!(
+        tagged("garages").len() == 2 && tagged("garages").iter().all(|t| t.contains(" hidden"))
+    );
+    for id in ["service", "trips", "keepers"] {
+        assert!(
+            !tagged(id).is_empty() && tagged(id).iter().all(|t| !t.contains(" hidden")),
+            "{id}"
+        );
+    }
+    // Nested: the loan takes the left half, the garages the right; each goes full width while
+    // the other is hidden.
+    assert!(html.contains("class=\"tl-bar tl-child tl-c-pink tl-l tl-full\" data-track=\"keepers\" data-col=\"0\" data-partner=\"garages\""));
+    assert!(html.contains("class=\"tl-bar tl-span tl-c-blue tl-nest tl-r\" data-track=\"garages\" data-col=\"0\" data-partner=\"keepers\""));
+    // A span hands over on the dot of the month the next began; a group's gap is hatched and
+    // named; events sort newest first within their month, links checked.
+    assert!(html.contains("title=\"Mill Lane lock-up · Exampleton · Nov 2016 – Jan 2021\""));
+    assert!(html.contains("data-hand=\"1\""));
+    assert!(html.contains("class=\"tl-ground tl-gap tl-c-pink\""));
+    // A group with children: outlined dashed in its colour, the time no child covers hatched;
+    // a group without children: a plain card.
+    assert!(
+        pigeon_timeline::CSS.contains(".tl-ground:not(.tl-solo) { border: 1px dashed var(--c);")
+    );
+    assert!(pigeon_timeline::CSS.contains("repeating-linear-gradient(135deg, transparent 0 7px,"));
+    assert!(html.contains("class=\"tl-ground tl-solo tl-c-pink\""));
+    assert!(html.contains("<span class=\"k\">Driven by the keeper</span>"));
+    let (a, b, c) = (
+        html.find("Ferry to the islands").unwrap(),
+        html.find("Timing belt").unwrap(),
+        html.find("MOT passed").unwrap(),
+    );
+    assert!(a < b && b < c);
+    assert!(html.contains("<a href=\"/notes/timing-belt\"><span class=\"t\">Timing belt and water pump</span><time datetime=\"2024-05-14\">14 May 2024</time></a>"));
+
+    // hide_month: placed by its month, printed by its year, nowhere else.
+    assert!(html.contains(
+        "<span class=\"t\">Bodywork after a hailstorm</span><time datetime=\"2018\">2018</time>"
+    ));
+    assert!(!html.contains("2018-07") && !html.contains("Jul 2018") && !html.contains("July"));
+    assert!(html.contains("<span class=\"r\">2016 – 2020</span>"));
+    assert!(!html.contains("Nov 2016 – Mar 2020") && !html.contains("2020-03"));
+
+    // redact: a bar and a word for screen readers; the text is nowhere in the page.
+    assert!(!html.contains("Quillon"));
+    assert!(html.contains("<span class=\"t\"><span class=\"tl-redact\" aria-hidden=\"true\"></span><span class=\"tl-sr\">redacted</span> Doe</span>"));
+
+    // No script needed to read it; the script is small, and guards every storage access.
+    assert!(!html.contains("<script") && !html.to_lowercase().contains("javascript:"));
+    assert!(f.js.len() < 5 * 1024, "{} bytes", f.js.len());
+    for line in
+        f.js.lines()
+            .filter(|l| l.contains("localStorage") && !l.trim_start().starts_with("//"))
+    {
+        assert!(line.contains("try {") && line.contains("catch"), "{line}");
+    }
+    assert!(
+        f.js.contains("if (k.tagName !== \"BUTTON\") return;"),
+        "only switches remember"
+    );
+    assert!(f.css.contains("@media (max-width: 860px)") && f.css.contains("--tl-multi"));
+    for c in Colour::ALL {
+        assert!(f.css.contains(&format!(
+            ".tl-c-{} {{ --c: var(--tl-{}); }}",
+            c.name(),
+            c.name()
+        )));
+    }
+}
+
+/// What the timeline refuses, each with its file and line and how to fix it: bad dates,
+/// unknown keys, overlapping groups, a child outside its group, spans that end before they
+/// begin, `inside` a track that is not groups, unsafe links, and redactions that do not occur
+/// in their item or still show elsewhere.
+#[test]
+fn timeline_problems_name_file_and_line() {
+    use pigeon_timeline::{Problem, parse};
+
+    // The line of the item (its `[[…]]` header) that `needle` is in.
+    let line_of = |text: &str, needle: &str| {
+        let before = &text[..text.find(needle).unwrap()];
+        before[..before.rfind("[[").unwrap()].matches('\n').count() + 1
+    };
+    let problems =
+        |text: &str| -> Vec<Problem> { parse("content/timeline.toml", text).expect_err("refused") };
+    let has = |ps: &[Problem], line: Option<usize>, words: &str| {
+        ps.iter().any(|p| {
+            p.file == "content/timeline.toml"
+                && (line.is_none() || p.line == line)
+                && p.message.contains(words)
+        })
+    };
+
+    // Unknown keys, at their line.
+    let text = TIMELINE_TOML.replace(
+        "  title = \"MOT passed\"\n",
+        "  title = \"MOT passed\"\n  colour = \"red\"\n",
+    );
+    let ps = problems(&text);
+    let at = text[..text.find("colour = \"red\"").unwrap()]
+        .matches('\n')
+        .count()
+        + 1;
+    assert!(has(&ps, Some(at), "unknown field `colour`"), "{ps:#?}");
+    let text = format!("title = \"x\"\n{TIMELINE_TOML}");
+    assert!(has(&problems(&text), Some(1), "unknown field `title`"));
+    assert_eq!(
+        problems(&text)[0].to_string(),
+        format!("content/timeline.toml:1: {}", problems(&text)[0].message)
+    );
+
+    // Bad dates: no month 13, no 30 February, two-digit years.
+    let text = TIMELINE_TOML
+        .replace("date = \"2024-05-02\"", "date = \"2024-13\"")
+        .replace("date = \"2017-04-03\"", "date = \"2017-02-30\"")
+        .replace("date = \"2021-08-20\"", "date = \"21-08-20\"");
+    let ps = problems(&text);
+    assert!(
+        has(&ps, Some(line_of(&text, "2024-13")), "there is no month 13"),
+        "{ps:#?}"
+    );
+    assert!(has(
+        &ps,
+        Some(line_of(&text, "2017-02-30")),
+        "Feb 2017 has no day 30"
+    ));
+    assert!(has(
+        &ps,
+        Some(line_of(&text, "21-08-20")),
+        "write \"YYYY\", \"YYYY-MM\" or \"YYYY-MM-DD\""
+    ));
+    assert!(
+        pigeon_timeline::Date::parse("2024-02-29").is_ok()
+            && pigeon_timeline::Date::parse("2023-02-29").is_err()
+    );
+
+    // Overlapping groups; a child outside its group; a span that ends before it begins.
+    let text = TIMELINE_TOML
+        .replace(
+            "  to = \"2020-03\"\n  hide_month",
+            "  to = \"2020-06\"\n  hide_month",
+        )
+        .replace(
+            "    from = \"2022-06\"\n    to = \"2023-02\"",
+            "    from = \"2019-06\"\n    to = \"2023-02\"",
+        )
+        .replace(
+            "  from = \"2016-11\"\n  to = \"2021-01\"",
+            "  from = \"2021-11\"\n  to = \"2021-01\"",
+        );
+    let ps = problems(&text);
+    assert!(
+        has(
+            &ps,
+            Some(line_of(&text, "label = \"Quillon Doe\"")),
+            "group `… Doe` overlaps `Robin Sample`"
+        ),
+        "{ps:#?}"
+    );
+    assert!(
+        has(
+            &ps,
+            Some(line_of(&text, "label = \"Lent to")),
+            "runs outside its group `Robin Sample` (Mar 2020 – now)"
+        ),
+        "{ps:#?}"
+    );
+    assert!(
+        has(
+            &ps,
+            Some(line_of(&text, "label = \"Mill Lane")),
+            "ends (`to = \"2021-01\"`) before it begins"
+        ),
+        "{ps:#?}"
+    );
+    assert!(
+        ps.iter().all(|p| !p.message.contains("Quillon")),
+        "problems keep redactions too"
+    );
+
+    // Kinds, colours, toggles, `inside`, links.
+    let text = TIMELINE_TOML
+        .replace("inside = \"keepers\"", "inside = \"trips\"")
+        .replace("colour = \"orange\"", "colour = \"purple\"")
+        .replace("toggle = \"on\"", "toggle = \"maybe\"")
+        .replace(
+            "href = \"/notes/timing-belt\"",
+            "href = \"javascript:alert(1)\"",
+        );
+    let ps = problems(&text);
+    assert!(has(&ps, None, "colour `purple` is not a role"), "{ps:#?}");
+    assert!(has(&ps, None, "toggle `maybe`"), "{ps:#?}");
+    let text = TIMELINE_TOML
+        .replace("inside = \"keepers\"", "inside = \"trips\"")
+        .replace(
+            "href = \"/notes/timing-belt\"",
+            "href = \"javascript:alert(1)\"",
+        );
+    let ps = problems(&text);
+    assert!(
+        has(
+            &ps,
+            Some(line_of(&text, "id = \"garages\"")),
+            "names a track that is not kind \"groups\""
+        ),
+        "{ps:#?}"
+    );
+    assert!(
+        has(
+            &ps,
+            Some(line_of(&text, "title = \"Timing belt")),
+            "`href` `javascript:alert(1)`"
+        ),
+        "{ps:#?}"
+    );
+
+    // Redactions: the text must be in the item, never in a link, and nowhere else on the page.
+    let text = TIMELINE_TOML.replace("redact = \"Quillon\"", "redact = \"Quilon\"");
+    assert!(has(
+        &problems(&text),
+        None,
+        "the `redact` text does not occur in this item's `label`"
+    ));
+    let text = TIMELINE_TOML.replace(
+        "label = \"Harbour car park\"",
+        "label = \"Quillon's car park\"",
+    );
+    let ps = problems(&text);
+    assert!(
+        has(
+            &ps,
+            Some(line_of(&text, "label = \"Quillon Doe\"")),
+            "still appears elsewhere in the timeline"
+        ),
+        "{ps:#?}"
+    );
+    assert!(ps.iter().all(|p| !p.to_string().contains("Quillon")));
+    let text = TIMELINE_TOML.replace(
+        "  title = \"First service\"\n",
+        "  title = \"First service\"\n  redact = \"service\"\n  href = \"/service\"\n",
+    );
+    assert!(has(
+        &problems(&text),
+        None,
+        "occurs in `href`, which cannot be hidden"
+    ));
+
+    // Nothing dated at all.
+    let empty = "[[track]]\nid = \"a\"\nlabel = \"A\"\nkind = \"events\"\ncolour = \"grey\"\n";
+    assert!(has(&problems(empty), None, "no dated items"));
+    let twice = format!(
+        "{TIMELINE_TOML}\n[[track]]\nid = \"trips\"\nlabel = \"Again\"\nkind = \"events\"\ncolour = \"grey\"\n"
+    );
+    assert!(has(
+        &problems(&twice),
+        None,
+        "track id `trips` is used twice"
+    ));
+}
+
+/// `timeline@1` as a site: the page, its stylesheets and script, robots.txt, sitemap.xml and a
+/// 404; versions selected by pin; problems by file; a digest tied to its version; and its
+/// component's changelog.
+#[test]
+fn timeline_template_renders_a_site() {
+    use pigeon_core::versions::{Component, Entry, Kind};
+    use pigeon_timeline::{render, render_pinned};
+
+    let out = render(&timeline_site()).expect("renders");
+    assert_eq!((out.template, out.version), ("timeline@1", "1.0.0"));
+    assert_eq!(out.digest, pigeon_timeline::digest());
+    assert_eq!(render(&timeline_site()), Ok(out.clone()), "pure");
+    assert_eq!(
+        out.files.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "404.html",
+            "apple-touch-icon.png",
+            "assets/pigeon.css",
+            "assets/timeline.css",
+            "assets/timeline.js",
+            "favicon-32.png",
+            "index.html",
+            "robots.txt",
+            "sitemap.xml"
+        ]
+    );
+    let text = |p: &str| String::from_utf8(out.files[p].0.clone()).unwrap();
+    let index = text("index.html");
+    for want in [
+        "<title>The Wren</title>",
+        "<h1>The Wren</h1><p class=\"tl-intro\">Every keeper, garage and service.</p>",
+        "<link rel=\"stylesheet\" href=\"/assets/timeline.css\">",
+        "<script src=\"/assets/timeline.js\" defer></script>",
+        "<a href=\"https://example.org/wren\">Source</a>",
+        "<span>abc1234</span>",
+    ] {
+        assert!(index.contains(want), "{want}");
+    }
+    let fragment = pigeon_timeline::render_fragment(
+        &pigeon_timeline::parse("content/timeline.toml", TIMELINE_TOML).unwrap(),
+    );
+    assert!(
+        index.contains(&fragment.html),
+        "the page embeds the fragment as it is"
+    );
+    assert_eq!(text("assets/timeline.js"), pigeon_timeline::JS);
+    assert_eq!(text("assets/timeline.css"), pigeon_timeline::CSS);
+    assert_eq!(
+        text("assets/pigeon.css"),
+        pigeon_landing::CSS,
+        "one page stylesheet"
+    );
+    assert_eq!(
+        out.files["assets/timeline.js"].1,
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(
+        text("robots.txt"),
+        "User-agent: *\nAllow: /\n\nSitemap: https://wren.example.org/sitemap.xml\n"
+    );
+    assert!(text("sitemap.xml").contains("<loc>https://wren.example.org/</loc>"));
+    assert!(text("404.html").contains("Page not found") && !text("404.html").contains("<script"));
+    for (path, (bytes, _)) in &out.files {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains("Quillon"),
+            "{path} keeps the redaction"
+        );
+    }
+
+    // Problems: by file (and line), all at once.
+    let mut bad = timeline_site();
+    bad.site_toml = bad
+        .site_toml
+        .replace("intro =", "colour = \"red\"\nintro =");
+    bad.timeline = None;
+    bad.statics = ["robots.txt".to_string()].into();
+    let problems: Vec<String> = render(&bad)
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with(".pigeon/site.toml:6: unknown field `colour`")),
+        "{problems:#?}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p
+                == "content/timeline.toml: the timeline is missing: add content/timeline.toml")
+    );
+    let mut clash = timeline_site();
+    clash.statics = ["assets/timeline.js".to_string(), "notes/a.txt".to_string()].into();
+    let problems = render(&clash).unwrap_err();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(
+        problems[0].to_string(),
+        "static/assets/timeline.js: /assets/timeline.js is generated by timeline@1; remove this file"
+    );
+    let mut two = timeline_site();
+    two.site_toml = two.site_toml.replace("timeline@1", "timeline@2");
+    assert!(
+        render(&two).unwrap_err()[0]
+            .message
+            .contains("carries no timeline@2")
+    );
+    let pinned = render_pinned(&timeline_site(), &|v| v == "1.0.1").unwrap_err();
+    assert!(
+        pinned[0]
+            .message
+            .contains("carries timeline@1 versions 1.0.0; the instance's pin allows none")
+    );
+    let mut named = timeline_site();
+    named.site_toml = named
+        .site_toml
+        .replace("Every keeper", "Quillon and every keeper");
+    let problems = render(&named).unwrap_err();
+    assert!(
+        problems.len() == 1
+            && problems[0].file == "content/timeline.toml"
+            && problems[0]
+                .message
+                .contains("appears on the page (.pigeon/site.toml names it)"),
+        "{problems:?}"
+    );
+    let mut blog = timeline_site();
+    blog.site_toml = blog.site_toml.replace("timeline@1", "blog@1");
+    assert!(
+        render(&blog).unwrap_err()[0]
+            .message
+            .contains("not a timeline template")
+    );
+
+    // The digest covers every file the template serves as it is, tied to its version here: a
+    // change to the stylesheet or script is a new version with a changelog line.
+    let pinned = [(
+        "1.0.0",
+        "be9cc076585508f8324c5471bb7c9dd5d39f18f62236c1c76a120574b2b6aff1",
+    )];
+    assert_eq!(pigeon_timeline::TEMPLATES.len(), pinned.len());
+    for (t, (version, digest)) in pigeon_timeline::TEMPLATES.iter().zip(pinned) {
+        assert_eq!(t.version, version);
+        assert_eq!(
+            pigeon_timeline::template_digest(t),
+            digest,
+            "timeline@{} {version} changed its files: add a version and a CHANGELOG line in \
+             src/timeline/src/lib.rs, then pin its digest here",
+            t.major
+        );
+    }
+    for other in [
+        pigeon_blog::renderer_digest(),
+        pigeon_landing::renderer_digest(),
+    ] {
+        assert_ne!(pigeon_timeline::renderer_digest(), other);
+    }
+    let serves: Vec<&str> = pigeon_timeline::TEMPLATES
+        .iter()
+        .map(|t| t.version)
+        .collect();
+    let mut timeline = Component::new("timeline", Kind::Template, serves[0]).serving(&serves);
+    timeline.changelog = pigeon_timeline::CHANGELOG
+        .iter()
+        .map(|e| Entry {
+            version: e.version.into(),
+            breaking: e.breaking,
+            summary: e.summary.into(),
+            migration: e.migration.map(str::to_string),
+        })
+        .collect();
+    assert_eq!(timeline.problems(), Vec::<String>::new());
+    assert_eq!(timeline.version.to_string(), pigeon_timeline::VERSION);
+}
+
+/// pigeon-sites sends `timeline@…` to the timeline renderer, with its own component, pin and
+/// renderer digest, problems carrying their line; blogs and landings render as before.
+#[test]
+fn sites_template_dispatch_timeline() {
+    use crate::sites_templates::{Parts, Template, render, split};
+
+    assert_eq!(
+        Template::of("template = \"timeline@1\"\n"),
+        Template::Timeline
+    );
+    assert_eq!(
+        Template::of("template = \"timeline@3\"\n"),
+        Template::Timeline
+    );
+    assert_eq!(Template::of("template = \"timelines@1\"\n"), Template::Blog);
+    assert_eq!(Template::Timeline.component(), "timeline");
+    assert_eq!(
+        Template::Timeline.renderer_digest(),
+        pigeon_timeline::renderer_digest()
+    );
+
+    let site = timeline_site();
+    let files = vec![
+        (
+            ".pigeon/site.toml".to_string(),
+            site.site_toml.clone().into_bytes(),
+        ),
+        (
+            "content/timeline.toml".to_string(),
+            TIMELINE_TOML.as_bytes().to_vec(),
+        ),
+        ("content/index.toml".to_string(), vec![0xff]),
+        (
+            "static/notes/timing-belt.txt".to_string(),
+            b"New belt.".to_vec(),
+        ),
+    ];
+    let s = split(files).expect("sorted");
+    assert!(s.has_site_toml && s.parts.timeline.is_some() && s.parts.index.is_none());
+    assert_eq!(
+        s.statics,
+        [("notes/timing-belt.txt".to_string(), b"New belt.".to_vec())]
+    );
+    let parts = Parts {
+        base_url: site.base_url.clone(),
+        commit: site.commit.clone(),
+        ..s.parts
+    };
+    let only = |t: Template, v: &str| t == Template::Timeline && v == "1.0.0";
+    let out = render(&parts, &only).expect("renders");
+    assert_eq!(
+        (out.kind, out.template, out.version),
+        (Template::Timeline, "timeline@1", "1.0.0")
+    );
+    assert_eq!(out.renderer_digest, pigeon_timeline::renderer_digest());
+    let alone = pigeon_timeline::render(&pigeon_timeline::Input {
+        statics: ["notes/timing-belt.txt".to_string()].into(),
+        ..timeline_site()
+    })
+    .expect("renders");
+    assert_eq!((out.files, out.digest), (alone.files, alone.digest));
+    assert!(
+        render(&parts, &|t, _| t != Template::Timeline).is_err(),
+        "its own pin"
+    );
+    let broken = Parts {
+        timeline: Some(TIMELINE_TOML.replace("2024-05-02", "2024-5-2")),
+        ..parts.clone()
+    };
+    let problems = render(&broken, &only).expect_err("a bad date");
+    assert!(
+        problems.iter().any(|p| p.file == "content/timeline.toml"
+            && p.message
+                .starts_with("line 15: `date`: `2024-5-2` is not a date")),
+        "{problems:?}"
+    );
+    assert!(
+        split(vec![
+            (
+                ".pigeon/site.toml".into(),
+                b"template = \"timeline@1\"".to_vec()
+            ),
+            ("content/timeline.toml".into(), vec![0xff]),
+        ])
+        .is_err()
+    );
+
+    // The landing and the blog, through the same dispatch, exactly as their own renderers.
+    let landing = Parts {
+        site_toml: landing_site().site_toml,
+        index: landing_site().index,
+        commit: "abc1234".into(),
+        ..Parts::default()
+    };
+    let via = render(&landing, &|_, _| true).expect("renders");
+    assert_eq!(via.kind, Template::Landing);
+    assert_eq!(
+        via.files,
+        pigeon_landing::render(&landing_site()).unwrap().files
     );
 }
