@@ -109,6 +109,27 @@ struct Run {
     /// Attach requests DigitalOcean refused; a few are tolerated while an attach settles.
     #[serde(default, skip_serializing_if = "is_zero")]
     attach_refusals: u8,
+    /// Why the last scheduled step failed and will be retried, cut short; shown as the run's
+    /// `last_error` while it retries, so a stalled run says why. Cleared by a step that works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_error: Option<String>,
+}
+
+/// A step's error as the run may show it: printable ASCII, at most 300 bytes.
+fn shown_error(error: &worker::Error) -> String {
+    let mut text: String = error
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    text.truncate(300);
+    text
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -853,6 +874,7 @@ pub(super) async fn start(
         retrying: false,
         refused: None,
         attach_refusals: 0,
+        retry_error: None,
         plan: p,
     };
     super::keep(
@@ -1038,7 +1060,7 @@ pub(super) async fn read(
         "run":run_record(&job),"stage":job.stage,"status":details,"deadline_ms":job.deadline_ms,
         "volume":job.volume,"droplet_deleted_ms":job.droplet_deleted_ms,"volume_deleted_ms":job.volume_deleted_ms,
         "terminal":job.terminal,"audit_status":job.audit,"retrying":job.retrying,
-        "last_error":job.refused,
+        "last_error":job.refused.as_ref().or(job.retry_error.as_ref().filter(|_| job.retrying)),
     })))
 }
 
@@ -1642,7 +1664,9 @@ pub async fn reap(env: &Env, host: &str) -> Result<()> {
             continue;
         };
         job.next_ms = time + MINUTE_MS;
-        job.retrying = step(env, host, &mut prior, &mut job).await.is_err();
+        let stepped = step(env, host, &mut prior, &mut job).await;
+        job.retrying = stepped.is_err();
+        job.retry_error = stepped.err().map(|error| shown_error(&error));
         if job.retrying {
             // Never log provider bodies, identifiers from manifests, or credentials.
             worker::console_error!("A DigitalOcean ingest maintenance operation will retry");

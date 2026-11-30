@@ -196,8 +196,9 @@ async fn run(owner: &Owner<'_>, token: &str, command: Command) -> Result<serde_j
             owner.require(target.name(), "droplet", &region).await?;
             owner.require(target.name(), "volume", &region).await?;
             let owned_volume = provider::find_volume(&FetchTransport, token, &target).await?;
-            let owned_droplet = provider::find_droplet(&FetchTransport, token, &target).await?;
-            if owned_volume.as_deref() != Some(volume.as_str()) || owned_droplet != Some(droplet) {
+            let owned_droplet =
+                provider::owns_droplet(&FetchTransport, token, &target, droplet).await?;
+            if owned_volume.as_deref() != Some(volume.as_str()) || !owned_droplet {
                 return Err(fail(
                     "the DigitalOcean attachment names another run's resources",
                 ));

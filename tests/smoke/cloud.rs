@@ -1741,7 +1741,11 @@ fn digitalocean_ingest_recovers_resources_and_waits_for_volume_detach() {
                     assert_eq!(body["user_data"], "bootstrap");
                     text_res(503, "")
                 }
-                ("GET", "/v2/droplets") => json_res(200, json!({"droplets":[droplet]})),
+                ("GET", "/v2/droplets") => {
+                    // DigitalOcean cannot combine `tag_name` with `name`: name only.
+                    assert_eq!(query, format!("name={name}&per_page=2"));
+                    json_res(200, json!({"droplets":[droplet]}))
+                }
                 ("GET", "/v2/droplets/42") => {
                     let n = droplet_reads.replace(droplet_reads.get() + 1);
                     if n == 0 {
@@ -1816,6 +1820,20 @@ fn digitalocean_ingest_recovers_resources_and_waits_for_volume_detach() {
             .count(),
         2
     );
+    assert!(transport::allowed_request(
+        "GET",
+        &format!(
+            "https://api.digitalocean.com/v2/droplets?name={}&per_page=2",
+            target.name()
+        )
+    ));
+    assert!(!transport::allowed_request(
+        "GET",
+        &format!(
+            "https://api.digitalocean.com/v2/droplets?tag_name=pigeon-ingest&per_page=2&name={}",
+            target.name()
+        )
+    ));
     // Attaching goes through the volume's own actions path only.
     assert!(transport::allowed_request(
         "POST",
@@ -2206,7 +2224,7 @@ fn digitalocean_refusal_keeps_the_providers_reason() {
 #[test]
 fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
     use pigeon_cloud::digitalocean_ingest::{
-        Attachment, Created, Target, attach_volume, create_droplet, create_volume,
+        Attachment, Created, Target, attach_volume, create_droplet, create_volume, owns_droplet,
     };
 
     let run = "0123456789abcdef0123456789abcdef";
@@ -2222,6 +2240,19 @@ fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
             let (_, path, _) = split(&req.url);
             let description = format!("Pigeon ingest scratch for {name}");
             match (req.method.as_str(), path.as_str()) {
+                ("GET", "/v2/droplets/42") => json_res(
+                    200,
+                    json!({"droplet":{
+                        "id": 42, "name": name, "region": {"slug":"tor1"}, "tags": ["pigeon-ingest"]
+                    }}),
+                ),
+                ("GET", "/v2/droplets/43") => json_res(
+                    200,
+                    json!({"droplet":{
+                        "id": 43, "name": "someone-else", "region": {"slug":"tor1"}, "tags": []
+                    }}),
+                ),
+                ("GET", "/v2/droplets/44") => text_res(404, ""),
                 ("POST", "/v2/droplets") => {
                     let body: Value = serde_json::from_str(&req.body).unwrap();
                     assert!(body.get("volumes").is_none());
@@ -2290,6 +2321,10 @@ fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
         block(attach_volume(&net, token, &target, id, 42)).unwrap(),
         Attachment::Requested
     );
+    // The broker checks the Droplet by its ID before attaching: only the run's own counts.
+    assert!(block(owns_droplet(&net, token, &target, 42)).unwrap());
+    assert!(!block(owns_droplet(&net, token, &target, 43)).unwrap());
+    assert!(!block(owns_droplet(&net, token, &target, 44)).unwrap());
     attached_to.set(42);
     assert_eq!(
         block(attach_volume(&net, token, &target, id, 42)).unwrap(),

@@ -51,10 +51,14 @@ fn canonical_id(path: &str) -> bool {
 
 pub(crate) fn allowed(method: &str, url: &str) -> bool {
     if let Some(path) = url.strip_prefix(DROPLETS) {
+        // DigitalOcean's list filters `tag_name` and `name` cannot be combined: look up by
+        // exact name, then require the tag on the row. A single Droplet is read by its ID.
         return method == "GET"
-            && path
-                .strip_prefix("?tag_name=pigeon-ingest&per_page=2&name=")
-                .is_some_and(name_valid);
+            && (path
+                .strip_prefix("?name=")
+                .and_then(|rest| rest.strip_suffix("&per_page=2"))
+                .is_some_and(name_valid)
+                || canonical_id(path));
     }
     let Some(path) = url.strip_prefix(VOLUMES) else {
         return false;
@@ -399,10 +403,7 @@ pub async fn find_droplet(
     token: &str,
     target: &Target<'_>,
 ) -> Result<Option<u64>> {
-    let url = format!(
-        "{DROPLETS}?tag_name={TAG}&per_page=2&name={}",
-        target.name()
-    );
+    let url = format!("{DROPLETS}?name={}&per_page=2", target.name());
     let response = request(transport, token, "GET", url, None).await?;
     unique(&response, "droplets", |row| droplet_id(row, target))
 }
@@ -437,6 +438,26 @@ pub async fn remove_droplet(
         _ => Err(bad(
             "Could not verify DigitalOcean ingest Droplet ownership.",
         )),
+    }
+}
+
+/// Whether Droplet `id` exists and is the run's own (name, region and tag), read by its ID.
+pub async fn owns_droplet(
+    transport: &dyn Transport,
+    token: &str,
+    target: &Target<'_>,
+    id: u64,
+) -> Result<bool> {
+    if id == 0 {
+        return Err(bad("Invalid DigitalOcean Droplet ID."));
+    }
+    let response = request(transport, token, "GET", format!("{DROPLETS}/{id}"), None).await?;
+    match response.status {
+        404 => Ok(false),
+        200 => Ok(droplet_id(&read(&response)?["droplet"], target) == Some(id)),
+        status => Err(bad(format!(
+            "DigitalOcean ingest Droplet lookup returned HTTP {status}."
+        ))),
     }
 }
 
