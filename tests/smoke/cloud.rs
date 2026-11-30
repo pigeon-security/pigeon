@@ -2213,8 +2213,9 @@ fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
     let target = Target::new(run, "tor1").unwrap();
     let id = "01234567-89ab-cdef-0123-456789abcdef";
     let name = target.name().to_owned();
-    let attached_to = Cell::new(0u64);
+    let attached_to = std::rc::Rc::new(Cell::new(0u64));
     let refuse_volume = Cell::new(true);
+    let seen = std::rc::Rc::clone(&attached_to);
     let net = Net {
         log: RefCell::new(Vec::new()),
         handler: Box::new(move |req| {
@@ -2246,7 +2247,7 @@ fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
                     )
                 }
                 ("GET", p) if p == format!("/v2/volumes/{id}") => {
-                    let ids = match attached_to.get() {
+                    let ids = match seen.get() {
                         0 => json!([]),
                         n => json!([n]),
                     };
