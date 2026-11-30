@@ -262,6 +262,10 @@ CREATE INDEX IF NOT EXISTS deliveries_outcome ON email_deliveries (outcome, at)"
         id: INDEX_MIGRATION,
         sql: crate::index::SCHEMA,
     },
+    Migration {
+        id: crate::browse::MIGRATION,
+        sql: crate::browse::SCHEMA,
+    },
 ];
 
 /// The migration that makes ingest.md 13.4's dedupe index in the lite store, its tables prefixed
@@ -279,9 +283,16 @@ pub fn index_ready_query() -> Statement {
 
 /// The statements of one migration, then the row that records it.
 pub fn migration_statements(m: &Migration, at: &str) -> Vec<Statement> {
+    // Browse triggers contain internal semicolons. Its schema separates complete
+    // statements with a semicolon followed by a blank line.
+    let separator = if m.id == crate::browse::MIGRATION {
+        ";\n\n"
+    } else {
+        ";"
+    };
     let mut out: Vec<Statement> = m
         .sql
-        .split(';')
+        .split(separator)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| Statement {

@@ -6102,3 +6102,157 @@ fn ingest_digitalocean_plan_archive_options() {
     assert!(archives_line(false).contains("not kept"));
     assert!(archives_line(true).contains("whole"));
 }
+
+#[test]
+fn data_browse_projects_original_paths_and_distinct_archive_occurrences() {
+    use pigeon_ingest::{browse, datastore, manifest, metrics::Kind};
+    use serde_json::json;
+
+    let db = index_db();
+    let migration = datastore::MIGRATIONS
+        .iter()
+        .find(|m| m.id == browse::MIGRATION)
+        .unwrap();
+    for statement in datastore::migration_statements(migration, "now") {
+        sql_run(&db, &statement);
+    }
+
+    let (source, dest) = planted(3);
+    go(&job("browse", false, 2), &source, &dest);
+    let template = dest
+        .lines("browse")
+        .into_iter()
+        .find(|line| line.member.is_none())
+        .unwrap();
+    let make = |key: &str, chain: &[u64], sha: &str, kind: Kind, size: u64| {
+        let mut line = template.clone();
+        line.origin.account = "digitalocean:mine".into();
+        line.origin.bucket = "originals".into();
+        line.origin.key = key.into();
+        line.id = manifest::line_id(&line.origin, chain);
+        line.member = chain.last().map(|&index| manifest::Member {
+            parent_sha256: "same-parent-digest".into(),
+            path: if chain.len() == 1 {
+                "same.zip"
+            } else {
+                "inner/file.txt"
+            }
+            .into(),
+            raw_name: "unused".into(),
+            index,
+            depth: chain.len() as u32,
+            chain: chain.to_vec(),
+        });
+        line.kind = kind;
+        line.sha256 = sha.into();
+        line.size = size;
+        line.mime = if kind == Kind::Archive {
+            "application/zip"
+        } else {
+            "text/plain"
+        }
+        .into();
+        line.verdict = Verdict::Upload;
+        line
+    };
+    let file = make("a//file.txt", &[], "f", Kind::Text, 10);
+    let alias = make("a", &[], "f", Kind::Text, 10);
+    let archive = make("a//list.zip", &[], "archive", Kind::Archive, 100);
+    let nested1 = make("a//list.zip", &[1], "nested", Kind::Archive, 20);
+    let nested2 = make("a//list.zip", &[2], "nested", Kind::Archive, 20);
+    let child1 = make("a//list.zip", &[1, 0], "f", Kind::Text, 10);
+    let child2 = make("a//list.zip", &[2, 0], "g", Kind::Text, 40);
+    let unsupported = make(&"a/".repeat(34), &[], "g", Kind::Text, 40);
+
+    let parts = [
+        browse::apply_part("earliest", &[child1, child2], false),
+        browse::apply_part(
+            "later",
+            &[file, alias, archive, nested1, nested2, unsupported],
+            false,
+        ),
+        browse::apply_part(
+            "dry",
+            &[make("never.txt", &[], "other", Kind::Text, 1)],
+            true,
+        ),
+    ];
+    for _ in 0..2 {
+        for statements in &parts {
+            for statement in statements {
+                sql_run(&db, statement);
+            }
+        }
+    }
+    let summary = sql_rows(&db, &browse::summary_query(browse::ROOT))
+        .pop()
+        .unwrap();
+    assert_eq!(
+        summary,
+        json!({"logical_files":7,"logical_bytes":210,
+        "unique_payloads":4,"unique_bytes":170,"child_count":1})
+    );
+    assert_eq!(
+        sql_rows(&db, &browse::coverage_query()),
+        vec![json!({"parts":3,"omitted":1})]
+    );
+    let bucket = browse::bucket_id("digitalocean:mine", "originals");
+    let root_nodes = sql_rows(&db, &browse::tree_query(&bucket, None, 5));
+    assert_eq!(
+        root_nodes.iter().map(|r| &r["name"]).collect::<Vec<_>>(),
+        vec!["a", "a"]
+    );
+    let page = &root_nodes[0];
+    let next = (page["name"].as_str().unwrap(), page["id"].as_str().unwrap());
+    assert_eq!(
+        sql_rows(&db, &browse::tree_query(&bucket, Some(next), 1)),
+        root_nodes[1..]
+    );
+    let folder = root_nodes.iter().find(|r| r["kind"] == "folder").unwrap();
+    let empty = sql_rows(
+        &db,
+        &browse::tree_query(folder["id"].as_str().unwrap(), None, 5),
+    );
+    assert_eq!(empty[0]["name"], "");
+    let children = sql_rows(
+        &db,
+        &browse::tree_query(empty[0]["id"].as_str().unwrap(), None, 5),
+    );
+    assert_eq!(children[0]["key"], "a//file.txt");
+    let zip = children.iter().find(|r| r["kind"] == "archive").unwrap();
+    assert_eq!(zip["logical_files"], 5);
+    assert_eq!(zip["logical_bytes"], 190);
+    let zip_id = zip["id"].as_str().unwrap();
+    let nested = sql_rows(&db, &browse::tree_query(zip_id, None, 5));
+    assert_eq!(nested.len(), 2);
+    assert_ne!(nested[0]["id"], nested[1]["id"]);
+    for inner in nested {
+        assert_eq!(inner["name"], "same.zip");
+        assert_eq!(inner["lineage_placeholder"], 0);
+        assert_eq!(inner["child_count"], 1);
+        let contents = sql_rows(
+            &db,
+            &browse::tree_query(inner["id"].as_str().unwrap(), None, 5),
+        );
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["member_path"], "inner/file.txt");
+        let expected = if inner["member_chain"] == "[1]" {
+            "[1,0]"
+        } else {
+            "[2,0]"
+        };
+        assert_eq!(contents[0]["member_chain"], expected);
+    }
+    let mime = sql_rows(&db, &browse::facets_query(zip_id, "mime", 5));
+    assert_eq!(
+        mime[0],
+        json!({"name":"application/zip","files":3,"bytes":140})
+    );
+    let largest = sql_rows(&db, &browse::largest_query(zip_id, 2));
+    assert_eq!(largest[0]["size"], 100);
+    assert_eq!(largest[1]["size"], 40);
+    assert_eq!(
+        sql_rows(&db, &browse::global_top_query("bucket", 1))[0]["id"],
+        bucket
+    );
+}

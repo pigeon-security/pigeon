@@ -14,6 +14,7 @@ pub mod backup_digest;
 pub mod backup_inventory;
 pub mod batch;
 pub mod browse_call;
+pub mod browse;
 pub mod container_job;
 pub mod datastore;
 pub mod decide;

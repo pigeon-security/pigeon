@@ -129,13 +129,28 @@ fn int(n: u64) -> Value {
 
 /// Multi-row `INSERT … ON CONFLICT DO NOTHING` statements for `rows` of `width` values each,
 /// as many rows per statement as fit under [`MAX_PARAMS`].
-fn batches(table: &str, cols: &str, width: usize, rows: Vec<Vec<Value>>) -> Vec<Statement> {
+pub(crate) fn batches(
+    table: &str,
+    cols: &str,
+    width: usize,
+    rows: Vec<Vec<Value>>,
+) -> Vec<Statement> {
+    batches_with_conflict(table, cols, width, rows, "DO NOTHING")
+}
+
+pub(crate) fn batches_with_conflict(
+    table: &str,
+    cols: &str,
+    width: usize,
+    rows: Vec<Vec<Value>>,
+    on_conflict: &str,
+) -> Vec<Statement> {
     let per = (MAX_PARAMS / width).max(1);
     let one = format!("({})", vec!["?"; width].join(", "));
     rows.chunks(per)
         .map(|chunk| Statement {
             sql: format!(
-                "INSERT INTO {table} ({cols}) VALUES {} ON CONFLICT DO NOTHING",
+                "INSERT INTO {table} ({cols}) VALUES {} ON CONFLICT {on_conflict}",
                 vec![one.as_str(); chunk.len()].join(", ")
             ),
             params: chunk.iter().flatten().cloned().collect(),

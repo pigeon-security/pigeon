@@ -1,0 +1,168 @@
+//! Read-only projected views for original source paths and archive occurrences.
+
+use pigeon_ingest::browse;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use worker::{Env, Result};
+
+use crate::{fail, store};
+
+const PAGE_LIMIT: u32 = 100;
+const STATS_LIMIT: u32 = 20;
+
+#[derive(Deserialize)]
+struct Input {
+    account: Option<String>,
+    bucket: Option<String>,
+    parent: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn row(env: &Env, statement: pigeon_ingest::index::Statement) -> Result<Option<Value>> {
+    Ok(store::rows(env, &statement).await?.into_iter().next())
+}
+
+fn valid_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn request(env: &Env, value: Value) -> Result<(Input, String, String)> {
+    let input: Input = serde_json::from_value(value).map_err(|_| fail("Invalid browse scope"))?;
+    if input.bucket.is_some() && input.account.is_none() {
+        return Err(fail("A browse bucket requires its source account"));
+    }
+    if input.account.as_ref().is_some_and(|s| s.len() > 16_384)
+        || input.bucket.as_ref().is_some_and(|s| s.len() > 16_384)
+        || input.parent.as_deref().is_some_and(|s| !valid_id(s))
+        || input.cursor.as_deref().is_some_and(|s| !valid_id(s))
+        || input.limit.is_some_and(|n| !(1..=PAGE_LIMIT).contains(&n))
+    {
+        return Err(fail("Invalid browse scope, cursor or limit"));
+    }
+    if row(env, browse::ready_query()).await?.is_none() {
+        return Err(fail("Apply the Data browse migration before browsing"));
+    }
+    let inferred = match (&input.account, &input.bucket) {
+        (Some(account), Some(bucket)) => browse::bucket_id(account, bucket),
+        (Some(account), None) => browse::account_id(account),
+        _ => browse::ROOT.into(),
+    };
+    let scope = input.parent.clone().unwrap_or(inferred);
+    if scope.is_empty() {
+        return Ok((input, scope, "root".into()));
+    }
+    let node = row(env, browse::node_query(&scope))
+        .await?
+        .ok_or_else(|| fail("Browse scope was not found"))?;
+    if input.account.as_deref().is_some_and(|s| node["account"] != s)
+        || input.bucket.as_deref().is_some_and(|s| node["bucket"] != s)
+    {
+        return Err(fail("Browse parent does not belong to the requested source"));
+    }
+    let kind = node["kind"].as_str().unwrap_or_default().to_owned();
+    Ok((input, scope, kind))
+}
+
+async fn summary(env: &Env, scope: &str) -> Result<Value> {
+    Ok(row(env, browse::summary_query(scope)).await?.unwrap_or_else(|| {
+        json!({"logical_files":0,"logical_bytes":0,"unique_payloads":0,"unique_bytes":0,"child_count":0})
+    }))
+}
+
+async fn coverage(env: &Env) -> Result<Value> {
+    let row = row(env, browse::coverage_query()).await?.unwrap_or_default();
+    Ok(json!({
+        "basis": "stored sightings from projected live manifests",
+        "complete_source_inventory": false,
+        "projected_parts": row["parts"].as_u64().unwrap_or(0),
+        "omitted_sightings": row["omitted"].as_u64().unwrap_or(0),
+        "historical": "Earlier payloads appear only after their retained manifests are projected"
+    }))
+}
+
+fn decode_chains(entries: &mut [Value]) {
+    for entry in entries {
+        if let Some(chain) = entry["member_chain"].as_str() {
+            entry["member_chain"] = serde_json::from_str(chain).unwrap_or_default();
+        }
+    }
+}
+
+pub(crate) async fn tree(env: &Env, body: Value) -> Result<Value> {
+    let (input, scope, _) = request(env, body).await?;
+    let limit = input.limit.unwrap_or(50);
+    let after = match input.cursor {
+        Some(id) => {
+            let node = row(env, browse::node_query(&id))
+                .await?
+                .filter(|n| n["parent"] == scope)
+                .ok_or_else(|| fail("Browse cursor does not belong to the requested parent"))?;
+            Some((node["name"].as_str().unwrap_or_default().to_owned(), id))
+        }
+        None => None,
+    };
+    let after = after.as_ref().map(|(name, id)| (name.as_str(), id.as_str()));
+    let mut entries = store::rows(env, &browse::tree_query(&scope, after, limit + 1)).await?;
+    let next_cursor = if entries.len() > limit as usize {
+        entries.pop();
+        entries.last().map(|entry| entry["id"].clone())
+    } else {
+        None
+    };
+    decode_chains(&mut entries);
+    Ok(json!({
+        "scope": scope,
+        "entries": entries,
+        "next_cursor": next_cursor,
+        "summary": summary(env, &scope).await?,
+        "coverage": coverage(env).await?
+    }))
+}
+
+pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
+    let (input, scope, kind) = request(env, body).await?;
+    if input.cursor.is_some() {
+        return Err(fail("Browse statistics do not accept a cursor"));
+    }
+    let limit = input.limit.unwrap_or(STATS_LIMIT);
+    let mut mime = store::rows(env, &browse::facets_query(&scope, "mime", limit + 1)).await?;
+    let mime_truncated = mime.len() > limit as usize;
+    mime.truncate(limit as usize);
+    let kinds = store::rows(env, &browse::facets_query(&scope, "kind", 8)).await?;
+    let bands = store::rows(env, &browse::facets_query(&scope, "size", browse::BANDS.len() as u32)).await?;
+    let histogram: Vec<_> = browse::BANDS.iter().enumerate().map(|(i, minimum)| {
+        let label = i.to_string();
+        let band = bands.iter().find(|value| value["name"] == label);
+        json!({
+            "min_inclusive": minimum,
+            "max_exclusive": browse::BANDS.get(i + 1),
+            "files": band.and_then(|row| row["files"].as_u64()).unwrap_or(0),
+            "bytes": band.and_then(|row| row["bytes"].as_u64()).unwrap_or(0),
+        })
+    }).collect();
+    let mut largest = store::rows(env, &browse::largest_query(&scope, limit)).await?;
+    decode_chains(&mut largest);
+    let top_folders = if scope.is_empty() {
+        store::rows(env, &browse::global_top_query("folder", limit)).await?
+    } else {
+        store::rows(env, &browse::top_query(&scope, "folder", limit)).await?
+    };
+    let sources = match kind.as_str() {
+        "root" => store::rows(env, &browse::global_top_query("bucket", limit)).await?,
+        "account" => store::rows(env, &browse::top_query(&scope, "bucket", limit)).await?,
+        _ => vec![],
+    };
+    Ok(json!({
+        "scope": scope,
+        "summary": summary(env, &scope).await?,
+        "mime": mime,
+        "mime_truncated": mime_truncated,
+        "kinds": kinds,
+        "histogram": histogram,
+        "largest": largest,
+        "top_folders": top_folders,
+        "sources": sources,
+        "coverage": coverage(env).await?
+    }))
+}
