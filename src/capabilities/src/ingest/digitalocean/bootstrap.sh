@@ -4,13 +4,21 @@ set -euo pipefail
 umask 077
 trap 'rm -f /run/pigeon-ingest-creds /run/pigeon-ingest.env; poweroff -f' EXIT
 
+# The Droplet is created first and its scratch volume is attached after it boots (a team with
+# no Droplet may not create a volume), so build the runner while the volume is attached.
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends docker.io curl git python3 ca-certificates
+systemctl start docker
+docker build --build-arg "PIGEON_COMMIT=$COMMIT" -t pigeon-ingest     -f src/ingest-runner/Dockerfile "https://github.com/pigeon-security/pigeon.git#$COMMIT"
+
 device="/dev/disk/by-id/scsi-0DO_Volume_${VOLUME_NAME}"
 mkdir -p /spool
-for attempt in $(seq 1 120); do
-    [ ! -b "$device" ] || break
-    sleep 1
+until [ -b "$device" ]; do
+    test "$(date +%s)" -lt "$DEADLINE_SECONDS"
+    sleep 5
 done
-test -b "$device"
+udevadm settle || true
 # DigitalOcean can auto-mount a preformatted volume on the approved device.
 mounted="$(findmnt --noheadings --raw --source "$(readlink -f "$device")" --output TARGET || true)"
 if [ -n "$mounted" ]; then
@@ -24,11 +32,6 @@ chown 10001:10001 /spool
 chmod 700 /spool
 test "$(df -PB1 /spool | awk 'NR==2 {print $4}')" -ge "$SPOOL_BYTES"
 
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y --no-install-recommends docker.io curl git python3 ca-certificates
-systemctl start docker
-docker build --build-arg "PIGEON_COMMIT=$COMMIT" -t pigeon-ingest     -f src/ingest-runner/Dockerfile "https://github.com/pigeon-security/pigeon.git#$COMMIT"
 curl --fail --silent --show-error --retry 8 --retry-all-errors --max-time 20 \
     --header "Authorization: Bearer $BOOT_TOKEN" \
     --header 'Content-Type: application/json' \

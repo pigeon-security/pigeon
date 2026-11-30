@@ -67,10 +67,12 @@ struct Planned {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
-    QueueVolume,
-    FindVolume,
+    // The Droplet comes first: a team with no Droplet may not create a volume.
     QueueDroplet,
     FindDroplet,
+    QueueVolume,
+    FindVolume,
+    AttachVolume,
     Running,
     CleanupDroplet,
     CleanupVolume,
@@ -104,7 +106,18 @@ struct Run {
     /// `last_error` so a failed launch says why instead of only "failed".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+    /// Attach requests DigitalOcean refused; a few are tolerated while an attach settles.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    attach_refusals: u8,
 }
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// Refused attach requests tolerated before the run fails with the provider's reason.
+const ATTACH_REFUSALS: u8 = 3;
 
 enum Computer {
     Owned(compute::Broker),
@@ -825,7 +838,7 @@ pub(super) async fn start(
         next_ms: time,
         deadline_ms: time + u64::from(p.max_minutes) * MINUTE_MS,
         lease_until_ms: 0,
-        stage: Stage::QueueVolume,
+        stage: Stage::QueueDroplet,
         volume: None,
         droplet: None,
         volume_attempt_ms: None,
@@ -839,6 +852,7 @@ pub(super) async fn start(
         audit: ExportStatus::Pending,
         retrying: false,
         refused: None,
+        attach_refusals: 0,
         plan: p,
     };
     super::keep(
@@ -1113,7 +1127,14 @@ pub async fn bootstrap(env: &Env, host: &str, mut request: Request) -> Result<Re
     let digest = oauth::hash(token);
     if job.boot_hash.as_deref() != Some(&digest)
         || now() >= job.deadline_ms
-        || !matches!(job.stage, Stage::FindDroplet | Stage::Running)
+        || !matches!(
+            job.stage,
+            Stage::FindDroplet
+                | Stage::QueueVolume
+                | Stage::FindVolume
+                | Stage::AttachVolume
+                | Stage::Running
+        )
         || job.outcome.is_some()
     {
         return Response::error("Unauthorized", 401);
@@ -1200,8 +1221,18 @@ pub async fn bootstrap(env: &Env, host: &str, mut request: Request) -> Result<Re
 }
 
 /// Why DigitalOcean refused to create `what`, by its HTTP status: the likely cause for each
-/// status the create treats as a refusal, never a provider body or token.
+/// status the create treats as a refusal, never a request body or token.
 pub fn refusal(what: &str, status: u16) -> String {
+    refused_to(&format!("create {what}"), status, "")
+}
+
+/// [`refusal`] with DigitalOcean's own reason (its error id and message, from
+/// [`provider::reason`]) when it gave one, so a refusal names the setting or limit it hit.
+pub fn refusal_with(what: &str, status: u16, reason: &str) -> String {
+    refused_to(&format!("create {what}"), status, reason)
+}
+
+fn refused_to(action: &str, status: u16, reason: &str) -> String {
     let cause = match status {
         401 => "the compute token is not accepted",
         403 => "the compute token lacks a create scope (block_storage, droplet or tag)",
@@ -1209,7 +1240,34 @@ pub fn refusal(what: &str, status: u16) -> String {
         422 => "DigitalOcean rejected the request (a limit, quota or setting)",
         _ => "the request was invalid",
     };
-    format!("DigitalOcean refused to create {what} (HTTP {status}): {cause}.")
+    if reason.is_empty() {
+        format!("DigitalOcean refused to {action} (HTTP {status}): {cause}.")
+    } else {
+        format!(
+            "DigitalOcean refused to {action} (HTTP {status}): {cause}. DigitalOcean said: {reason}"
+        )
+    }
+}
+
+/// A create's answer: the new resource's id, or, on a refusal, the run's `last_error` and its
+/// cleanup (with `never` clearing the attempt, since nothing was made). An unknown answer
+/// leaves the run to reconcile the resource by name.
+fn settle<T>(
+    job: &mut Run,
+    created: provider::Created<T>,
+    what: &str,
+    never: impl FnOnce(&mut Run),
+) -> Option<T> {
+    let refused = match created {
+        provider::Created::Accepted(id) => return Some(id),
+        provider::Created::Unknown => return None,
+        provider::Created::Rejected(status) => refusal(what, status),
+        provider::Created::Refused { status, reason } => refusal_with(what, status, &reason),
+    };
+    never(job);
+    job.refused = Some(refused);
+    cleanup(job, PipelineOutcome::Failed);
+    None
 }
 
 fn cleanup(job: &mut Run, outcome: PipelineOutcome) {
@@ -1285,11 +1343,15 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
         return Ok(());
     }
     if job.outcome.is_none() && current_binding(env, &job.plan).await?.is_none() {
+        job.refused = Some(
+            "The approved Spaces, Data or compute scope changed after approval. Plan the run again."
+                .into(),
+        );
         cleanup(job, PipelineOutcome::Failed);
     }
-    if matches!(job.stage, Stage::QueueVolume | Stage::QueueDroplet)
-        && job.plan.bootstrap != bootstrap_policy()
-    {
+    if job.stage == Stage::QueueDroplet && job.plan.bootstrap != bootstrap_policy() {
+        job.refused =
+            Some("The Droplet bootstrap changed after approval. Plan the run again.".into());
         cleanup(job, PipelineOutcome::Failed);
     }
     let region = match &job.plan.job.source {
@@ -1304,7 +1366,64 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
         cleanup(job, PipelineOutcome::TimedOut);
     }
     match job.stage {
+        Stage::QueueDroplet => {
+            let boot = webauthn::random()?;
+            let script = bootstrap_script(job, &target, host, &boot)?;
+            job.stage = Stage::FindDroplet;
+            job.droplet_attempt_ms = Some(time);
+            job.boot_hash = Some(oauth::hash(&boot));
+            let Some(armed) = replace(env, prior, job).await? else {
+                return Ok(());
+            };
+            *prior = armed;
+            let created = computer
+                .call(
+                    env,
+                    &instance,
+                    Command::LaunchDroplet {
+                        run: run.clone(),
+                        region: region.clone(),
+                        script: script.clone(),
+                    },
+                    async |pat| {
+                        Ok(provider::create_droplet(&FetchTransport, pat, &target, &script).await)
+                    },
+                )
+                .await
+                .unwrap_or(provider::Created::Unknown);
+            if let Some(id) = settle(job, created, "the Droplet", |job| {
+                job.droplet_attempt_ms = None;
+            }) {
+                job.droplet = Some(id);
+                job.stage = Stage::QueueVolume;
+            }
+        }
+        Stage::FindDroplet => {
+            if let Lookup::Found(id) = computer
+                .call(
+                    env,
+                    &instance,
+                    Command::FindDroplet {
+                        run: run.clone(),
+                        region: region.clone(),
+                        fence: false,
+                    },
+                    async |pat| {
+                        Ok(provider::find_droplet(&FetchTransport, pat, &target)
+                            .await?
+                            .into())
+                    },
+                )
+                .await?
+            {
+                job.droplet = Some(id);
+                job.stage = Stage::QueueVolume;
+            }
+        }
         Stage::QueueVolume => {
+            if job.droplet.is_none() {
+                return Err(bad("The ingest Droplet was not created."));
+            }
             job.stage = Stage::FindVolume;
             job.volume_attempt_ms = Some(time);
             let Some(armed) = replace(env, prior, job).await? else {
@@ -1327,17 +1446,11 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                 )
                 .await
                 .unwrap_or(provider::Created::Unknown);
-            match created {
-                provider::Created::Accepted(id) => {
-                    job.volume = Some(id);
-                    job.stage = Stage::QueueDroplet;
-                }
-                provider::Created::Rejected(status) => {
-                    job.volume_attempt_ms = None;
-                    job.refused = Some(refusal("the scratch volume", status));
-                    cleanup(job, PipelineOutcome::Failed);
-                }
-                provider::Created::Unknown => {}
+            if let Some(id) = settle(job, created, "the scratch volume", |job| {
+                job.volume_attempt_ms = None;
+            }) {
+                job.volume = Some(id);
+                job.stage = Stage::AttachVolume;
             }
         }
         Stage::FindVolume => {
@@ -1359,79 +1472,40 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                 .await?
             {
                 job.volume = Some(volume);
-                job.stage = Stage::QueueDroplet;
+                job.stage = Stage::AttachVolume;
             }
         }
-        Stage::QueueDroplet => {
-            let volume = job
-                .volume
-                .clone()
-                .ok_or_else(|| bad("Ingest scratch was not created."))?;
-            let boot = webauthn::random()?;
-            let script = bootstrap_script(job, &target, host, &boot)?;
-            job.stage = Stage::FindDroplet;
-            job.droplet_attempt_ms = Some(time);
-            job.boot_hash = Some(oauth::hash(&boot));
-            let Some(armed) = replace(env, prior, job).await? else {
-                return Ok(());
+        Stage::AttachVolume => {
+            let (Some(volume), Some(droplet)) = (job.volume.clone(), job.droplet) else {
+                return Err(bad("The ingest Droplet or scratch was not created."));
             };
-            *prior = armed;
-            let created = computer
+            let attachment = computer
                 .call(
                     env,
                     &instance,
-                    Command::CreateDroplet {
+                    Command::AttachVolume {
                         run: run.clone(),
                         region: region.clone(),
                         volume: volume.clone(),
-                        script: script.clone(),
+                        droplet,
                     },
                     async |pat| {
-                        Ok(provider::create_droplet(
-                            &FetchTransport,
-                            pat,
-                            &target,
-                            &volume,
-                            &script,
-                        )
-                        .await)
+                        provider::attach_volume(&FetchTransport, pat, &target, &volume, droplet)
+                            .await
                     },
                 )
-                .await
-                .unwrap_or(provider::Created::Unknown);
-            match created {
-                provider::Created::Accepted(id) => {
-                    job.droplet = Some(id);
-                    job.stage = Stage::Running;
+                .await?;
+            match attachment {
+                provider::Attachment::Attached => job.stage = Stage::Running,
+                provider::Attachment::Requested => {}
+                provider::Attachment::Refused { status, reason } => {
+                    job.attach_refusals = job.attach_refusals.saturating_add(1);
+                    if job.attach_refusals >= ATTACH_REFUSALS {
+                        job.refused =
+                            Some(refused_to("attach the scratch volume", status, &reason));
+                        cleanup(job, PipelineOutcome::Failed);
+                    }
                 }
-                provider::Created::Rejected(status) => {
-                    job.droplet_attempt_ms = None;
-                    job.refused = Some(refusal("the Droplet", status));
-                    cleanup(job, PipelineOutcome::Failed);
-                }
-                provider::Created::Unknown => {}
-            }
-        }
-        Stage::FindDroplet => {
-            if let Lookup::Found(id) = computer
-                .call(
-                    env,
-                    &instance,
-                    Command::FindDroplet {
-                        run: run.clone(),
-                        region: region.clone(),
-                        fence: false,
-                    },
-                    async |pat| {
-                        Ok(provider::find_droplet(&FetchTransport, pat, &target)
-                            .await?
-                            .into())
-                    },
-                )
-                .await?
-            {
-                job.droplet = Some(id);
-                job.stage = Stage::Running;
             }
         }
         Stage::Running => {

@@ -53,11 +53,19 @@ pub enum Command {
         region: String,
         fence: bool,
     },
-    CreateDroplet {
+    /// Creates the run's Droplet with no volume; the volume follows it (a team with no
+    /// Droplet may not create a volume).
+    LaunchDroplet {
+        run: String,
+        region: String,
+        script: String,
+    },
+    /// Attaches the run's volume to the run's Droplet once both are recorded and found.
+    AttachVolume {
         run: String,
         region: String,
         volume: String,
-        script: String,
+        droplet: u64,
     },
     FindDroplet {
         run: String,

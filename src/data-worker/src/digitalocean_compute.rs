@@ -150,6 +150,8 @@ async fn run(owner: &Owner<'_>, token: &str, command: Command) -> Result<serde_j
         }
         Command::CreateVolume { run, region, gib } => {
             let target = provider::Target::new(&run, &region)?;
+            // The volume follows the run's Droplet: never create one for a run with none.
+            owner.require(target.name(), "droplet", &region).await?;
             let result = if owner.claim(target.name(), "volume", &region).await? {
                 provider::create_volume(&FetchTransport, token, &target, gib).await
             } else {
@@ -171,23 +173,36 @@ async fn run(owner: &Owner<'_>, token: &str, command: Command) -> Result<serde_j
                     .await?
             )
         }
-        Command::CreateDroplet {
+        Command::LaunchDroplet {
             run,
             region,
-            volume,
             script,
         } => {
             let target = provider::Target::new(&run, &region)?;
-            owner.require(target.name(), "volume", &region).await?;
-            let owned = provider::find_volume(&FetchTransport, token, &target).await?;
-            let result = if owned.as_deref() != Some(volume.as_str()) {
-                provider::Created::Rejected(409)
-            } else if owner.claim(target.name(), "droplet", &region).await? {
-                provider::create_droplet(&FetchTransport, token, &target, &volume, &script).await
+            let result = if owner.claim(target.name(), "droplet", &region).await? {
+                provider::create_droplet(&FetchTransport, token, &target, &script).await
             } else {
                 provider::Created::Unknown
             };
             json!(result)
+        }
+        Command::AttachVolume {
+            run,
+            region,
+            volume,
+            droplet,
+        } => {
+            let target = provider::Target::new(&run, &region)?;
+            owner.require(target.name(), "droplet", &region).await?;
+            owner.require(target.name(), "volume", &region).await?;
+            let owned_volume = provider::find_volume(&FetchTransport, token, &target).await?;
+            let owned_droplet = provider::find_droplet(&FetchTransport, token, &target).await?;
+            if owned_volume.as_deref() != Some(volume.as_str()) || owned_droplet != Some(droplet) {
+                return Err(fail(
+                    "the DigitalOcean attachment names another run's resources",
+                ));
+            }
+            json!(provider::attach_volume(&FetchTransport, token, &target, &volume, droplet).await?)
         }
         Command::FindDroplet { run, region, fence } => {
             let target = provider::Target::new(&run, &region)?;

@@ -1735,7 +1735,8 @@ fn digitalocean_ingest_recovers_resources_and_waits_for_volume_detach() {
                 }
                 ("POST", "/v2/droplets") => {
                     let body: Value = serde_json::from_str(&req.body).unwrap();
-                    assert_eq!(body["volumes"], json!([id]));
+                    // The Droplet comes first, with no volume.
+                    assert!(body.get("volumes").is_none());
                     assert_eq!(body["region"], "tor1");
                     assert_eq!(body["user_data"], "bootstrap");
                     text_res(503, "")
@@ -1767,6 +1768,11 @@ fn digitalocean_ingest_recovers_resources_and_waits_for_volume_detach() {
     };
     let token = "test-key";
     assert_eq!(
+        block(create_droplet(&net, token, &target, "bootstrap")),
+        Created::Unknown
+    );
+    assert_eq!(block(find_droplet(&net, token, &target)).unwrap(), Some(42));
+    assert_eq!(
         block(create_volume(&net, token, &target, 256)),
         Created::Unknown
     );
@@ -1774,11 +1780,6 @@ fn digitalocean_ingest_recovers_resources_and_waits_for_volume_detach() {
         block(find_volume(&net, token, &target)).unwrap().as_deref(),
         Some(id)
     );
-    assert_eq!(
-        block(create_droplet(&net, token, &target, id, "bootstrap")),
-        Created::Unknown
-    );
-    assert_eq!(block(find_droplet(&net, token, &target)).unwrap(), Some(42));
     assert_eq!(
         block(remove_droplet(&net, token, &target, 42)).unwrap(),
         Removal::Requested
@@ -1815,8 +1816,17 @@ fn digitalocean_ingest_recovers_resources_and_waits_for_volume_detach() {
             .count(),
         2
     );
+    // Attaching goes through the volume's own actions path only.
+    assert!(transport::allowed_request(
+        "POST",
+        &format!("https://api.digitalocean.com/v2/volumes/{id}/actions")
+    ));
     assert!(!transport::allowed_request(
         "POST",
+        "https://api.digitalocean.com/v2/volumes/actions"
+    ));
+    assert!(!transport::allowed_request(
+        "DELETE",
         &format!("https://api.digitalocean.com/v2/volumes/{id}/actions")
     ));
     assert!(!transport::allowed_request(
@@ -2164,4 +2174,134 @@ fn digitalocean_create_refusal_says_why() {
     );
     assert!(refusal("the Droplet", 422).contains("HTTP 422"));
     assert!(refusal("the Droplet", 401).contains("not accepted"));
+}
+
+/// A refusal keeps DigitalOcean's own error id and message, cleaned and bounded, so the next
+/// failed launch names the setting it hit; a body with neither adds nothing.
+#[test]
+fn digitalocean_refusal_keeps_the_providers_reason() {
+    use pigeon_capabilities::ingest::digitalocean::refusal_with;
+    use pigeon_cloud::digitalocean_ingest::reason;
+    let said = reason(
+        r#"{"id":"unprocessable_entity","message":"You must create a Droplet\nfirst.","request_id":"x"}"#,
+    );
+    assert_eq!(
+        said,
+        "unprocessable_entity: You must create a Droplet first."
+    );
+    assert_eq!(reason("<html>bad gateway</html>"), "");
+    assert_eq!(
+        reason(&json!({"message": "m".repeat(500)}).to_string()).len(),
+        240
+    );
+    let shown = refusal_with("the scratch volume", 422, &said);
+    assert!(shown.contains("HTTP 422") && shown.contains("You must create a Droplet first."));
+    assert!(!refusal_with("the Droplet", 403, "").contains("said"));
+}
+
+/// The run's Droplet is created first; the volume is created after it and attached through the
+/// volume's actions. A refused create carries the provider's reason. Attaching reads the volume
+/// first: attached to the run's Droplet is done and sends nothing, attached elsewhere is an
+/// error, and a detached volume gets one attach request per call.
+#[test]
+fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
+    use pigeon_cloud::digitalocean_ingest::{
+        Attachment, Created, Target, attach_volume, create_droplet, create_volume,
+    };
+
+    let run = "0123456789abcdef0123456789abcdef";
+    let target = Target::new(run, "tor1").unwrap();
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let name = target.name().to_owned();
+    let attached_to = Cell::new(0u64);
+    let refuse_volume = Cell::new(true);
+    let net = Net {
+        log: RefCell::new(Vec::new()),
+        handler: Box::new(move |req| {
+            let (_, path, _) = split(&req.url);
+            let description = format!("Pigeon ingest scratch for {name}");
+            match (req.method.as_str(), path.as_str()) {
+                ("POST", "/v2/droplets") => {
+                    let body: Value = serde_json::from_str(&req.body).unwrap();
+                    assert!(body.get("volumes").is_none());
+                    json_res(
+                        202,
+                        json!({"droplet":{
+                            "id": 42, "name": name, "region": {"slug":"tor1"}, "tags": ["pigeon-ingest"]
+                        }}),
+                    )
+                }
+                ("POST", "/v2/volumes") => {
+                    if refuse_volume.replace(false) {
+                        return json_res(
+                            422,
+                            json!({"id":"unprocessable_entity","message":"create a Droplet first"}),
+                        );
+                    }
+                    json_res(
+                        201,
+                        json!({"volume":{
+                            "id": id, "name": name, "description": description, "region": {"slug":"tor1"}
+                        }}),
+                    )
+                }
+                ("GET", p) if p == format!("/v2/volumes/{id}") => {
+                    let ids = match attached_to.get() {
+                        0 => json!([]),
+                        n => json!([n]),
+                    };
+                    json_res(
+                        200,
+                        json!({"volume":{
+                            "id": id, "name": name, "description": description,
+                            "region": {"slug":"tor1"}, "droplet_ids": ids
+                        }}),
+                    )
+                }
+                ("POST", p) if p == format!("/v2/volumes/{id}/actions") => {
+                    let body: Value = serde_json::from_str(&req.body).unwrap();
+                    assert_eq!(body["type"], "attach");
+                    assert_eq!(body["region"], "tor1");
+                    assert_eq!(body["droplet_id"], 42);
+                    json_res(202, json!({"action":{"status":"in-progress"}}))
+                }
+                _ => panic!("unexpected request {} {}", req.method, req.url),
+            }
+        }),
+    };
+    let token = "test-key";
+    assert_eq!(
+        block(create_droplet(&net, token, &target, "bootstrap")),
+        Created::Accepted(42)
+    );
+    assert_eq!(
+        block(create_volume(&net, token, &target, 200)),
+        Created::Refused {
+            status: 422,
+            reason: "unprocessable_entity: create a Droplet first".into()
+        }
+    );
+    assert_eq!(
+        block(create_volume(&net, token, &target, 200)),
+        Created::Accepted(id.to_owned())
+    );
+    assert_eq!(
+        block(attach_volume(&net, token, &target, id, 42)).unwrap(),
+        Attachment::Requested
+    );
+    attached_to.set(42);
+    assert_eq!(
+        block(attach_volume(&net, token, &target, id, 42)).unwrap(),
+        Attachment::Attached
+    );
+    attached_to.set(7);
+    assert!(block(attach_volume(&net, token, &target, id, 42)).is_err());
+    assert!(block(attach_volume(&net, token, &target, id, 0)).is_err());
+    let attaches = net
+        .log
+        .borrow()
+        .iter()
+        .filter(|req| req.method == "POST" && req.url.ends_with("/actions"))
+        .count();
+    assert_eq!(attaches, 1);
 }

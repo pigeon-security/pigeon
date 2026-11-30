@@ -60,7 +60,13 @@ pub(crate) fn allowed(method: &str, url: &str) -> bool {
         return false;
     };
     match method {
-        "POST" => path.is_empty(),
+        "POST" => {
+            path.is_empty()
+                || path
+                    .strip_prefix('/')
+                    .and_then(|rest| rest.strip_suffix("/actions"))
+                    .is_some_and(uuid_valid)
+        }
         "DELETE" => path.strip_prefix('/').is_some_and(uuid_valid),
         "GET" => {
             path.strip_prefix('/').is_some_and(uuid_valid)
@@ -112,8 +118,26 @@ impl<'a> Target<'a> {
 #[serde(rename_all = "snake_case")]
 pub enum Created<T> {
     Accepted(T),
+    /// Refused before or without a provider reason (a local check, or an older broker).
     Rejected(u16),
+    /// The provider refused it and said why: its error id and message, never a request body.
+    Refused {
+        status: u16,
+        reason: String,
+    },
     Unknown,
+}
+
+/// Where attaching a run's volume to its Droplet stands.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attachment {
+    /// The provider reports the volume attached to exactly the run's Droplet.
+    Attached,
+    /// An attach was requested, or one is still in progress; look again later.
+    Requested,
+    /// The provider refused the attach and said why.
+    Refused { status: u16, reason: String },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +173,34 @@ fn read(response: &HttpResponse) -> Result<Value> {
     serde_json::from_str(&response.body).map_err(|_| bad("Invalid DigitalOcean ingest response."))
 }
 
+/// The provider's own reason for a refusal: its error `id` and `message`, printable ASCII only
+/// and at most 240 bytes, so a refusal can say why without carrying anything else.
+pub fn reason(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let id = value["id"].as_str().unwrap_or_default();
+    let message = value["message"].as_str().unwrap_or_default();
+    let joined = match (id.is_empty(), message.is_empty()) {
+        (false, false) => format!("{id}: {message}"),
+        (false, true) => id.to_owned(),
+        (true, false) => message.to_owned(),
+        (true, true) => String::new(),
+    };
+    let mut clean: String = joined
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    if clean.len() > 240 {
+        clean.truncate(240);
+    }
+    clean.trim().to_owned()
+}
+
 fn outcome<T>(
     result: Result<HttpResponse>,
     accepted: u16,
@@ -162,7 +214,10 @@ fn outcome<T>(
             .ok()
             .and_then(|value| identify(&value))
             .map_or(Created::Unknown, Created::Accepted),
-        400 | 401 | 403 | 404 | 422 => Created::Rejected(response.status),
+        status @ (400 | 401 | 403 | 404 | 422) => Created::Refused {
+            status,
+            reason: reason(&response.body),
+        },
         _ => Created::Unknown,
     }
 }
@@ -213,16 +268,14 @@ pub async fn create_volume(
     })
 }
 
+/// Creates the run's Droplet with no volume: a team with no Droplet may not create a volume
+/// (DigitalOcean answers 422), so the volume is created and attached after the Droplet.
 pub async fn create_droplet(
     transport: &dyn Transport,
     token: &str,
     target: &Target<'_>,
-    volume: &str,
     script: &str,
 ) -> Created<u64> {
-    if !uuid_valid(volume) {
-        return Created::Rejected(400);
-    }
     let body = json!({
         "name": target.name(),
         "region": target.region,
@@ -232,11 +285,74 @@ pub async fn create_droplet(
         "backups": false,
         "ipv6": false,
         "monitoring": false,
-        "volumes": [volume],
         "user_data": script,
     });
     let response = request(transport, token, "POST", DROPLETS.into(), Some(body)).await;
     outcome(response, 202, |value| droplet_id(&value["droplet"], target))
+}
+
+/// Attaches the run's volume to the run's Droplet, after reading the volume: attached to that
+/// Droplet is done, attached anywhere else is an error, and otherwise one attach is requested.
+/// Repeating it is safe: an attach creates nothing, and an attached volume is never re-sent.
+pub async fn attach_volume(
+    transport: &dyn Transport,
+    token: &str,
+    target: &Target<'_>,
+    volume: &str,
+    droplet: u64,
+) -> Result<Attachment> {
+    if !uuid_valid(volume) || droplet == 0 {
+        return Err(bad("Invalid DigitalOcean ingest attachment."));
+    }
+    let url = format!("{VOLUMES}/{volume}");
+    let response = request(transport, token, "GET", url.clone(), None).await?;
+    if response.status != 200 {
+        return Err(bad(format!(
+            "DigitalOcean ingest volume lookup returned HTTP {}.",
+            response.status
+        )));
+    }
+    let body = read(&response)?;
+    let row = &body["volume"];
+    if volume_id(row, target) != Some(volume) {
+        return Err(bad(
+            "Could not verify DigitalOcean ingest Volume ownership.",
+        ));
+    }
+    let attached: Vec<u64> = row["droplet_ids"]
+        .as_array()
+        .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    match attached.as_slice() {
+        [] => {}
+        [only] if *only == droplet => return Ok(Attachment::Attached),
+        _ => {
+            return Err(bad(
+                "The DigitalOcean ingest volume is attached to another Droplet.",
+            ));
+        }
+    }
+    let body = json!({"type": "attach", "droplet_id": droplet, "region": target.region});
+    let response = request(
+        transport,
+        token,
+        "POST",
+        format!("{url}/actions"),
+        Some(body),
+    )
+    .await?;
+    Ok(match response.status {
+        200..=299 => Attachment::Requested,
+        status @ (400 | 401 | 403 | 404 | 422) => Attachment::Refused {
+            status,
+            reason: reason(&response.body),
+        },
+        status => {
+            return Err(bad(format!(
+                "DigitalOcean ingest volume attach returned HTTP {status}."
+            )));
+        }
+    })
 }
 
 fn unique<T>(
