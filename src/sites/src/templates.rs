@@ -9,6 +9,9 @@
 //! renderer exactly as before, so a blog site, and every problem the blog renderer reports, is
 //! unchanged.
 //!
+//! The home instance's apex site renders through [`home_release`], from `landing@1` or
+//! `branding@1`, whichever its record names.
+//!
 //! Pure, and free of `crate::` paths, so the smoke suite compiles this file natively.
 
 #[path = "mount.rs"]
