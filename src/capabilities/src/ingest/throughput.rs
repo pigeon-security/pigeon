@@ -268,7 +268,9 @@ pub(crate) async fn continuation(
             )));
         }
     };
-    if checkpoint.after_key.is_none() {
+    // A checkpoint inside the first listed object (an archive split across parts) is a place to
+    // continue from: the continuation records that object again whole.
+    if checkpoint.after_key.is_none() && checkpoint.inside.is_none() {
         return Err(bad(format!(
             "run `{prior}`'s checkpoint is empty; plan a new run instead"
         )));

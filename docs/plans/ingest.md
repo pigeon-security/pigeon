@@ -700,8 +700,8 @@ Everything about a run lives in the instance bucket under `ingest/runs/{run}/`:
 | Key | Written by | What |
 | --- | --- | --- |
 | `job.json` | pigeon, at `data_ingest_start` | the `JobSpec` (no secrets) |
-| `manifest/{seq:08}.jsonl` | runner | one `ManifestLine` per file or member: source identity, metrics, decision, reason, flags, hints, R2 key; a part closes at 5,000 lines or 8 MiB |
-| `checkpoint.json` | runner, after each part | `{seq, after_key, counters}`: `after_key` is the highest listing key with every key at or below it finished |
+| `manifest/{seq:08}.jsonl` | runner | one `ManifestLine` per file or member: source identity, metrics, decision, reason, flags, hints, R2 key; a part closes at 5,000 lines or 8 MiB, and an archive with more members than that is split across parts (each line at most 1 MiB) |
+| `checkpoint.json` | runner, after each part | `{seq, after_key, counters, inside}`: `after_key` is the highest listing key with every key at or below it finished; after a part that ends inside an archive, `inside` names it and the counters leave it out, so a resumed run records it again whole (opening it though R2 holds it) into new parts |
 | `status.json` | runner, every 30 s and at the end | state (`starting`, `listing`, `running`, `done`, `failed`, `stopped`), counters, rates, ETA, last error |
 | `report.json` | runner, at the end | totals per decision and flag, bytes read and copied, conflicts, failures, archives not opened, the largest duplicate groups, estimate against actual |
 

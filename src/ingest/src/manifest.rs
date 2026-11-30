@@ -10,8 +10,51 @@ use crate::metrics::Kind;
 
 /// Lines per manifest part at most.
 pub const PART_LINES: usize = 5_000;
-/// Bytes per manifest part at most.
+/// Bytes per manifest part at most. A listed archive's members may fill several parts: the
+/// engine splits its lines across them, so no part passes this (nor the managed destination's
+/// control limit), however many members it has.
 pub const PART_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes of one manifest line (its JSON) at most: a longer one is cut by [`bound_line`].
+pub const LINE_BYTES: usize = 1024 * 1024;
+/// What [`bound_line`] keeps of each long text field of a line.
+const FIELD_BYTES: usize = 16 * 1024;
+
+/// Keeps a line's JSON within [`LINE_BYTES`] (only a pathological one is over it: zip names
+/// run to 64 KiB, escaped several times over): its long text fields (the error, the
+/// normalised name, the member's path and raw name) are cut to [`FIELD_BYTES`] each, then, if
+/// it is still over, its hints and transform links are dropped. Its id, origin, hashes and
+/// decision are kept. Answers its JSON.
+pub fn bound_line(line: &mut ManifestLine) -> String {
+    let json = |l: &ManifestLine| serde_json::to_string(l).unwrap_or_default();
+    let mut text = json(line);
+    if text.len() <= LINE_BYTES {
+        return text;
+    }
+    let cut = |s: &mut String| {
+        if s.len() > FIELD_BYTES {
+            let mut end = FIELD_BYTES;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+        }
+    };
+    if let Some(e) = line.error.as_mut() {
+        cut(e);
+    }
+    cut(&mut line.norm_name);
+    if let Some(m) = line.member.as_mut() {
+        cut(&mut m.path);
+        cut(&mut m.raw_name);
+    }
+    text = json(line);
+    if text.len() > LINE_BYTES {
+        line.hints.clear();
+        line.transform.clear();
+        text = json(line);
+    }
+    text
+}
 
 /// Where a run reads from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +354,12 @@ pub struct Checkpoint {
     /// Every listing key at or below this one is finished.
     pub after_key: Option<String>,
     pub counters: Counters,
+    /// The listed object whose lines the last parts stopped inside (an archive with more
+    /// members than a part takes): not finished, and not in `counters`. A run resuming here
+    /// records it again whole, opening its archives even though R2 now holds them, into new
+    /// parts. Absent otherwise, and in older runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<String>,
 }
 
 /// A run's state.

@@ -290,7 +290,8 @@ pub fn head_many_keys(run: &str, request: &HeadMany) -> bool {
             .iter()
             .all(|key| payload_read_key(run, key) && seen.insert(key.as_str()))
 }
-/// A manifest is flushed at 8 MiB and can contain one final record past that threshold.
+/// A manifest part is at most `manifest::PART_BYTES` (8 MiB): the engine splits an archive's
+/// lines across parts, and bounds each line.
 pub const MAX_CONTROL: u64 = 10 * 1024 * 1024;
 pub const MAX_GRANT_MS: i64 = 25 * 3_600_000;
 pub const CHARGE_SQL: &str =

@@ -5399,3 +5399,248 @@ mod transform_links {
         assert_eq!(back, j);
     }
 }
+
+/// A source of a small file, a zip of `members` members named with `name_len` filler bytes
+/// (long names make long lines), and a last small file.
+fn wide_archive(members: usize, name_len: usize) -> MemSource {
+    let filler = "n".repeat(name_len);
+    let files: Vec<(String, Vec<u8>)> = (0..members)
+        .map(|i| {
+            (
+                format!("docs/{filler}/{i:05}.txt"),
+                format!("member {i}\n").into_bytes(),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let mut objs = BTreeMap::new();
+    objs.insert("a/first.txt".to_string(), b"first\n".to_vec());
+    objs.insert("b/wide.zip".to_string(), zip_of(&refs));
+    objs.insert("c/last.txt".to_string(), b"last\n".to_vec());
+    MemSource {
+        objs,
+        page: 100,
+        jitter_us: 0,
+    }
+}
+
+/// Checks every manifest part of `run_id` is numbered in order and within a part's lines and
+/// bytes, so within the managed destination's control limit. Answers how many there are.
+fn parts_within_limits(dest: &MemDest, run_id: &str) -> usize {
+    use pigeon_ingest::managed_destination::MAX_CONTROL;
+    use pigeon_ingest::manifest::{PART_BYTES, PART_LINES};
+    let keys = dest.part_keys(run_id);
+    for (seq, key) in keys.iter().enumerate() {
+        assert_eq!(*key, pigeon_ingest::manifest::part_key(run_id, seq as u64));
+        let body = dest.get(key).unwrap();
+        assert!(body.len() <= PART_BYTES, "{key}: {} bytes", body.len());
+        assert!(body.len() as u64 <= MAX_CONTROL);
+        let lines = body.iter().filter(|b| **b == b'\n').count();
+        assert!((1..=PART_LINES).contains(&lines), "{key}: {lines} lines");
+    }
+    keys.len()
+}
+
+/// The sorted, distinct line ids of a manifest.
+fn line_ids(lines: Vec<ManifestLine>) -> Vec<String> {
+    let mut ids: Vec<String> = lines.into_iter().map(|l| l.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// A listed archive with more members than one manifest part takes (the DigitalOcean run that
+/// failed with `control object exceeds managed limit`) is written as several parts, each within
+/// a part's lines and bytes: split by lines (many short names, both engines) and by bytes (long
+/// names). Every line is written once, in order, and the checkpoint passes them all.
+#[test]
+fn ingest_archive_larger_than_a_part_is_split_across_parts() {
+    for (members, name_len, engines) in [(5_400, 8, &[1, 16][..]), (280, 16_000, &[1][..])] {
+        let source = wide_archive(members, name_len);
+        for &threads in engines {
+            let dest = MemDest::default();
+            let run_id = format!("wide-{members}-{threads}");
+            let report = go(&job(&run_id, false, threads), &source, &dest);
+            assert_eq!(report.state, pigeon_ingest::manifest::RunState::Done);
+            assert_eq!(report.counters.listed, 3);
+            assert_eq!(report.counters.files, 3);
+            assert_eq!(report.counters.members, members as u64);
+            assert_eq!(report.counters.archives_opened, 1);
+            assert_eq!(report.counters.failed, 0);
+            let parts = parts_within_limits(&dest, &run_id);
+            assert!(parts >= 2, "{run_id}: {parts} parts");
+            let lines = dest.lines(&run_id);
+            assert_eq!(lines.len(), members + 3);
+            assert_eq!(line_ids(lines.clone()).len(), members + 3, "each line once");
+            assert_eq!(lines[0].origin.key, "a/first.txt");
+            assert_eq!(lines[1].origin.key, "b/wide.zip");
+            assert!(lines[1].member.is_none());
+            assert_eq!(lines[members + 2].origin.key, "c/last.txt");
+            let cp: Checkpoint =
+                serde_json::from_slice(&dest.get(&checkpoint_key(&run_id)).unwrap()).unwrap();
+            assert_eq!(cp.seq, parts as u64);
+            assert_eq!(cp.after_key.as_deref(), Some("c/last.txt"));
+            assert_eq!(cp.inside, None);
+            assert_eq!(cp.counters, report.counters);
+        }
+    }
+}
+
+/// The managed destination's manifest parts and report: create-only, an identical rewrite
+/// accepted and a different one refused. A part key in `lose` is never written: the runner
+/// fails there, as one whose host went away would stop.
+struct Immutable<'d> {
+    dest: &'d MemDest,
+    lose: Mutex<Option<String>>,
+    refused: AtomicU64,
+}
+
+impl Dest for Immutable<'_> {
+    fn head(&self, key: &str) -> Result<Option<Head>, Error> {
+        self.dest.head(key)
+    }
+    fn put_blob(
+        &self,
+        key: &str,
+        body: &mut dyn Read,
+        size: u64,
+        m: &Metrics,
+    ) -> Result<(), Error> {
+        self.dest.put_blob(key, body, size, m)
+    }
+    fn head_many(&self, keys: &[String]) -> Result<Vec<Option<Head>>, Error> {
+        self.dest.head_many(keys)
+    }
+    fn put_object(&self, key: &str, body: &[u8], t: &str) -> Result<(), Error> {
+        if self.lose.lock().unwrap().as_deref() == Some(key) {
+            return Err(Error::Dest("managed destination request failed: io".into()));
+        }
+        if key.contains("/manifest/") || key.ends_with("/report.json") {
+            match self.dest.get(key) {
+                Some(old) if old == body => return Ok(()),
+                Some(_) => {
+                    self.refused.fetch_add(1, Ordering::SeqCst);
+                    return Err(Error::Dest(
+                        "managed destination refused 409: immutable control object differs".into(),
+                    ));
+                }
+                None => {}
+            }
+        }
+        self.dest.put_object(key, body, t)
+    }
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.dest.get_object(key)
+    }
+}
+
+/// A run that fails between two parts of one archive leaves a checkpoint naming the next part,
+/// with the resume key and counters from before the archive and the archive it stopped inside.
+/// Resumed (the same run on its own checkpoint, or a continuation given it), the archive is
+/// recorded again whole into new parts, opened though R2 now holds it: no written part is
+/// rewritten, the counters are an uninterrupted run's (its members found in R2: duplicates, not
+/// uploads), and the manifest holds every line id of an uninterrupted run.
+#[test]
+fn ingest_resume_inside_a_split_archive_redoes_it_in_new_parts() {
+    // 10,500 members: the archive in parts of 5,000, 5,000 and 502 lines (its last members in
+    // the third), then the last file in a fourth.
+    let members = 10_500;
+    let source = wide_archive(members, 8);
+    let clean_dest = MemDest::default();
+    let clean = go(&job("clean", false, 1), &source, &clean_dest);
+    assert_eq!(parts_within_limits(&clean_dest, "clean"), 4);
+    let clean_ids = line_ids(clean_dest.lines("clean"));
+    for (threads, continuation) in [(1, false), (16, true)] {
+        let run_id = format!("lost-{threads}");
+        let mem = MemDest::default();
+        let dest = Immutable {
+            dest: &mem,
+            lose: Mutex::new(Some(pigeon_ingest::manifest::part_key(&run_id, 2))),
+            refused: AtomicU64::new(0),
+        };
+        let stop = AtomicBool::new(false);
+        let session = |job: &JobSpec| {
+            run(&Run {
+                job,
+                source: &source,
+                dest: &dest,
+                spool: &MemSpool,
+                clock: &Fixed,
+                stop: &stop,
+                watch: None,
+            })
+        };
+        assert!(
+            session(&job(&run_id, false, threads)).is_err(),
+            "part 2 is lost"
+        );
+        assert_eq!(mem.part_keys(&run_id).len(), 2);
+        // The checkpoint passes the two parts written, not the archive inside them.
+        let cp: Checkpoint =
+            serde_json::from_slice(&mem.get(&checkpoint_key(&run_id)).unwrap()).unwrap();
+        assert_eq!(cp.seq, 2);
+        assert_eq!(cp.after_key.as_deref(), Some("a/first.txt"));
+        assert_eq!(cp.inside.as_deref(), Some("b/wide.zip"));
+        assert_eq!(cp.counters.listed, 1);
+        assert_eq!(cp.counters.files, 1);
+        assert_eq!(cp.counters.members, 0);
+        assert_eq!(cp.counters.archives_opened, 0);
+
+        *dest.lose.lock().unwrap() = None;
+        let next = if continuation {
+            let mut j = job(&format!("{run_id}-next"), false, threads);
+            j.resume = Some(Resume {
+                run: run_id.clone(),
+                checkpoint: cp,
+            });
+            j
+        } else {
+            job(&run_id, false, threads)
+        };
+        let resumed = next.run.clone();
+        let second = session(&next).unwrap();
+        assert_eq!(dest.refused.load(Ordering::SeqCst), 0, "no part rewritten");
+        assert_eq!(second.state, pigeon_ingest::manifest::RunState::Done);
+        let (a, b) = (&second.counters, &clean.counters);
+        assert_eq!(a.listed, b.listed);
+        assert_eq!(a.listed_bytes, b.listed_bytes);
+        assert_eq!(a.files, b.files);
+        assert_eq!(a.members, b.members);
+        assert_eq!(a.bytes_read, b.bytes_read);
+        assert_eq!(a.archives_opened, b.archives_opened);
+        assert_eq!(a.failed, 0);
+        assert_eq!(
+            a.uploaded + a.duplicates,
+            b.uploaded + b.duplicates,
+            "each line counted once"
+        );
+        assert!(
+            a.duplicates >= members as u64,
+            "the redone members were in R2"
+        );
+        assert_eq!(stored(&mem, "blobs/"), stored(&clean_dest, "blobs/"));
+        let parts = parts_within_limits(&mem, &resumed);
+        let cp: Checkpoint =
+            serde_json::from_slice(&mem.get(&checkpoint_key(&resumed)).unwrap()).unwrap();
+        assert_eq!(cp.seq, parts as u64);
+        assert_eq!(cp.after_key.as_deref(), Some("c/last.txt"));
+        assert_eq!(cp.inside, None);
+        assert_eq!(cp.counters, second.counters);
+        if continuation {
+            // The continuation's own manifest: the archive whole and the last file.
+            let mut ids = line_ids(mem.lines(&resumed));
+            ids.extend(line_ids(mem.lines(&run_id)));
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids, clean_ids);
+            assert_eq!(mem.lines(&resumed).len(), members + 2);
+        } else {
+            // The abandoned parts repeat ids the redo wrote: one sighting each.
+            assert_eq!(parts, 2 + 4);
+            assert_eq!(line_ids(mem.lines(&run_id)), clean_ids);
+        }
+    }
+}

@@ -18,8 +18,8 @@ use crate::archive::{Budget, Container, Entry, Flag, NotOpened, NotOpenedReason,
 use crate::decide::{Head, Lookup, Reason, Verdict, decide};
 use crate::manifest::{
     Checkpoint, Counters, Hint, JobSpec, ManifestLine, Member, Origin, PART_BYTES, PART_LINES,
-    Report, RunState, SourceSpec, Status, checkpoint_key, line_id, part_key, quarantine_key,
-    report_key, status_key,
+    Report, RunState, SourceSpec, Status, bound_line, checkpoint_key, line_id, part_key,
+    quarantine_key, report_key, status_key,
 };
 use crate::metrics::{Hasher, Kind, Metrics, hamming, normalise};
 use crate::timing::{Peak, Stage, Stages};
@@ -658,8 +658,9 @@ struct Fate {
 
 /// The [`Fate`] of a file at `depth` with these facts, decided `verdict`: a document or package
 /// format is kept whole (flag `not_opened`, not counted as a problem); a zip not already held
-/// is opened, unless nested deeper than `max_depth`; another archive is kept unopened.
-fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32) -> Fate {
+/// (or any zip, with `redo`) is opened, unless nested deeper than `max_depth`; another archive
+/// is kept unopened.
+fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32, redo: bool) -> Fate {
     let mut f = Fate {
         flags: Vec::new(),
         not_opened: false,
@@ -673,7 +674,7 @@ fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32) -> Fate {
             format,
         });
     } else if staged.zip {
-        f = zip_fate(verdict, depth, max_depth);
+        f = zip_fate(verdict, depth, max_depth, redo);
     } else if staged.metrics.kind == Kind::Archive {
         if !staged.over_spool {
             f.flags.push(Flag::NotOpened);
@@ -684,10 +685,12 @@ fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32) -> Fate {
 }
 
 /// The [`Fate`] of a zip to open at `depth`, decided `verdict`: opened unless R2 already held
-/// it (it was opened when it was stored) or it is nested deeper than `max_depth`.
-fn zip_fate(verdict: Verdict, depth: u32, max_depth: u32) -> Fate {
+/// it (it was opened when it was stored) or it is nested deeper than `max_depth`. With `redo`
+/// (the listed object a resumed run records again, [`Checkpoint::inside`]) a held zip is opened
+/// too: the run that stored it stopped before its members were all recorded.
+fn zip_fate(verdict: Verdict, depth: u32, max_depth: u32, redo: bool) -> Fate {
     let mut f = Fate::default();
-    if verdict == Verdict::Duplicate {
+    if verdict == Verdict::Duplicate && !redo {
         // Not opened again.
     } else if depth > max_depth {
         f.flags.push(Flag::DepthLimit);
@@ -715,6 +718,15 @@ struct Item<'x> {
     reopen: Option<&'x str>,
 }
 
+/// Where a checkpoint says the run is: the resume key and the counters at the end of a fully
+/// recorded listed object, and the object after it that the parts stopped inside, if any.
+#[derive(Clone, Default)]
+struct Mark {
+    after_key: Option<String>,
+    counters: Counters,
+    inside: Option<String>,
+}
+
 /// The state of one run.
 struct Engine<'r, 'a> {
     r: &'r Run<'a>,
@@ -727,6 +739,13 @@ struct Engine<'r, 'a> {
     sims: Vec<(u64, String)>,
     lines: Vec<ManifestLine>,
     part_bytes: usize,
+    /// The state after the last listed object fully recorded, and how many of `lines` it
+    /// covers: the lines after them are the object being recorded.
+    settled: Mark,
+    settled_lines: usize,
+    /// The listed object this run records again whole, opening its held zips: the checkpoint
+    /// it resumed from stopped inside it ([`Checkpoint::inside`]).
+    redo: Option<String>,
     flags: BTreeMap<Flag, u64>,
     conflicts: Vec<ManifestLine>,
     failures: Vec<ManifestLine>,
@@ -1891,7 +1910,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         if line.not_opened.is_some() {
             self.counters.containers_kept += 1;
         }
-        self.part_bytes += serde_json::to_string(&line).map_or(0, |s| s.len() + 1);
+        self.part_bytes += bound_line(&mut line).len() + 1;
         self.lines.push(line);
         self.lines.len() - 1
     }
@@ -2064,7 +2083,8 @@ impl<'r, 'a> Engine<'r, 'a> {
             Vec::new()
         };
 
-        let fate = fate(&staged, d.verdict, item.depth, r.job.limits.max_depth);
+        let redo = self.redoes(&item.origin.key);
+        let fate = fate(&staged, d.verdict, item.depth, r.job.limits.max_depth, redo);
         flags.extend(fate.flags);
         let mut line = self.make_line(
             item,
@@ -2300,14 +2320,40 @@ impl<'r, 'a> Engine<'r, 'a> {
         } else if self.r.clock.now_ms() - self.last_status_ms >= STATUS_EVERY_MS {
             self.status(RunState::Running);
         }
+        self.settle();
         Ok(())
+    }
+
+    /// Notes that every line kept so far belongs to a fully recorded listed object.
+    fn settle(&mut self) {
+        self.settled = self.mark();
+        self.settled_lines = self.lines.len();
+    }
+
+    /// The state now, between listed objects: a redo not yet recorded is still to do.
+    fn mark(&self) -> Mark {
+        Mark {
+            after_key: self.after_key.clone(),
+            counters: self.counters.clone(),
+            inside: self
+                .redo
+                .clone()
+                .filter(|k| self.after_key.as_deref() < Some(k.as_str())),
+        }
+    }
+
+    /// Whether listed object `key` is the one this run records again ([`Engine::redo`]).
+    fn redoes(&self, key: &str) -> bool {
+        self.redo.as_deref() == Some(key)
     }
 
     /// Decides a staged file or member in order, with the rules and state of
     /// [`Engine::finish_file`]: looks it up (an answer from the pool, else one HEAD), decides,
     /// and hands a write to the pool as upload `id`. `base` is its flags before any the
     /// decision adds. A zip to open keeps its file: answered here when nothing is written, else
-    /// sent back with the upload's result, which also decides its [`Fate`].
+    /// sent back with the upload's result, which also decides its [`Fate`]. `redo`: it is (or is
+    /// in) the listed object this run records again ([`Engine::redo`]).
+    #[allow(clippy::too_many_arguments)]
     fn decide_staged(
         &mut self,
         flow: &mut Flow<'_>,
@@ -2316,6 +2362,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         base: Vec<Flag>,
         depth: u32,
         reopen: Option<String>,
+        redo: bool,
     ) -> (Outcome, Upload, Option<Box<dyn SpoolFile>>) {
         let r = self.r;
         let metrics = staged.metrics.clone();
@@ -2379,7 +2426,8 @@ impl<'r, 'a> Engine<'r, 'a> {
                     if !conflict {
                         flow.uploading.insert(sha.clone(), id);
                     }
-                    let fate = (!deferred).then(|| fate(&staged, d.verdict, depth, max_depth));
+                    let fate =
+                        (!deferred).then(|| fate(&staged, d.verdict, depth, max_depth, redo));
                     (Upload::InFlight, fate)
                 } else {
                     if !conflict {
@@ -2390,7 +2438,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 }
             }
             _ => {
-                let fate = fate(&staged, d.verdict, depth, max_depth);
+                let fate = fate(&staged, d.verdict, depth, max_depth, redo);
                 if fate.open {
                     kept = staged.file.take();
                 }
@@ -2458,6 +2506,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             return Ok(());
         };
         let max_depth = self.r.job.limits.max_depth;
+        let redo = self.redoes(&flow.pending[at].obj.key);
         let p = &mut flow.pending[at];
         let (outcome, upload) = match id {
             PutId::Top(_) => (&mut p.outcome, &mut p.upload),
@@ -2505,7 +2554,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         let mut open = None;
         if fate.is_none() {
             let decided = if result.is_ok() {
-                zip_fate(*verdict, *depth, max_depth)
+                zip_fate(*verdict, *depth, max_depth, redo)
             } else {
                 Fate::default()
             };
@@ -2735,8 +2784,9 @@ impl<'r, 'a> Engine<'r, 'a> {
                 } => {
                     let base = item.flags.clone();
                     let id = PutId::Member(seq, i);
+                    let redo = self.redoes(&flow.pending[at].obj.key);
                     let (outcome, upload, kept) =
-                        self.decide_staged(flow, id, staged, base, item.depth, None);
+                        self.decide_staged(flow, id, staged, base, item.depth, None, redo);
                     let in_flight = matches!(upload, Upload::InFlight);
                     if !in_flight {
                         flow.credits.release(large);
@@ -2835,8 +2885,16 @@ impl<'r, 'a> Engine<'r, 'a> {
                     let bytes_read = staged.metrics.size;
                     let sha = staged.metrics.sha256.clone();
                     let reopen = Some(obj.key.clone());
-                    let (outcome, upload, kept) =
-                        self.decide_staged(flow, PutId::Top(seq), staged, Vec::new(), 0, reopen);
+                    let redo = self.redoes(&obj.key);
+                    let (outcome, upload, kept) = self.decide_staged(
+                        flow,
+                        PutId::Top(seq),
+                        staged,
+                        Vec::new(),
+                        0,
+                        reopen,
+                        redo,
+                    );
                     let deferred = matches!(outcome, Outcome::Decided { fate: None, .. });
                     // Decided: only an upload still holds the worker's resources.
                     if !matches!(upload, Upload::InFlight) {
@@ -3205,31 +3263,84 @@ impl<'r, 'a> Engine<'r, 'a> {
         })
     }
 
-    /// Writes the open part, if any, then the checkpoint that covers it.
+    /// Writes the open lines, if any, as manifest parts, then the checkpoint that covers them.
+    ///
+    /// The open lines end at a listed object's end, but one archive can hold more lines than a
+    /// part takes, so they are split into parts of at most [`PART_LINES`] lines and
+    /// [`PART_BYTES`] bytes. A part that ends inside an object is followed at once by a
+    /// checkpoint naming the next part's number with the resume key and counters of the last
+    /// object fully written, and the object it stopped inside ([`Checkpoint::inside`]): a run
+    /// stopped there records that object again whole into new parts, opening its archives though
+    /// R2 now holds them, so it never writes a written (immutable) part again and never counts
+    /// the object twice. The lines of the parts it abandoned stay, with the same ids its redo
+    /// writes (a line's id is stable: a line written twice is one sighting).
     fn checkpoint(&mut self) -> Result<(), Error> {
-        let r = self.r;
         if !self.lines.is_empty() {
-            let mut body = String::new();
-            for l in &self.lines {
-                body.push_str(&serde_json::to_string(l).map_err(|e| Error::Io(e.to_string()))?);
-                body.push('\n');
-            }
-            let key = part_key(&r.job.run, self.seq);
-            let size = body.len() as u64;
-            retry_control(r.clock, || {
-                self.sh.timed(r, Stage::Control, size, || {
-                    r.dest
-                        .put_object(&key, body.as_bytes(), "application/x-ndjson")
-                })
-            })?;
-            self.seq += 1;
-            self.lines.clear();
+            let lines = std::mem::take(&mut self.lines);
             self.part_bytes = 0;
+            let mut parts: Vec<(String, usize)> = Vec::new();
+            let mut body = String::new();
+            let mut count = 0usize;
+            // A part is cut only inside the object being recorded: the whole objects before
+            // it are under a part's lines and bytes, or the last object would have closed it.
+            for (i, l) in lines.iter().enumerate() {
+                let text = serde_json::to_string(l).map_err(|e| Error::Io(e.to_string()))?;
+                if i >= self.settled_lines
+                    && count > 0
+                    && (count >= PART_LINES || body.len() + text.len() + 1 > PART_BYTES)
+                {
+                    parts.push((std::mem::take(&mut body), i));
+                    count = 0;
+                }
+                body.push_str(&text);
+                body.push('\n');
+                count += 1;
+            }
+            parts.push((body, lines.len()));
+            let last = parts.len() - 1;
+            for (n, (body, end)) in parts.into_iter().enumerate() {
+                self.put_part(&body)?;
+                if n < last {
+                    let mut mark = self.settled.clone();
+                    if let Some(l) = lines
+                        .get(self.settled_lines)
+                        .filter(|_| end > self.settled_lines)
+                    {
+                        mark.inside = Some(l.origin.key.clone());
+                    }
+                    self.put_checkpoint(mark)?;
+                }
+            }
         }
+        let now = self.mark();
+        self.put_checkpoint(now)?;
+        self.settle();
+        Ok(())
+    }
+
+    /// Writes manifest part `seq` and moves to the next.
+    fn put_part(&mut self, body: &str) -> Result<(), Error> {
+        let r = self.r;
+        let key = part_key(&r.job.run, self.seq);
+        let size = body.len() as u64;
+        retry_control(r.clock, || {
+            self.sh.timed(r, Stage::Control, size, || {
+                r.dest
+                    .put_object(&key, body.as_bytes(), "application/x-ndjson")
+            })
+        })?;
+        self.seq += 1;
+        Ok(())
+    }
+
+    /// Writes the checkpoint: the next part's number, with `mark`.
+    fn put_checkpoint(&mut self, mark: Mark) -> Result<(), Error> {
+        let r = self.r;
         let cp = Checkpoint {
             seq: self.seq,
-            after_key: self.after_key.clone(),
-            counters: self.counters.clone(),
+            after_key: mark.after_key,
+            counters: mark.counters,
+            inside: mark.inside,
         };
         let body = serde_json::to_vec(&cp).map_err(|e| Error::Io(e.to_string()))?;
         let key = checkpoint_key(&r.job.run);
@@ -3428,14 +3539,38 @@ impl<'r, 'a> Engine<'r, 'a> {
         } else {
             RunState::Done
         };
-        let report = self.report(state);
-        let body = serde_json::to_vec(&report).map_err(|e| Error::Io(e.to_string()))?;
+        let mut report = self.report(state);
+        let body = bounded_report(&mut report)?;
         let key = report_key(&r.job.run);
         retry_control(r.clock, || {
             r.dest.put_object(&key, &body, "application/json")
         })?;
         self.status(state);
         Ok(report)
+    }
+}
+
+/// The report's JSON within [`PART_BYTES`]: while it is over, the longest of its line lists
+/// (conflicts, failures, not opened, too large) is halved. Lines are at most
+/// [`crate::manifest::LINE_BYTES`] each, so only a report of very long lines is ever cut.
+fn bounded_report(report: &mut Report) -> Result<Vec<u8>, Error> {
+    loop {
+        let body = serde_json::to_vec(&*report).map_err(|e| Error::Io(e.to_string()))?;
+        if body.len() <= PART_BYTES {
+            return Ok(body);
+        }
+        let longest = [
+            &mut report.conflicts,
+            &mut report.failures,
+            &mut report.not_opened,
+            &mut report.too_large,
+        ]
+        .into_iter()
+        .max_by_key(|l| l.len());
+        match longest {
+            Some(l) if !l.is_empty() => l.truncate(l.len() / 2),
+            _ => return Ok(body),
+        }
     }
 }
 
@@ -3494,6 +3629,11 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
         .unwrap_or_else(|| Arc::new(crate::watch::Watch::new(now, false)));
     watch.moved(now);
     let shared = Shared::new(watch);
+    let mark = Mark {
+        after_key: cp.after_key.clone(),
+        counters: cp.counters.clone(),
+        inside: cp.inside.clone(),
+    };
     let mut e = Engine {
         r: run,
         sh: &shared,
@@ -3508,6 +3648,9 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
         sims: Vec::new(),
         lines: Vec::new(),
         part_bytes: 0,
+        redo: mark.inside.clone(),
+        settled: mark,
+        settled_lines: 0,
         flags: BTreeMap::new(),
         conflicts: Vec::new(),
         failures: Vec::new(),
