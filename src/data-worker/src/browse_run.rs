@@ -127,6 +127,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
     let mut bytes = 0;
     let mut scanned = 0;
     let mut invalid = 0;
+    let mut gap_start = None;
     let mut coverage = "page_limit";
     let mut resume = true;
     let limit = query.limit.unwrap_or(25);
@@ -140,14 +141,26 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
                 .limit(1)
                 .execute()
                 .await?;
-            if !more.objects().is_empty() || expected.is_some_and(|n| u64::from(cursor.part) < n) {
+            let later = more.objects().first().and_then(|item| {
+                history::part_of(&item.key())
+                    .filter(|(owner, part)| owner == run && *part > cursor.part)
+                    .map(|(_, part)| part)
+            });
+            if later.is_some()
+                || more.truncated()
+                || expected.is_some_and(|n| u64::from(cursor.part) < n)
+            {
                 coverage = "missing_manifest_part";
-                resume = false;
+                gap_start = Some(cursor.part);
+                resume = later.is_some() || !terminal;
+                if let Some(part) = later {
+                    cursor = Cursor { part, line: 0 };
+                }
             } else {
-                coverage = if terminal {
-                    "end_of_terminal_manifest"
-                } else {
-                    "waiting_for_manifest"
+                coverage = match (terminal, expected) {
+                    (true, Some(_)) => "end_of_terminal_manifest",
+                    (true, None) => "terminal_without_checkpoint",
+                    (false, _) => "waiting_for_manifest",
                 };
                 resume = !terminal;
             }
@@ -169,6 +182,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
         if query.replay == Some(false) {
             let Some(part) = projected else {
                 coverage = "not_indexed";
+                resume = false;
                 break;
             };
             let candidates = super::store::rows(env, &statement(
@@ -254,6 +268,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
             "next_cursor": resume.then_some(cursor), "coverage": {
                 "state": coverage, "terminal": terminal, "checkpoint_parts": expected,
                 "indexed": indexed, "scanned_lines": scanned, "invalid_lines": invalid,
+                "from": query.cursor, "gap_start": gap_start,
                 "source": if query.replay == Some(false) { "live_index" } else { "manifest" },
             },
         }),
