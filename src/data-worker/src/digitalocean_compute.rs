@@ -173,14 +173,23 @@ async fn run(owner: &Owner<'_>, token: &str, command: Command) -> Result<serde_j
                     .await?
             )
         }
+        Command::Size { region, slug } => {
+            json!(provider::offered(&FetchTransport, token, &slug, &region).await?)
+        }
         Command::LaunchDroplet {
             run,
             region,
             script,
+            size,
         } => {
             let target = provider::Target::new(&run, &region)?;
+            let size = size.as_deref().unwrap_or(provider::SIZE);
+            // An unknown size is refused before the create is claimed: nothing to reconcile.
+            if provider::size(size).is_none() {
+                return Ok(json!(provider::Created::<u64>::Rejected(400)));
+            }
             let result = if owner.claim(target.name(), "droplet", &region).await? {
-                provider::create_droplet(&FetchTransport, token, &target, &script).await
+                provider::create_droplet(&FetchTransport, token, &target, size, &script).await
             } else {
                 provider::Created::Unknown
             };

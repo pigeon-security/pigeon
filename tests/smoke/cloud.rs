@@ -1772,7 +1772,13 @@ fn digitalocean_ingest_recovers_resources_and_waits_for_volume_detach() {
     };
     let token = "test-key";
     assert_eq!(
-        block(create_droplet(&net, token, &target, "bootstrap")),
+        block(create_droplet(
+            &net,
+            token,
+            &target,
+            "s-4vcpu-8gb",
+            "bootstrap"
+        )),
         Created::Unknown
     );
     assert_eq!(block(find_droplet(&net, token, &target)).unwrap(), Some(42));
@@ -2303,7 +2309,13 @@ fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
     };
     let token = "test-key";
     assert_eq!(
-        block(create_droplet(&net, token, &target, "bootstrap")),
+        block(create_droplet(
+            &net,
+            token,
+            &target,
+            "s-4vcpu-8gb",
+            "bootstrap"
+        )),
         Created::Accepted(42)
     );
     assert_eq!(
@@ -2340,4 +2352,383 @@ fn digitalocean_ingest_attaches_the_volume_after_the_droplet() {
         .filter(|req| req.method == "POST" && req.url.ends_with("/actions"))
         .count();
     assert_eq!(attaches, 1);
+}
+
+/// `size` takes only the allowed slugs (the default and the Basic Premium Intel sizes); the
+/// default plan keeps its volume, a larger size puts scratch on its own disk when it fits, and
+/// local scratch that does not fit is refused. Each choice hashes to its own bootstrap policy.
+#[test]
+fn digitalocean_ingest_size_and_scratch_choice() {
+    use pigeon_capabilities::ingest::digitalocean::{
+        Scratch, bootstrap_policy, local_scratch_gib, sizing,
+    };
+    use pigeon_cloud::digitalocean_ingest::{SIZE, SIZES, size};
+
+    for slug in [
+        "s-4vcpu-8gb",
+        "s-2vcpu-8gb-160gb-intel",
+        "s-4vcpu-8gb-240gb-intel",
+        "s-4vcpu-16gb-320gb-intel",
+        "s-8vcpu-16gb-480gb-intel",
+        "s-8vcpu-32gb-640gb-intel",
+    ] {
+        let chosen = sizing(&json!({"size": slug})).unwrap();
+        assert_eq!(chosen.size.slug, slug);
+    }
+    assert_eq!(SIZES.len(), 6);
+    for refused in [
+        json!({"size": "s-8vcpu-16gb"}),
+        json!({"size": "g-32vcpu-128gb"}),
+        json!({"size": ""}),
+        json!({"size": 4}),
+        json!({"scratch": "tmpfs"}),
+    ] {
+        assert!(sizing(&refused).is_err(), "{refused}");
+    }
+
+    // The default is unchanged: the default size, a volume, 80% of it to spool.
+    let default = sizing(&json!({})).unwrap();
+    assert_eq!(default.size.slug, SIZE);
+    assert_eq!(default.scratch, Scratch::Volume);
+    assert_eq!(default.scratch_gib, 32);
+    assert_eq!(default.spool_bytes, 32u64 * (1 << 30) * 4 / 5);
+
+    // The $64 size: 240 GB, about 212 GiB formatted, 40 GiB kept for the system and build.
+    let intel = size("s-4vcpu-8gb-240gb-intel").unwrap();
+    assert_eq!(
+        (intel.vcpus, intel.memory_mib, intel.disk_gb),
+        (4, 8192, 240)
+    );
+    assert_eq!(local_scratch_gib(intel), 172);
+    let local = sizing(&json!({"size": intel.slug, "scratch_gib": 160})).unwrap();
+    assert_eq!(local.scratch, Scratch::Local);
+    assert_eq!(local.spool_bytes, 160u64 << 30);
+    let asked = sizing(&json!({"size": intel.slug, "scratch": "local", "scratch_gib": 172}));
+    assert_eq!(asked.unwrap().scratch, Scratch::Local);
+    assert!(sizing(&json!({"size": intel.slug, "scratch": "local", "scratch_gib": 173})).is_err());
+    // Too large for the disk without `scratch`: a volume, as before.
+    let big = sizing(&json!({"size": intel.slug, "scratch_gib": 400})).unwrap();
+    assert_eq!(big.scratch, Scratch::Volume);
+    let volume = sizing(&json!({"size": intel.slug, "scratch": "volume"})).unwrap();
+    assert_eq!(volume.scratch, Scratch::Volume);
+    // The default size takes local scratch only when asked.
+    let small = sizing(&json!({"scratch": "local", "scratch_gib": 64})).unwrap();
+    assert_eq!((small.size.slug, small.scratch), (SIZE, Scratch::Local));
+
+    let policies = [
+        bootstrap_policy(SIZE, Scratch::Volume),
+        bootstrap_policy(SIZE, Scratch::Local),
+        bootstrap_policy(intel.slug, Scratch::Volume),
+        bootstrap_policy(intel.slug, Scratch::Local),
+    ];
+    for (i, a) in policies.iter().enumerate() {
+        for b in &policies[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+/// A size is offered only as DigitalOcean's own size list shows it: listed, available in the
+/// run's region, with the CPUs, memory and disk expected; its listed price is the plan's.
+#[test]
+fn digitalocean_ingest_size_is_checked_against_the_size_list() {
+    use pigeon_capabilities::ingest::digitalocean::listed_size;
+    use pigeon_cloud::digitalocean_ingest::{offered, size};
+
+    let row = |slug: &str, disk: u64, regions: Value| {
+        json!({"slug": slug, "vcpus": 4, "memory": 8192, "disk": disk, "transfer": 5.0,
+            "price_monthly": 64.0, "price_hourly": 0.09524, "available": true,
+            "regions": regions, "description": "Basic Intel"})
+    };
+    let listing = json!({"sizes": [
+        row("s-4vcpu-8gb", 160, json!(["tor1", "nyc3"])),
+        row("s-4vcpu-8gb-240gb-intel", 240, json!(["tor1", "nyc3"])),
+        row("s-4vcpu-16gb-320gb-intel", 100, json!(["tor1"])),
+    ], "links": {}, "meta": {"total": 3}});
+    let net = Net {
+        log: RefCell::new(Vec::new()),
+        handler: Box::new(move |req| {
+            assert_eq!(req.method, "GET");
+            assert_eq!(
+                req.url,
+                "https://api.digitalocean.com/v2/sizes?per_page=200"
+            );
+            json_res(200, listing.clone())
+        }),
+    };
+    let intel = size("s-4vcpu-8gb-240gb-intel").unwrap();
+    let found = block(offered(&net, "test-key", intel.slug, "tor1")).unwrap();
+    let chosen = listed_size(intel, found.as_ref()).unwrap();
+    assert_eq!(
+        (chosen.vcpus, chosen.memory_mib, chosen.disk_gb),
+        (4, 8192, 240)
+    );
+    assert!((chosen.usd_hourly - 0.09524).abs() < 1e-9);
+    // Not offered in the region.
+    let elsewhere = block(offered(&net, "test-key", intel.slug, "sfo3")).unwrap();
+    assert!(listed_size(intel, elsewhere.as_ref()).is_err());
+    // Listed with less disk than expected.
+    let odd = size("s-4vcpu-16gb-320gb-intel").unwrap();
+    let small = block(offered(&net, "test-key", odd.slug, "tor1")).unwrap();
+    assert!(listed_size(odd, small.as_ref()).is_err());
+    // Not listed at all.
+    let gone = size("s-8vcpu-32gb-640gb-intel").unwrap();
+    let none = block(offered(&net, "test-key", gone.slug, "tor1")).unwrap();
+    assert!(none.is_none());
+    assert!(listed_size(gone, None).is_err());
+    // A slug outside the allow-list is never asked about.
+    assert!(block(offered(&net, "test-key", "g-2vcpu-8gb", "tor1")).is_err());
+    assert_eq!(net.log.borrow().len(), 4);
+}
+
+/// The Droplet is created with the approved size only; a slug outside the allow-list sends
+/// nothing. The broker's launch command names a size only when it is not the default, so a
+/// default launch reads as it always has.
+#[test]
+fn digitalocean_ingest_launches_the_approved_size() {
+    use pigeon_cloud::digitalocean_compute::Command;
+    use pigeon_cloud::digitalocean_ingest::{Created, Target, create_droplet};
+
+    let run = "0123456789abcdef0123456789abcdef";
+    let target = Target::new(run, "tor1").unwrap();
+    let name = target.name().to_owned();
+    let net = Net {
+        log: RefCell::new(Vec::new()),
+        handler: Box::new(move |req| {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["size"], "s-4vcpu-8gb-240gb-intel");
+            json_res(
+                202,
+                json!({"droplet":{
+                    "id": 42, "name": name, "region": {"slug":"tor1"}, "tags": ["pigeon-ingest"]
+                }}),
+            )
+        }),
+    };
+    assert_eq!(
+        block(create_droplet(
+            &net,
+            "k",
+            &target,
+            "s-4vcpu-8gb-240gb-intel",
+            "boot"
+        )),
+        Created::Accepted(42)
+    );
+    assert_eq!(
+        block(create_droplet(&net, "k", &target, "s-32vcpu-64gb", "boot")),
+        Created::Rejected(400)
+    );
+    assert_eq!(net.log.borrow().len(), 1);
+
+    let launch = |size: Option<&str>| {
+        serde_json::to_value(Command::LaunchDroplet {
+            run: run.into(),
+            region: "tor1".into(),
+            script: "boot".into(),
+            size: size.map(Into::into),
+        })
+        .unwrap()
+    };
+    let default = launch(None);
+    assert!(default.get("size").is_none());
+    assert_eq!(default["operation"], "launch_droplet");
+    let old: Command = serde_json::from_value(
+        json!({"operation":"launch_droplet","run":run,"region":"tor1","script":"boot"}),
+    )
+    .unwrap();
+    assert!(matches!(old, Command::LaunchDroplet { size: None, .. }));
+    // Commands refuse fields they do not know: a broker older than `size` refuses a launch
+    // that names one instead of launching the default.
+    assert!(
+        serde_json::from_value::<Command>(json!({
+            "operation":"launch_droplet","run":run,"region":"tor1","script":"boot","later":"x"
+        }))
+        .is_err()
+    );
+    assert_eq!(
+        launch(Some("s-4vcpu-8gb-240gb-intel"))["size"],
+        "s-4vcpu-8gb-240gb-intel"
+    );
+}
+
+/// A local-scratch run creates no volume: after its Droplet it goes straight to running, and its
+/// bootstrap makes `/spool` a directory on the root disk. The volume path is unchanged for the
+/// default.
+#[test]
+fn digitalocean_ingest_local_scratch_uses_the_root_disk() {
+    use pigeon_capabilities::ingest::digitalocean::{
+        Boot, Scratch, Stage, after_droplet, render_bootstrap,
+    };
+
+    assert_eq!(after_droplet(Scratch::Local), Stage::Running);
+    assert_eq!(after_droplet(Scratch::Volume), Stage::QueueVolume);
+
+    let run = "0123456789abcdef0123456789abcdef";
+    let volume_name = format!("pigeon-ingest-{run}");
+    let boot = |scratch, spool_bytes| Boot {
+        run,
+        volume_name: &volume_name,
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        token: "boot-token_1",
+        host: "pigeon.example.dev",
+        deadline_s: 1_900_000_000,
+        spool_bytes,
+        scratch,
+    };
+    let local = render_bootstrap(&boot(Scratch::Local, 160u64 << 30)).unwrap();
+    assert!(local.contains("\nSCRATCH='local'\n"), "{local}");
+    assert!(local.contains(&format!("\nSPOOL_BYTES='{}'\n", 160u64 << 30)));
+    assert!(local.contains("mount --bind /var/lib/pigeon-spool /spool"));
+    assert!(local.contains("remount,bind,nodev,nosuid /spool"));
+    let volume = render_bootstrap(&boot(Scratch::Volume, 27_487_790_694)).unwrap();
+    assert!(volume.contains("\nSCRATCH='volume'\n"));
+    assert!(volume.contains("scsi-0DO_Volume_${VOLUME_NAME}"));
+    // The free-space check follows the runner build in both.
+    for script in [&local, &volume] {
+        let build = script.find("docker build").unwrap();
+        let check = script.find("df -PB1 /spool").unwrap();
+        assert!(build < check);
+    }
+    // Assignments are validated before they are rendered.
+    let mut bad = boot(Scratch::Local, 1);
+    bad.token = "x'; reboot; '";
+    assert!(render_bootstrap(&bad).is_err());
+    let other = "pigeon-ingest-ffffffffffffffffffffffffffffffff".to_owned();
+    let mut bad = boot(Scratch::Volume, 1);
+    bad.volume_name = &other;
+    assert!(render_bootstrap(&bad).is_err());
+}
+
+/// A runner that reports `failed` in its status and writes no report ends the run after a
+/// short grace, as failed, with the status's counters and error; a report ends it at once with
+/// its own counters; a running status, or none, never ends it.
+#[test]
+fn digitalocean_ingest_runner_failure_ends_the_run() {
+    use pigeon_capabilities::ingest::digitalocean::{REPORT_GRACE_MS, Runner, runner};
+    use pigeon_ingest::audit::PipelineOutcome;
+    use pigeon_ingest::manifest::{Counters, Report, RunState, Status};
+
+    let run = "0123456789abcdef0123456789abcdef";
+    let counters = Counters {
+        files: 900,
+        members: 100,
+        uploaded: 700,
+        uploaded_bytes: 7 << 30,
+        bytes_read: 9 << 30,
+        duplicates: 150,
+        failed: 3,
+        ..Counters::default()
+    };
+    let status = |state| Status {
+        state,
+        counters: counters.clone(),
+        last_error: Some("spool full\nretry".into()),
+        ..Status::startup_failed(run, false, 1, 2, "x")
+    };
+    let t = 1_000_000_000u64;
+
+    let running = status(RunState::Running);
+    for ending in [None, Some(t - 10 * REPORT_GRACE_MS)] {
+        assert!(matches!(
+            runner(run, false, None, Some(&running), ending, t),
+            Runner::Healthy
+        ));
+    }
+    assert!(matches!(
+        runner(run, false, None, None, None, t),
+        Runner::Healthy
+    ));
+
+    let failed = status(RunState::Failed);
+    let Runner::Ending { since_ms } = runner(run, false, None, Some(&failed), None, t) else {
+        panic!("a failed status waits for its report first");
+    };
+    assert_eq!(since_ms, t);
+    let later = t + REPORT_GRACE_MS - 1;
+    assert!(matches!(
+        runner(run, false, None, Some(&failed), Some(since_ms), later),
+        Runner::Ending { since_ms: s } if s == t
+    ));
+    let Runner::Ended {
+        outcome,
+        counts,
+        error,
+    } = runner(
+        run,
+        false,
+        None,
+        Some(&failed),
+        Some(since_ms),
+        t + REPORT_GRACE_MS,
+    )
+    else {
+        panic!("a failed status ends the run after the grace");
+    };
+    assert!(matches!(outcome, PipelineOutcome::Failed));
+    assert_eq!(counts.examined, 1000);
+    assert_eq!(counts.stored, 700);
+    assert_eq!(counts.duplicates, 150);
+    assert_eq!(counts.failed, 3);
+    assert_eq!(counts.bytes_read, 9 << 30);
+    assert_eq!(counts.bytes_written, 7 << 30);
+    assert_eq!(
+        error.as_deref(),
+        Some("The runner failed: spool full retry")
+    );
+
+    // Another run's status, or a dry-run mismatch, is not this run's.
+    let mut other = status(RunState::Failed);
+    other.run = "ffffffffffffffffffffffffffffffff".into();
+    assert!(matches!(
+        runner(run, false, None, Some(&other), Some(0), t),
+        Runner::Healthy
+    ));
+    assert!(matches!(
+        runner(run, true, None, Some(&failed), Some(0), t),
+        Runner::Healthy
+    ));
+
+    // A report ends the run at once with its own counters.
+    let report = Report {
+        run: run.into(),
+        state: RunState::Failed,
+        dry_run: false,
+        counters: Counters {
+            files: 5,
+            ..Counters::default()
+        },
+        flags: Vec::new(),
+        conflicts: Vec::new(),
+        failures: Vec::new(),
+        not_opened: Vec::new(),
+        top_duplicates: Vec::new(),
+        started_ms: 1,
+        finished_ms: 2,
+        files_per_s: 0.0,
+        bytes_per_s: 0.0,
+        continues: None,
+        too_large: Vec::new(),
+        budget_spent: false,
+        timings: None,
+    };
+    let Runner::Ended {
+        outcome, counts, ..
+    } = runner(run, false, Some(&report), Some(&failed), None, t)
+    else {
+        panic!("a failed report ends the run");
+    };
+    assert!(matches!(outcome, PipelineOutcome::Failed));
+    assert_eq!(counts.examined, 5);
+    let done = Report {
+        state: RunState::Done,
+        ..report
+    };
+    assert!(matches!(
+        runner(run, false, Some(&done), Some(&running), None, t),
+        Runner::Ended {
+            outcome: PipelineOutcome::Succeeded,
+            ..
+        }
+    ));
 }

@@ -16,7 +16,7 @@ use pigeon_ingest::{
     archive::Limits,
     audit::{Cleanup, PipelineCounts, PipelineKind, PipelineOutcome, PipelineTerminal},
     estimate::{self, Host},
-    manifest::{self, DestSpec, JobSpec, Report, RunState, SourceSpec},
+    manifest::{self, DestSpec, JobSpec, Report, RunState, SourceSpec, Status},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,7 +39,249 @@ const ADAPTER: &str = "digitalocean";
 const PREFIX: &str = "do-ingest-run:";
 const MINUTE_MS: u64 = 60_000;
 const VOLUME_RATE_USD_GIB_MONTH: f64 = 0.1;
+/// The default size's rate, as plans before `size` priced it.
 const DROPLET_RATE_USD_HOUR: f64 = 0.071;
+/// Room a local-scratch Droplet keeps on its own disk for the system, Docker and the runner's
+/// build, beyond the scratch.
+pub const LOCAL_RESERVE_GIB: u64 = 40;
+/// How long a runner's terminal `status.json` may stand without its `report.json` before the
+/// run ends on the status alone.
+pub const REPORT_GRACE_MS: u64 = 3 * MINUTE_MS;
+
+/// Where a run's scratch (`/spool`) lives.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scratch {
+    /// A block-storage volume created for the run and attached to its Droplet.
+    #[default]
+    Volume,
+    /// A directory on the Droplet's own disk: no volume.
+    Local,
+}
+
+impl Scratch {
+    fn is_volume(&self) -> bool {
+        *self == Self::Volume
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Volume => "volume",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// The Droplet size a plan chose other than the default, as DigitalOcean's size list showed it
+/// when the plan was made.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chosen {
+    pub slug: String,
+    pub vcpus: u64,
+    pub memory_mib: u64,
+    pub disk_gb: u64,
+    pub usd_hourly: f64,
+}
+
+/// The scratch a size's own disk can hold beside the system, Docker and the runner's build:
+/// DigitalOcean lists disk in GB, the filesystem keeps about 5% of it, and
+/// [`LOCAL_RESERVE_GIB`] stays free.
+pub fn local_scratch_gib(size: &provider::Size) -> u64 {
+    ((u64::from(size.disk_gb) * 1_000_000_000 / 100 * 95) >> 30).saturating_sub(LOCAL_RESERVE_GIB)
+}
+
+/// A plan's size and scratch, from its arguments `size`, `scratch` and `scratch_gib`.
+#[derive(Debug)]
+pub struct Sizing {
+    pub size: &'static provider::Size,
+    pub scratch: Scratch,
+    pub scratch_gib: u16,
+    /// The bytes the runner may spool: on a volume, 80% of it (filesystem overhead); on the
+    /// local disk, exactly the scratch reserved.
+    pub spool_bytes: u64,
+}
+
+/// Reads `size` (one of [`provider::SIZES`], default [`provider::SIZE`]), `scratch` (`volume` or
+/// `local`) and `scratch_gib` (8 to 1024, default 32). A size other than the default whose
+/// disk holds the scratch puts it there unless `scratch` says `volume`; the default keeps a
+/// volume unless `scratch` says `local`. Local scratch that does not fit is refused.
+pub fn sizing(args: &Value) -> Result<Sizing> {
+    let given = |field: &str| args.get(field).filter(|value| !value.is_null());
+    let size = match given("size") {
+        None => provider::size(provider::SIZE).ok_or_else(|| bad("no default size"))?,
+        Some(value) => value.as_str().and_then(provider::size).ok_or_else(|| {
+            let known: Vec<&str> = provider::SIZES.iter().map(|size| size.slug).collect();
+            bad(format!("size must be one of {}", known.join(", ")))
+        })?,
+    };
+    let scratch_gib = range(args, "scratch_gib", 32, 8, 1024)?;
+    let room = local_scratch_gib(size);
+    let fits = u64::from(scratch_gib) <= room;
+    let scratch = match given("scratch").map(Value::as_str) {
+        None if size.slug != provider::SIZE && fits => Scratch::Local,
+        None | Some(Some("volume")) => Scratch::Volume,
+        Some(Some("local")) if fits => Scratch::Local,
+        Some(Some("local")) => {
+            return Err(bad(format!(
+                "scratch_gib {scratch_gib} does not fit on the local disk of {}: at most {room} GiB",
+                size.slug
+            )));
+        }
+        Some(_) => return Err(bad("scratch must be \"volume\" or \"local\"")),
+    };
+    let spool_bytes = match scratch {
+        Scratch::Volume => volume_bytes(scratch_gib),
+        Scratch::Local => u64::from(scratch_gib) << 30,
+    };
+    Ok(Sizing {
+        size,
+        scratch,
+        scratch_gib,
+        spool_bytes,
+    })
+}
+
+/// Checks DigitalOcean's own listing of a size against the allow-list: listed, available in
+/// the run's region, and with the CPUs, memory and disk the plan counts on.
+pub fn listed_size(
+    size: &provider::Size,
+    offered: Option<&provider::Offered>,
+) -> std::result::Result<Chosen, String> {
+    let Some(offered) = offered else {
+        return Err(format!(
+            "DigitalOcean's size list does not have {}.",
+            size.slug
+        ));
+    };
+    if !offered.available || !offered.in_region {
+        return Err(format!(
+            "DigitalOcean does not offer {} in the run's region now.",
+            size.slug
+        ));
+    }
+    if offered.disk_gb < u64::from(size.disk_gb)
+        || offered.vcpus != u64::from(size.vcpus)
+        || offered.memory_mib != u64::from(size.memory_mib)
+        || !(offered.usd_hourly > 0.0 && offered.usd_hourly < 5.0)
+    {
+        return Err(format!(
+            "DigitalOcean lists {} differently than Pigeon expects; it was not offered.",
+            size.slug
+        ));
+    }
+    Ok(Chosen {
+        slug: size.slug.into(),
+        vcpus: offered.vcpus,
+        memory_mib: offered.memory_mib,
+        disk_gb: offered.disk_gb,
+        usd_hourly: offered.usd_hourly,
+    })
+}
+
+/// The stage after the run's Droplet is created or found: its volume, or, with local scratch,
+/// straight to running.
+pub fn after_droplet(scratch: Scratch) -> Stage {
+    match scratch {
+        Scratch::Volume => Stage::QueueVolume,
+        Scratch::Local => Stage::Running,
+    }
+}
+
+/// What the runner's own records say of a running run.
+#[derive(Debug)]
+pub enum Runner {
+    /// No terminal record: the run goes on.
+    Healthy,
+    /// The runner's status is terminal (since `since_ms`) and no report has come yet.
+    Ending { since_ms: u64 },
+    /// The run ends, with the runner's counters and its error, if any.
+    Ended {
+        outcome: PipelineOutcome,
+        counts: PipelineCounts,
+        error: Option<String>,
+    },
+}
+
+fn terminal_state(state: RunState) -> bool {
+    matches!(state, RunState::Done | RunState::Failed | RunState::Stopped)
+}
+
+/// Reads a running run's report and status. A terminal report ends the run as before. A
+/// terminal status with no report ends it as failed once [`REPORT_GRACE_MS`] has passed since
+/// `ending_ms` (when the status was first seen terminal), with the status's counters and its
+/// `last_error`. Anything else, a running status or none, never ends it: its deadline does.
+pub fn runner(
+    run: &str,
+    dry_run: bool,
+    report: Option<&Report>,
+    status: Option<&Status>,
+    ending_ms: Option<u64>,
+    time: u64,
+) -> Runner {
+    let status = status.filter(|s| s.run == run && s.dry_run == dry_run);
+    let error = |s: Option<&Status>| {
+        s.and_then(|s| s.last_error.as_deref())
+            .map(|e| printable(&format!("The runner failed: {e}")))
+    };
+    if let Some(report) = report.filter(|r| r.run == run && r.dry_run == dry_run) {
+        let outcome = match report.state {
+            RunState::Done => Some(PipelineOutcome::Succeeded),
+            RunState::Failed => Some(PipelineOutcome::Failed),
+            // A person's stop is recorded by `cancel` before the report; a stopped
+            // report on its own is the runner stopping at its cap.
+            RunState::Stopped => Some(PipelineOutcome::StoppedAtCap),
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            return Runner::Ended {
+                outcome,
+                counts: counts(&report.counters),
+                error: if report.state == RunState::Failed {
+                    error(status)
+                } else {
+                    None
+                },
+            };
+        }
+    }
+    let Some(status) = status.filter(|s| terminal_state(s.state)) else {
+        return Runner::Healthy;
+    };
+    let since_ms = ending_ms.unwrap_or(time);
+    if time.saturating_sub(since_ms) < REPORT_GRACE_MS {
+        return Runner::Ending { since_ms };
+    }
+    let state = serde_json::to_value(status.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    Runner::Ended {
+        outcome: PipelineOutcome::Failed,
+        counts: counts(&status.counters),
+        error: error(Some(status)).or_else(|| {
+            Some(format!(
+                "The runner ended ({state}) without writing its report."
+            ))
+        }),
+    }
+}
+
+/// Text a run may show: printable ASCII, at most 300 bytes.
+fn printable(text: &str) -> String {
+    let mut text: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    text.truncate(300);
+    text
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -62,11 +304,29 @@ struct Planned {
     destination: Option<managed_destination::Reviewed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compute: Option<compute::Broker>,
+    /// The Droplet size, when not the default [`provider::SIZE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<Chosen>,
+    /// Where scratch lives; a volume in plans made before local scratch.
+    #[serde(default, skip_serializing_if = "Scratch::is_volume")]
+    scratch: Scratch,
+}
+
+impl Planned {
+    fn size_slug(&self) -> &str {
+        self.size.as_ref().map_or(provider::SIZE, |size| &size.slug)
+    }
+
+    fn usd_hourly(&self) -> f64 {
+        self.size
+            .as_ref()
+            .map_or(DROPLET_RATE_USD_HOUR, |size| size.usd_hourly)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Stage {
+pub enum Stage {
     // The Droplet comes first: a team with no Droplet may not create a volume.
     QueueDroplet,
     FindDroplet,
@@ -113,23 +373,18 @@ struct Run {
     /// `last_error` while it retries, so a stalled run says why. Cleared by a step that works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_error: Option<String>,
+    /// When the runner's status was first seen terminal with no report yet ([`runner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_ending_ms: Option<u64>,
+    /// Why the runner ended the run without a successful report, from its own status: shown
+    /// as the run's `last_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_error: Option<String>,
 }
 
 /// A step's error as the run may show it: printable ASCII, at most 300 bytes.
 fn shown_error(error: &worker::Error) -> String {
-    let mut text: String = error
-        .to_string()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    text.truncate(300);
-    text
+    printable(&error.to_string())
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -184,13 +439,20 @@ fn valid_run_id(run: &str) -> bool {
     run.len() == 32 && run.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn bootstrap_policy() -> String {
+/// The hash a plan records of everything that shapes its Droplet's bootstrap: the script, the
+/// size, the image, the volume filesystem and where scratch lives. A plan whose hash differs
+/// (made before a change to any of them) does not start, and fails before its Droplet.
+pub fn bootstrap_policy(size: &str, scratch: Scratch) -> String {
     oauth::hash(&format!(
-        "{BOOTSTRAP}\0{}\0{}\0{}",
-        provider::SIZE,
+        "{BOOTSTRAP}\0{size}\0{}\0{}\0scratch={}",
         provider::IMAGE,
         provider::VOLUME_FILESYSTEM,
+        scratch.word(),
     ))
+}
+
+fn plan_policy(plan: &Planned) -> String {
+    bootstrap_policy(plan.size_slug(), plan.scratch)
 }
 
 fn sample_size(listing: &s3::Listing, args: &Value) -> Result<(u64, u64, bool, Value)> {
@@ -277,8 +539,8 @@ fn volume_bytes(gib: u16) -> u64 {
     u64::from(gib) * (1 << 30) * 4 / 5
 }
 
-fn estimated_cost(droplet_ms: u64, volume_ms: u64, volume_gib: u16) -> f64 {
-    DROPLET_RATE_USD_HOUR * droplet_ms as f64 / 3_600_000.0
+fn estimated_cost(usd_hourly: f64, droplet_ms: u64, volume_ms: u64, volume_gib: u16) -> f64 {
+    usd_hourly * droplet_ms as f64 / 3_600_000.0
         + VOLUME_RATE_USD_GIB_MONTH * f64::from(volume_gib) * volume_ms as f64
             / (730.0 * 3_600_000.0)
 }
@@ -356,7 +618,8 @@ pub(super) async fn plan(
             .as_ref()
             .and_then(|(prior, _)| prior.transform_links.clone()),
     };
-    let volume_gib = range(args, "scratch_gib", 32, 8, 1024)?;
+    let sizing = sizing(args)?;
+    let volume_gib = sizing.scratch_gib;
     let max_minutes_arg = match args.get("max_minutes") {
         None | Some(Value::Null) => None,
         Some(_) => Some(range(args, "max_minutes", 0, 10, 24 * 60)?),
@@ -366,7 +629,7 @@ pub(super) async fn plan(
         None => None,
     };
     // Reserve one half of the scratch budget for the source archive and processing overhead.
-    let maximum_inflated = (volume_bytes(volume_gib) / (2 << 30)) as u16;
+    let maximum_inflated = (sizing.spool_bytes / (2 << 30)) as u16;
     let inflated_gib = range(
         args,
         "archive_inflated_gib",
@@ -429,7 +692,7 @@ pub(super) async fn plan(
     };
     let mut missing = Vec::new();
     let mut sampled_listing = None;
-    let (est, sample) = match sample {
+    let (mut est, sample) = match sample {
         Ok(listing) => {
             let (bytes, objects, extrapolated, sample) = sample_size(&listing, args)?;
             sampled_listing = Some(listing);
@@ -449,10 +712,8 @@ pub(super) async fn plan(
                 max_minutes_arg.map(u64::from),
             )?)
             .map_err(|_| bad("max_minutes is out of range"))?;
-            let requested_since = u64::from(max_minutes) * MINUTE_MS;
+            // Priced below, once the Droplet size is confirmed.
             let mut est = serde_json::to_value(&planned)?;
-            est["compute_and_volume_at_deadline_usd"] =
-                json!(estimated_cost(requested_since, requested_since, volume_gib));
             if let Some(assumptions) = est["assumptions"].as_array_mut() {
                 assumptions.push(json!("Archive expansion can add egress and R2 writes. Cleanup and build time can extend the observed resource lifetime."));
                 if transform_links.as_ref().is_some_and(|t| {
@@ -525,9 +786,32 @@ pub(super) async fn plan(
         }
         None
     };
+    // A size other than the default is checked against DigitalOcean's own size list.
+    let size_check = sizing.size.slug != provider::SIZE;
+    let size_slug = sizing.size.slug.to_owned();
+    let mut listed = None;
     let compute = if connection.is_some() {
         match super::digitalocean_compute::ready(cx.env, record, &binding.region).await {
-            Ok(broker) => Some(broker),
+            Ok(broker) => {
+                if size_check {
+                    listed = Some(
+                        broker
+                            .command::<Option<provider::Offered>>(
+                                cx.env,
+                                &record.id,
+                                Command::Size {
+                                    region: binding.region.clone(),
+                                    slug: size_slug.clone(),
+                                },
+                            )
+                            .await
+                            .map_err(|_| {
+                                "The Data Worker could not read DigitalOcean's size list. Apply the instance plan to update the Data Worker before choosing a size.".to_string()
+                            }),
+                    );
+                }
+                Some(broker)
+            }
             Err(error) => {
                 missing.push(error.to_string());
                 None
@@ -546,12 +830,45 @@ pub(super) async fn plan(
                         "The saved compute key cannot read DigitalOcean Block Storage.".into(),
                     );
                 }
+                if size_check {
+                    listed = Some(
+                        provider::offered(&FetchTransport, &pat, &size_slug, &binding.region)
+                            .await
+                            .map_err(|_| {
+                                "Pigeon could not read DigitalOcean's size list with the saved compute key.".to_string()
+                            }),
+                    );
+                }
             }
             Err(_) => missing
                 .push("Configure the instance's DigitalOcean compute credential first.".into()),
         }
         None
     };
+    let chosen = match listed {
+        Some(Ok(offered)) => match listed_size(sizing.size, offered.as_ref()) {
+            Ok(chosen) => Some(chosen),
+            Err(why) => {
+                missing.push(why);
+                None
+            }
+        },
+        Some(Err(why)) => {
+            missing.push(why);
+            None
+        }
+        None => None,
+    };
+    let usd_hourly = chosen
+        .as_ref()
+        .map_or(DROPLET_RATE_USD_HOUR, |chosen| chosen.usd_hourly);
+    if est.is_object() {
+        let since = u64::from(max_minutes) * MINUTE_MS;
+        let volume_since = if sizing.scratch.is_volume() { since } else { 0 };
+        est["compute_and_volume_at_deadline_usd"] =
+            json!(estimated_cost(usd_hourly, since, volume_since, volume_gib));
+        est["droplet_usd_hourly"] = json!(usd_hourly);
+    }
     let commit = match super::Ingest::commit(args) {
         Ok(commit) if source_origin.is_some() && option_env!("PIGEON_COMMIT") != Some(&commit) => {
             missing.push("Use this deployed revision for an owning-account Spaces runner.".into());
@@ -623,24 +940,61 @@ pub(super) async fn plan(
         revision: record.version,
         audit_bucket: audit_bucket.into(),
         volume_gib,
-        spool_bytes: volume_bytes(volume_gib),
+        spool_bytes: sizing.spool_bytes,
         max_minutes,
-        bootstrap: bootstrap_policy(),
+        bootstrap: bootstrap_policy(sizing.size.slug, sizing.scratch),
         connection,
         source_origin,
         destination,
         compute,
+        size: chosen,
+        scratch: sizing.scratch,
+    };
+    let size_line = match &approval.size {
+        Some(chosen) => format!(
+            "{} ({} vCPU, {} GiB RAM, {} GB local disk, ${}/hour as DigitalOcean's size list prices it)",
+            chosen.slug,
+            chosen.vcpus,
+            chosen.memory_mib / 1024,
+            chosen.disk_gb,
+            chosen.usd_hourly
+        ),
+        None => format!(
+            "{} ({} vCPU, {} GiB RAM, {} GB local disk, about ${DROPLET_RATE_USD_HOUR}/hour)",
+            sizing.size.slug,
+            sizing.size.vcpus,
+            sizing.size.memory_mib / 1024,
+            sizing.size.disk_gb
+        ),
+    };
+    let scratch_line = match sizing.scratch {
+        Scratch::Volume => format!("{volume_gib} GiB attached scratch volume"),
+        Scratch::Local => format!(
+            "{volume_gib} GiB scratch on the Droplet's own disk (no volume; at most {} GiB fits beside the system and the runner's build)",
+            local_scratch_gib(sizing.size)
+        ),
+    };
+    let cleanup_line = match sizing.scratch {
+        Scratch::Volume => {
+            "Delete the owned Droplet and then the detached scratch volume. Confirm absence and export terminal audit."
+        }
+        Scratch::Local => {
+            "Delete the owned Droplet, its local scratch with it. Confirm absence and export terminal audit."
+        }
     };
     let mut summary = json!({
         "instance": record.id,
+        "size": approval.size_slug(),
+        "scratch": sizing.scratch,
         "plan":[
             format!("Read Spaces {} in {} under prefix {}.",binding.bucket,binding.region,prefix),
-            format!("Run one {} Droplet on {} with {} GiB attached scratch for at most {} minutes before cleanup.",provider::SIZE,provider::IMAGE,volume_gib,max_minutes),
+            format!("Run one {size_line} Droplet on {} with {scratch_line} for at most {} minutes before cleanup.",provider::IMAGE,max_minutes),
             format!("Build commit {} and write run records to {}.",approval.job.commit,approval.job.dest.bucket),
             format!("Limit ZIP inflation to {inflated_gib} GiB per archive tree and {member_gib} GiB per member, opening ZIPs nested up to {archive_depth} levels deep."),
             archives_line(keep_archives),
             if dry_run {"Dry run. Read and report without writing payloads."} else if keep_archives {"Copy exact unique payloads, archive containers, and extracted members."} else {"Copy exact unique payloads and extracted members."},
-            "Delete the owned Droplet and then the detached scratch volume. Confirm absence and export terminal audit."
+            cleanup_line,
+            "End the run if the runner reports it failed and writes no report within a few minutes, with the runner's counters and error."
         ],
         "estimate":est,
     });
@@ -690,6 +1044,7 @@ pub(super) async fn plan(
     })).await?;
     Ok(json!({
         "applies":true,"job":approval.job,"estimate":est,"sample":sample,"plan":summary["plan"],
+        "size":approval.size_slug(),"scratch":approval.scratch,"spool_bytes":approval.spool_bytes,
         "approval":made["record"]["id"],"waits_until_ms":made["record"]["expires_ms"],
         "note":"Passkey approval starts the scheduled run once. Follow it with approvals_status and data_ingest_status.",
     }))
@@ -799,7 +1154,7 @@ pub(super) async fn start(
         .ok_or_else(|| bad("Starting requires a known caller."))?;
     if !valid_run_id(&p.job.run)
         || approval["subject"].as_str() != Some(&p.job.run)
-        || p.bootstrap != bootstrap_policy()
+        || p.bootstrap != plan_policy(&p)
         || args
             .get("instance")
             .is_some_and(|instance| instance.as_str() != Some(&p.job.instance))
@@ -909,6 +1264,8 @@ pub(super) async fn start(
         refused: None,
         attach_refusals: 0,
         retry_error: None,
+        runner_ending_ms: None,
+        runner_error: None,
         plan: p,
     };
     super::keep(
@@ -1023,6 +1380,7 @@ pub(crate) async fn facts(
             let estimated = match &job.terminal {
                 Some(t) => t.estimated_usd_micros.unwrap_or(0) as f64 / 1_000_000.0,
                 None => estimated_cost(
+                    job.plan.usd_hourly(),
                     elapsed(
                         job.droplet_attempt_ms,
                         Some(job.droplet_deleted_ms.unwrap_or(time)),
@@ -1094,7 +1452,10 @@ pub(super) async fn read(
         "run":run_record(&job),"stage":job.stage,"status":details,"deadline_ms":job.deadline_ms,
         "volume":job.volume,"droplet_deleted_ms":job.droplet_deleted_ms,"volume_deleted_ms":job.volume_deleted_ms,
         "terminal":job.terminal,"audit_status":job.audit,"retrying":job.retrying,
-        "last_error":job.refused.as_ref().or(job.retry_error.as_ref().filter(|_| job.retrying)),
+        "size":job.plan.size_slug(),"scratch":job.plan.scratch,
+        "runner_ending_ms":job.runner_ending_ms,
+        "last_error":job.refused.as_ref().or(job.runner_error.as_ref())
+            .or(job.retry_error.as_ref().filter(|_| job.retrying)),
     })))
 }
 
@@ -1128,12 +1489,41 @@ fn bootstrap_script(
     host: &str,
     boot: &str,
 ) -> Result<String> {
-    if !hosts::is_commit(&job.plan.job.commit)
-        || !valid_run_id(&job.plan.job.run)
+    render_bootstrap(&Boot {
+        run: &job.plan.job.run,
+        volume_name: target.name(),
+        commit: &job.plan.job.commit,
+        token: boot,
+        host,
+        deadline_s: job.deadline_ms / 1_000,
+        spool_bytes: job.plan.spool_bytes,
+        scratch: job.plan.scratch,
+    })
+}
+
+/// What a Droplet's bootstrap is rendered with.
+pub struct Boot<'a> {
+    pub run: &'a str,
+    pub volume_name: &'a str,
+    pub commit: &'a str,
+    pub token: &'a str,
+    pub host: &'a str,
+    pub deadline_s: u64,
+    pub spool_bytes: u64,
+    pub scratch: Scratch,
+}
+
+/// The Droplet's cloud-init script: validated assignments, then the fixed bootstrap.
+pub fn render_bootstrap(boot: &Boot<'_>) -> Result<String> {
+    let (run, host) = (boot.run, boot.host);
+    if !hosts::is_commit(boot.commit)
+        || !valid_run_id(run)
+        || boot.volume_name != format!("pigeon-ingest-{run}")
         || !host.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
         })
         || !boot
+            .token
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
@@ -1143,15 +1533,16 @@ fn bootstrap_script(
         .strip_prefix("#!/bin/bash\n")
         .ok_or_else(|| bad("Invalid ingest bootstrap template."))?;
     Ok(format!(
-        "#!/bin/bash\nRUN='{}'\nVOLUME_NAME='{}'\nCOMMIT='{}'\nBOOT_TOKEN='{}'\nBOOT_URL='https://{}{}'\nDEADLINE_SECONDS='{}'\nSPOOL_BYTES='{}'\n{}",
-        job.plan.job.run,
-        target.name(),
-        job.plan.job.commit,
-        boot,
+        "#!/bin/bash\nRUN='{}'\nVOLUME_NAME='{}'\nCOMMIT='{}'\nBOOT_TOKEN='{}'\nBOOT_URL='https://{}{}'\nDEADLINE_SECONDS='{}'\nSPOOL_BYTES='{}'\nSCRATCH='{}'\n{}",
+        run,
+        boot.volume_name,
+        boot.commit,
+        boot.token,
         host,
         BOOT_PATH,
-        job.deadline_ms / 1_000,
-        job.plan.spool_bytes,
+        boot.deadline_s,
+        boot.spool_bytes,
+        boot.scratch.word(),
         body,
     ))
 }
@@ -1338,8 +1729,7 @@ fn elapsed(attempted: Option<u64>, removed: Option<u64>) -> u64 {
         .map_or(0, |(end, start)| end.saturating_sub(start))
 }
 
-fn counts(report: &Report) -> PipelineCounts {
-    let c = &report.counters;
+fn counts(c: &manifest::Counters) -> PipelineCounts {
     PipelineCounts {
         examined: c.files.saturating_add(c.members),
         stored: c.uploaded,
@@ -1352,6 +1742,7 @@ fn counts(report: &Report) -> PipelineCounts {
 
 fn terminal(job: &Run, time: u64) -> PipelineTerminal {
     let cost = estimated_cost(
+        job.plan.usd_hourly(),
         elapsed(job.droplet_attempt_ms, job.droplet_deleted_ms),
         elapsed(job.volume_attempt_ms, job.volume_deleted_ms),
         job.plan.volume_gib,
@@ -1374,6 +1765,14 @@ async fn read_report(env: &Env, host: &str, job: &Run) -> Result<Option<Report>>
         .transpose()?;
     Ok(report
         .filter(|report| report.run == job.plan.job.run && report.dry_run == job.plan.job.dry_run))
+}
+
+/// The runner's `status.json`, when it can be read and parsed; otherwise none.
+async fn read_status(env: &Env, host: &str, job: &Run) -> Option<Status> {
+    let bytes = read_document(env, host, job, &manifest::status_key(&job.plan.job.run))
+        .await
+        .ok()??;
+    serde_json::from_slice(&bytes).ok()
 }
 
 async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Result<()> {
@@ -1405,7 +1804,7 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
         );
         cleanup(job, PipelineOutcome::Failed);
     }
-    if job.stage == Stage::QueueDroplet && job.plan.bootstrap != bootstrap_policy() {
+    if job.stage == Stage::QueueDroplet && job.plan.bootstrap != plan_policy(&job.plan) {
         job.refused =
             Some("The Droplet bootstrap changed after approval. Plan the run again.".into());
         cleanup(job, PipelineOutcome::Failed);
@@ -1440,9 +1839,18 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                         run: run.clone(),
                         region: region.clone(),
                         script: script.clone(),
+                        // Absent for the default size, so an older broker still launches it.
+                        size: job.plan.size.as_ref().map(|size| size.slug.clone()),
                     },
                     async |pat| {
-                        Ok(provider::create_droplet(&FetchTransport, pat, &target, &script).await)
+                        Ok(provider::create_droplet(
+                            &FetchTransport,
+                            pat,
+                            &target,
+                            job.plan.size_slug(),
+                            &script,
+                        )
+                        .await)
                     },
                 )
                 .await
@@ -1451,7 +1859,7 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                 job.droplet_attempt_ms = None;
             }) {
                 job.droplet = Some(id);
-                job.stage = Stage::QueueVolume;
+                job.stage = after_droplet(job.plan.scratch);
             }
         }
         Stage::FindDroplet => {
@@ -1473,12 +1881,17 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
                 .await?
             {
                 job.droplet = Some(id);
-                job.stage = Stage::QueueVolume;
+                job.stage = after_droplet(job.plan.scratch);
             }
         }
         Stage::QueueVolume => {
             if job.droplet.is_none() {
                 return Err(bad("The ingest Droplet was not created."));
+            }
+            if !job.plan.scratch.is_volume() {
+                // Local scratch has no volume to create.
+                job.stage = Stage::Running;
+                return Ok(());
             }
             job.stage = Stage::FindVolume;
             job.volume_attempt_ms = Some(time);
@@ -1565,17 +1978,30 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
             }
         }
         Stage::Running => {
-            if let Some(report) = read_report(env, host, job).await? {
-                let outcome = match report.state {
-                    RunState::Done => Some(PipelineOutcome::Succeeded),
-                    RunState::Failed => Some(PipelineOutcome::Failed),
-                    // A person's stop is recorded by `cancel` before the report; a stopped
-                    // report on its own is the runner stopping at its cap.
-                    RunState::Stopped => Some(PipelineOutcome::StoppedAtCap),
-                    _ => None,
-                };
-                if let Some(outcome) = outcome {
-                    job.counts = Some(counts(&report));
+            let report = read_report(env, host, job).await?;
+            // The status is read only when the report does not end the run; an unreadable or
+            // malformed status is no status, never an end.
+            let status = match &report {
+                Some(report) if terminal_state(report.state) => None,
+                _ => read_status(env, host, job).await,
+            };
+            match runner(
+                &run,
+                job.plan.job.dry_run,
+                report.as_ref(),
+                status.as_ref(),
+                job.runner_ending_ms,
+                now(),
+            ) {
+                Runner::Healthy => job.runner_ending_ms = None,
+                Runner::Ending { since_ms } => job.runner_ending_ms = Some(since_ms),
+                Runner::Ended {
+                    outcome,
+                    counts,
+                    error,
+                } => {
+                    job.counts = Some(counts);
+                    job.runner_error = error;
                     cleanup(job, outcome);
                 }
             }
@@ -1675,7 +2101,7 @@ async fn step(env: &Env, host: &str, prior: &mut String, job: &mut Run) -> Resul
             if job.counts.is_none()
                 && let Ok(Some(report)) = read_report(env, host, job).await
             {
-                job.counts = Some(counts(&report));
+                job.counts = Some(counts(&report.counters));
             }
             job.terminal = Some(terminal(job, now()));
             job.stage = Stage::Done;

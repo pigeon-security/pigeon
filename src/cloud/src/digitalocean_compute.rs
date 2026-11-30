@@ -55,10 +55,23 @@ pub enum Command {
     },
     /// Creates the run's Droplet with no volume; the volume follows it (a team with no
     /// Droplet may not create a volume).
+    ///
+    /// `size` is one of [`crate::digitalocean_ingest::SIZES`]; absent means the default
+    /// [`crate::digitalocean_ingest::SIZE`], so a command without it reads as it always has. A
+    /// broker older than `size` refuses a command that names one (unknown field), so it never
+    /// launches a different size than the one approved.
     LaunchDroplet {
         run: String,
         region: String,
         script: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+    },
+    /// Reads DigitalOcean's size list for one allowed size in `region`
+    /// ([`crate::digitalocean_ingest::offered`]). Creates nothing.
+    Size {
+        region: String,
+        slug: String,
     },
     /// Attaches the run's volume to the run's Droplet once both are recorded and found.
     AttachVolume {

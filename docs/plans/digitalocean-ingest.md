@@ -40,6 +40,24 @@ provide `size_bytes` for a whole-prefix estimate. Archive containers are kept wh
 completely (ingest.md 13.2). Large ZIP runs can request explicit `archive_inflated_gib` and
 `archive_member_gib` limits, and `archive_depth` (1 to 20, default 3) opens ZIPs nested deeper.
 A continuation keeps its run's `keep_archives` and depth unless given.
+
+`size` picks the Droplet: the default `s-4vcpu-8gb`, or one of the Basic Premium Intel sizes
+`s-2vcpu-8gb-160gb-intel`, `s-4vcpu-8gb-240gb-intel`, `s-4vcpu-16gb-320gb-intel`,
+`s-8vcpu-16gb-480gb-intel`, `s-8vcpu-32gb-640gb-intel`. A size other than the default is
+checked at plan time against DigitalOcean's own size list (`GET /v2/sizes`, through the Data
+Worker's `size` command): it must be listed, available in the run's region, and have the CPUs,
+memory and at least the disk Pigeon expects. The approval shows the size, its vCPU, RAM, disk
+and listed hourly price, and the estimate uses that price. A continuation may name a new size.
+`scratch: "local"` puts scratch in a directory on the Droplet's own disk and creates no volume;
+it must fit beside 40 GiB kept for the system and the runner's build (about 172 GiB on the
+240 GB size). A size other than the default uses local scratch when `scratch_gib` fits unless
+`scratch: "volume"` is given; the default keeps its volume. The bootstrap checks the space
+really free after the runner's build. The plan's bootstrap hash covers the script, size and
+scratch mode, so a plan made before a change to any of them does not start.
+
+If the runner's `status.json` says `failed` (or another terminal state) and no `report.json`
+follows within three minutes, the run ends as failed with the runner's `last_error` and the
+status's counters, and cleanup runs. A running status never ends a run; the deadline still does.
 The planner reserves at least half the usable scratch space for the source archive and
 processing overhead.
 The estimate identifies its transfer assumptions and includes compute and volume at the

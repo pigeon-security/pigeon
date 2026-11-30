@@ -9,12 +9,93 @@ use crate::transport::{HttpRequest, HttpResponse, Transport};
 
 const DROPLETS: &str = "https://api.digitalocean.com/v2/droplets";
 const VOLUMES: &str = "https://api.digitalocean.com/v2/volumes";
+/// DigitalOcean's size list, read whole: about 150 sizes, under one page of 200.
+const SIZE_LIST: &str = "https://api.digitalocean.com/v2/sizes?per_page=200";
 const TAG: &str = "pigeon-ingest";
 const NAME_PREFIX: &str = "pigeon-ingest-";
 
+/// The default Droplet size: the only one a plan without `size` uses.
 pub const SIZE: &str = "s-4vcpu-8gb";
 pub const IMAGE: &str = "ubuntu-24-04-x64";
 pub const VOLUME_FILESYSTEM: &str = "ext4";
+
+/// A Droplet size an ingest run may use, as DigitalOcean lists it (`GET /v2/sizes`): its slug,
+/// vCPUs, memory (MiB), local disk (GB) and list price an hour in US dollars. A plan for any
+/// size but the default reads DigitalOcean's own size list ([`offered`]) and refuses a size the
+/// list does not have, does not offer in the run's region, or offers with less disk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub slug: &'static str,
+    pub vcpus: u16,
+    pub memory_mib: u32,
+    pub disk_gb: u32,
+    pub usd_hourly: f64,
+}
+
+/// The sizes an ingest run may ask for: the default, and the Basic Premium Intel sizes.
+pub const SIZES: &[Size] = &[
+    Size {
+        slug: SIZE,
+        vcpus: 4,
+        memory_mib: 8192,
+        disk_gb: 160,
+        usd_hourly: 0.07143,
+    },
+    Size {
+        slug: "s-2vcpu-8gb-160gb-intel",
+        vcpus: 2,
+        memory_mib: 8192,
+        disk_gb: 160,
+        usd_hourly: 0.07143,
+    },
+    Size {
+        slug: "s-4vcpu-8gb-240gb-intel",
+        vcpus: 4,
+        memory_mib: 8192,
+        disk_gb: 240,
+        usd_hourly: 0.09524,
+    },
+    Size {
+        slug: "s-4vcpu-16gb-320gb-intel",
+        vcpus: 4,
+        memory_mib: 16384,
+        disk_gb: 320,
+        usd_hourly: 0.14286,
+    },
+    Size {
+        slug: "s-8vcpu-16gb-480gb-intel",
+        vcpus: 8,
+        memory_mib: 16384,
+        disk_gb: 480,
+        usd_hourly: 0.19048,
+    },
+    Size {
+        slug: "s-8vcpu-32gb-640gb-intel",
+        vcpus: 8,
+        memory_mib: 32768,
+        disk_gb: 640,
+        usd_hourly: 0.28571,
+    },
+];
+
+/// The allowed size named `slug`.
+pub fn size(slug: &str) -> Option<&'static Size> {
+    SIZES.iter().find(|size| size.slug == slug)
+}
+
+/// What DigitalOcean's size list says of one size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Offered {
+    pub slug: String,
+    pub vcpus: u64,
+    pub memory_mib: u64,
+    pub disk_gb: u64,
+    pub usd_hourly: f64,
+    pub usd_monthly: f64,
+    pub available: bool,
+    /// The region asked about is among the size's regions.
+    pub in_region: bool,
+}
 
 fn lower_hex(bytes: &[u8]) -> bool {
     bytes
@@ -50,6 +131,9 @@ fn canonical_id(path: &str) -> bool {
 }
 
 pub(crate) fn allowed(method: &str, url: &str) -> bool {
+    if url == SIZE_LIST {
+        return method == "GET";
+    }
     if let Some(path) = url.strip_prefix(DROPLETS) {
         // DigitalOcean's list filters `tag_name` and `name` cannot be combined: look up by
         // exact name, then require the tag on the row. A single Droplet is read by its ID.
@@ -274,16 +358,21 @@ pub async fn create_volume(
 
 /// Creates the run's Droplet with no volume: a team with no Droplet may not create a volume
 /// (DigitalOcean answers 422), so the volume is created and attached after the Droplet.
+/// `size_slug` must be one of [`SIZES`]; any other is refused before a request is sent.
 pub async fn create_droplet(
     transport: &dyn Transport,
     token: &str,
     target: &Target<'_>,
+    size_slug: &str,
     script: &str,
 ) -> Created<u64> {
+    if size(size_slug).is_none() {
+        return Created::Rejected(400);
+    }
     let body = json!({
         "name": target.name(),
         "region": target.region,
-        "size": SIZE,
+        "size": size_slug,
         "image": IMAGE,
         "tags": [TAG],
         "backups": false,
@@ -529,4 +618,47 @@ pub async fn remove_volume(
             "Could not verify DigitalOcean ingest Volume ownership.",
         )),
     }
+}
+
+/// Reads DigitalOcean's size list for one allowed size, as offered in `region`: `None` when the
+/// list does not have it. Only a size in [`SIZES`], in a known region, is asked about.
+pub async fn offered(
+    transport: &dyn Transport,
+    token: &str,
+    slug: &str,
+    region: &str,
+) -> Result<Option<Offered>> {
+    if size(slug).is_none() || !REGIONS.contains(&region) {
+        return Err(bad("Invalid DigitalOcean ingest size."));
+    }
+    let response = request(transport, token, "GET", SIZE_LIST.into(), None).await?;
+    if response.status != 200 {
+        return Err(bad(format!(
+            "DigitalOcean size list returned HTTP {}.",
+            response.status
+        )));
+    }
+    let body = read(&response)?;
+    let rows = body["sizes"]
+        .as_array()
+        .ok_or_else(|| bad("DigitalOcean size list was missing."))?;
+    let Some(row) = rows.iter().find(|row| row["slug"].as_str() == Some(slug)) else {
+        if !body["links"]["pages"]["next"].is_null() {
+            return Err(bad("DigitalOcean size list has more than one page."));
+        }
+        return Ok(None);
+    };
+    let number = |field: &str| row[field].as_u64().unwrap_or_default();
+    Ok(Some(Offered {
+        slug: slug.to_owned(),
+        vcpus: number("vcpus"),
+        memory_mib: number("memory"),
+        disk_gb: number("disk"),
+        usd_hourly: row["price_hourly"].as_f64().unwrap_or_default(),
+        usd_monthly: row["price_monthly"].as_f64().unwrap_or_default(),
+        available: row["available"].as_bool().unwrap_or(false),
+        in_region: row["regions"]
+            .as_array()
+            .is_some_and(|regions| regions.iter().any(|r| r.as_str() == Some(region))),
+    }))
 }

@@ -56,6 +56,8 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
             "fingerprints",
             "commit",
             "scratch_gib",
+            "size",
+            "scratch",
             "max_minutes",
             "archive_inflated_gib",
             "archive_member_gib",
@@ -649,6 +651,8 @@ impl Ingest {
             }
             if [
                 "scratch_gib",
+                "size",
+                "scratch",
                 "max_minutes",
                 "archive_inflated_gib",
                 "archive_member_gib",
@@ -1888,7 +1892,9 @@ impl Capability for Ingest {
                     "revalidate": { "type": "boolean", "description": "Cloudflare Container runs only (Backblaze, or Scaleway with host \"cloudflare\"): read and hash every object, even those the index knows unchanged (same key, ETag and size as a stored sighting). Default false." },
                     "transform_links": { "type": "object", "description": "DigitalOcean connections: link each original by name to the pigeon-cli transform output the index holds of it (docs/plans/transform-links.md). `buckets`: transform buckets an earlier live run of this instance ingested. `policy`: \"link\" (default) reads and copies every original and records its links; \"skip_transformed\" leaves unread each original with an exact link (skipped, flag transformed). A continuation keeps its run's setting.", "properties": { "buckets": { "type": "array", "items": { "type": "string" } }, "policy": { "type": "string", "enum": ["link", "skip_transformed"] } }, "required": ["buckets"] },
                     "commit": { "type": "string", "description": "A full commit id to build the runner from; default this Worker's own." },
-                    "scratch_gib": { "type": "integer", "description": "Size of the dedicated DigitalOcean scratch volume (default 32 GiB)." },
+                    "scratch_gib": { "type": "integer", "description": "DigitalOcean only: GiB of scratch, on a dedicated volume or the Droplet's own disk (default 32 GiB)." },
+                    "size": { "type": "string", "enum": ["s-4vcpu-8gb", "s-2vcpu-8gb-160gb-intel", "s-4vcpu-8gb-240gb-intel", "s-4vcpu-16gb-320gb-intel", "s-8vcpu-16gb-480gb-intel", "s-8vcpu-32gb-640gb-intel"], "description": "DigitalOcean only: the Droplet size (default s-4vcpu-8gb). Any other is checked against DigitalOcean's size list (its CPUs, memory, disk, region and hourly price, shown in the approval) through the Data Worker. A continuation may name a new size." },
+                    "scratch": { "type": "string", "enum": ["volume", "local"], "description": "DigitalOcean only: where scratch lives. \"local\" is a directory on the Droplet's own disk and creates no volume; it must fit beside 40 GiB kept for the system and the runner's build. Default: local for a size other than the default when scratch_gib fits, else a volume." },
                     "max_minutes": { "type": "integer", "description": "DigitalOcean only: override the computed deadline (1.5 times the slow estimate plus 10 minutes), 10 to 1440 minutes." },
                     "archive_inflated_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP tree, bounded by scratch space." },
                     "archive_member_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP member." },
