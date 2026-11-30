@@ -210,6 +210,9 @@ pub struct Link {
     pub account_id: String,
     pub account_name: String,
     pub linked_by: String,
+    /// The authenticated Pigeon person at OAuth start. Older links kept only a display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_by_id: Option<String>,
     pub linked_ms: i64,
     pub expires_at_ms: f64,
     pub scope: Option<String>,
@@ -218,6 +221,12 @@ pub struct Link {
     /// The last time a refresh worked, and the last refusal, if any.
     pub refreshed_ms: Option<i64>,
     pub failed: Option<String>,
+}
+
+impl Link {
+    pub fn owned_by(&self, person_id: &str) -> bool {
+        !person_id.is_empty() && self.linked_by_id.as_deref() == Some(person_id)
+    }
 }
 
 /// What the console shows of a link: never a token.
@@ -231,6 +240,7 @@ pub fn status(link: Option<&Link>, now_ms: f64) -> Value {
             let mut v = json!({
                 "status": "linked", "account_id": l.account_id, "account_name": l.account_name,
                 "linked_by": l.linked_by, "linked_ms": l.linked_ms,
+                "owner_id_recorded": l.linked_by_id.is_some(),
                 "access_expires_ms": l.expires_at_ms, "scope": l.scope,
                 "fresh": l.expires_at_ms > now_ms,
             });
@@ -853,7 +863,6 @@ impl Linked {
             crate::membership::Role::Operator,
         )
         .await?;
-        let person = person.name.as_str();
         let record = instances::one(env, instance)
             .await?
             .ok_or_else(|| bad("no such instance"))?;
@@ -869,7 +878,7 @@ impl Linked {
         let previous_digest = previous.as_deref().map(pigeon_core::oauth::hash);
         let pending = json!({
             "instance": instance, "version": record.version, "verifier": verifier,
-            "person": person, "previous": previous_digest,
+            "person": person.name, "person_id": person.id, "previous": previous_digest,
         });
         keep(
             env,
@@ -892,6 +901,12 @@ impl Linked {
                 .ok_or_else(|| bad("this link has expired or was used: start again"))?,
         )?;
         keep(env, &skey, "", 1).await?;
+        let person_id = pending["person_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                bad("This linking request predates authenticated ownership. Start linking again.")
+            })?;
         let instance = pending["instance"].as_str().unwrap_or_default();
         let record = instances::one(env, instance)
             .await?
@@ -923,6 +938,7 @@ impl Linked {
             account_id: account_id.clone(),
             account_name: account_name.clone(),
             linked_by: pending["person"].as_str().unwrap_or_default().into(),
+            linked_by_id: Some(person_id.into()),
             linked_ms: now_ms() as i64,
             expires_at_ms: tokens.expires_at_ms,
             scope: tokens.scope.clone(),

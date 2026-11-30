@@ -885,7 +885,7 @@ pub(crate) async fn review(
     }
     let link = crate::linked::link(cx.env, instance)
         .await?
-        .filter(|link| link.linked_by == write.person.id)
+        .filter(|link| link.owned_by(&write.person.id))
         .ok_or_else(|| {
             bad("The Cloudflare administrator making the admission must own this OAuth link.")
         })?;

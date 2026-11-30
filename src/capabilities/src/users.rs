@@ -1858,7 +1858,7 @@ impl Directory {
                     .transpose()?;
                 if !link.is_some_and(|link| {
                     link.account_id == account
-                        && link.linked_by == s("person")
+                        && link.owned_by(s("person"))
                         && target["linked_ms"].as_i64() == Some(link.linked_ms)
                 }) {
                     return Ok(json!(false));

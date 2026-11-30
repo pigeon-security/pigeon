@@ -1403,6 +1403,7 @@ fn linking_a_cloudflare_account() {
         account_id: a.clone(),
         account_name: "noisypigeon".into(),
         linked_by: "Willow".into(),
+        linked_by_id: None,
         linked_ms: 1,
         expires_at_ms: 10.0,
         scope: None,
@@ -1416,6 +1417,19 @@ fn linking_a_cloudflare_account() {
         "{shown}"
     );
     assert_eq!(status(None, 0.0)["status"], "not linked");
+    let mut legacy: Link = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+    assert!(!legacy.owned_by("Willow"));
+    assert_eq!(status(Some(&legacy), 5.0)["owner_id_recorded"], false);
+    legacy.linked_by_id = Some("stable-person-id".into());
+    assert!(legacy.owned_by("stable-person-id"));
+    assert!(!legacy.owned_by("Willow"));
+    assert!(!legacy.owned_by(""));
+    let saved: Link = serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+    assert!(saved.owned_by("stable-person-id"));
+    let shown = status(Some(&saved), 5.0);
+    assert_eq!(shown["linked_by"], "Willow");
+    assert_eq!(shown["owner_id_recorded"], true);
+    assert!(!shown.to_string().contains("stable-person-id"));
 }
 
 #[test]

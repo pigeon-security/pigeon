@@ -105,7 +105,12 @@ async fn linked_identity(
         .await?
         .filter(|link| link.account_id == account)
         .ok_or_else(|| bad("The approved Cloudflare account and saved link do not match."))?;
-    if owner.is_some_and(|owner| owner.id != saved.linked_by) {
+    if owner.is_some() && saved.linked_by_id.is_none() {
+        return Err(bad(
+            "Re-link the destination to record its authenticated owner before requesting a stage.",
+        ));
+    }
+    if owner.is_some_and(|owner| !saved.owned_by(&owner.id)) {
         return Err(bad(
             "The approving administrator must own the destination OAuth link.",
         ));
