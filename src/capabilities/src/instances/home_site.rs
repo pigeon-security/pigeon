@@ -7,7 +7,8 @@
 //! site's `build` directory (the content root; the repository root when unset) within
 //! [`LIMITS`] (`pigeon_core::pack::read_tree`); no GitHub App and no linked account. The site is
 //! rendered by pigeon-sites, which carries the templates and declares their versions, with the
-//! `landing@1` template alone ([`BUILD_TOOL`], a pure call holding no credential), and staged
+//! template the record names for the site, `landing@1` or `branding@1` ([`HOME_TEMPLATES`];
+//! [`BUILD_TOOL`], a pure call holding no credential), and staged
 //! into the site's bucket as an immutable release with the release code linked instances use
 //! ([`pigeon_core::site_publish`]): the blobs it lacks, the manifest, the provenance, then
 //! `live`. Every bucket read and write runs inside [`super::home::with_token`]: one token minted
@@ -24,7 +25,7 @@ use serde_json::{Value, json};
 use worker::{Error, Result};
 
 use super::home::{self, Minter};
-use super::record::{AccountRef, Instance, LANDING_TEMPLATE, RepoRef};
+use super::record::{AccountRef, HOME_TEMPLATES, Instance, RepoRef};
 
 /// How much of the content root a deploy reads: at most 256 files, 8 MiB in all, 8 directories
 /// deep, and 512-byte paths. Anything past it is refused and nothing is written.
@@ -62,10 +63,22 @@ pub struct Target {
     pub repo: String,
     /// The content root in the repository (`sites[].build`); `None` is the repository root.
     pub root: Option<String>,
+    /// The template the record builds the site from, one of [`HOME_TEMPLATES`].
+    pub template: String,
+}
+
+impl Target {
+    /// The key of the record's pin on [`Target::template`], such as `branding`.
+    pub fn pin_key(&self) -> &str {
+        self.template
+            .split_once('@')
+            .map_or(self.template.as_str(), |(name, _)| name)
+    }
 }
 
 /// Reads [`Target`] from the home instance's approved record: Artifacts, an enabled
-/// `publishing` profile naming a public `landing@1` site with a hostname. Pure.
+/// `publishing` profile naming a public site built from one of [`HOME_TEMPLATES`], with a
+/// hostname. Pure.
 pub fn target(record: &Instance, platform_zone: &str) -> std::result::Result<Target, String> {
     let id = &record.id;
     if record.account != AccountRef::Home {
@@ -86,11 +99,12 @@ pub fn target(record: &Instance, platform_zone: &str) -> std::result::Result<Tar
         .iter()
         .find(|s| s.name == name)
         .ok_or_else(|| format!("instance {id} has no site {name}"))?;
-    if !named.landing() {
+    let Some(template) = named.template.clone().filter(|_| named.home_page()) else {
         return Err(format!(
-            "the home instance publishes only {LANDING_TEMPLATE}, and site {name} does not name it"
+            "the home instance publishes only {}, and site {name} names neither",
+            HOME_TEMPLATES.join(" or ")
         ));
-    }
+    };
     if named.auth.is_some() {
         return Err(format!(
             "site {name} of the home instance is protected; the home instance publishes public sites only"
@@ -108,6 +122,7 @@ pub fn target(record: &Instance, platform_zone: &str) -> std::result::Result<Tar
         namespace: namespace.clone(),
         repo: repo.clone(),
         root: named.build.clone(),
+        template,
     })
 }
 
@@ -134,17 +149,19 @@ pub enum Build {
 pub const BUILD_TOOL: &str = "site_build";
 
 /// The arguments of [`BUILD_TOOL`]: the content root's `files` (paths relative to it) at
-/// `commit`, and the record's `landing` pin. Pure.
+/// `commit`, the `template` the record names for the site, and the record's pin on it. Pure.
 pub fn build_request(
     instance: &str,
     files: &[(String, Vec<u8>)],
     commit: &str,
-    landing_pin: Option<&str>,
+    template: &str,
+    pin: Option<&str>,
 ) -> Value {
     json!({
         "instance": instance,
         "commit": commit,
-        "pin": landing_pin,
+        "template": template,
+        "pin": pin,
         "files": files
             .iter()
             .map(|(p, b)| json!([p, pigeon_core::webauthn::b64url(b)]))
@@ -152,9 +169,10 @@ pub fn build_request(
     })
 }
 
-/// Reads pigeon-sites' answer to [`BUILD_TOOL`]. Only `landing@1` is ever published, and
-/// every path must be a site path as the release manifest takes it. Pure.
-pub fn built_from(answer: &Value) -> std::result::Result<Build, String> {
+/// Reads pigeon-sites' answer to [`BUILD_TOOL`]. Only `expected`, the template the record names
+/// (one of [`HOME_TEMPLATES`]), is ever published, and every path must be a site path as the
+/// release manifest takes it. Pure.
+pub fn built_from(answer: &Value, expected: &str) -> std::result::Result<Build, String> {
     if answer["built"] == false {
         let problems = answer["problems"]
             .as_array()
@@ -174,9 +192,9 @@ pub fn built_from(answer: &Value) -> std::result::Result<Build, String> {
             .ok_or_else(|| format!("pigeon-sites' build has no {k}"))
     };
     let template = text("template")?;
-    if template != LANDING_TEMPLATE {
+    if template != expected || !HOME_TEMPLATES.contains(&template.as_str()) {
         return Ok(Build::Problems(vec![format!(
-            ".pigeon/site.toml: the home instance publishes only {LANDING_TEMPLATE}, not {template}"
+            ".pigeon/site.toml: the home instance's record builds this site from {expected}, not {template}"
         )]));
     }
     let mut files = Vec::new();
@@ -458,7 +476,8 @@ pub async fn call(
                 id,
                 &files,
                 &commit,
-                record.pins.get("landing").map(String::as_str),
+                &t.template,
+                record.pins.get(t.pin_key()).map(String::as_str),
             );
             drop(files);
             let caller = serde_json::to_value(cx.caller).unwrap_or(Value::Null);
@@ -472,7 +491,7 @@ pub async fn call(
                 &record,
             )
             .await?;
-            let built = match built_from(&answer).map_err(bad)? {
+            let built = match built_from(&answer, &t.template).map_err(bad)? {
                 Build::Ready(built) => built,
                 Build::Problems(problems) => {
                     return Ok(

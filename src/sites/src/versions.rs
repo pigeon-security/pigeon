@@ -71,18 +71,35 @@ pub fn timeline_component() -> Component {
     )
 }
 
+/// The `branding` template as a component: its changelog from [`pigeon_branding::CHANGELOG`]
+/// (newest first), serving every version in [`pigeon_branding::TEMPLATES`], at the newest.
+pub fn branding_component() -> Component {
+    let serves: Vec<&str> = pigeon_branding::TEMPLATES
+        .iter()
+        .map(|t| t.version)
+        .collect();
+    template_component(
+        "branding",
+        &serves,
+        pigeon_branding::CHANGELOG
+            .iter()
+            .map(|e| (e.version, e.breaking, e.summary, e.migration)),
+    )
+}
+
 /// The `sites` capability as a component.
 pub fn sites_component() -> Component {
     Component::began("sites", Kind::Capability)
 }
 
-/// Everything this Worker declares: `sites`, then the `blog`, `landing` and `timeline`
-/// templates.
+/// Everything this Worker declares: `sites`, then the `blog`, `landing`, `timeline` and
+/// `branding` templates.
 pub fn declared() -> Vec<Component> {
     vec![
         sites_component(),
         blog_component(),
         landing_component(),
         timeline_component(),
+        branding_component(),
     ]
 }

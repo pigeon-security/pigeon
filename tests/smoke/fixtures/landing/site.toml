@@ -1,0 +1,30 @@
+# The former pigeon.dev landing page as a `landing@1` site, kept for the smoke suite: it renders the
+# same page as the apex's built-in `home_html` (src/core/src/home.rs), and the home publishing
+# scenarios build it. The live site (site/) is `branding@1` now (docs/plans/branding.md).
+template = "landing@1"
+
+[site]
+title = "pigeon"
+description = "pigeon is a private workspace for making sense of money records."
+console_url = "https://platform.pigeon.dev/app"
+console_label = "Open console"
+
+[[nav]]
+title = "Overview"
+link = "/"
+
+[[nav]]
+title = "Architecture"
+link = "/architecture"
+
+[[links]]
+title = "Architecture"
+link = "/architecture"
+
+[[links]]
+title = "architecture.json"
+link = "/architecture.json"
+
+[[links]]
+title = "Console"
+link = "https://platform.pigeon.dev/app"

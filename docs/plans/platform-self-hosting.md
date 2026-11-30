@@ -1,6 +1,7 @@
 # pigeon.dev as an instance of pigeon
 
-Status: **decided** (2026-11-26); H1 and L1 done, the `/platform` redirect built, H2, L2–L3 and
+Status: **decided** (2026-11-26); since 2026-11-30 the apex may also be built from `branding@1`
+(docs/plans/branding.md, "Home publishing accepts `branding@1`" below); H1 and L1 done, the `/platform` redirect built, H2, L2–L3 and
 S1 built, R1 steps 1–2 built (the migration not yet run), the rest not started. Code references
 are to main at the time of writing.
 
@@ -68,9 +69,9 @@ source, ci, observability
 - **Managed** resources (the landing bucket, its releases) are what `instance_apply` creates.
 
 As built (H2): `platform` is `PlatformRef { host }` on the record (home only; a platform-owned
-host of the platform zone, never the apex). `template` is a site field (only `landing@1`). The
-apex target is `{ "kind": "domain", "hostname": "pigeon.dev" }`, allowed for home only on a
-`landing@1` site. Both new fields are omitted when unset, so existing record digests do not
+host of the platform zone, never the apex). `template` is a site field (`landing@1` or, since
+branding.md, `branding@1`: `record::HOME_TEMPLATES`). The apex target is `{ "kind": "domain",
+"hostname": "pigeon.dev" }`, allowed for home only on a site built from one of them. Both new fields are omitted when unset, so existing record digests do not
 move. The home plan is the bucket step plus `Keep` lines for the platform's Worker and the apex
 (read-only, never a change, never in the ledger).
 
@@ -79,7 +80,8 @@ move. The home plan is the bucket step plus `Keep` lines for the platform's Work
 1. Reserved Worker names and footprint hosts are `Blocked` in `plan::plan` for home; the
    ledger-conflict rule is a second line.
 2. Exactly one home record; the account kind can never change in a draft; home sites may not
-   target reserved labels (the apex site is allowed only as the `landing` template).
+   target reserved labels (the apex site is allowed only as the `landing` or `branding`
+   template, both script-free).
 3. Retire stays refused for home (`retire.rs:191`). Ingest and storage stay linked-only.
 
 ### Credentials
@@ -102,7 +104,7 @@ Worker is never uploaded and workers.dev never turned on (`plan::NO_SCRIPTS`), a
 ## As built (L2–L3): home publishing
 
 - **Record.** `publishing: {state: enabled, site}` is valid for home when `repo.kind` is
-  `artifacts` and the named site is `landing@1` (`record.rs`, `validate`); a linked record still
+  `artifacts` and the named site is `landing@1` or `branding@1` (`record.rs`, `validate`); a linked record still
   needs GitHub and a linked account, with the same message. `sites[].build` is the content
   root for home (the repository root when unset); linked deploys ignore it, as before.
 - **Who serves the tools.** `site_deploy`, `site_releases` and `site_rollback` for the home
@@ -117,9 +119,11 @@ Worker is never uploaded and workers.dev never turned on (`plan::NO_SCRIPTS`), a
   symbolic links and submodules are refused; nothing is written.
 - **Render.** pigeon-sites renders, as it carries the templates and declares their versions:
   core sends the files to its private `site_build` (not in its manifest, signed with the
-  instance's context, pure, no credential), which answers a `landing@1` release at the version
-  the record's `landing` pin allows, or the content's problems. Core takes only `landing@1` and
-  site paths back. This keeps `pigeon-landing` out of core.
+  instance's context, pure, no credential), which answers a release of the template the record
+  names for the site (`landing@1` or `branding@1`; core sends it as `template`, and the content's
+  `site.toml` must name the same) at the version the record's pin on that template (`landing` or
+  `branding`) allows, or the content's problems. Core takes only that template and site paths
+  back. This keeps the template crates out of core.
 - **Storage (L3).** The release is staged with `site_publish::stage` (blobs it lacks,
   `deploys/{release}.json`, `release-meta/{release}.json`), the record is checked unchanged,
   then `live` moves (`site_publish::activate`), all in `pigeon-platform-site` inside
@@ -365,3 +369,21 @@ stays.
    (the console's Metrics › Workers shows them as a table). A linked instance still reads only
    its one approved Worker, with a one-row `workers`.
 3. Do other instances later get a `platform.<zone>` target of their own?
+
+## Home publishing accepts `branding@1` (2026-11-30)
+
+The person found the template name `landing` confusing next to the Lander's landings, so the
+redesigned pigeon.dev page is a new template, `branding@1` (`pigeon-branding`,
+docs/plans/branding.md), beside `landing@1`, which stays as it is. Every check above holds for
+both: script-free pages only, the apex only as a custom domain of such a site, Artifacts only.
+
+- `record.rs`: `HOME_TEMPLATES = [landing@1, branding@1]`; `SiteRecord::home_page` replaces
+  `landing`; a site's `template` must be one of them, and so must the published home site's.
+- `home_site.rs`: `Target.template` is the record's; `build_request` sends it with the pin on
+  it (`Target::pin_key`), and `built_from` takes only that template back.
+- pigeon-sites: `templates::home_release` (was `landing_release`) renders `landing@…` or
+  `branding@…`, and refuses content whose `site.toml` names another template than the record.
+  An older core sends no `template` and still takes only `landing@1` back.
+- `site/` now names `branding@1`; the former landing content is the smoke fixture
+  `tests/smoke/fixtures/landing/`, which still renders the same `<main>` as `home_html`.
+

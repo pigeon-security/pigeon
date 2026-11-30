@@ -1,30 +1,13 @@
-# The pigeon.dev landing page as a `landing@1` site (docs/plans/platform-self-hosting.md). Not
-# published yet: the apex still serves src/core/src/home.rs, and this content renders the same
-# page (the smoke suite checks that the two agree).
-template = "landing@1"
+# The pigeon.dev page as a `branding@1` site (docs/plans/branding.md). The home instance publishes
+# it from this directory (docs/plans/platform-self-hosting.md); the apex serves the live release,
+# and /architecture, /architecture.json and the mark and icons stay core's own.
+template = "branding@1"
 
 [site]
 title = "pigeon"
-description = "pigeon is a private workspace for making sense of money records."
-console_url = "https://platform.pigeon.dev/app"
-console_label = "Open console"
+description = "It happened. Proof is in the emails, photos and bank statements. Take back what’s yours, starting with your timeline of what happened."
 
-[[nav]]
-title = "Overview"
-link = "/"
-
-[[nav]]
-title = "Architecture"
-link = "/architecture"
-
-[[links]]
-title = "Architecture"
-link = "/architecture"
-
-[[links]]
-title = "architecture.json"
-link = "/architecture.json"
-
-[[links]]
-title = "Console"
-link = "https://platform.pigeon.dev/app"
+[footer]
+text = "© 2026 Pigeon · A sole proprietorship of Willow Graysen"
+alternate = "© 2026 Pigeon · A sole proprietorship of Kara Finch (commonly known as Willow Graysen)"
+link = { title = "noisypigeon.com", url = "https://noisypigeon.com" }

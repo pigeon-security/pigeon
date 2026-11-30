@@ -90,7 +90,7 @@ test_job = "test"
 deploy_job = "deploy"
 after = ["architecture", "portal_sync"]
 
-# The sites Worker: the blog, landing and timeline renderers and instance site deploys. A capability
+# The sites Worker: the blog, landing, timeline and branding renderers and instance site deploys. A capability
 # Worker behind core (docs/plans/workers-split.md, phase 2).
 [[worker]]
 name = "sites"
@@ -101,6 +101,7 @@ paths = [
     "src/blog/*",
     "src/landing/*",
     "src/timeline/*",
+    "src/branding/*",
     "ci/deploy/deploy-sites.sh",
 ]
 test_job = "test"

@@ -1,0 +1,74 @@
+# The `branding@1` template: the pigeon.dev page
+
+Status: **built** (2026-11-30) on `claude/branding-template`; not yet live (deploy steps below).
+
+## Why
+
+pigeon.dev was redesigned (an approved single-file mockup: a dotted hero with the app icon and
+wordmark, "It happened. / Proof is in the [typed word]", six "What pigeon does" tiles, "How
+pigeon works" in four steps, and a footer). The page it replaces is the `landing@1` template,
+and the person finds that name confusing next to the Lander's *landings*. So the new page is a
+new template, `branding@1`, beside `landing@1`, which stays unchanged for the records, pins and
+tests that use it.
+
+## What
+
+- **Crate `pigeon-branding`** (`src/branding`), a peer of `pigeon-landing`: `.pigeon/site.toml`
+  (template, title, description, `[footer]` with `text`, optional `alternate` and `link`) and
+  `content/index.toml` (`[hero]`, `[features]` with `[[features.tiles]]`, `[steps]` with
+  `[[steps.items]]`) to `index.html`, `404.html`, `assets/branding.css` and the mark and icons.
+  Each tile and step has a `visual` of a fixed `kind` with that kind's few fields: tiles
+  `merge`, `search`, `anomaly`, `layering`, `log`, `vault`; steps `setup`, `files`, `chat`,
+  `report`. Wide steps (`wide = true`) come first, on their own row. Unknown keys and kinds,
+  pictures it cannot draw, bad links and addresses are problems with their file and line.
+- **Pure.** No I/O, no clock. The typed words' order and the dots' paths come from a seed
+  (sha256 of `content/index.toml` and the commit), so a commit always renders the same bytes,
+  and a new commit reshuffles them. `"uncertainty."` (`last_word`) is always typed last.
+- **Versioned** as `docs/plans/versioning.md` says: `VERSION = "1.0.0"`, a `CHANGELOG` entry,
+  the template digest (stylesheet and images) pinned in the smoke suite, a `branding` component
+  and pin in pigeon-sites (`versions.rs`, `deploy.rs`), and `Template::Branding` in its
+  dispatch (`templates.rs`). `ci/workers.toml` puts `src/branding/*` in the sites lane.
+- **Home publishing** accepts it: see platform-self-hosting.md, "Home publishing accepts
+  `branding@1`". The record names the template; content and record must agree.
+- **`site/`** is now the pigeon.dev page as `branding@1`, with the mockup's copy. Preview:
+  `cargo run -p pigeon-capabilities --example branding --target x86_64-unknown-linux-gnu -- site <out> [commit]`.
+
+## No script
+
+The apex is served by core under `home::CSP` (no `script-src`, `default-src 'none'`) and a
+serve-time filter that refuses any `<script`, `javascript:` or `on…=` attribute. That stays.
+The mockup's script is replaced by:
+
+- **The typed word**: every word is stacked, hidden, in one grid cell, so the slot is as wide as
+  the longest word and nothing after it moves. Each word is also written as one-letter spans
+  whose size is `clamp(0, --c - --j, 1) * 1em`, where `--c` (a registered `@property` integer)
+  counts the letters typed; each word has its own keyframes in the page's `<style>` that type
+  it (85 ms a letter), hold it (2.4 s), delete it (45 ms a letter) and hand over to the next, in
+  one shared cycle. The caret follows the last letter and blinks. Reduced motion: the first word
+  stands still, no caret.
+- **The moving dots**: an inline SVG computed in Rust (`dots.rs`), bottom-anchored and centred
+  like the background's dots, so every lit dot sits on a grid dot. Calm walks (pink, three
+  strands, right to left, straight or stepping down, then a right-angle turn down and back to
+  the right) alternate with doubtful ones (dull, one strand that starts as three, left to right,
+  pausing, drifting and going back over itself; most give up and go back). Each walk is a dot
+  pattern masked by its path stroked with dash windows that end at the head; SMIL `<animate>`
+  slides them along (`stroke-dashoffset`), so dots light as the head arrives and fade behind
+  it; `<animateMotion>` moves the head. Reduced motion: hidden.
+- **The footer's second line**: a visually hidden checkbox and its label; `:checked` swaps the
+  two wordings. Keyboard-operable, no script.
+- Fonts are the system stack (the CSP allows no web fonts); the mark is an `<img>` of
+  `/mark/head.webp`.
+
+The smoke suite (`branding_template_renders_the_pigeon_dev_page`) renders the real `site/` and
+passes every file through `site_publish::scriptless`, core's own serve-time check.
+
+## Remaining deploy steps
+
+1. Land `claude/branding-template` (it changes `ci/workers.toml`, so it waits for the person's
+   delegate). It deploys pigeon-sites (the template) and core (the record and publishing checks).
+2. Propose the home record change with `instance_propose` and approve it with the passkey:
+   `sites[0].template: "branding@1"` on `pigeon.dev` (site `landing`, `build: "site"`). Until
+   then `site_deploy` refuses the new content ("the instance's record builds this site from
+   landing@1"), and the live release stays as it is.
+3. `site_deploy {instance: "pigeon.dev"}` (passkey), then check `https://pigeon.dev/` serves
+   the new page with `x-pigeon-release` and the CSP, and `/architecture.json` still names main.

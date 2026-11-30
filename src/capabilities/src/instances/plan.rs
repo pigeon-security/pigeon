@@ -479,7 +479,7 @@ pub struct PlatformOwned {
     /// The platform zone's apex and its reserved hostnames, such as `platform.pigeon.dev`.
     pub hosts: Vec<String>,
     /// The platform zone's apex, such as `pigeon.dev`: platform-owned, and kept as it is when the
-    /// home instance's landing site names it.
+    /// home instance's landing or branding site names it.
     pub apex: String,
 }
 
@@ -573,16 +573,16 @@ pub const NO_SCRIPTS: &str = "the home instance's credential (instance_home) hol
                               instance plan";
 
 /// The custom domain step for `hostname`, a Domain target of the home instance's `site`, when
-/// what is platform-owned decides it: the apex of a landing site is kept (the platform's Worker
-/// serves it); any other platform host, or any host the platform's Worker would serve, is
-/// blocked. `None` when the ordinary domain step applies.
+/// what is platform-owned decides it: the apex of a landing or branding site is kept (the
+/// platform's Worker serves it); any other platform host, or any host the platform's Worker
+/// would serve, is blocked. `None` when the ordinary domain step applies.
 fn home_domain(
     site: &super::record::SiteRecord,
     hostname: &str,
     worker: &str,
     owned: &PlatformOwned,
 ) -> Option<Step> {
-    if site.landing() && hostname.eq_ignore_ascii_case(&owned.apex) {
+    if site.home_page() && hostname.eq_ignore_ascii_case(&owned.apex) {
         return Some(Step::Keep {
             what: "custom domain".into(),
             name: hostname.to_string(),

@@ -3716,6 +3716,14 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
     // apex. The id is renamed by R1's migration (`home_id_rename_r1`); a dotted id equal to a
     // zone is allowed for home.
     assert_eq!(LANDING_TEMPLATE, pigeon_landing::TEMPLATE);
+    assert_eq!(
+        pigeon_capabilities::instances::record::BRANDING_TEMPLATE,
+        pigeon_branding::TEMPLATE
+    );
+    assert_eq!(
+        pigeon_capabilities::instances::record::HOME_TEMPLATES,
+        super::sites_templates::HOME_TEMPLATES
+    );
     let home_json = json!({
         "id": "pigeon-security/platform", "title": "pigeon",
         "account": { "kind": "home" }, "zones": ["pigeon.dev"],
@@ -3773,7 +3781,7 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
         h.platform.as_mut().unwrap().host = bad_host.into();
         has(&validate(&h, &[], &rules), "The platform.host");
     }
-    // The apex is the landing template's alone, and only as a custom domain.
+    // The apex is the landing or branding template's alone, and only as a custom domain.
     let mut not_landing = home.clone();
     not_landing.sites[0].template = None;
     has(
@@ -3783,8 +3791,15 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
     let mut other_template = home.clone();
     other_template.sites[0].template = Some("blog@1".into());
     let problems = validate(&other_template, &[], &rules);
-    has(&problems, "template \"blog@1\" must be \"landing@1\"");
+    has(
+        &problems,
+        "template \"blog@1\" must be \"landing@1\" or \"branding@1\"",
+    );
     has(&problems, "\"pigeon.dev\" is the platform's own");
+    // The branding page may serve the apex too.
+    let mut branding = home.clone();
+    branding.sites[0].template = Some("branding@1".into());
+    assert_eq!(validate(&branding, &[], &rules), Vec::<String>::new());
     let mut routed = home.clone();
     routed.sites[0].targets = vec![Target::Zone {
         hostname: "pigeon.dev".into(),
@@ -4197,8 +4212,8 @@ impl pigeon_core::site_publish::Store for MockBucket<'_> {
     }
 }
 
-/// A repository whose `site/` holds the home landing's content (the repository's own `site/`),
-/// a static file and a page, beside files outside it: its directory and the commit.
+/// A repository whose `site/` holds the former home landing's `landing@1` content (the smoke
+/// fixture), a static file and a page, beside files outside it: its directory and the commit.
 fn home_site_repo(name: &str, extra: &str) -> (PathBuf, String) {
     let dir = repo(name);
     let put = |path: &str, body: &str| {
@@ -4208,11 +4223,11 @@ fn home_site_repo(name: &str, extra: &str) -> (PathBuf, String) {
     };
     put(
         "site/.pigeon/site.toml",
-        include_str!("../../site/.pigeon/site.toml"),
+        include_str!("fixtures/landing/site.toml"),
     );
     put(
         "site/content/index.toml",
-        include_str!("../../site/content/index.toml"),
+        include_str!("fixtures/landing/index.toml"),
     );
     put(
         "site/content/pages/about.md",
@@ -4306,9 +4321,9 @@ fn home_site_publishes_from_artifacts_with_a_minted_token() {
     });
     let problems = validate(&other_site, &[], &rules);
     assert!(
-        problems
-            .iter()
-            .any(|p| p.contains("publishes only the landing@1 template, and site notes")),
+        problems.iter().any(|p| p.contains(
+            "publishes only the landing@1 or branding@1 template, and site notes names neither"
+        )),
         "{problems:?}"
     );
     let mut unknown = home.clone();
@@ -4506,10 +4521,16 @@ fn home_site_publishes_from_artifacts_with_a_minted_token() {
     // The landing@1 build, rendered by pigeon-sites (which carries the templates) in a private
     // call holding no credential: the template's digest, no scripts, statics as they are.
     assert_eq!(BUILD_TOOL, super::sites_templates::BUILD_TOOL);
+    assert_eq!((t.template.as_str(), t.pin_key()), ("landing@1", "landing"));
+    let build_as =
+        |files: Vec<(String, Vec<u8>)>, commit: &str, template: &str, pin: Option<&str>| {
+            let request = build_request(&home.id, &files, commit, template, pin);
+            assert_eq!(request["instance"], json!(home.id));
+            assert_eq!(request["template"], json!(template));
+            built_from(&super::sites_templates::site_build(&request)?, template)
+        };
     let build = |files: Vec<(String, Vec<u8>)>, commit: &str, pin: Option<&str>| {
-        let request = build_request(&home.id, &files, commit, pin);
-        assert_eq!(request["instance"], json!(home.id));
-        built_from(&super::sites_templates::site_build(&request)?)
+        build_as(files, commit, "landing@1", pin)
     };
     let Build::Ready(built) = build(files.clone(), &commit, None).unwrap() else {
         panic!("the home content builds")
@@ -4549,6 +4570,47 @@ fn home_site_publishes_from_artifacts_with_a_minted_token() {
     let mut blog = files.clone();
     blog[0].1 = b"template = \"blog@1\"\n".to_vec();
     assert!(problems(build(blog, &commit, None).unwrap())[0].contains("only landing@1"));
+    // A record naming branding@1 builds the branding page (the repository's own `site/`), with
+    // its own pin; content and record must name the same template, and a template outside the
+    // home templates is refused.
+    let mut branding = files.clone();
+    branding[0].1 = br#"template = "branding@1"
+[site]
+title = "Example"
+description = "An example page."
+"#
+    .to_vec();
+    branding[1].1 = include_bytes!("../../site/content/index.toml").to_vec();
+    let Build::Ready(b) = build_as(branding.clone(), &commit, "branding@1", None).unwrap() else {
+        panic!("a branding page builds when the record names branding@1")
+    };
+    assert_eq!(
+        (b.template.as_str(), b.version.as_str()),
+        ("branding@1", pigeon_branding::VERSION)
+    );
+    assert_eq!(b.renderer_digest, pigeon_branding::renderer_digest());
+    assert!(
+        problems(build_as(branding.clone(), &commit, "branding@1", Some("=0.9.0")).unwrap())
+            .iter()
+            .any(|p| p.contains("pin allows none"))
+    );
+    assert!(
+        problems(build(branding.clone(), &commit, None).unwrap())[0]
+            .contains("record builds this site from landing@1, and template is \"branding@1\"")
+    );
+    assert!(
+        problems(build_as(files.clone(), &commit, "branding@1", None).unwrap())[0]
+            .contains("from branding@1, and template is \"landing@1\"")
+    );
+    assert!(build_as(branding.clone(), &commit, "blog@1", None).is_err());
+    let mut other = home.clone();
+    other.sites[0].template = Some("branding@1".into());
+    assert_eq!(validate(&other, &[], &rules), Vec::<String>::new());
+    let bt = target(&other, "pigeon.dev").unwrap();
+    assert_eq!(
+        (bt.template.as_str(), bt.pin_key()),
+        ("branding@1", "branding")
+    );
     assert!(
         problems(build(files[1..].to_vec(), &commit, None).unwrap())[0]
             .contains(".pigeon/site.toml")
@@ -4556,9 +4618,14 @@ fn home_site_publishes_from_artifacts_with_a_minted_token() {
     assert!(build(files.clone(), &commit, Some("not a pin")).is_err());
     assert!(build(files.clone(), "not a commit", None).is_err());
     // Core takes nothing from pigeon-sites but a landing@1 release of site paths.
-    let answer =
-        super::sites_templates::site_build(&build_request(&home.id, &files, &commit, None))
-            .unwrap();
+    let answer = super::sites_templates::site_build(&build_request(
+        &home.id,
+        &files,
+        &commit,
+        "landing@1",
+        None,
+    ))
+    .unwrap();
     for (field, value, why) in [
         ("template", json!("landing@2"), "Problems"),
         ("files", json!([["../x", "", "text/plain"]]), "bad path"),
@@ -4569,7 +4636,7 @@ fn home_site_publishes_from_artifacts_with_a_minted_token() {
     ] {
         let mut a = answer.clone();
         a[field] = value;
-        let got = format!("{:?}", built_from(&a));
+        let got = format!("{:?}", built_from(&a, "landing@1"));
         assert!(got.contains(why), "{field}: {got}");
     }
 

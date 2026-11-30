@@ -28,6 +28,7 @@ lol_html = { version = "2", default-features = false }
 pigeon-ai-agents = { path = "../ai-agents" }
 pigeon-blog = { path = "../blog" }
 pigeon-landing = { path = "../landing" }
+pigeon-branding = { path = "../branding" }
 pigeon-timeline = { path = "../timeline" }
 pigeon-email = { path = "../email" }
 pigeon-ingest-runner = { path = "../ingest-runner" }

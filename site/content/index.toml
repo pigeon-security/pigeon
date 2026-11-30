@@ -1,138 +1,175 @@
-# The home page. The example record's figures are invented, and the panel says so.
+# The pigeon.dev page: the hero, what pigeon does, and how it works (branding@1).
 
 [hero]
-pill = { text = "Invite only", tone = "accent" }
-title = "Find the pattern. Act with confidence."
-lede = "pigeon is a private workspace for making sense of money records. Bring in statements, receipts and messages you already have. pigeon lines them up by date, shows what repeats, and keeps a record you can rely on."
-fine = "Sign in with a passkey. pigeon is in a small private test; there is no public sign-up yet."
+wordmark = "pigeon"
+lines = ["It happened.", "Proof is in the"]
+# Typed one after another in an order shuffled per build; `last_word` always comes last.
+words = ["emails.", "photos.", "videos.", "voice recordings.", "bank statements.", "screenshots."]
+last_word = "uncertainty."
+# A newline is a line break on wide screens only.
+intro = [
+    "It probably felt normal at the time: numbers that never quite added up —\nquestions you learned not to ask — answers that always changed.",
+    "Take back what’s yours, starting with your timeline of what happened.",
+]
+status = "In private testing"
 
-[[hero.actions]]
-title = "Open console"
-link = "https://platform.pigeon.dev/app"
-style = "primary"
+[hero.contact]
+label = "Email to learn more"
+email = "hello@pigeon.dev"
+subject = "Learn more about Pigeon"
 
-[[hero.actions]]
-title = "How it works"
-link = "#how"
-style = "ghost"
+[features]
+label = "What pigeon does"
+title = "Built to make sense of the past"
 
-[example]
-label = "Example of a pattern pigeon finds"
-title = "Transfers after each deposit"
-pill = { text = "Pattern", tone = "info" }
-tag = "Example"
-columns = ["Date", "What", "Source", "Amount"]
-foot = "Each row links to its original file, unchanged."
-count = "5 of 21 rows"
+[[features.tiles]]
+title = "One schema, one timeline"
+text = "Every record, from every source, becomes the same shape and lands on one line, in order."
 
-[[example.facts]]
-term = "Times"
-value = "7"
+[features.tiles.visual]
+kind = "merge"
+label = "Three sources merging into one timeline"
+sources = ["statements", "emails", "messages"]
+caption = "one timeline"
 
-[[example.facts]]
-term = "Since"
-value = "Mar 2026"
+[[features.tiles]]
+title = "Any file, searchable"
+text = "Scans, photos, emails, chats, voice notes and spreadsheets are read, indexed and made searchable by what they say."
 
-[[example.facts]]
-term = "Total"
-value = "$2,940.00"
+[features.tiles.visual]
+kind = "search"
+query = "December 2023"
+matches = "1,635 matches"
+types = [
+    { label = "PDF", count = "428" },
+    { label = "IMG", count = "680" },
+    { label = "EML", count = "268" },
+    { label = "CSV", count = "97" },
+    { label = "TXT", count = "42" },
+    { label = "M4A", count = "120" },
+]
 
-[[example.rows]]
-date = "2026-09-01"
-what = "Paycheck in"
-detail = "Checking ··4417"
-source = "statement"
-amount = "+$1,850.00"
+[[features.tiles]]
+title = "Anomaly detection"
+text = "Spots what breaks from the usual: an amount, a day, a payee or a gap that doesn’t fit the pattern."
 
-[[example.rows]]
-date = "2026-09-01"
-what = "Transfer out"
-detail = "to ··0932, same day"
-source = "statement"
-amount = "−$420.00"
-highlight = true
+[features.tiles.visual]
+kind = "anomaly"
+label = "Monthly amounts with one outlier flagged"
+values = [400, 400, 410, 400, 395, 400, 2600, 400, 405, 400, 400, 400]
+note = "6.5× usual"
 
-[[example.rows]]
-date = "2026-10-01"
-what = "Paycheck in"
-detail = "Checking ··4417"
-source = "statement"
-amount = "+$1,850.00"
+[[features.tiles]]
+title = "Layering and skimming"
+text = "Follows money moved back and forth to blur where it came from, and shows what didn’t come back."
 
-[[example.rows]]
-date = "2026-10-02"
-what = "Transfer out"
-detail = "to ··0932, next day"
-source = "statement"
-amount = "−$420.00"
-highlight = true
+[features.tiles.visual]
+kind = "layering"
+label = "Money layered through accounts with part of it skimmed"
+lanes = ["yours", "joint", "theirs"]
+from = "$8,000"
+to = "$6,500"
+skimmed = "−$1,500"
 
-[[example.rows]]
-date = "2026-10-02"
-what = "Message mentions “the usual”"
-detail = "linked to the transfer above"
-source = "email"
+[[features.tiles]]
+title = "Audit log and reports"
+text = "Every file, change and share is logged. Reports cite each record back to its original."
 
-[[sections]]
-id = "how"
-label = "How it works"
-title = "Three steps, at your pace"
+[features.tiles.visual]
+kind = "log"
+entries = [
+    { time = "09:12", text = "Added 480 bank statements", status = "Completed", done = true },
+    { time = "09:14", text = "Added 36,184 emails", status = "Completed", done = true },
+    { time = "09:20", text = "Report exported", status = "Completed", done = true },
+    { time = "09:21", text = "Accountant access", status = "Granted" },
+]
 
-[[sections.steps]]
-title = "Bring it in"
-text = "Add bank statements, card exports, receipts and emails. pigeon keeps each original exactly as it arrived, with the date it was added."
+[[features.tiles]]
+title = "Privacy and security"
+text = "pigeon runs in a space that belongs to you. Nothing is copied out, and nothing changes without your say-so."
 
-[[sections.steps]]
-title = "See what repeats"
-text = "pigeon puts everything on one timeline and points out what recurs: the same payee, the same day, the same amount. You decide what matters."
+[features.tiles.visual]
+kind = "vault"
+title = "Your private space"
+chips = ["Passkey sign-in", "You approve changes", "Only you"]
 
-[[sections.steps]]
-title = "Keep a clear record"
-text = "Save what you find as a dated record with its sources attached, ready when you choose to share it with someone you trust."
+[steps]
+label = "How pigeon works"
+title = "Four steps"
 
-[[sections]]
-id = "private"
-heading_id = "priv-h"
-label = "Privacy"
-title = "Yours, and only yours"
+[[steps.items]]
+number = "0"
+title = "Set up your space"
+text = "Ask Claude, ChatGPT or Grok to set pigeon up. Say what you want in your own words, and it guides you through every step with clear instructions, explaining what each one does."
+wide = true
 
-[[sections.rows]]
-name = "Sign-in"
-text = "Passkeys on your own device. No passwords to guess or reset."
-status = { text = "Live", tone = "ok" }
+[steps.items.visual]
+kind = "setup"
+apps = ["Claude", "ChatGPT", "Grok"]
+more = "+ any MCP app"
+ask = "Can you start the pigeon.dev setup wizard?"
+checks = [
+    { title = "Runs in your own space", text = "Your own Cloudflare account" },
+    { title = "Only you have access", text = "Your files stay in your space, seen only by people or agents you invite" },
+]
+note = "Nothing happens without your permission."
 
-[[sections.rows]]
-name = "Approvals"
-text = "Anything that changes or shares your data waits for your passkey on that exact action."
-status = { text = "Live", tone = "ok" }
+[[steps.items]]
+number = "1"
+title = "Add your files"
+text = "Drag in statements, screenshots, emails and texts from any bank or app. Your originals are kept exactly as they were."
 
-[[sections.rows]]
-name = "Your own space"
-text = "Each person gets a separate instance. Nothing is pooled with anyone else’s."
-status = { text = "Live", tone = "ok" }
+[steps.items.visual]
+kind = "files"
+files = [
+    { type = "PDF", name = "Bank statement" },
+    { type = "IMG", name = "Screenshot" },
+    { type = "@", name = "Email" },
+    { type = "TXT", name = "Texts" },
+    { type = "M4A", name = "Voice memo" },
+    { type = "MP4", name = "Video" },
+    { type = "XLS", name = "Spreadsheet" },
+]
+caption = "Drop files here, or forward them"
 
-[[sections.rows]]
-name = "Originals"
-text = "Files are stored by their content and never edited, so a record can always be traced back."
-status = { text = "In testing", tone = "warn" }
+[[steps.items]]
+number = "2"
+title = "Ask questions"
+text = "Ask in plain words, in the AI chat you already use. Answers come with dates and sources you can check."
 
-[[sections.rows]]
-name = "Email in"
-text = "A private address per person for forwarding messages and receipts."
-status = { text = "Planned" }
+[steps.items.visual]
+kind = "chat"
+ask = "Which transfers or charges in 2023 look suspicious?"
+answer = "6 stand out, $15,236 in all"
+rows = [
+    { date = "14 Mar", text = "E-transfer to ··7781", amount = "$1,500", flags = ["new payee", "new device logged in"] },
+    { date = "19 Aug", text = "Joint account transfer out", amount = "$9,850", flags = ["routed through 5 accounts"] },
+    { date = "3 Oct", text = "Electronics store", amount = "$2,499", flags = ["card in your name", "not your shipping address"] },
+]
+more = "+3 more"
+checked_label = "Checked"
+checked = ["312 statements", "41 emails", "18 texts"]
+next = ["Compare with 2022 ›", "Add to a report ›"]
 
-[[sections]]
-id = "hood"
-label = "Under the hood"
-title = "Built in the open"
-text = "pigeon runs on Cloudflare Workers. Its architecture page is drawn from the deployed code on every release."
+[[steps.items]]
+number = "3"
+title = "Create reports"
+text = "Turn what you find into a dated report, with every piece of evidence numbered and attached, ready to print or share."
 
-[[sections.links]]
-title = "View architecture"
-link = "/architecture"
-
-[[sections.links]]
-title = "architecture.json"
-link = "/architecture.json"
-style = "ghost"
-mono = true
+[steps.items.visual]
+kind = "report"
+title = "Suspicious activity, 2023"
+tag = "PDF"
+rows = [
+    { date = "14 Mar 23", text = "New device logged in", ref = "1" },
+    { date = "14 Mar 23", text = "E-transfer to ··7781, $1,500, new payee", ref = "2" },
+    { date = "19 Aug 23", text = "Joint account transfer out, $9,850, routed through 5 accounts", ref = "2" },
+    { date = "3 Oct 23", text = "Electronics store, $2,499, card in your name", ref = "3" },
+    { date = "3 Oct 23", text = "Shipped to an address that isn’t yours", ref = "4" },
+]
+sources = [
+    { ref = "1", text = "Login alert email" },
+    { ref = "2", text = "Bank statements" },
+    { ref = "3", text = "Card statement" },
+    { ref = "4", text = "Order confirmation" },
+]

@@ -210,10 +210,18 @@ pub struct PlatformRef {
     pub host: String,
 }
 
-/// The one template a record may name for a site today: the landing page, which alone may
-/// serve the home instance's apex. The same as `pigeon_landing::TEMPLATE` (the smoke suite
-/// checks it), without depending on the template crate.
+/// The landing page's template. The same as `pigeon_landing::TEMPLATE` (the smoke suite checks
+/// it), without depending on the template crate.
 pub const LANDING_TEMPLATE: &str = "landing@1";
+
+/// The branding page's template (docs/plans/branding.md). The same as
+/// `pigeon_branding::TEMPLATE` (the smoke suite checks it), without depending on the template
+/// crate.
+pub const BRANDING_TEMPLATE: &str = "branding@1";
+
+/// The templates a record may name for a site today: the script-free one-page sites, which
+/// alone may serve the home instance's apex.
+pub const HOME_TEMPLATES: [&str; 2] = [LANDING_TEMPLATE, BRANDING_TEMPLATE];
 
 /// Which Cloudflare account an instance lives in.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -278,7 +286,7 @@ pub struct SiteRecord {
     /// Who may sign in when `auth` is set: user ids, or "site" for every site user of the host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
-    /// The template the site is built from, such as `landing@1` ([`LANDING_TEMPLATE`]). Absent
+    /// The template the site is built from, one of [`HOME_TEMPLATES`]. Absent
     /// when unset, so the digests of records without it do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -292,9 +300,12 @@ impl SiteRecord {
         })
     }
 
-    /// Whether the site is built from the landing template.
-    pub fn landing(&self) -> bool {
-        self.template.as_deref() == Some(LANDING_TEMPLATE)
+    /// Whether the site is built from one of [`HOME_TEMPLATES`]: a script-free page that may
+    /// serve the home instance's apex.
+    pub fn home_page(&self) -> bool {
+        self.template
+            .as_deref()
+            .is_some_and(|t| HOME_TEMPLATES.contains(&t))
     }
 }
 
@@ -725,7 +736,7 @@ pub fn is_apex(hostname: &str, rules: &Rules) -> bool {
 }
 
 /// The home instance's zone and domain targets may not name a platform-owned hostname, except
-/// the apex as a custom domain of a site built from the landing template: the platform's Worker
+/// the apex as a custom domain of a site built from one of [`HOME_TEMPLATES`]: the platform's Worker
 /// serves it, and the plan keeps it as it is.
 fn check_home_hosts(instance: &Instance, rules: &Rules, problems: &mut Vec<String>) {
     if instance.account != AccountRef::Home {
@@ -737,10 +748,10 @@ fn check_home_hosts(instance: &Instance, rules: &Rules, problems: &mut Vec<Strin
             let (Target::Zone { hostname, .. } | Target::Domain { hostname }) = target else {
                 continue;
             };
-            let landing_apex = site.landing()
+            let apex_page = site.home_page()
                 && matches!(target, Target::Domain { .. })
                 && is_apex(hostname, rules);
-            if !landing_apex && owned.contains(&hostname.to_ascii_lowercase()) {
+            if !apex_page && owned.contains(&hostname.to_ascii_lowercase()) {
                 problems.push(format!(
                     "The sites[{i}].targets[{j}].hostname \"{hostname}\" is the platform's own, and the home instance may not serve it."
                 ));
@@ -988,10 +999,10 @@ fn check_sites(
         }
         check_auth(&p, site, problems);
         if let Some(t) = &site.template
-            && t != LANDING_TEMPLATE
+            && !HOME_TEMPLATES.contains(&t.as_str())
         {
             problems.push(format!(
-                "The {p}.template \"{t}\" must be \"{LANDING_TEMPLATE}\", the one template a record names."
+                "The {p}.template \"{t}\" must be \"{LANDING_TEMPLATE}\" or \"{BRANDING_TEMPLATE}\", the templates a record names."
             ));
         }
         let mut previews = 0usize;
@@ -1228,15 +1239,15 @@ pub fn validate(instance: &Instance, others: &[Instance], rules: &Rules) -> Vec<
         }
         if instance.account == AccountRef::Home {
             // The home instance publishes from its Artifacts repository, with no GitHub App
-            // and no linked account, and only the landing template (instances/home_site.rs).
+            // and no linked account, and only a script-free page template (instances/home_site.rs).
             if !matches!(instance.repo, Some(RepoRef::Artifacts { .. })) {
                 problems.push(
                     "The home instance publishes from its Artifacts repository: set repo.kind to artifacts.".into(),
                 );
             }
-            if let Some(named) = named.filter(|n| !n.landing()) {
+            if let Some(named) = named.filter(|n| !n.home_page()) {
                 problems.push(format!(
-                    "The home instance publishes only the {LANDING_TEMPLATE} template, and site {} does not name it.",
+                    "The home instance publishes only the {LANDING_TEMPLATE} or {BRANDING_TEMPLATE} template, and site {} names neither.",
                     named.name
                 ));
             }

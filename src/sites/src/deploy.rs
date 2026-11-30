@@ -128,6 +128,8 @@ pub struct Pins {
     pub landing: Option<String>,
     /// The requirement on `timeline`, if set.
     pub timeline: Option<String>,
+    /// The requirement on `branding`, if set.
+    pub branding: Option<String>,
 }
 
 /// Reads [`Pins`] from an approved record, as core's `sites_scope` answers it. Pure.
@@ -138,6 +140,7 @@ pub fn pins(record: &Value) -> Pins {
         blog: get("blog"),
         landing: get("landing"),
         timeline: get("timeline"),
+        branding: get("branding"),
     }
 }
 
@@ -377,6 +380,8 @@ async fn publish(
         template_requirement(Template::Landing, pins.landing.as_deref()).map_err(bad)?;
     let timeline_pin =
         template_requirement(Template::Timeline, pins.timeline.as_deref()).map_err(bad)?;
+    let branding_pin =
+        template_requirement(Template::Branding, pins.branding.as_deref()).map_err(bad)?;
     let t = target(record, &env.var("ZONE")?.to_string()).map_err(bad)?;
 
     let credential = scoped_core(
@@ -435,6 +440,7 @@ async fn publish(
         Template::Blog => allows(blog_pin.as_ref(), v),
         Template::Landing => allows(landing_pin.as_ref(), v),
         Template::Timeline => allows(timeline_pin.as_ref(), v),
+        Template::Branding => allows(branding_pin.as_ref(), v),
     };
     let out = match templates::render(&parts, &pinned) {
         Ok(o) => o,

@@ -12,6 +12,7 @@ Each crate lives in `src/<name>` (see `members` in `Cargo.toml`).
 - `src/platform`: pigeon-platform: the one Worker, hosting pigeon's capabilities. It answers `/health` and the
 - `src/blog`: The `blog` template and its renderer: a consumer repository (`.pigeon/site.toml`,
 - `src/landing`: The `landing` template and its renderer, a peer of `blog` (docs/plans/platform-self-hosting.md,
+- `src/branding`: The `branding` template and its renderer, a peer of `landing` (docs/plans/branding.md): a
 - `src/timeline`: The timeline: a reusable renderer for dated things on one vertical spine, and the
 - `src/email`: The email message schema and a parser from raw MIME.
 - `src/sites`: pigeon-sites: the sites Worker (docs/plans/workers-split.md). It renders consumer
@@ -35,9 +36,9 @@ From `ci/workers.toml` and each Worker's `wrangler.toml`. "Links" lists every
 workspace crate the Worker crate pulls in, directly or not.
 
 - `core`: script `pigeon-platform`, crate `src/platform`, config `src/platform/wrangler.toml`
-  - links: `src/ai-agents`, `src/blog`, `src/capabilities`, `src/ci`, `src/cloud`, `src/contract`, `src/core`, `src/email`, `src/ingest`, `src/ingest-runner`, `src/landing`, `src/models`, `src/proxies`, `src/timeline`
+  - links: `src/ai-agents`, `src/blog`, `src/branding`, `src/capabilities`, `src/ci`, `src/cloud`, `src/contract`, `src/core`, `src/email`, `src/ingest`, `src/ingest-runner`, `src/landing`, `src/models`, `src/proxies`, `src/timeline`
 - `sites`: script `pigeon-sites`, crate `src/sites`, config `src/sites/wrangler.toml`
-  - links: `src/blog`, `src/contract`, `src/core`, `src/landing`, `src/timeline`
+  - links: `src/blog`, `src/branding`, `src/contract`, `src/core`, `src/landing`, `src/timeline`
 - `model-gateway`: script `pigeon-model-gateway`, crate `src/model-gateway`, config `src/model-gateway/wrangler.toml`
   - links: `src/contract`, `src/core`, `src/models`
 - `ci-gateway`: script `pigeon-ci-gateway`, crate `src/ci-gateway`, config `src/ci-gateway/wrangler.toml`

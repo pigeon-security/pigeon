@@ -1,12 +1,13 @@
 //! Template dispatch: which template renders a repository, chosen by the prefix of
 //! `.pigeon/site.toml`'s `template` (`blog@1` and `blog@2` are [`Template::Blog`], `landing@1` is
-//! [`Template::Landing`], `timeline@1` is [`Template::Timeline`]), and one rendering path for
-//! all, used by `site_render` and `site_deploy`. Each template is its own crate
-//! ([`pigeon_blog`], [`pigeon_landing`], [`pigeon_timeline`]) with its own versions, pin and
-//! renderer digest.
+//! [`Template::Landing`], `timeline@1` is [`Template::Timeline`], `branding@1` is
+//! [`Template::Branding`]), and one rendering path for all, used by `site_render` and
+//! `site_deploy`. Each template is its own crate ([`pigeon_blog`], [`pigeon_landing`],
+//! [`pigeon_timeline`], [`pigeon_branding`]) with its own versions, pin and renderer digest.
 //!
-//! Anything that does not name `landing@…` or `timeline@…` goes to the blog renderer exactly as
-//! before, so a blog site, and every problem the blog renderer reports, is unchanged.
+//! Anything that does not name `landing@…`, `timeline@…` or `branding@…` goes to the blog
+//! renderer exactly as before, so a blog site, and every problem the blog renderer reports, is
+//! unchanged.
 //!
 //! Pure, and free of `crate::` paths, so the smoke suite compiles this file natively.
 
@@ -24,6 +25,8 @@ pub enum Template {
     Landing,
     /// `timeline@N`: [`pigeon_timeline`].
     Timeline,
+    /// `branding@N`: [`pigeon_branding`].
+    Branding,
 }
 
 impl Template {
@@ -34,12 +37,14 @@ impl Template {
             Template::Blog => "blog",
             Template::Landing => "landing",
             Template::Timeline => "timeline",
+            Template::Branding => "branding",
         }
     }
 
-    /// The template `site_toml` names. Only a `template` starting `landing@` is the landing and
-    /// only one starting `timeline@` the timeline; everything else, an unreadable file included,
-    /// is the blog, which reports its own problems.
+    /// The template `site_toml` names. Only a `template` starting `landing@` is the landing,
+    /// only one starting `timeline@` the timeline and only one starting `branding@` the
+    /// branding page; everything else, an unreadable file included, is the blog, which reports
+    /// its own problems.
     pub fn of(site_toml: &str) -> Template {
         let named = toml::from_str::<toml::Table>(site_toml)
             .ok()
@@ -47,6 +52,7 @@ impl Template {
         match named.as_deref().and_then(|n| n.split_once('@')) {
             Some(("landing", _)) => Template::Landing,
             Some(("timeline", _)) => Template::Timeline,
+            Some(("branding", _)) => Template::Branding,
             _ => Template::Blog,
         }
     }
@@ -57,6 +63,7 @@ impl Template {
             Template::Blog => pigeon_blog::renderer_digest(),
             Template::Landing => pigeon_landing::renderer_digest(),
             Template::Timeline => pigeon_timeline::renderer_digest(),
+            Template::Branding => pigeon_branding::renderer_digest(),
         }
     }
 }
@@ -70,7 +77,7 @@ pub struct Parts {
     pub posts: Vec<(String, String)>,
     /// `content/pages/*.md`: file name and text.
     pub pages: Vec<(String, String)>,
-    /// `content/index.toml` (landing).
+    /// `content/index.toml` (landing, branding).
     pub index: Option<String>,
     /// `content/timeline.toml` (timeline; blog@2's optional tracks beside its posts).
     pub timeline: Option<String>,
@@ -214,6 +221,36 @@ pub fn render(
                         .collect()
                 })
         }
+        Template::Branding => {
+            let input = pigeon_branding::Input {
+                site_toml: parts.site_toml.clone(),
+                index: parts.index.clone(),
+                statics: parts.statics.clone(),
+                commit: parts.commit.clone(),
+            };
+            pigeon_branding::render_pinned(&input, &|v| allows(kind, v))
+                .map(|o| Rendered {
+                    kind,
+                    files: o.files,
+                    statics: o.statics,
+                    template: o.template,
+                    version: o.version,
+                    digest: o.digest,
+                    renderer_digest: kind.renderer_digest(),
+                })
+                .map_err(|ps| {
+                    ps.into_iter()
+                        .map(|p| Problem {
+                            // The line, when known, leads the message: `line 12: …`.
+                            message: match p.line {
+                                Some(l) => format!("line {l}: {}", p.message),
+                                None => p.message,
+                            },
+                            file: p.file,
+                        })
+                        .collect()
+                })
+        }
     };
     let mut rendered = outcome?;
     mount::apply(&mut rendered, &parts.base_url).map_err(|problem| vec![problem])?;
@@ -285,6 +322,20 @@ pub fn split(files: Vec<(String, Vec<u8>)>) -> Result<Split, String> {
                 statics: s.statics,
             }
         }
+        Template::Branding => {
+            let s = pigeon_branding::repo::split(files)?;
+            let parts = Parts {
+                site_toml: s.site_toml.clone().unwrap_or_default(),
+                index: s.index,
+                statics: s.statics.iter().map(|(p, _)| p.clone()).collect(),
+                ..Parts::default()
+            };
+            Split {
+                has_site_toml: s.site_toml.is_some(),
+                parts,
+                statics: s.statics,
+            }
+        }
         Template::Timeline => {
             let s = pigeon_timeline::repo::split(files)?;
             let parts = Parts {
@@ -313,13 +364,19 @@ pub struct Release {
     pub renderer_digest: String,
 }
 
-/// Renders a content root's `files` (paths relative to it) at `commit` as a release of the
-/// landing template alone, at the newest carried version `allows` accepts: the home instance's
-/// site (docs/plans/platform-self-hosting.md, L3). Anything else, a blog among it, is a problem,
-/// never a release.
-pub fn landing_release(
+/// The templates the home instance's apex may be built from: the landing page and the
+/// branding page, both script-free (docs/plans/platform-self-hosting.md, docs/plans/branding.md).
+pub const HOME_TEMPLATES: [&str; 2] = [pigeon_landing::TEMPLATE, pigeon_branding::TEMPLATE];
+
+/// Renders a content root's `files` (paths relative to it) at `commit` as a release of one of
+/// [`HOME_TEMPLATES`], at the newest carried version `allows` accepts: the home instance's site
+/// (docs/plans/platform-self-hosting.md, L3). When `expected` is set (the template the
+/// instance's record names), `site.toml` must name exactly it. Anything else, a blog among it,
+/// is a problem, never a release.
+pub fn home_release(
     files: Vec<(String, Vec<u8>)>,
     commit: &str,
+    expected: Option<&str>,
     allows: &dyn Fn(&str) -> bool,
 ) -> Result<Release, Vec<String>> {
     let s = split(files).map_err(|e| vec![e])?;
@@ -328,21 +385,30 @@ pub fn landing_release(
             ".pigeon/site.toml: the content root has none; the site is built from it".into(),
         ]);
     }
-    if Template::of(&s.parts.site_toml) != Template::Landing {
+    let kind = Template::of(&s.parts.site_toml);
+    let named = toml::from_str::<toml::Table>(&s.parts.site_toml)
+        .ok()
+        .and_then(|t| t.get("template")?.as_str().map(str::to_string))
+        .unwrap_or_default();
+    if !matches!(kind, Template::Landing | Template::Branding) {
         return Err(vec![format!(
-            ".pigeon/site.toml: only {} is published here; set template = \"{}\"",
-            pigeon_landing::TEMPLATE,
-            pigeon_landing::TEMPLATE
+            ".pigeon/site.toml: only {} is published here; set template to one of them",
+            HOME_TEMPLATES.join(" or ")
+        )]);
+    }
+    if let Some(expected) = expected
+        && named != expected
+    {
+        return Err(vec![format!(
+            ".pigeon/site.toml: the instance's record builds this site from {expected}, and template is \"{named}\"; change one to match the other"
         )]);
     }
     let parts = Parts {
         commit: commit.chars().take(7).collect(),
         ..s.parts
     };
-    let out = render(&parts, &|template, v| {
-        template == Template::Landing && allows(v)
-    })
-    .map_err(|ps| ps.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+    let out = render(&parts, &|template, v| template == kind && allows(v))
+        .map_err(|ps| ps.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     let mut files: Vec<(String, Vec<u8>, String)> = out
         .files
         .into_iter()
@@ -366,7 +432,8 @@ pub fn landing_release(
 pub const BUILD_TOOL: &str = "site_build";
 
 /// [`BUILD_TOOL`]'s answer to `args` (`files`: `[path, base64url]` pairs relative to the content
-/// root, `commit`, and the `landing` pin when the record holds one): `{"built": true, …, files:
+/// root, `commit`, the `template` the record names when it names one, and the record's pin on
+/// that template when it holds one): `{"built": true, …, files:
 /// [[path, base64url, content type]]}`, or `{"built": false, "problems": […]}`. Nothing is read
 /// or written; an argument that is not as described is an error.
 pub fn site_build(args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -379,9 +446,19 @@ pub fn site_build(args: &serde_json::Value) -> Result<serde_json::Value, String>
     let pin = match &args["pin"] {
         serde_json::Value::Null => None,
         serde_json::Value::String(p) => {
-            Some(Requirement::parse(p).map_err(|e| format!("the landing pin `{p}`: {e}"))?)
+            Some(Requirement::parse(p).map_err(|e| format!("the template pin `{p}`: {e}"))?)
         }
         _ => return Err("`pin` must be a version requirement".into()),
+    };
+    let expected = match &args["template"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(t) if HOME_TEMPLATES.contains(&t.as_str()) => Some(t.as_str()),
+        _ => {
+            return Err(format!(
+                "`template` must be one of {}",
+                HOME_TEMPLATES.join(", ")
+            ));
+        }
     };
     let mut files = Vec::new();
     for pair in args["files"].as_array().ok_or("`files` is required")? {
@@ -395,7 +472,7 @@ pub fn site_build(args: &serde_json::Value) -> Result<serde_json::Value, String>
         pin.as_ref()
             .is_none_or(|r| Version::parse(v).is_ok_and(|v| r.matches(&v)))
     };
-    Ok(match landing_release(files, commit, &allows) {
+    Ok(match home_release(files, commit, expected, &allows) {
         Ok(r) => serde_json::json!({
             "built": true,
             "template": r.template,

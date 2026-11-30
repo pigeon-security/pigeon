@@ -2349,11 +2349,12 @@ fn global_ci_reads_keep_their_instance_targeting() {
     assert!(global_send(gateway, "ci", true, "ci_jobs", &read, Some(&disabled)).is_err());
 }
 
-/// The home landing's content (`site/`), as the landing renderer reads it.
+/// The former home landing's content (`tests/smoke/fixtures/landing/`, what `site/` held before
+/// it moved to `branding@1`), as the landing renderer reads it.
 fn landing_site() -> pigeon_landing::Input {
     pigeon_landing::Input {
-        site_toml: include_str!("../../site/.pigeon/site.toml").into(),
-        index: Some(include_str!("../../site/content/index.toml").into()),
+        site_toml: include_str!("fixtures/landing/site.toml").into(),
+        index: Some(include_str!("fixtures/landing/index.toml").into()),
         commit: "abc1234".into(),
         ..pigeon_landing::Input::default()
     }
@@ -2375,7 +2376,7 @@ fn event_handlers(html: &str) -> Vec<String> {
     found
 }
 
-/// The pigeon.dev landing page as `landing@1` content (`site/`): it renders the shipped home
+/// The former pigeon.dev landing page as `landing@1` content (the fixture): it renders the shipped home
 /// page's copy, the same `<main>` as `pigeon_core::home` byte for byte, with the same
 /// stylesheet and images, no scripts and no event handlers, and nothing but a money-records
 /// workspace.
@@ -2451,8 +2452,8 @@ fn landing_template_renders_the_home_landing() {
         }
     }
     for source in [
-        include_str!("../../site/.pigeon/site.toml"),
-        include_str!("../../site/content/index.toml"),
+        include_str!("fixtures/landing/site.toml"),
+        include_str!("fixtures/landing/index.toml"),
     ] {
         for word in words {
             assert!(!source.to_lowercase().contains(word), "{word}");
@@ -2615,6 +2616,411 @@ fn landing_template_problems_and_pages() {
     assert!(about.contains("<a href=\"https://platform.pigeon.dev/app\">Console</a>"));
     assert_eq!(out.statics, ["robots.txt"]);
     assert_eq!(render(&paged), render(&paged), "pure");
+}
+
+/// The pigeon.dev page as `branding@1` content (the repository's own `site/`).
+fn branding_site(commit: &str) -> pigeon_branding::Input {
+    pigeon_branding::Input {
+        site_toml: include_str!("../../site/.pigeon/site.toml").into(),
+        index: Some(include_str!("../../site/content/index.toml").into()),
+        commit: commit.into(),
+        ..pigeon_branding::Input::default()
+    }
+}
+
+/// A small fictional `branding@1` page: one tile and one step of each kind it names.
+fn branding_example() -> pigeon_branding::Input {
+    pigeon_branding::Input {
+        site_toml: r#"template = "branding@1"
+[site]
+title = "Example"
+description = "An example page."
+[footer]
+text = "© 2026 Example Co."
+alternate = "© 2026 Example Co., a fictional company"
+link = { title = "example.com", url = "https://example.com" }
+"#
+        .into(),
+        index: Some(
+            r#"[hero]
+wordmark = "example"
+lines = ["Line one.", "Line two"]
+words = ["apples.", "pears.", "plums."]
+last_word = "figs."
+intro = ["First part —\nsecond part.", "Second paragraph."]
+status = "In testing"
+contact = { label = "Write to us", email = "hi@example.com", subject = "Hello there" }
+
+[features]
+label = "What it does"
+title = "Tiles"
+
+[[features.tiles]]
+title = "Merge"
+text = "Lines merge."
+visual = { kind = "merge", label = "Two lines merging", sources = ["one", "two"], caption = "merged" }
+
+[[features.tiles]]
+title = "Bars"
+text = "One bar stands out."
+visual = { kind = "anomaly", label = "Bars", values = [1, 1, 9, 1], note = "9× usual" }
+
+[steps]
+label = "How"
+title = "Two steps"
+
+[[steps.items]]
+number = "1"
+title = "Files"
+text = "Add files."
+visual = { kind = "files", files = [{ type = "PDF", name = "A file" }], caption = "Drop here" }
+
+[[steps.items]]
+number = "2"
+title = "Report"
+text = "Make a report."
+visual = { kind = "report", title = "A report", rows = [{ date = "1 Jan", text = "A row", ref = "1" }], sources = [{ ref = "1", text = "A source" }] }
+"#
+            .into(),
+        ),
+        commit: "abc1234".into(),
+        ..pigeon_branding::Input::default()
+    }
+}
+
+/// The pigeon.dev page as `branding@1` (`site/`): the mockup's parts and copy, the typed words
+/// shuffled per commit with the last word always last, the moving dots as SVG, and no script
+/// anywhere: every file passes the checks core applies when it serves the apex
+/// (`site_publish::scriptless`), under a CSP that allows inline styles and no script.
+#[test]
+fn branding_template_renders_the_pigeon_dev_page() {
+    use pigeon_core::site_publish::{is_script_type, scriptless};
+
+    let out = pigeon_branding::render(&branding_site("abc1234")).expect("site/ renders");
+    assert_eq!((out.template, out.version), ("branding@1", "1.0.0"));
+    assert_eq!(out.digest, pigeon_branding::digest());
+    assert_eq!(
+        out.files.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "404.html",
+            "apple-touch-icon.png",
+            "assets/branding.css",
+            "favicon-32.png",
+            "index.html",
+            "mark/head.webp"
+        ]
+    );
+    let text = |p: &str| String::from_utf8(out.files[p].0.clone()).unwrap();
+    let index = text("index.html");
+    for copy in [
+        "<span class=\"pmark\"><img src=\"/mark/head.webp\" alt=\"\"",
+        "<span class=\"wm\">pigeon</span>",
+        "<span class=\"l1\">It happened.</span><br>Proof is in the <span class=\"mbr\"></span><span class=\"slot\">",
+        "<br class=\"wbr\">questions you learned not to ask",
+        "<span class=\"bio2\">Take back what’s yours, starting with your timeline of what happened.</span>",
+        "<span class=\"invite\">In private testing</span><span class=\"sep\" aria-hidden=\"true\">•</span>",
+        "<a class=\"btn mail\" href=\"mailto:hello@pigeon.dev?subject=Learn%20more%20about%20Pigeon\">Email to learn more <span class=\"addr\">hello@pigeon.dev</span></a>",
+        "<h2 id=\"feats-h\">Built to make sense of the past</h2>",
+        "<h3>One schema, one timeline</h3>",
+        "<h3>Any file, searchable</h3>",
+        "<h3>Anomaly detection</h3>",
+        "<rect class=\"bar hot\"",
+        "<h3>Layering and skimming</h3>",
+        "<h3>Audit log and reports</h3>",
+        "<h3>Privacy and security</h3>",
+        "<h2 id=\"how-h\">Four steps</h2>",
+        "<div class=\"step0\"><span class=\"num\">0</span>",
+        "<span class=\"any\">+ any MCP app</span>",
+        "<ol class=\"steps3\" style=\"--n:3\">",
+        "<span class=\"f\"><i>M4A</i>Voice memo</span>",
+        "<b>6 stand out, $15,236 in all</b>",
+        "<div class=\"mr\"><span>3 Oct 23</span>Shipped to an address that isn’t yours<sup>4</sup></div>",
+        "<input type=\"checkbox\" id=\"who\" class=\"who\"><label for=\"who\" class=\"copy\">",
+        "<a class=\"ext\" href=\"https://noisypigeon.com\" target=\"_blank\" rel=\"noopener\">noisypigeon.com",
+        "<svg class=\"pin\" aria-hidden=\"true\"",
+        "<animateMotion ",
+    ] {
+        assert!(index.contains(copy), "{copy}");
+    }
+    // The typed words: each once in the slot's sizing stack, in a shuffled order that ends with
+    // the last word, with one keyframes rule per word in the page's own <style>.
+    let words = [
+        "emails.",
+        "photos.",
+        "videos.",
+        "voice recordings.",
+        "bank statements.",
+        "screenshots.",
+    ];
+    let order = |html: &str| -> Vec<String> {
+        html.split("<em class=\"z\">")
+            .skip(1)
+            .map(|s| s.split("</em>").next().unwrap().to_string())
+            .collect()
+    };
+    let typed = order(&index);
+    assert_eq!(typed.len(), 7);
+    assert_eq!(typed[6], "uncertainty.");
+    let mut head = typed[..6].to_vec();
+    head.sort();
+    let mut want = words.map(String::from).to_vec();
+    want.sort();
+    assert_eq!(head, want);
+    assert_eq!(index.matches("@keyframes t").count(), 7);
+    assert!(index.contains("<span class=\"sr\">"));
+    // Pure, and seeded by the content and the commit: the same commit renders the same bytes,
+    // another reorders the words and redraws the dots, and nothing else changes.
+    assert_eq!(
+        pigeon_branding::render(&branding_site("abc1234")).unwrap(),
+        out
+    );
+    let orders: std::collections::BTreeSet<Vec<String>> = ["1", "2", "3", "4", "5", "6"]
+        .iter()
+        .map(|c| {
+            let o = pigeon_branding::render(&branding_site(c)).unwrap();
+            assert_eq!(
+                o.files["assets/branding.css"],
+                out.files["assets/branding.css"]
+            );
+            order(&String::from_utf8(o.files["index.html"].0.clone()).unwrap())
+        })
+        .collect();
+    assert!(orders.len() > 1, "the order follows the commit");
+    assert!(orders.iter().all(|o| o[6] == "uncertainty."));
+    // Motion is CSS and SVG, and stops when motion is reduced.
+    let css = text("assets/branding.css");
+    assert!(
+        css.contains("@media (prefers-reduced-motion: reduce) { .mast .pin { display: none; } }")
+    );
+    assert!(css.contains(".head .w { animation: none !important; }"));
+    assert!(index.contains("<link rel=\"stylesheet\" href=\"/assets/branding.css?v="));
+    // No script, ever: core's serve-time check passes every file, the CSP the apex sends has no
+    // script-src and allows what the page uses (its stylesheet, its <style>, its images), and
+    // nothing is loaded from elsewhere.
+    let csp = pigeon_core::home::CSP;
+    assert!(csp.contains("default-src 'none'") && !csp.contains("script-src"));
+    assert!(csp.contains("style-src 'self' 'unsafe-inline'") && csp.contains("img-src 'self'"));
+    for (path, (bytes, kind)) in &out.files {
+        assert!(!is_script_type(kind), "{path}");
+        assert!(scriptless(kind, bytes), "{path} is not script-free");
+        if kind.starts_with("text/") {
+            let body = String::from_utf8(bytes.clone()).unwrap();
+            let lower = body.to_lowercase();
+            assert!(!lower.contains("<script"), "{path}");
+            assert!(!lower.contains("javascript:"), "{path}");
+            assert_eq!(event_handlers(&body), Vec::<String>::new(), "{path}");
+            assert!(
+                !lower.contains("src=\"http") && !lower.contains("url(http"),
+                "{path}"
+            );
+            assert!(
+                !lower.contains("@import") && !lower.contains("@font-face"),
+                "{path}"
+            );
+        }
+    }
+    assert!(text("404.html").contains("Page not found"));
+}
+
+/// The fictional example renders each kind it names; and what `branding` refuses, with the
+/// file and line: unknown keys and kinds, a picture it cannot draw, wide steps after narrow
+/// ones, bad links and addresses, a missing page, uncarried majors and pins that allow
+/// nothing, and static files the template generates.
+#[test]
+fn branding_template_problems() {
+    use pigeon_branding::{Problem, render, render_pinned};
+
+    let out = render(&branding_example()).expect("the example renders");
+    let index = String::from_utf8(out.files["index.html"].0.clone()).unwrap();
+    for copy in [
+        "href=\"mailto:hi@example.com?subject=Hello%20there\"",
+        "First part —<br class=\"wbr\">second part.",
+        "<text class=\"fl\" x=\"8\" y=\"13\">one</text>",
+        "<text class=\"fl o\"",
+        "<span class=\"f\"><i>PDF</i>A file</span>",
+        "<span><sup>1</sup>A source</span>",
+        "<span class=\"t1\">© 2026 Example Co.</span><span class=\"t2\">© 2026 Example Co., a fictional company</span>",
+    ] {
+        assert!(index.contains(copy), "{copy}");
+    }
+    assert!(!index.contains("class=\"step0\""), "no wide step");
+
+    let problems = |input: &pigeon_branding::Input| -> Vec<String> {
+        render(input)
+            .expect_err("refused")
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    let with_index = |f: &dyn Fn(&str) -> String| {
+        let mut i = branding_example();
+        i.index = Some(f(i.index.as_deref().unwrap()));
+        i
+    };
+    let one = |input: &pigeon_branding::Input, want: &str| {
+        let got = problems(input);
+        assert!(got.iter().any(|p| p.contains(want)), "{want}: {got:?}");
+    };
+    one(
+        &with_index(&|s| s.replace("wordmark = ", "colour = \"red\"\nwordmark = ")),
+        "content/index.toml:2: unknown field `colour`",
+    );
+    one(
+        &with_index(&|s| s.replace("kind = \"merge\"", "kind = \"pie\"")),
+        "content/index.toml:17: unknown variant `pie`",
+    );
+    one(
+        &with_index(&|s| s.replace("sources = [\"one\", \"two\"]", "sources = []")),
+        "content/index.toml:14: a merge picture has one to four `sources`",
+    );
+    one(
+        &with_index(&|s| s.replace("ref = \"1\" }], sources", "ref = \"9\" }], sources")),
+        "a report row refers to `9`, which no source names",
+    );
+    one(
+        &with_index(&|s| s.replace("title = \"Report\"", "title = \"Report\"\nwide = true")),
+        "step `2` is wide after a step that is not: put wide steps first",
+    );
+    one(
+        &with_index(&|s| s.replace("hi@example.com", "hi@example.com?bcc=x")),
+        "[hero.contact] `email`",
+    );
+    one(
+        &with_index(&|s| s.replace("values = [1, 1, 9, 1]", "values = [1, -1]")),
+        "`values` are zero or more",
+    );
+    let mut bad_link = branding_example();
+    bad_link.site_toml = bad_link
+        .site_toml
+        .replace("https://example.com", "javascript:alert(1)");
+    one(
+        &bad_link,
+        ".pigeon/site.toml: [footer] link `example.com` goes to `javascript:alert(1)`",
+    );
+    let mut extra = branding_example();
+    extra.site_toml.push_str("theme = \"dark\"\n");
+    one(&extra, ".pigeon/site.toml:");
+    let mut none = branding_example();
+    none.index = None;
+    assert_eq!(
+        render(&none).unwrap_err(),
+        [Problem {
+            file: "content/index.toml".into(),
+            line: None,
+            message: "the page is missing: add content/index.toml".into(),
+        }]
+    );
+    let mut landing = branding_example();
+    landing.site_toml = landing.site_toml.replace("branding@1", "landing@1");
+    one(&landing, "is not a branding template; name branding@1");
+    let mut two = branding_example();
+    two.site_toml = two.site_toml.replace("branding@1", "branding@2");
+    one(&two, "this pigeon carries no branding@2");
+    let got: Vec<String> = render_pinned(&branding_example(), &|v| v == "0.9.0")
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(got[0].contains("carries branding@1 versions 1.0.0; the instance's pin allows none"));
+    let mut clash = branding_example();
+    clash.statics = ["index.html".to_string(), "robots.txt".to_string()].into();
+    one(
+        &clash,
+        "static/index.html: /index.html is generated by branding@1",
+    );
+
+    // pigeon-sites dispatches `branding@…` to it, from a repository's files, with its pin and
+    // the line leading the message.
+    use crate::sites_templates::{Parts, Template, render as dispatch, split};
+    assert_eq!(
+        Template::of("template = \"branding@1\"\n"),
+        Template::Branding
+    );
+    assert_eq!(Template::Branding.component(), "branding");
+    let ex = branding_example();
+    let s = split(vec![
+        (
+            ".pigeon/site.toml".into(),
+            ex.site_toml.clone().into_bytes(),
+        ),
+        (
+            "content/index.toml".into(),
+            ex.index.clone().unwrap().into_bytes(),
+        ),
+        ("content/pages/a.md".into(), b"ignored".to_vec()),
+        ("static/robots.txt".into(), b"User-agent: *\n".to_vec()),
+    ])
+    .unwrap();
+    let parts = Parts {
+        commit: "abc1234".into(),
+        ..s.parts
+    };
+    let got = dispatch(&parts, &|t, v| t == Template::Branding && v == "1.0.0").unwrap();
+    assert_eq!((got.kind, got.template), (Template::Branding, "branding@1"));
+    assert_eq!(got.renderer_digest, pigeon_branding::renderer_digest());
+    assert_eq!(got.statics, ["robots.txt"]);
+    let refused = dispatch(
+        &Parts {
+            index: Some(
+                ex.index
+                    .clone()
+                    .unwrap()
+                    .replace("wordmark = ", "x = 1\nwordmark = "),
+            ),
+            ..parts.clone()
+        },
+        &|_, _| true,
+    )
+    .unwrap_err();
+    assert!(
+        refused[0]
+            .to_string()
+            .starts_with("content/index.toml: line 2: unknown field `x`"),
+        "{refused:?}"
+    );
+}
+
+/// `branding@1`'s digest covers its stylesheet and images, and is tied to its version here: a
+/// change to either is a new template version with a changelog line, then a new digest below.
+#[test]
+fn branding_template_digest_tied_to_version() {
+    use pigeon_core::versions::{Component, Entry, Kind};
+
+    let pinned = [(
+        "1.0.0",
+        "fe703d2bd818214a8d5dfeba00cb31edf3c03552bb0798a42e931ad1d58d5412",
+    )];
+    assert_eq!(pigeon_branding::TEMPLATES.len(), pinned.len());
+    for (t, (version, digest)) in pigeon_branding::TEMPLATES.iter().zip(pinned) {
+        assert_eq!(t.version, version);
+        assert_eq!(
+            pigeon_branding::template_digest(t),
+            digest,
+            "branding@{} {version} changed its stylesheet or images: add a version and a \
+             CHANGELOG line in src/branding/src/lib.rs, then pin its digest here",
+            t.major
+        );
+    }
+    assert_ne!(
+        pigeon_branding::renderer_digest(),
+        pigeon_landing::renderer_digest()
+    );
+    let serves: Vec<&str> = pigeon_branding::TEMPLATES
+        .iter()
+        .map(|t| t.version)
+        .collect();
+    let mut c = Component::new("branding", Kind::Template, serves[0]).serving(&serves);
+    c.changelog = pigeon_branding::CHANGELOG
+        .iter()
+        .map(|e| Entry {
+            version: e.version.into(),
+            breaking: e.breaking,
+            summary: e.summary.into(),
+            migration: e.migration.map(str::to_string),
+        })
+        .collect();
+    assert_eq!(c.problems(), Vec::<String>::new());
+    assert_eq!(c.version.to_string(), pigeon_branding::VERSION);
 }
 
 /// pigeon-sites dispatches on `site.toml`'s `template` prefix: `landing@…` to the landing

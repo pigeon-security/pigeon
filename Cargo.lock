@@ -1088,6 +1088,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pigeon-branding"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "pigeon-capabilities"
 version = "0.1.0"
 dependencies = [
@@ -1097,6 +1106,7 @@ dependencies = [
  "p256",
  "pigeon-ai-agents",
  "pigeon-blog",
+ "pigeon-branding",
  "pigeon-ci",
  "pigeon-cloud",
  "pigeon-contract",
@@ -1320,6 +1330,7 @@ version = "0.1.0"
 dependencies = [
  "lol_html",
  "pigeon-blog",
+ "pigeon-branding",
  "pigeon-contract",
  "pigeon-core",
  "pigeon-landing",
