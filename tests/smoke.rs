@@ -153,6 +153,9 @@ mod sites_templates;
 /// Shared-account Sites plan and ownership isolation.
 #[path = "smoke/tenancy.rs"]
 mod tenancy;
+/// Exact provider identity and mail evidence before an in-place tenancy conversion.
+#[path = "smoke/tenancy_evidence.rs"]
+mod tenancy_evidence;
 
 /// A number in `v`, or NaN when it is none.
 fn num_of(v: &Value) -> f64 {
