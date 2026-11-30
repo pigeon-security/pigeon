@@ -13,6 +13,9 @@ use super::{
 };
 use crate::users::directory;
 
+pub(crate) mod conversion;
+pub mod evidence;
+
 pub const ADMIT: &str = "shared-sites-admit";
 pub const STATUS: &str = "shared_sites_status";
 pub const MEMBERSHIP_SCOPE: &str = "shared Sites admission";
@@ -102,6 +105,16 @@ pub struct Active {
     pub token: String,
 }
 
+/// The evidence and versions verified when a dedicated account was converted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adoption {
+    pub linked_ms: i64,
+    pub ledger_digest: String,
+    pub evidence_digest: String,
+    pub converted_ms: i64,
+}
+
 /// The previously dedicated instance whose applied footprint can be maintained in the account.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +126,10 @@ pub struct Incumbent {
     pub publisher_mint: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<super::data_ingest_runtime::Ownership>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption: Option<Adoption>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub zones: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -302,6 +319,8 @@ impl Group {
             resources,
             publisher_mint,
             runtime,
+            adoption: None,
+            zones: BTreeSet::new(),
         });
         Ok(group)
     }
@@ -310,6 +329,16 @@ impl Group {
         self.incumbent
             .as_ref()
             .is_some_and(|incumbent| incumbent.instance == instance)
+    }
+
+    pub fn is_adopted(&self, instance: &str) -> bool {
+        self.incumbent
+            .as_ref()
+            .is_some_and(|owner| owner.instance == instance && owner.adoption.is_some())
+    }
+
+    pub fn accepts_incumbent_sibling(&self, record: &Instance) -> bool {
+        self.is_adopted(&record.id) && self.prepare(record, &[]).is_ok()
     }
 
     /// Reserve only the reviewed destination Worker and bucket for a dormant source.
@@ -470,6 +499,14 @@ impl Group {
             {
                 permit_incumbent_step(record, incumbent, &proof, step)?;
             } else {
+                if let Step::AttachDomain { zone_id, .. } = step
+                    && self
+                        .incumbent
+                        .as_ref()
+                        .is_some_and(|owner| owner.zones.contains(zone_id))
+                {
+                    return Err("This Cloudflare zone is reserved to the incumbent.".into());
+                }
                 permit_step(&proof, step)?;
             }
         }
@@ -546,7 +583,7 @@ impl Group {
         seen: &Observed,
         domains: &[(String, Option<String>)],
     ) -> std::result::Result<(), String> {
-        if self.is_incumbent(&record.id) {
+        if self.is_incumbent(&record.id) && !self.is_adopted(&record.id) {
             // Legacy custom-domain IDs were not recorded by this ledger. Existing applies
             // can observe these names, and the maintenance gate refuses any domain write.
             return Ok(());

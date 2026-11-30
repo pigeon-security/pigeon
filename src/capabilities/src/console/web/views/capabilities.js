@@ -642,6 +642,28 @@
         });
       } catch (err) { status.textContent = err.message || String(err); }
     }) : null;
+    const convert = !record.shared_sites && linked ? button("Review shared Sites conversion", async () => {
+      convert.disabled = true;
+      status.textContent = "Verifying the live Cloudflare resources…";
+      try {
+        const review = await ctx.op("shared_sites_conversion_status", { instance: inst.id });
+        if (review.converted) { status.textContent = "The incumbent’s shared Sites ownership is already recorded."; return; }
+        if (!review.target) throw new Error("The conversion review did not return an exact account.");
+        status.textContent = "";
+        confirm({
+          title: "Convert this account to shared Sites",
+          target: [["Incumbent", code(inst.id)], ["Cloudflare account", code(review.target.account)]],
+          diff: [{ op: "add", text: "Reserve the verified Worker, buckets, hostnames, and zones for the incumbent" }],
+          effect: "Records existing ownership in Pigeon. The site, storage, DNS and Email Routing stay live on this account.",
+          action: "shared-sites-convert", id: review.target, confirmLabel: "Convert with passkey",
+          onDone: () => setTimeout(ctx.refresh, 0),
+        });
+      } catch (err) {
+        status.textContent = err.message || String(err);
+      } finally {
+        convert.disabled = false;
+      }
+    }) : null;
     return el("section", { class: "panel" },
       el("div", { class: "section-head" }, el("h2", { text: "Cloudflare link" }), el("span", { class: "grow" }), pill(l.status || "unknown", tone)),
       facts([
@@ -654,7 +676,7 @@
       ]),
       l.status === "refresh failed" ? el("p", { class: "bad-text", text: "The platform couldn’t refresh this account’s access. Link again to restore it." }) : null,
       l.error ? el("p", { class: "bad-text", text: l.error }) : null,
-      el("div", { class: "toolbar" }, link, unlink, admit), status);
+      el("div", { class: "toolbar" }, link, unlink, admit, convert), status);
   }
 
   function overview(ctx) {

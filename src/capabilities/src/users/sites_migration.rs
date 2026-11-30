@@ -43,11 +43,24 @@ impl Directory {
                 "The stage requires a dedicated source and destination incumbent."
             ));
         }
+        if let Some(source_group) = self.linked_group(&source.account, time)?
+            && !source_group.accepts_incumbent_sibling(&source_record)
+        {
+            return Ok(json!(
+                "The source account has different approved ownership."
+            ));
+        }
         let key = tenancy::key(&destination.account);
         let mut group: Group = if let Some(raw) = self.setting_value(&key, time)? {
             serde_json::from_str(&raw)?
         } else {
             if revision != 0
+                || self
+                    .setting_value(
+                        &tenancy::conversion::dedicated_key(&destination.account),
+                        time,
+                    )?
+                    .is_some()
                 || self.linked_account_usage(&destination.instance, &destination.account, time)?
                     != AccountUse::Dedicated
                 || self

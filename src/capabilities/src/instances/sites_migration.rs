@@ -211,6 +211,11 @@ async fn reviewed(
     if source.account == destination.account {
         return Err(bad("Choose two distinct Cloudflare accounts."));
     }
+    if let Some(group) = tenancy::group(cx.env, &source.account).await?
+        && !group.accepts_incumbent_sibling(&source_record)
+    {
+        return Err(bad("The source account has different approved ownership."));
+    }
     if staging {
         let link = linked::link(cx.env, &destination.instance)
             .await?

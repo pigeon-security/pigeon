@@ -34,7 +34,7 @@
   if (!root) return;
 
   // ---- Contract (P15): every op the shell and its views read, and every write they make.
-  const READS = Object.freeze(["shared_sites_status", "console_manifest", "instances_list", "app_inbox", "app_linked_details", "app_jobs_audit_plan", "app_federation_people",
+  const READS = Object.freeze(["shared_sites_conversion_status", "shared_sites_status", "console_manifest", "instances_list", "app_inbox", "app_linked_details", "app_jobs_audit_plan", "app_federation_people",
     "data_read_list_objects", "source_resolve_revision", "source_read_file", "ci_jobs", "ci_status",
     "observability_worker_metrics", "jobs_list", "jobs_get", "digitalocean_status", "digitalocean_verify",
     "data_email_mailboxes", "data_email_list", "data_email_get", "data_read_get_object",
@@ -48,7 +48,7 @@
     "secrets_list", "credentials_expiry", "app_proxy_tokens", "app_people", "architecture_describe", "architecture_draw",
     "ai_agents_models", "ai_agents_config"]);
   const WRITES = Object.freeze(["approval-approve", "approval-deny", "land-approve", "run-stop", "run-note", "run-extend",
-    "instance-put", "shared-sites-admit", "linked-unlink", "site-deploy", "site-rollback", "visitor-invite", "visitor-revoke",
+    "instance-put", "shared-sites-admit", "shared-sites-convert", "linked-unlink", "site-deploy", "site-rollback", "visitor-invite", "visitor-revoke",
     // Access and Platform.
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",
     "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set", "digitalocean-droplet-start", "digitalocean-droplet-cancel",

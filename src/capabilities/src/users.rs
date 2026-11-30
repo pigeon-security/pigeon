@@ -24,6 +24,7 @@ use worker::{DurableObject, Env, Error, Request, Response, Result, State, durabl
 
 use crate::{Call, Capability, Context, arg, to_value, unknown};
 
+mod sites_conversion;
 mod sites_migration;
 
 /// The Directory's binding, and the one object of it.
@@ -619,6 +620,12 @@ impl Directory {
         let group = self.linked_group(account, time)?;
         let active = group.as_ref().is_some_and(|group| group.active.is_some())
             || self
+                .setting_value(
+                    &instances::tenancy::conversion::dedicated_key(account),
+                    time,
+                )?
+                .is_some()
+            || self
                 .setting_value(&linked::revoke_key(account), time)?
                 .is_some_and(|value| !value.is_empty());
         if active {
@@ -642,7 +649,11 @@ impl Directory {
                     .ok_or_else(|| bad("approved account ownership could not be confirmed"))?;
                 if matches!(&sibling.account, AccountRef::Linked { account_id: Some(bound) } if bound == account)
                 {
-                    siblings.push((id, sibling.shared_sites));
+                    let approved = sibling.shared_sites
+                        || group
+                            .as_ref()
+                            .is_some_and(|group| group.accepts_incumbent_sibling(&sibling));
+                    siblings.push((id, approved));
                 }
             }
             linked::shared_link_allowed(
@@ -1825,6 +1836,10 @@ impl Directory {
                 )?;
                 json!(rows.into_iter().map(|row| row.value).collect::<Vec<_>>())
             }
+            "cf.tenancy.convert" => self.convert_sites(a, t)?,
+            "cf.tenancy.dedicated.begin" | "cf.tenancy.dedicated.finish" => {
+                self.dedicated_sites_write(op == "cf.tenancy.dedicated.begin", a, t)?
+            }
             "cf.tenancy.admit" => {
                 use crate::instances::{self, tenancy};
                 let target = &a["target"];
@@ -1863,6 +1878,7 @@ impl Directory {
                 }) {
                     return Ok(json!(false));
                 }
+                let existing = self.linked_group(account, t)?;
                 #[derive(serde::Deserialize)]
                 struct Kept {
                     key: String,
@@ -1879,6 +1895,9 @@ impl Directory {
                                 .is_ok_and(|candidate| {
                                     tenancy::linked_id(&candidate) == Some(account)
                                         && !candidate.shared_sites
+                                        && !existing.as_ref().is_some_and(|group| {
+                                            group.accepts_incumbent_sibling(&candidate)
+                                        })
                                 })
                         {
                             return Ok(json!("An existing dedicated instance uses this account."));
@@ -1894,8 +1913,11 @@ impl Directory {
                                 serde_json::from_str::<instances::record::Instance>(&raw).ok()
                             })
                             .is_some_and(|candidate| {
-                                candidate.shared_sites
-                                    && tenancy::linked_id(&candidate) == Some(account)
+                                tenancy::linked_id(&candidate) == Some(account)
+                                    && (candidate.shared_sites
+                                        || existing.as_ref().is_some_and(|group| {
+                                            group.accepts_incumbent_sibling(&candidate)
+                                        }))
                             });
                         if !opted_in {
                             return Ok(json!(
@@ -1913,11 +1935,7 @@ impl Directory {
                     ));
                 }
                 let key = tenancy::key(account);
-                let mut group: tenancy::Group = self
-                    .setting_value(&key, t)?
-                    .map(|raw| serde_json::from_str(&raw))
-                    .transpose()?
-                    .unwrap_or_else(|| tenancy::Group::new(account.into()));
+                let mut group = existing.unwrap_or_else(|| tenancy::Group::new(account.into()));
                 if let Err(reason) = group.admit(instance, revision) {
                     return Ok(json!(reason));
                 }

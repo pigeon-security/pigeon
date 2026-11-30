@@ -337,34 +337,47 @@ impl Instances {
         } else {
             None
         };
-        let mut done = Vec::new();
-        while let Some(i) = journal.next() {
-            let step = journal.steps[i].clone();
-            match self
-                .retire_step(cx, &journal.instance, account.as_ref(), &step)
-                .await
-            {
-                Ok(outcome) => {
-                    journal.finish(i);
-                    keep_journal(cx.env, &jkey, &journal).await?;
-                    done.push(outcome);
-                }
-                Err(e) => {
-                    journal.fail(i, &e.to_string());
-                    keep_journal(cx.env, &jkey, &journal).await?;
-                    return Ok(json!({
-                        "instance": journal.instance, "done": done, "complete": false,
-                        "failed": journal.failed,
-                        "note": "Nothing after the failed step was tried. Call \
-                                 instance_retire_apply again with the same plan to resume.",
-                    }));
+        let journal_account = journal
+            .account_id
+            .clone()
+            .filter(|_| journal.next().is_some());
+        let instance = journal.instance.clone();
+        let remaining = async {
+            let mut done = Vec::new();
+            while let Some(i) = journal.next() {
+                let step = journal.steps[i].clone();
+                match self
+                    .retire_step(cx, &journal.instance, account.as_ref(), &step)
+                    .await
+                {
+                    Ok(outcome) => {
+                        journal.finish(i);
+                        keep_journal(cx.env, &jkey, &journal).await?;
+                        done.push(outcome);
+                    }
+                    Err(e) => {
+                        journal.fail(i, &e.to_string());
+                        keep_journal(cx.env, &jkey, &journal).await?;
+                        return Ok(json!({
+                            "instance": journal.instance, "done": done, "complete": false,
+                            "failed": journal.failed,
+                            "note": "Nothing after the failed step was tried. Call \
+                                     instance_retire_apply again with the same plan to resume.",
+                        }));
+                    }
                 }
             }
+            Ok(json!({
+                "instance": journal.instance, "done": done, "complete": true,
+                "note": if done.is_empty() { "This retire plan had already run." } else { "Retired." },
+            }))
+        };
+        if let Some(linked) = journal_account.as_deref() {
+            super::tenancy::conversion::dedicated_write(cx.env, &instance, linked, None, remaining)
+                .await
+        } else {
+            remaining.await
         }
-        Ok(json!({
-            "instance": journal.instance, "done": done, "complete": true,
-            "note": if done.is_empty() { "This retire plan had already run." } else { "Retired." },
-        }))
     }
 
     /// Runs one step; each is safe to run again.

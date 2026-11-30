@@ -1464,7 +1464,14 @@ impl Instances {
         }
         take(cx, approval_id, &digest, &caller.user.id).await?;
         let Some(proof) = proof else {
-            return self.run(cx, &id, &instance, &account, &steps, None).await;
+            return tenancy::conversion::dedicated_write(
+                cx.env,
+                &id,
+                &account.id,
+                Some(instance.version),
+                self.run(cx, &id, &instance, &account, &steps, None),
+            )
+            .await;
         };
         let token = pigeon_core::webauthn::random()?;
         tenancy::success(
@@ -1986,6 +1993,14 @@ impl Capability for Instances {
                 input_schema: json!({"type":"object","properties":{"instance":{"type":"string"}},"required":["instance"]}),
             },
             Tool {
+                name: tenancy::conversion::TOOL,
+                description: "Dry-run review of converting a dedicated linked account to shared Sites. \
+                    The connected administrator must own its exact OAuth link. Reads the existing \
+                    ownership ledger, Worker, R2, domains, DNS and Email Routing. The account and \
+                    instance change only if the person later approves the exact review with a passkey.",
+                input_schema: json!({"type":"object","properties":{"instance":{"type":"string"}},"required":["instance"]}),
+            },
+            Tool {
                 name: "instance_retire_plan",
                 description: "Dry run of retiring a linked instance: lists exactly what would be \
                               removed, only what pigeon's ledger says pigeon made for it (its \
@@ -2093,6 +2108,10 @@ impl Capability for Instances {
                 sites_migration::VERIFY => {
                     sites_migration::verify(cx, &self.passkeys.host, args).await
                 }
+                tenancy::conversion::TOOL => {
+                    tenancy::conversion::status(cx, &self.passkeys.host, arg(args, "instance")?)
+                        .await
+                }
                 tenancy::STATUS => tenancy::status(cx.env, arg(args, "instance")?).await,
                 "instance_subdomains" => subdomains(cx.env, &self.zone).await,
                 "instance_apply" => self.apply(cx, args).await,
@@ -2110,6 +2129,9 @@ impl Capability for Instances {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == tenancy::conversion::ACTION {
+                return tenancy::conversion::write(cx, &self.passkeys.host, w, false).await;
+            }
             if w.action.id == tenancy::ADMIT {
                 return tenancy::review(cx, &self.passkeys.host, w).await;
             }
@@ -2131,6 +2153,9 @@ impl Capability for Instances {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == tenancy::conversion::ACTION {
+                return tenancy::conversion::write(cx, &self.passkeys.host, w, true).await;
+            }
             if w.action.id == tenancy::ADMIT {
                 tenancy::review(cx, &self.passkeys.host, w).await?;
                 tenancy::success(

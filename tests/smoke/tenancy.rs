@@ -643,3 +643,96 @@ fn staged_sites_pin_existing_container_binding_without_allowing_reprovision() {
     assert!(group.prepare(&record, &[upload(Some(runtime))]).is_err());
     assert!(group.prepare(&record, &[upload(None)]).is_err());
 }
+
+#[test]
+fn converted_account_keeps_incumbent_zones_and_allows_a_distinct_sites_tenant() {
+    use pigeon_capabilities::instances::tenancy::{Adoption, Group, Kind, Resource};
+
+    let account = "a".repeat(32);
+    let incumbent = tenant(
+        "owner",
+        &account,
+        "owner-app",
+        "owner-files",
+        "owner.example",
+    );
+    let ledger = Ledger {
+        workers: vec![("owner-app".into(), "current".into())],
+        buckets: vec!["owner-files".into()],
+        domains: vec!["owner.example".into()],
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&incumbent, &ledger, None).unwrap();
+    assert!(!group.accepts_incumbent_sibling(&incumbent));
+    let adopted = group.incumbent.as_mut().unwrap();
+    adopted.adoption = Some(Adoption {
+        linked_ms: 123,
+        ledger_digest: "reviewed ledger".into(),
+        evidence_digest: "reviewed provider evidence".into(),
+        converted_ms: 456,
+    });
+    adopted.zones.insert("owner-zone".into());
+    group
+        .claims
+        .iter_mut()
+        .find(|claim| claim.resource.kind == Kind::Domain)
+        .unwrap()
+        .provider_id = Some("original-domain-id".into());
+
+    assert!(group.accepts_incumbent_sibling(&incumbent));
+    assert!(!group.accepts_incumbent_sibling(&shared(incumbent.clone())));
+    let mut later = incumbent.clone();
+    later.version += 1;
+    assert!(!group.accepts_incumbent_sibling(&later));
+
+    let incoming = shared(tenant(
+        "entrant",
+        &account,
+        "entrant-app",
+        "entrant-files",
+        "entrant.example",
+    ));
+    group.admit(&incoming.id, group.revision).unwrap();
+    let attach = |zone_id: &str| Step::AttachDomain {
+        hostname: "entrant.example".into(),
+        zone_id: zone_id.into(),
+        worker: "entrant-app".into(),
+    };
+    assert!(group.prepare(&incoming, &[attach("entrant-zone")]).is_ok());
+    assert!(group.prepare(&incoming, &[attach("owner-zone")]).is_err());
+
+    let record_claim = group
+        .owner(&Resource {
+            kind: Kind::Domain,
+            id: "owner.example".into(),
+        })
+        .unwrap();
+    assert_eq!(record_claim.owner, "owner");
+    assert_eq!(
+        record_claim.provider_id.as_deref(),
+        Some("original-domain-id")
+    );
+    let mut seen = empty_account(&account, "owner.example");
+    seen.worker_exists = true;
+    seen.bucket_exists = true;
+    assert!(
+        group
+            .verify_observed(
+                &incumbent,
+                &ledger,
+                &seen,
+                &[("owner.example".into(), Some("original-domain-id".into()))]
+            )
+            .is_ok()
+    );
+    assert!(
+        group
+            .verify_observed(
+                &incumbent,
+                &ledger,
+                &seen,
+                &[("owner.example".into(), Some("replaced-domain-id".into()))]
+            )
+            .is_err()
+    );
+}

@@ -20,6 +20,7 @@ use crate::{Context, approvals, dispatch, dispatch_checked};
 /// tools still check their own types and ranges.
 pub const READS: &[(&str, &[&str])] = &[
     ("shared_sites_status", &["instance"]),
+    (crate::instances::tenancy::conversion::TOOL, &["instance"]),
     // Inbox (P5): what waits, filtered by instance, and landings.
     ("app_inbox", &["instance"]),
     ("approvals_list", &[]),

@@ -65,6 +65,7 @@ pub enum Target {
     /// the generation being the compute key's active one (or null), with no fingerprint yet.
     IngestComputeStore,
     SharedSitesAdmission,
+    SharedSitesConversion,
     /// A person's name, as an invite takes it.
     Name,
     /// `on` or `off`.
@@ -194,6 +195,14 @@ pub const ACTIONS: &[Action] = &[
         Cap("instances"),
         false,
         Target::SharedSitesAdmission,
+        Change::Nothing,
+    ),
+    act(
+        crate::instances::tenancy::conversion::ACTION,
+        "Convert an existing account to shared Sites",
+        Cap("instances"),
+        false,
+        Target::SharedSitesConversion,
         Change::Nothing,
     ),
     app(act(
@@ -660,6 +669,15 @@ impl Action {
                     .filter(|time| *time > 0)
                     .ok_or("the OAuth link version is missing")?;
                 json!({"instance":instance,"account":account,"version":version,"revision":revision,"linked_ms":linked_ms})
+            }
+            Target::SharedSitesConversion => {
+                use crate::instances::tenancy::conversion::Target;
+                let target: Target = serde_json::from_value(raw.clone())
+                    .map_err(|_| "Select a reviewed shared Sites conversion.")?;
+                if !instance_like(&target.instance) || !target.valid() {
+                    return Err("The shared Sites conversion review is invalid.".into());
+                }
+                json!(target)
             }
             Target::DigitalOceanTeam => {
                 let o = raw

@@ -43,3 +43,24 @@ Zone transfers, DNS changes, production routing, promotion, OAuth link
 reassignment, and source resource cleanup require subsequent decisions.
 Before moving a zone, review any mail routing, MX, or forwarding that
 currently uses it. The blog stage carries release assets and history.
+
+## Keeping an incumbent in place
+
+For a dedicated linked account that will keep its existing site and host
+placement, open **Cloudflare link → Review shared Sites conversion** in the
+incumbent's overview. The review requires the Pigeon administrator who owns
+the exact OAuth link and whose Cloudflare grant confirms administrator
+membership. It checks the approved record and ledger against the live Worker,
+R2 buckets, custom domains, provider zones, routes, and Email Routing.
+
+The passkey covers those exact versions and observations. Pigeon verifies
+them again and reserves the incumbent's existing footprint in the account
+inventory. Cloudflare receives only read requests. The approved instance record
+and link stay in place, and the review becomes stale if a checked resource
+changes before approval. The resulting inventory records the evidence digest
+and the reviewed ledger and link versions.
+
+After conversion, admit each new instance separately with the normal Shared
+Sites admission. New tenants use distinct resources and cannot attach domains
+in the incumbent's zones. A later cross-account preview can still read the
+incumbent's existing release and stage it in a separate destination account.
