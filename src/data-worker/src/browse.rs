@@ -9,23 +9,34 @@ fn quiet_not_found() -> Result<Response> {
     Response::empty().map(|response| response.with_status(404))
 }
 
-pub(crate) async fn fetch(env: &Env, req: &mut Request) -> Result<Response> {
+pub(crate) async fn signed(
+    env: &Env,
+    req: &mut Request,
+    path: &str,
+) -> Result<Option<Vec<u8>>> {
     let Some(signature) = req.headers().get(protocol::SIGNATURE_HEADER)? else {
-        return quiet_not_found();
+        return Ok(None);
     };
     let mut input = Vec::new();
     let mut stream = req.stream()?;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if chunk.len() > browse_call::MAX_REQUEST - input.len() {
-            return quiet_not_found();
+            return Ok(None);
         }
         input.extend_from_slice(&chunk);
     }
     let key = env.secret("DATA_KEY")?.to_string();
-    if protocol::verify(&signature, "POST", browse_call::PATH, &input, key.as_bytes(), now_ms()).is_err() {
-        return quiet_not_found();
+    if protocol::verify(&signature, "POST", path, &input, key.as_bytes(), now_ms()).is_err() {
+        return Ok(None);
     }
+    Ok(Some(input))
+}
+
+pub(crate) async fn fetch(env: &Env, req: &mut Request) -> Result<Response> {
+    let Some(input) = signed(env, req, browse_call::PATH).await? else {
+        return quiet_not_found();
+    };
     let Ok(request) = serde_json::from_slice::<browse_call::Request>(&input) else {
         return json_answer(400, json!({"error":"Invalid browse request."}));
     };
@@ -54,4 +65,20 @@ pub(crate) async fn fetch(env: &Env, req: &mut Request) -> Result<Response> {
     response.headers_mut().set("Content-Type", "application/json")?;
     response.headers_mut().set("Cache-Control", "private, no-store")?;
     Ok(response)
+}
+
+pub(crate) async fn start_backfill(env: &Env, req: &mut Request) -> Result<Response> {
+    let Some(input) = signed(env, req, pigeon_ingest::browse_run::BACKFILL_PATH).await? else {
+        return quiet_not_found();
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&input) else {
+        return quiet_not_found();
+    };
+    if !body.as_object().is_some_and(|arguments| arguments.len() == 2)
+        || body["action"] != "start"
+        || body["instance"].as_str() != Some(env.var("INSTANCE")?.to_string().as_str())
+    {
+        return quiet_not_found();
+    }
+    crate::to_job(env, crate::browse_backfill::JOB, "/browse-backfill", input).await
 }

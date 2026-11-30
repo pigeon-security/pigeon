@@ -13,6 +13,7 @@
 
 mod browse;
 mod browse_file;
+mod browse_backfill;
 mod browse_projection;
 mod browse_run;
 mod digitalocean_compute;
@@ -92,6 +93,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
     match (req.method(), path.as_str()) {
         (Method::Post, pigeon_ingest::browse_call::PATH) => browse::fetch(&env, &mut req).await,
+        (Method::Post, pigeon_ingest::browse_run::BACKFILL_PATH) => {
+            browse::start_backfill(&env, &mut req).await
+        }
         (Method::Post, pigeon_ingest::datastore::CALL_PATH) => {
             let body = match signed_body(&mut req, &env).await? {
                 Ok(b) => b,
@@ -265,6 +269,10 @@ pub(crate) async fn index_part(env: &Env, key: &str, text: &str, dry_run: bool) 
             return Err(fail(format!("D1: {e}")));
         }
     }
+    // A transient projection failure is retried by the existing manifest queue. The
+    // immutable manifest remains authoritative for replay and for per-run history.
+    browse_projection::live_part(env, key, &lines, dry_run, bad).await?;
+    browse_run::live_part(env, key, text, dry_run).await?;
     Ok(())
 }
 

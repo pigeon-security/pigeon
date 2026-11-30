@@ -65,6 +65,20 @@ pub fn allowed(access: &Access, instance: &str) -> bool {
     matches!(access.roles.get(membership::key(instance)), Some(Role::Owner | Role::Operator))
 }
 
+pub async fn require_backfill_owner(
+    env: &worker::Env,
+    person: &crate::users::User,
+    instance: &str,
+) -> Result<()> {
+    if membership::access(env, &person.id).await?.roles.get(membership::key(instance))
+        == Some(&Role::Owner)
+    {
+        Ok(())
+    } else {
+        Err(Error::RustError("Catalog backfill requires an explicit instance owner.".into()))
+    }
+}
+
 pub async fn call(cx: &Context<'_>, op: Op, args: &Value) -> Result<Value> {
     let bad = |message: &str| Error::RustError(message.into());
     let mut args = args.as_object().cloned().ok_or_else(|| bad("Expected a browse request."))?;

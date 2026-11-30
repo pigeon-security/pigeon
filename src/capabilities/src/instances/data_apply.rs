@@ -642,6 +642,15 @@ pub async fn run(
                 ).await?;
                 format!("configured backup consumer on {queue}")
             }
+            Step::StartBrowseBackfill => {
+                let (url, key) = crate::data_store::reach(a.env, instance).await?;
+                crate::ingest::net::data_post(
+                    &url, pigeon_ingest::browse_run::BACKFILL_PATH, &key,
+                    worker::Date::now().as_millis() as i64,
+                    &json!({"action":"start", "instance":instance.id}),
+                ).await?;
+                "started or resumed the bounded Data catalog replay".to_string()
+            }
             Step::QueueBackupInventory { queue, generation } => {
                 let id = backup_queue_id(t, acc, queue).await?;
                 let body = pigeon_ingest::backup_inventory::Message::Inventory {

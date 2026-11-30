@@ -42,7 +42,12 @@ and provider details. Catalog rows and names are omitted from logs.
 
 The repository landing deploys the Core tool surface. The owner must
 review and approve the Willow instance's current Data Worker plan to
-apply the browse migrations and upload the matching Worker. Review its
-pinned ingest runtime and the existing Data and Jobs bindings in the
-plan. Finish this rollout before reserving a shared Sites migration
+apply the browse migrations and upload the matching Worker. To include
+retained history, request `instance_plan` with
+`{"instance":"willowgraysen","data_browse_backfill":true}`. The explicit
+instance owner approves the plan. The replay stores checkpoints on the
+existing ingest Durable Object and applies bounded, idempotent parts to
+the projection. Browse calls read data without starting a replay.
+Review the pinned ingest runtime and the existing Data and Jobs bindings
+in the plan. Finish this rollout before reserving a shared Sites migration
 stage, which limits incumbent Data Worker changes.

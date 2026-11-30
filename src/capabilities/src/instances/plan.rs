@@ -289,6 +289,8 @@ pub enum Step {
         queue: String,
         generation: String,
     },
+    /// Replays retained ingest manifests into the private Data browse projection.
+    StartBrowseBackfill,
     AddBucketNotification {
         bucket: String,
         queue: String,
@@ -415,6 +417,7 @@ impl Step {
                 | Step::CreateQueue { .. }
                 | Step::ConfigureBackupConsumer { .. }
                 | Step::QueueBackupInventory { .. }
+                | Step::StartBrowseBackfill
                 | Step::AddBucketNotification { .. }
                 | Step::SetMultipartLifecycle { .. }
                 | Step::RemovePublisherSlot { .. }
@@ -1576,6 +1579,9 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
             Step::QueueBackupInventory { queue, .. } => json!(format!(
                 "scan existing Data objects in bounded pages and enqueue their B2 backups on {queue}"
             )),
+            Step::StartBrowseBackfill => json!(
+                "Start or resume bounded catalog replay of retained ingest manifests into this instance's D1."
+            ),
             Step::AddBucketNotification { bucket, queue } => json!(format!(
                 "send bucket {bucket}'s new objects to queue {queue}, for the B2 backup (deletes                  are not mirrored)"
             )),

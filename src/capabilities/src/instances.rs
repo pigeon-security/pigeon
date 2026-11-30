@@ -857,6 +857,7 @@ impl Instances {
         &self,
         cx: &Context<'_>,
         id: &str,
+        browse_backfill: bool,
     ) -> Result<(
         Instance,
         pigeon_core::Account,
@@ -943,6 +944,15 @@ impl Instances {
         ));
         steps.extend(data.rest);
         steps.extend(plan::capability_steps(&instance, &caps));
+        if browse_backfill {
+            let ready = crate::data_store::enabled(&instance)
+                && !crate::data_store::inline(&instance)
+                && data_ingest_runtime::configured(&instance).is_some();
+            if !ready || group.is_some() {
+                return Err(bad("Catalog backfill needs an approved standalone Data Worker with an ingest runtime, before the account enters shared staging."));
+            }
+            steps.push(plan::Step::StartBrowseBackfill);
+        }
         let proof = group
             .as_ref()
             .zip(linked_ms)
@@ -1289,8 +1299,16 @@ impl Instances {
             .as_ref()
             .ok_or_else(|| bad("the caller acts for no person who could approve this"))?;
         let id = arg(args, "instance")?;
+        let browse_backfill = args.get("data_browse_backfill").map(Value::as_bool)
+            .unwrap_or(Some(false)).ok_or_else(|| bad("Data browse backfill must be true or false."))?;
+        if browse_backfill {
+            crate::data_browse::require_backfill_owner(cx.env, person, id).await?;
+        }
         let (instance, account_id, steps, digest) = match one(cx.env, id).await? {
             Some(home) if home.account == record::AccountRef::Home => {
+                if browse_backfill {
+                    return Err(bad("Catalog backfill currently uses a linked Data Worker's ingest runtime."));
+                }
                 let h = &home;
                 let (mut steps, account_id) = self
                     .with_home(cx, |account| async move {
@@ -1306,7 +1324,7 @@ impl Instances {
                 (home, cx.account.id.clone(), steps, digest)
             }
             _ => {
-                let (instance, account, steps, digest, _) = self.planned(cx, id).await?;
+                let (instance, account, steps, digest, _) = self.planned(cx, id, browse_backfill).await?;
                 (instance, account.id, steps, digest)
             }
         };
@@ -1352,7 +1370,7 @@ impl Instances {
                 "summary": { "instance": id, "account_id": account_id,
                              "version": instance.version, "plan": lines,
                              "steps": kinds, "unchanged": unchanged },
-                "payload": { "steps": steps },
+                "payload": { "steps": steps, "data_browse_backfill": browse_backfill },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
             }),
@@ -1391,6 +1409,12 @@ impl Instances {
             })
             .ok_or_else(|| bad(&format!("there is no plan approval {approval_id}")))?
             .to_string();
+        let browse_backfill = got["payload"]["data_browse_backfill"] == true;
+        if browse_backfill {
+            let person = crate::users::person_of(caller)
+                .ok_or_else(|| bad("Catalog backfill needs an instance owner."))?;
+            crate::data_browse::require_backfill_owner(cx.env, person, &id).await?;
+        }
         if let Some(home) = one(cx.env, &id)
             .await?
             .filter(|i| i.account == record::AccountRef::Home)
@@ -1423,7 +1447,7 @@ impl Instances {
                 })
                 .await;
         }
-        let (instance, account, steps, digest, proof) = self.planned(cx, &id).await?;
+        let (instance, account, steps, digest, proof) = self.planned(cx, &id, browse_backfill).await?;
         if let Some(why) = data_plan::data_refusal(&instance, &steps, None) {
             return Err(bad(&format!(
                 "the plan does not run: {why}. Nothing was changed."
@@ -1781,6 +1805,7 @@ fn data_step(step: &plan::Step) -> bool {
             | S::CreateQueue { .. }
             | S::ConfigureBackupConsumer { .. }
             | S::QueueBackupInventory { .. }
+            | S::StartBrowseBackfill
             | S::AddBucketNotification { .. }
             | S::SetMultipartLifecycle { .. }
             | S::RemovePublisherSlot { .. }
@@ -1930,7 +1955,7 @@ impl Capability for Instances {
                               counts the steps already in place.",
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "instance": { "type": "string" } },
+                    "properties": { "data_browse_backfill": {"type":"boolean","description":"With the instance owner's approval, replay retained ingest manifests into the catalog in bounded slices."}, "instance": { "type": "string" } },
                     "required": ["instance"]
                 }),
             },
