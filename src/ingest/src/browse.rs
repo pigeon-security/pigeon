@@ -180,9 +180,17 @@ pub fn ready_query() -> Statement {
     }
 }
 
-/// Keep projection and its part marker atomic. Entry/node primary keys make retries safe,
-/// including a replay interleaved with the live stream. Old sightings are never fabricated.
+/// Project a complete manifest part. Use `project_lines` and `mark_part` separately
+/// when the coordinator checkpoints bounded slices of one part.
 pub fn apply_part(part: &str, lines: &[ManifestLine], dry_run: bool) -> Vec<Statement> {
+    let (mut statements, omitted) = project_lines(lines, dry_run);
+    statements.push(mark_part(part, omitted));
+    statements
+}
+
+/// Project a slice without claiming coverage of the whole part. Entry and node keys make
+/// retries safe, including a replay interleaved with the live stream.
+pub fn project_lines(lines: &[ManifestLine], dry_run: bool) -> (Vec<Statement>, usize) {
     let mut nodes = std::collections::BTreeMap::new();
     let mut entries = Vec::new();
     let mut omitted = 0;
@@ -224,11 +232,15 @@ pub fn apply_part(part: &str, lines: &[ManifestLine], dry_run: bool) -> Vec<Stat
         8,
         entries,
     ));
-    out.push(Statement {
+    (out, omitted)
+}
+
+/// Mark a fully processed part once, with the total exclusion count across all slices.
+pub fn mark_part(part: &str, omitted: usize) -> Statement {
+    Statement {
         sql: "INSERT OR IGNORE INTO browse_parts(part, omitted) VALUES (?, ?)".into(),
         params: vec![json!(part), json!(omitted)],
-    });
-    out
+    }
 }
 
 const NODE_COLUMNS: &str = "n.id,n.name,n.kind,n.account,n.bucket,n.key,n.member_path,n.member_chain, n.synthetic AS lineage_placeholder,e.sha256,e.size, COALESCE(t.child_count,0) AS child_count,COALESCE(t.logical_files,0) AS logical_files, COALESCE(t.logical_bytes,0) AS logical_bytes,COALESCE(t.unique_bytes,0) AS unique_bytes";
