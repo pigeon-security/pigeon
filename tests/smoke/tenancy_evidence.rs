@@ -114,3 +114,19 @@ fn conversion_evidence_preserves_owned_mail_catchall_without_exposing_recipients
     assert!(mail_evidence(Some(&routing), None, &[], Some("incumbent")).is_err());
     assert!(mail_evidence(None, Some(&catchall), &[], Some("incumbent")).is_err());
 }
+
+#[test]
+fn conversion_evidence_pins_only_exact_zone_mx_and_detects_priority_drift() {
+    use pigeon_capabilities::instances::tenancy::evidence::mail_mx_digest;
+    let mx = json!({"type":"MX","name":"example.test","content":"route1.mx.cloudflare.net.","priority":6});
+    let initial = mail_mx_digest("example.test", std::slice::from_ref(&mx)).unwrap();
+    assert!(mail_mx_digest("sibling.test", std::slice::from_ref(&mx)).is_err());
+    let mut changed = mx;
+    changed["priority"] = json!(40);
+    assert_ne!(
+        mail_mx_digest("example.test", std::slice::from_ref(&changed)).unwrap(),
+        initial
+    );
+    changed["content"] = json!("other.example.test");
+    assert!(mail_mx_digest("example.test", &[changed]).is_err());
+}

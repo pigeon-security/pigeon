@@ -60,6 +60,7 @@ pub struct ZoneEvidence {
     pub worker_routes_digest: String,
     pub email_routing_enabled: bool,
     pub email_routing_digest: String,
+    pub email_mx_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -174,16 +175,29 @@ pub fn exact_zone(wanted_account: &str, name: &str, observed: &Value) -> Result<
 async fn get(token: &str, path: &str) -> Result<Value> {
     call(token, Method::Get, path, None)
         .await
-        .map_err(|_| bad("Cloudflare could not confirm the reviewed provider footprint."))
+        .map_err(|error| read_error(path, &error))
+}
+
+fn read_error(path: &str, error: &Error) -> Error {
+    let diagnostic = error.to_string();
+    let status = diagnostic.split(": ").find_map(|part| {
+        let status = part.parse::<u16>().ok()?;
+        (400..600).contains(&status).then_some(status)
+    });
+    let path = path.split('?').next().unwrap_or(path);
+    match status {
+        Some(status) => bad(&format!(
+            "Cloudflare GET {path} could not be verified (HTTP {status})."
+        )),
+        None => bad(&format!("Cloudflare GET {path} could not be verified.")),
+    }
 }
 
 async fn optional(token: &str, path: &str) -> Result<Option<Value>> {
     match call(token, Method::Get, path, None).await {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.to_string().contains(": 404:") => Ok(None),
-        Err(_) => Err(bad(
-            "Cloudflare could not confirm the reviewed Email Routing configuration.",
-        )),
+        Err(error) => Err(read_error(path, &error)),
     }
 }
 
@@ -255,6 +269,35 @@ pub fn mail_evidence(
         enabled,
         hash(&json!([routing, catch_all, digest_unordered(rules)]).to_string()),
     ))
+}
+
+/// Pin the exact apex MX records used by an enabled Cloudflare Email Routing zone.
+pub fn mail_mx_digest(name: &str, records: &[Value]) -> Result<String> {
+    const CLOUDFLARE: &[&str] = &[
+        "route1.mx.cloudflare.net",
+        "route2.mx.cloudflare.net",
+        "route3.mx.cloudflare.net",
+    ];
+    let exact = records.iter().all(|record| {
+        record["type"] == "MX"
+            && record["name"] == name
+            && record["priority"].is_u64()
+            && record["content"]
+                .as_str()
+                .is_some_and(|host| !host.is_empty())
+    });
+    let managed = records.iter().any(|record| {
+        record["content"].as_str().is_some_and(|host| {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            CLOUDFLARE.contains(&host.as_str())
+        })
+    });
+    if !exact || !managed {
+        return Err(bad(
+            "The active Email Routing zone's exact MX records could not be verified.",
+        ));
+    }
+    Ok(digest_unordered(records))
 }
 
 fn exact_named(name: &str, field: &str, observed: &[Value]) -> Result<NamedEvidence> {
@@ -407,12 +450,23 @@ async fn read_zone(
         &rules,
         owned_mail_worker,
     )?;
+    let email_mx_digest = if email_routing_enabled {
+        let records = listed(
+            token,
+            &format!("/zones/{zone_id}/dns_records?name={name}&type=MX"),
+        )
+        .await?;
+        Some(mail_mx_digest(name, &records)?)
+    } else {
+        None
+    };
     Ok(ZoneEvidence {
         name: name.into(),
         zone_id,
         worker_routes_digest: digest_unordered(routes),
         email_routing_enabled,
         email_routing_digest,
+        email_mx_digest,
     })
 }
 
