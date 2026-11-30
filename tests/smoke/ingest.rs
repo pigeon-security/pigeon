@@ -6296,6 +6296,7 @@ fn data_browse_projects_original_paths_and_distinct_archive_occurrences() {
 #[test]
 fn data_browse_run_history_keeps_outcomes_and_archive_disposition_separate_from_blobs() {
     use pigeon_ingest::{archive::Flag, browse_run as history};
+    use serde_json::json;
 
     let (source, dest) = planted(1);
     go(&job("live", false, 1), &source, &dest);
