@@ -1,6 +1,6 @@
 //! Read-only projected views for original source paths and archive occurrences.
 
-use pigeon_ingest::browse;
+use pigeon_ingest::{browse, manifest::ManifestLine};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use worker::{Env, Result};
@@ -10,6 +10,8 @@ use crate::{fail, store};
 const PAGE_LIMIT: u32 = 100;
 const STATS_LIMIT: u32 = 20;
 const PAGE_BYTES: usize = 384 * 1024;
+const LIVE_SLICE_LINES: usize = 200;
+const WRITE_BATCH: usize = 40;
 
 #[derive(Deserialize)]
 struct Input {
@@ -22,6 +24,34 @@ struct Input {
 
 async fn row(env: &Env, statement: pigeon_ingest::index::Statement) -> Result<Option<Value>> {
     Ok(store::rows(env, &statement).await?.into_iter().next())
+}
+
+/// The queue retries failed writes. The R2 manifest remains the replay source if delivery
+/// exhausts its retries or a managed upload's inline indexing attempt fails.
+pub(crate) async fn live_part(
+    env: &Env,
+    key: &str,
+    lines: &[ManifestLine],
+    dry_run: bool,
+    malformed: usize,
+) -> Result<()> {
+    if row(env, browse::ready_query()).await?.is_none()
+        || row(env, browse::part_query(key)).await?.is_some()
+    {
+        return Ok(());
+    }
+
+    let mut omitted = malformed;
+    if !dry_run {
+        for slice in lines.chunks(LIVE_SLICE_LINES) {
+            let (statements, skipped) = browse::project_lines(slice, false);
+            for batch in statements.chunks(WRITE_BATCH) {
+                store::batch(env, batch).await?;
+            }
+            omitted += skipped;
+        }
+    }
+    store::batch(env, &[browse::mark_part(key, omitted)]).await
 }
 
 fn valid_id(value: &str) -> bool {

@@ -180,6 +180,13 @@ pub fn ready_query() -> Statement {
     }
 }
 
+pub fn part_query(part: &str) -> Statement {
+    Statement {
+        sql: "SELECT part FROM browse_parts WHERE part=?".into(),
+        params: vec![json!(part)],
+    }
+}
+
 /// Project a complete manifest part. Use `project_lines` and `mark_part` separately
 /// when the coordinator checkpoints bounded slices of one part.
 pub fn apply_part(part: &str, lines: &[ManifestLine], dry_run: bool) -> Vec<Statement> {
