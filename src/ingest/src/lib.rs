@@ -6,6 +6,7 @@
 //! implement: the runner over HTTPS and a spool directory, the smoke suite in memory. It builds
 //! for WASM and natively. The design is decision 13 of docs/plans/ingest.md.
 
+pub mod admission;
 pub mod archive;
 pub mod audit;
 pub mod backblaze;

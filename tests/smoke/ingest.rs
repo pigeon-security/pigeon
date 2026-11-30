@@ -4764,6 +4764,10 @@ fn ingest_scaleway_connection_runs_on_the_container_when_asked() {
 #[path = "ingest_stall.rs"]
 mod stall;
 
+/// Spool admission, large failures and failed-run reports (docs/plans/ingest-stall.md).
+#[path = "ingest_spool.rs"]
+mod spool;
+
 /// A managed source key may carry C1 controls (Windows-1252 text read as Latin-1: U+0092 for a
 /// curly apostrophe), which the signed path percent-encodes; ASCII controls and dot segments are
 /// still refused.

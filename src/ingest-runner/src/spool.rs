@@ -1,4 +1,6 @@
-//! The spool: files in one directory, named by a counter, removed when dropped.
+//! The spool: files in one directory, named by a counter, removed when dropped. What it can
+//! hold is its budget within the real free space of its disk, less a safety margin
+//! (docs/plans/ingest-stall.md, spool admission).
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -17,6 +19,31 @@ pub struct DirSpool {
     held: Arc<AtomicU64>,
     /// The largest file staged in memory, and the most bytes staged in memory at once.
     memory: Option<(u64, u64)>,
+}
+
+/// The most room kept free on the spool's disk: a full disk fails every write on it.
+const MARGIN_BYTES: u64 = 1 << 30;
+
+/// The room kept free on a disk of `total` usable bytes: a twentieth of it, at most
+/// [`MARGIN_BYTES`].
+fn margin(total: u64) -> u64 {
+    (total / 20).min(MARGIN_BYTES)
+}
+
+/// Bytes an unprivileged writer may still use on the filesystem holding `dir`, if known.
+fn disk_free(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string and `st` is written by a successful call.
+    let st = unsafe {
+        if libc::statvfs(path.as_ptr(), st.as_mut_ptr()) != 0 {
+            return None;
+        }
+        st.assume_init()
+    };
+    #[allow(clippy::unnecessary_cast)]
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
 impl DirSpool {
@@ -66,7 +93,20 @@ impl Spool for DirSpool {
     }
 
     fn free_bytes(&self) -> u64 {
-        self.budget.saturating_sub(self.held.load(Ordering::SeqCst))
+        self.capacity()
+            .saturating_sub(self.held.load(Ordering::SeqCst))
+    }
+
+    /// The budget, within the disk's free space now plus what this spool's own files hold
+    /// there less [`margin`]: what files written now can take, other users of the disk
+    /// counted.
+    fn capacity(&self) -> u64 {
+        let held = self.held.load(Ordering::SeqCst);
+        let disk = disk_free(&self.dir).map_or(u64::MAX, |free| {
+            let room = free.saturating_add(held);
+            room.saturating_sub(margin(room))
+        });
+        self.budget.min(disk)
     }
 
     fn memory_limit(&self) -> u64 {

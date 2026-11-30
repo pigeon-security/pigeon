@@ -19,3 +19,4 @@ sha2 = "0.10"
 base64 = "0.22"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 ctrlc = { version = "3", features = ["termination"] }
+libc = "0.2"

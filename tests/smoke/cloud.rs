@@ -2711,6 +2711,7 @@ fn digitalocean_ingest_runner_failure_ends_the_run() {
         too_large: Vec::new(),
         budget_spent: false,
         timings: None,
+        error: None,
     };
     let Runner::Ended {
         outcome, counts, ..

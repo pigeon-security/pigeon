@@ -219,6 +219,7 @@ pub fn combined_report(parent: &str, shards: &[Report]) -> Report {
         too_large,
         budget_spent: shards.iter().any(|r| r.budget_spent),
         timings,
+        error: shards.iter().find_map(|r| r.error.clone()),
     }
 }
 

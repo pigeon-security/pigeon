@@ -445,6 +445,9 @@ pub struct Activity {
     /// Bytes handed to uploads this session (from the spool, memory, or a verified re-read of
     /// the source).
     pub bytes_sent: u64,
+    /// Bytes of archive members inflated into the spool this session; absent in older runs.
+    #[serde(default)]
+    pub bytes_extracted: u64,
     /// Objects holding a worker's resources: being read, waiting for a decision, uploading.
     pub in_flight: u64,
     /// The large ones among them.
@@ -489,6 +492,46 @@ pub struct Report {
     /// Where this session's time went (docs/plans/ingest-bytes.md); absent in older runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<crate::timing::Timings>,
+    /// Why a `failed` run ended (docs/plans/ingest-stall.md): its counters are what it had
+    /// recorded by then, and its checkpoint stays valid for a continuation. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Report {
+    /// The report of a run failed from outside its engine (the stall watchdog), from its last
+    /// status: its counters and timings, `failed` with `error`, at `now_ms`. The lists are
+    /// empty: only the engine keeps them.
+    pub fn failed_from(status: &Status, now_ms: i64, error: &str) -> Self {
+        let elapsed = now_ms.saturating_sub(status.started_ms);
+        let rate = |n: u64| {
+            if elapsed > 0 {
+                n as f64 * 1000.0 / elapsed as f64
+            } else {
+                0.0
+            }
+        };
+        Self {
+            run: status.run.clone(),
+            state: RunState::Failed,
+            dry_run: status.dry_run,
+            counters: status.counters.clone(),
+            flags: Vec::new(),
+            conflicts: Vec::new(),
+            failures: Vec::new(),
+            not_opened: Vec::new(),
+            top_duplicates: Vec::new(),
+            started_ms: status.started_ms,
+            finished_ms: now_ms,
+            files_per_s: rate(status.counters.listed),
+            bytes_per_s: rate(status.counters.bytes_read),
+            continues: None,
+            too_large: Vec::new(),
+            budget_spent: false,
+            timings: status.timings.clone(),
+            error: Some(error.to_string()),
+        }
+    }
 }
 
 /// `ingest/runs/{run}/`.

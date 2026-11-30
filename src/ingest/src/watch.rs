@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::Error;
 use crate::engine::Dest;
-use crate::manifest::{Activity, RunState, Status, status_key};
+use crate::manifest::{Activity, Report, RunState, Status, report_key, status_key};
 
 /// How long a run may go with no byte read or sent and no object recorded before the watchdog
 /// fails it. A hash-only read of a giant file and a long multipart upload both move bytes.
@@ -34,6 +34,7 @@ struct Shown {
 pub struct Watch {
     read: AtomicU64,
     sent: AtomicU64,
+    extracted: AtomicU64,
     in_flight: AtomicU64,
     large: AtomicU64,
     backlog: AtomicU64,
@@ -50,6 +51,7 @@ impl Watch {
         Self {
             read: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            extracted: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             large: AtomicU64::new(0),
             backlog: AtomicU64::new(0),
@@ -77,6 +79,13 @@ impl Watch {
         self.moved(now_ms);
     }
 
+    /// `n` bytes of an archive member inflated into the spool: a walk extracting a large member
+    /// reads no source byte, and is not stalled.
+    pub fn extracted(&self, n: u64, now_ms: i64) {
+        self.extracted.fetch_add(n, Ordering::Relaxed);
+        self.moved(now_ms);
+    }
+
     /// Objects in flight, large ones in flight and the backlog, as the coordinator sees them.
     pub fn flight(&self, in_flight: usize, large: usize, backlog: usize) {
         self.in_flight.store(in_flight as u64, Ordering::Relaxed);
@@ -89,6 +98,7 @@ impl Watch {
         Activity {
             bytes_read: self.read.load(Ordering::Relaxed),
             bytes_sent: self.sent.load(Ordering::Relaxed),
+            bytes_extracted: self.extracted.load(Ordering::Relaxed),
             in_flight: self.in_flight.load(Ordering::Relaxed),
             large_in_flight: self.large.load(Ordering::Relaxed),
             backlog: self.backlog.load(Ordering::Relaxed),
@@ -171,7 +181,9 @@ impl Watch {
 
     /// Ends a stalled run in the engine's place: writes a `failed` status (the last one's
     /// counters, `why` as its error, the live progress and the log tail) to `dest`, and keeps
-    /// the engine from writing another. Answers the status written. The caller then exits.
+    /// the engine from writing another; then a `failed` report with the same counters, so the
+    /// run's audit reads real counts. The checkpoint is left as the engine last wrote it, valid
+    /// for a continuation. Answers the status written. The caller then exits.
     pub fn fail_stalled(
         &self,
         dest: &dyn Dest,
@@ -207,6 +219,13 @@ impl Watch {
         let body = serde_json::to_vec(&status).map_err(|e| Error::Io(e.to_string()))?;
         dest.put_object(&status_key(run), &body, "application/json")?;
         shown.last = Some(status.clone());
+        let report = Report::failed_from(&status, now_ms, why);
+        let written = serde_json::to_vec(&report)
+            .map_err(|e| Error::Io(e.to_string()))
+            .and_then(|body| dest.put_object(&report_key(run), &body, "application/json"));
+        if let Err(e) = written {
+            self.log(&format!("the failed report was not written: {e}"));
+        }
         Ok(status)
     }
 

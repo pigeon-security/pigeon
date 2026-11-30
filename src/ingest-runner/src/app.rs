@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pigeon_core::s3::{Keys, parse_keys};
 use pigeon_ingest::container_job::{check_runner_revision, valid_run};
-use pigeon_ingest::engine::{Clock, Dest, Run, Source, run};
+use pigeon_ingest::engine::{Clock, Dest, Run, Source, run_last};
 use pigeon_ingest::managed_destination as managed;
 use pigeon_ingest::manifest::{DestSpec, JobSpec, RunState, SourceSpec, Status, status_key};
 use pigeon_ingest::source_credentials as sources;
@@ -197,9 +197,10 @@ pub fn run_job(
         }));
     }
     watch.log(&format!(
-        "run started: {} worker threads, spool {} MB",
+        "run started: {} worker threads, spool {} MB, of which {} MB usable now",
         job.threads,
-        budget / 1_000_000
+        budget / 1_000_000,
+        pigeon_ingest::engine::Spool::capacity(&spool) / 1_000_000
     ));
     let report = std::thread::scope(|scope| {
         if let Some(at) = stop_at {
@@ -218,7 +219,8 @@ pub fn run_job(
             let (finished, watch, dest, run_id) = (&finished, &watch, dest.as_ref(), &job.run);
             scope.spawn(move || monitor(watch, dest, run_id, finished));
         }
-        let report = run(&Run {
+        // The runner's session is its run's last: a failed one writes its report too.
+        let report = run_last(&Run {
             job: &job,
             source: source.as_ref(),
             dest: dest.as_ref(),

@@ -183,6 +183,13 @@ impl SigningQueue {
         let batching = state.batches && wire::valid_batch(&keys);
         state.active += 1;
         drop(state);
+        // Gives the slot and the keys back if signing panics, so the threads waiting on them
+        // are not left waiting forever (docs/plans/ingest-stall.md).
+        let mut held = Held {
+            queue: self,
+            keys: &keys,
+            done: false,
+        };
 
         let mut unsupported = false;
         let batch = if batching {
@@ -222,7 +229,9 @@ impl SigningQueue {
             }
         };
 
-        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        held.done = true;
+        drop(held);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cached = urls.as_ref().map_or(0, Vec::len);
         if unsupported {
             state.batches = false;
@@ -250,6 +259,28 @@ impl SigningQueue {
         });
         self.changed.notify_all();
         result
+    }
+}
+
+/// A signing slot and its keys in flight, given back on drop unless the request finished.
+struct Held<'q> {
+    queue: &'q SigningQueue,
+    keys: &'q [String],
+    done: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        for key in self.keys {
+            state.in_flight.remove(key);
+        }
+        state.active = state.active.saturating_sub(1);
+        drop(state);
+        self.queue.changed.notify_all();
     }
 }
 

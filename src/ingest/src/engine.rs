@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::admission::{Admission, Admitted, Ticket};
 use crate::archive::{Budget, Container, Entry, Flag, NotOpened, NotOpenedReason, Zip, classify};
 use crate::decide::{Head, Lookup, Reason, Verdict, decide};
 use crate::manifest::{
@@ -130,9 +131,17 @@ impl<T: Read + Write + Seek + Send> SpoolFile for T {}
 pub trait Spool: Sync {
     /// A new empty spool file, removed when dropped.
     fn create(&self) -> Result<Box<dyn SpoolFile>, Error>;
-    /// Bytes still free. Objects larger than this are hashed while streaming and read a second
-    /// time to copy, never spooled or opened (flag `over_spool`).
+    /// Bytes still free.
     fn free_bytes(&self) -> u64;
+    /// The most bytes the spool can hold at once, now: its budget, within the real free space
+    /// of its disk (what its own files hold counted as free) less a safety margin. Files are
+    /// admitted against it before they are written (docs/plans/ingest-stall.md, spool
+    /// admission). A listed object larger than this is hashed while streaming and read a second
+    /// time to copy, never spooled or opened (flag `over_spool`); an archive member larger than
+    /// this fails unread. By default what is free now.
+    fn capacity(&self) -> u64 {
+        self.free_bytes()
+    }
     /// The largest object staged in memory rather than in a spool file (1 MiB by default).
     fn memory_limit(&self) -> u64 {
         MEMORY_BYTES
@@ -246,6 +255,28 @@ impl<R: Read + ?Sized> Read for Sent<'_, R> {
             self.watch.sent(n as u64, self.clock.now_ms());
         }
         Ok(n)
+    }
+}
+
+/// A writer that counts the bytes an archive member inflates as the run's progress: a walk
+/// extracting a large member from the spool reads no source byte, and must not look stalled
+/// (docs/plans/ingest-stall.md).
+struct Extracting<'s, W: Write + ?Sized> {
+    inner: &'s mut W,
+    watch: &'s crate::watch::Watch,
+    clock: &'s dyn Clock,
+}
+
+impl<W: Write + ?Sized> Write for Extracting<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            self.watch.extracted(n as u64, self.clock.now_ms());
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -452,6 +483,8 @@ pub fn workers(threads: u32) -> usize {
 }
 /// Most blob keys in one batched existence check.
 const HEAD_BATCH: usize = 500;
+/// Unsent objects looked at for reading ahead while the oldest waits for spool room.
+const READ_AHEAD_SCAN: usize = 4096;
 /// Most existence-check threads (and batches in flight) of the parallel engine.
 const MAX_LOOKUPS: usize = 8;
 /// Failed index lookups in a row after which a run stops asking (an older Data Worker, or no
@@ -472,6 +505,8 @@ struct Shared {
     links: Mutex<HashMap<String, Vec<Link>>>,
     /// Live progress, status and log lines (docs/plans/ingest-stall.md).
     watch: Arc<crate::watch::Watch>,
+    /// Disk spool reservations (docs/plans/ingest-stall.md, spool admission).
+    admission: Arc<Admission>,
 }
 
 impl Shared {
@@ -483,7 +518,39 @@ impl Shared {
             link_strikes: AtomicU32::new(0),
             links: Mutex::new(HashMap::new()),
             watch,
+            admission: Admission::new(),
         }
+    }
+
+    /// A spool file within `ticket`'s reservation.
+    fn admitted(&self, r: &Run<'_>, ticket: Arc<Ticket>) -> Result<Box<dyn SpoolFile>, Error> {
+        let file = r.spool.create()?;
+        self.stages.peak(Peak::SpoolReserved, self.admission.peak());
+        Ok(Box::new(Admitted::new(file, ticket)))
+    }
+
+    /// Room for an archive member of `size` declared bytes, and its spool file: waiting for
+    /// room that is sure to come back when `wait` (the parallel walk), else only if it fits now.
+    /// A member larger than the spool, or one whose room is held by files waiting on its walk,
+    /// fails unread.
+    fn member_file(
+        &self,
+        r: &Run<'_>,
+        size: u64,
+        wait: Option<&AtomicBool>,
+    ) -> Result<(Box<dyn SpoolFile>, Arc<Ticket>), Error> {
+        let ticket = match wait {
+            Some(cancel) => {
+                let waiting = r.clock.now_us();
+                let got = self.admission.member(size, &|| r.spool.capacity(), cancel);
+                self.stages
+                    .wait(Stage::ArchiveWait, r.clock.now_us().saturating_sub(waiting));
+                got
+            }
+            None => self.admission.try_member(size, r.spool.capacity()),
+        }
+        .map_err(|e| e.error())?;
+        Ok((self.admitted(r, Arc::clone(&ticket))?, ticket))
     }
 
     /// Whether the run skips the object at `key` unread: it has an exact transform link and the
@@ -612,6 +679,8 @@ struct Staged {
     zip: bool,
     /// The document or package format of a zip kept whole (docs/plans/ingest-archives.md).
     container: Option<Container>,
+    /// The spool reservation its file holds, to pin while it waits on a walk.
+    ticket: Option<Arc<Ticket>>,
 }
 
 /// Classifies a staged file named `name` that sniffed as a zip (docs/plans/ingest-archives.md):
@@ -830,6 +899,8 @@ struct Engine<'r, 'a> {
     base_read: u64,
     base_listed: u64,
     last_error: Option<String>,
+    /// A manifest part or checkpoint write failed: the lines it held may be half written.
+    control_failed: bool,
 }
 
 /// Whether this run takes listed object `o`: after its resume point `after`, of its shard, and
@@ -967,10 +1038,11 @@ fn top_item<'x>(origin: &'x Origin, obj: &'x Object) -> Item<'x> {
     }
 }
 
-/// Hashes a spool file from its start. Leaves it rewound.
-fn hash_file(f: &mut dyn SpoolFile, fingerprint: bool) -> Result<Metrics, Error> {
+/// Hashes a spool file from its start, as progress of the run (a large member's hash pass reads
+/// no source byte). Leaves it rewound.
+fn hash_file(r: &Run<'_>, sh: &Shared, f: &mut dyn SpoolFile) -> Result<Metrics, Error> {
     f.seek(SeekFrom::Start(0))?;
-    let mut h = Hasher::new(fingerprint);
+    let mut h = Hasher::new(r.job.fingerprints);
     let mut buf = vec![0u8; BUF];
     loop {
         let n = f.read(&mut buf)?;
@@ -978,15 +1050,61 @@ fn hash_file(f: &mut dyn SpoolFile, fingerprint: bool) -> Result<Metrics, Error>
             break;
         }
         h.update(&buf[..n]);
+        sh.watch.moved(r.clock.now_ms());
     }
     f.seek(SeekFrom::Start(0))?;
     h.finish()
 }
 
-/// Reads one object once: into memory (files up to the spool's memory limit, within its memory
-/// budget) or a spool file while hashing when it fits, else hashing only. The same bytes are
+/// What holds a listed object's bytes while it is read, and the spool reservation of its file.
+type Holder = (Option<Box<dyn SpoolFile>>, Option<Arc<Ticket>>);
+
+/// Where a listed object is staged: in a spool file within `ticket` (the coordinator's
+/// reservation); nowhere when it is larger than the spool (hashed only, `over_spool`); in memory
+/// (files up to the spool's memory limit, within its memory budget); in a spool file reserved
+/// now when `may_spool` and it fits now; else nowhere. Never waits for room
+/// (docs/plans/ingest-stall.md, spool admission).
+fn holder(
+    r: &Run<'_>,
+    sh: &Shared,
+    size: u64,
+    ticket: Option<&Arc<Ticket>>,
+    may_spool: bool,
+) -> Result<Holder, Error> {
+    if let Some(t) = ticket {
+        return Ok((Some(sh.admitted(r, Arc::clone(t))?), Some(Arc::clone(t))));
+    }
+    let capacity = r.spool.capacity();
+    if size > capacity {
+        // Larger than the spool: hashed only, and read again to copy.
+        return Ok((None, None));
+    }
+    if size <= r.spool.memory_limit() && sh.reserve(size, r.spool.memory_budget()) {
+        let file = MemFile {
+            cursor: Cursor::new(Vec::with_capacity(size as usize)),
+            held: Arc::clone(&sh.memory),
+            reserved: size,
+        };
+        return Ok((Some(Box::new(file)), None));
+    }
+    if may_spool && let Some(t) = sh.admission.try_listed(size, capacity) {
+        return Ok((Some(sh.admitted(r, Arc::clone(&t))?), Some(t)));
+    }
+    Ok((None, None))
+}
+
+/// Reads one object once into where [`holder`] stages it, while hashing. The same bytes are
 /// hashed and kept whichever holds them.
-fn stage(r: &Run<'_>, sh: &Shared, key: &str, size: u64) -> Result<Staged, Error> {
+fn stage(
+    r: &Run<'_>,
+    sh: &Shared,
+    key: &str,
+    size: u64,
+    ticket: Option<&Arc<Ticket>>,
+    may_spool: bool,
+) -> Result<Staged, Error> {
+    let (mut spool_file, ticket) = holder(r, sh, size, ticket, may_spool)?;
+    let on_disk = ticket.is_some();
     let opened = r.clock.now_us();
     let mut src = Resuming::open(r, &sh.watch, key, size)?;
     let mut at = r.clock.now_us();
@@ -994,19 +1112,6 @@ fn stage(r: &Run<'_>, sh: &Shared, key: &str, size: u64) -> Result<Staged, Error
         .add(Stage::SourceOpen, at.saturating_sub(opened), 0);
     let mut h = Hasher::new(r.job.fingerprints);
     let mut buf = vec![0u8; BUF];
-    let mut on_disk = false;
-    let mut spool_file: Option<Box<dyn SpoolFile>> = if size > r.spool.free_bytes() {
-        None
-    } else if size <= r.spool.memory_limit() && sh.reserve(size, r.spool.memory_budget()) {
-        Some(Box::new(MemFile {
-            cursor: Cursor::new(Vec::with_capacity(size as usize)),
-            held: Arc::clone(&sh.memory),
-            reserved: size,
-        }))
-    } else {
-        on_disk = true;
-        Some(r.spool.create()?)
-    };
     let (mut read_us, mut hash_us, mut write_us, mut total) = (0u64, 0u64, 0u64, 0u64);
     loop {
         let n = src
@@ -1047,6 +1152,7 @@ fn stage(r: &Run<'_>, sh: &Shared, key: &str, size: u64) -> Result<Staged, Error
         file: spool_file,
         zip,
         container,
+        ticket,
     })
 }
 
@@ -1088,6 +1194,16 @@ fn put(
             })
         }
     })
+}
+
+/// Whether a listed object may be sent to be read, as far as the spool goes.
+enum Admit {
+    /// It needs no room reserved now.
+    Free,
+    /// Room reserved for it.
+    Reserved(Arc<Ticket>),
+    /// It waits for room the objects before it hold.
+    Wait,
 }
 
 /// A blob's existence, as the destination answers it, for the coordinator's decisions.
@@ -1172,8 +1288,15 @@ type Opening = Option<Box<dyn SpoolFile>>;
 
 /// Work for a worker thread of the parallel engine.
 enum Task {
-    /// Read and hash a listed object.
-    Stage { seq: u64, key: String, size: u64 },
+    /// Read and hash a listed object: into the spool reservation `ticket` when the coordinator
+    /// made one, else into memory or, when `may_spool`, a spool file if there is room now.
+    Stage {
+        seq: u64,
+        key: String,
+        size: u64,
+        ticket: Option<Arc<Ticket>>,
+        may_spool: bool,
+    },
     /// Upload a decided blob; `keep` sends the file back with the result (a zip that may be
     /// opened).
     Put {
@@ -1492,28 +1615,39 @@ impl Walker<'_, '_, '_> {
             self.sh
                 .stages
                 .wait(Stage::ArchiveWait, r.clock.now_us().saturating_sub(waiting));
-            let at = r.clock.now_us();
-            let mut out = match r.spool.create() {
-                Ok(f) => f,
-                Err(error) => {
-                    self.credits.release(large);
-                    let flags = child.flags.clone();
-                    if !self.send(WalkEvent::Fail {
-                        item: child,
-                        flags,
-                        error,
-                    }) {
-                        return false;
+            // Room in the spool for its declared size, before a byte is inflated: one larger
+            // than the spool, or whose room is held by files waiting on this walk, fails unread.
+            let (mut out, ticket) =
+                match self
+                    .sh
+                    .member_file(r, entry.declared_size, Some(self.cancel))
+                {
+                    Ok(got) => got,
+                    Err(error) => {
+                        self.credits.release(large);
+                        let flags = child.flags.clone();
+                        if !self.send(WalkEvent::Fail {
+                            item: child,
+                            flags,
+                            error,
+                        }) {
+                            return false;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            let extracted = zip.extract(entry.index, budget, &mut out);
+                };
+            let at = r.clock.now_us();
+            let extracted = zip.extract(
+                entry.index,
+                budget,
+                &mut Extracting {
+                    inner: out.as_mut(),
+                    watch: &self.sh.watch,
+                    clock: r.clock,
+                },
+            );
             let hashed = match extracted {
-                Ok(Ok(_)) => {
-                    let fingerprint = r.job.fingerprints;
-                    Some(retry(|| hash_file(out.as_mut(), fingerprint)))
-                }
+                Ok(Ok(_)) => Some(retry(|| hash_file(r, self.sh, out.as_mut()))),
                 _ => None,
             };
             let bytes = match &hashed {
@@ -1560,6 +1694,7 @@ impl Walker<'_, '_, '_> {
                             over_spool: false,
                             zip: zip_member,
                             container,
+                            ticket: Some(ticket),
                         },
                         large,
                         asks: zip_member,
@@ -1621,10 +1756,11 @@ fn member_item(entry: &Entry, parent_sha: &str, chain: &[u64], depth: u32) -> Me
 }
 
 /// The budget of a listed archive and the archives nested in it: the job's limits, and no more
-/// inflated bytes than the spool has free.
+/// inflated bytes in all than the spool holds at once (each member is also admitted against the
+/// spool before it is inflated).
 fn archive_budget(r: &Run<'_>) -> Budget {
     let mut limits = r.job.limits.clone();
-    limits.max_total_bytes = limits.max_total_bytes.min(r.spool.free_bytes());
+    limits.max_total_bytes = limits.max_total_bytes.min(r.spool.capacity());
     Budget::new(limits)
 }
 
@@ -1648,12 +1784,25 @@ fn worker(
         };
         let Ok(task) = task else { return };
         let out = match task {
-            Task::Stage { seq, key, size } => {
+            Task::Stage {
+                seq,
+                key,
+                size,
+                ticket,
+                may_spool,
+            } => {
+                // The reservation is kept across the read's tries, and given back with the task
+                // (or its file) on every path.
                 let Some(result) = gate.run(size > SMALL_BYTES, cancel, || {
-                    retry(|| unpanicked("reading the object", || stage(r, sh, &key, size)))
+                    retry(|| {
+                        unpanicked("reading the object", || {
+                            stage(r, sh, &key, size, ticket.as_ref(), may_spool)
+                        })
+                    })
                 }) else {
                     return;
                 };
+                drop(ticket);
                 Done::Staged { seq, result }
             }
             Task::Put {
@@ -2422,7 +2571,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             Some(b) => b,
             None => {
                 let mut limits = r.job.limits.clone();
-                limits.max_total_bytes = limits.max_total_bytes.min(r.spool.free_bytes());
+                limits.max_total_bytes = limits.max_total_bytes.min(r.spool.capacity());
                 own = Budget::new(limits);
                 &mut own
             }
@@ -2474,14 +2623,19 @@ impl<'r, 'a> Engine<'r, 'a> {
                 self.skip(&child, entry.flags.clone());
                 continue;
             }
-            let mut out = match r.spool.create() {
-                Ok(f) => f,
+            let (mut out, ticket) = match self.sh.member_file(r, entry.declared_size, None) {
+                Ok(got) => got,
                 Err(e) => {
                     self.fail(&child, None, child.flags.clone(), e);
                     continue;
                 }
             };
-            match zip.extract(entry.index, budget, &mut out) {
+            let extracting = &mut Extracting {
+                inner: out.as_mut(),
+                watch: &self.sh.watch,
+                clock: r.clock,
+            };
+            match zip.extract(entry.index, budget, extracting) {
                 Ok(Ok(_)) => {}
                 Ok(Err(flag @ (Flag::BombSuspect | Flag::TooManyEntries))) => {
                     self.flag_line(idx, flag, true);
@@ -2498,8 +2652,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                     continue;
                 }
             }
-            let fingerprint = r.job.fingerprints;
-            match retry(|| hash_file(out.as_mut(), fingerprint)) {
+            match retry(|| hash_file(r, self.sh, out.as_mut())) {
                 Ok(mut metrics) => {
                     let mut file = Some(out);
                     let (zip, container) = refine(&mut metrics, &mut file, &entry.path);
@@ -2509,6 +2662,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                         over_spool: false,
                         zip,
                         container,
+                        ticket: Some(ticket),
                     };
                     self.finish_file(&child, staged, Some(&mut *budget));
                 }
@@ -2548,7 +2702,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             self.object_skipped(obj, Flag::Transformed);
             return;
         }
-        let staged = retry(|| stage(r, self.sh, &obj.key, obj.size));
+        let staged = retry(|| stage(r, self.sh, &obj.key, obj.size, None, true));
         self.object_staged(obj, staged);
     }
 
@@ -2683,6 +2837,15 @@ impl<'r, 'a> Engine<'r, 'a> {
         if staged.over_spool {
             flags.push(Flag::OverSpool);
         }
+        // Its spool reservation: pinned while its file waits on a walk (kept to be opened, or
+        // held for its members), else releasing (docs/plans/ingest-stall.md, spool admission).
+        // Given back when its file drops.
+        let ticket = staged.ticket.take();
+        let pin = |on: bool| {
+            if let Some(t) = &ticket {
+                t.pin(on);
+            }
+        };
         // An answer for a hash already seen in this run is not needed any more.
         let answer = flow.hints.remove(&sha);
         if self.dropped.contains(&sha) {
@@ -2728,6 +2891,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
         if holds(r, &staged, d.verdict, depth) {
             // Walked first; its own write is decided once its members are ([`Engine::resolve`]).
+            pin(true);
             let kept = staged.file.take();
             let outcome = Outcome::Decided {
                 metrics,
@@ -2757,6 +2921,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 // A zip's fate waits for its upload: a create-only write that finds the blob
                 // makes it a duplicate, which is not opened.
                 let deferred = staged.zip;
+                pin(deferred);
                 let task = Task::Put {
                     id,
                     key: key.clone(),
@@ -2785,6 +2950,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 if fate.open {
                     kept = staged.file.take();
                 }
+                pin(fate.open);
                 (Upload::None, Some(fate))
             }
         };
@@ -3031,8 +3197,25 @@ impl<'r, 'a> Engine<'r, 'a> {
     /// (docs/plans/ingest-bytes.md).
     fn request_lookups(&self, flow: &mut Flow<'_>) {
         if flow.hints.len() > 4 * HEAD_BATCH {
-            // Unused answers (hashes decided another way); any still needed are asked again.
-            flow.hints.clear();
+            // Unused answers (hashes decided another way) are dropped; the ones an object or
+            // member read and not yet decided waits for are kept. Dropping those too let a full
+            // backlog's answers be thrown away as fast as they came, so the oldest object never
+            // had its answer when its turn came.
+            let awaited: HashSet<&String> = flow
+                .walk
+                .iter()
+                .flat_map(|w| w.queue.iter())
+                .filter_map(|e| match e {
+                    WalkEvent::Staged { staged, .. } => Some(&staged.metrics.sha256),
+                    _ => None,
+                })
+                .chain(flow.reading.values().filter_map(|(_, s, _)| match s {
+                    Some(Ok(staged)) => Some(&staged.metrics.sha256),
+                    _ => None,
+                }))
+                .collect();
+            let awaited: HashSet<String> = awaited.into_iter().cloned().collect();
+            flow.hints.retain(|sha, _| awaited.contains(sha));
         }
         while flow.lookups.in_flight < flow.lookups.threads {
             let mut want: Vec<String> = Vec::new();
@@ -3451,6 +3634,66 @@ impl<'r, 'a> Engine<'r, 'a> {
         Ok(())
     }
 
+    /// Room in the spool for a listed object of `size` bytes, sent to be read in listing order
+    /// (docs/plans/ingest-stall.md, spool admission): none needed for one staged in memory or
+    /// larger than the spool (hashed while streaming, `over_spool`), else its whole size reserved
+    /// now, or it waits.
+    fn admit(&self, size: u64) -> Admit {
+        let r = self.r;
+        if size <= r.spool.memory_limit() {
+            return Admit::Free;
+        }
+        let capacity = r.spool.capacity();
+        if size > capacity {
+            return Admit::Free;
+        }
+        match self.sh.admission.try_listed(size, capacity) {
+            Some(t) => Admit::Reserved(t),
+            None => Admit::Wait,
+        }
+    }
+
+    /// While the oldest unsent object waits for room, sends the objects behind it that need no
+    /// spool file (`may_spool` false: staged in memory, else hashed only) while the window
+    /// keeps a slot for it.
+    fn read_ahead(
+        &self,
+        flow: &mut Flow<'_>,
+        unsent: &mut VecDeque<u64>,
+        window: usize,
+        big_window: usize,
+    ) -> Result<(), Error> {
+        let limit = self.r.spool.memory_limit().min(LARGE_BYTES);
+        let mut i = 1;
+        while i < unsent.len().min(READ_AHEAD_SCAN) && flow.slots.active.len() + 1 < window {
+            let seq = unsent[i];
+            let Some((obj, _, _)) = flow.reading.get(&seq) else {
+                unsent.remove(i);
+                continue;
+            };
+            let is_big = obj.size > SMALL_BYTES;
+            if obj.size > limit || (is_big && flow.slots.big.len() + 1 >= big_window) {
+                i += 1;
+                continue;
+            }
+            flow.tasks
+                .send(Task::Stage {
+                    seq,
+                    key: obj.key.clone(),
+                    size: obj.size,
+                    ticket: None,
+                    may_spool: false,
+                })
+                .map_err(|_| Error::Io("the worker pool ended".into()))?;
+            flow.slots.active.insert(seq);
+            if is_big {
+                flow.slots.big.insert(seq);
+            }
+            unsent.remove(i);
+        }
+        Ok(())
+    }
+
     /// The coordinator of the parallel engine: lists ahead, hands reads and uploads to the
     /// pool, and decides and records in listing order. Answers whether a stop ended it.
     ///
@@ -3569,7 +3812,9 @@ impl<'r, 'a> Engine<'r, 'a> {
                 next_seq += 1;
             }
             // To the pool, in listing order, while the window (and, for a large object, the
-            // large-object bound) has room.
+            // large-object bound) has room, and an object staged on disk has room reserved in
+            // the spool (docs/plans/ingest-stall.md, spool admission).
+            let mut room_blocked = false;
             while let Some(&seq) = unsent.front() {
                 if flow.slots.active.len() >= window {
                     break;
@@ -3587,11 +3832,21 @@ impl<'r, 'a> Engine<'r, 'a> {
                 if is_big && flow.slots.big.len() >= big_window {
                     break;
                 }
+                let ticket = match self.admit(obj.size) {
+                    Admit::Free => None,
+                    Admit::Reserved(t) => Some(t),
+                    Admit::Wait => {
+                        room_blocked = true;
+                        break;
+                    }
+                };
                 flow.tasks
                     .send(Task::Stage {
                         seq,
                         key: obj.key.clone(),
                         size: obj.size,
+                        ticket,
+                        may_spool: true,
                     })
                     .map_err(|_| Error::Io("the worker pool ended".into()))?;
                 flow.slots.active.insert(seq);
@@ -3603,6 +3858,13 @@ impl<'r, 'a> Engine<'r, 'a> {
                 }
                 unsent.pop_front();
             }
+            if room_blocked {
+                // The oldest unsent object waits for the room the objects before it hold. Objects
+                // behind it that need no spool file (staged in memory, or else hashed only) are
+                // read meanwhile, leaving it a slot: they never take room it waits for.
+                self.read_ahead(&mut flow, &mut unsent, window, big_window)?;
+            }
+            stages.peak(Peak::SpoolReserved, self.sh.admission.peak());
             stages.peak(Peak::LargeInFlight, flow.slots.large.len() as u64);
             stages.peak(
                 Peak::Backlog,
@@ -3850,7 +4112,8 @@ impl<'r, 'a> Engine<'r, 'a> {
                 r.dest
                     .put_object(&key, body.as_bytes(), "application/x-ndjson")
             })
-        })?;
+        })
+        .inspect_err(|_| self.control_failed = true)?;
         self.seq += 1;
         Ok(())
     }
@@ -3867,11 +4130,13 @@ impl<'r, 'a> Engine<'r, 'a> {
         let body = serde_json::to_vec(&cp).map_err(|e| Error::Io(e.to_string()))?;
         let key = checkpoint_key(&r.job.run);
         let size = body.len() as u64;
+        let sh = self.sh;
         retry_control(r.clock, || {
-            self.sh.timed(r, Stage::Control, size, || {
+            sh.timed(r, Stage::Control, size, || {
                 r.dest.put_object(&key, &body, "application/json")
             })
         })
+        .inspect_err(|_| self.control_failed = true)
     }
 
     /// This session's stage timings.
@@ -4048,7 +4313,43 @@ impl<'r, 'a> Engine<'r, 'a> {
             too_large: self.too_large.clone(),
             budget_spent: self.exhausted,
             timings: Some(self.timings()),
+            error: if state == RunState::Failed {
+                self.last_error.clone()
+            } else {
+                None
+            },
         }
+    }
+
+    /// Ends a run that failed with `err` (docs/plans/ingest-stall.md): writes what it recorded
+    /// (whole listed objects, as a checkpoint covers them, unless a manifest or checkpoint write
+    /// is what failed: its lines may be half written, and the last checkpoint stands), then,
+    /// when `last` (the session is the run's last: [`run_last`]), `report.json` with its
+    /// counters, state `failed` and the error, then the failed status. Each write is best
+    /// effort: the run has failed already.
+    fn fail_run(&mut self, err: &Error, last: bool) {
+        let r = self.r;
+        self.last_error = Some(err.to_string());
+        self.sh.watch.log(&format!("the run failed: {err}"));
+        if !self.control_failed && self.checkpoint().is_err() {
+            self.sh
+                .watch
+                .log("its last lines could not be written: the checkpoint before them stands");
+        }
+        let mut report = self.report(RunState::Failed);
+        if !last {
+            // Another session of this run may still write its report (create-only).
+        } else if let Ok(body) = bounded_report(&mut report) {
+            let key = report_key(&r.job.run);
+            if retry_control(r.clock, || {
+                r.dest.put_object(&key, &body, "application/json")
+            })
+            .is_err()
+            {
+                self.sh.watch.log("its failed report could not be written");
+            }
+        }
+        self.status(RunState::Failed);
     }
 
     /// The whole run after the engine is set up.
@@ -4106,6 +4407,20 @@ fn bounded_report(report: &mut Report) -> Result<Vec<u8>, Error> {
 /// flag counts, lists and duplicate groups cover only this session, while its counters carry
 /// on from the checkpoint. A dry run remembers would-be uploads, so a repeat is a duplicate.
 pub fn run(run: &Run<'_>) -> Result<Report, Error> {
+    session(run, false)
+}
+
+/// [`run`] for a session that is its run's last, as the runner's is (a later session goes on as
+/// a continuation, a run of its own): a failed one also writes `report.json`, state `failed`,
+/// with the counters of what it recorded (which its checkpoint covers) and the error, so the
+/// run's audit reads real counts (docs/plans/ingest-stall.md). The report is create-only in the
+/// managed destination, so a session the same run could resume after must not write it.
+pub fn run_last(run: &Run<'_>) -> Result<Report, Error> {
+    session(run, true)
+}
+
+/// [`run`], and when `last`, [`run_last`].
+fn session(run: &Run<'_>, last: bool) -> Result<Report, Error> {
     let started = run.clock.now_ms();
     let checkpoint = retry_control(run.clock, || {
         run.dest.get_object(&checkpoint_key(&run.job.run))
@@ -4185,13 +4500,12 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
         started_ms: now,
         last_status_ms: now,
         last_error: None,
+        control_failed: false,
     };
     match e.go() {
         Ok(report) => Ok(report),
         Err(err) => {
-            e.last_error = Some(err.to_string());
-            e.sh.watch.log(&format!("the run failed: {err}"));
-            e.status(RunState::Failed);
+            e.fail_run(&err, last);
             Err(err)
         }
     }

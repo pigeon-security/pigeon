@@ -65,9 +65,11 @@ pub enum Peak {
     /// Archive members extracted and not yet finished (waiting for their decision or
     /// uploading).
     MembersInFlight,
+    /// Bytes reserved in the disk spool at once (docs/plans/ingest-stall.md, spool admission).
+    SpoolReserved,
 }
 
-const PEAKS: usize = 3;
+const PEAKS: usize = 4;
 
 impl Stage {
     fn index(self) -> usize {
@@ -213,6 +215,7 @@ impl Stages {
                 .load(Ordering::Relaxed),
             large_in_flight_max: self.peaks[Peak::LargeInFlight as usize].load(Ordering::Relaxed),
             backlog_max: self.peaks[Peak::Backlog as usize].load(Ordering::Relaxed),
+            spool_reserved_max: self.peaks[Peak::SpoolReserved as usize].load(Ordering::Relaxed),
             parts_in_flight_max: 0,
             worker_busy_share: 0.0,
             bottleneck: String::new(),
@@ -397,6 +400,10 @@ pub struct Timings {
     /// The most objects held between listing and recording at once.
     #[serde(default)]
     pub backlog_max: u64,
+    /// The most bytes reserved in the disk spool at once (docs/plans/ingest-stall.md, spool
+    /// admission).
+    #[serde(default)]
+    pub spool_reserved_max: u64,
     /// The most multipart parts uploading at once, as the destination counts them.
     #[serde(default)]
     pub parts_in_flight_max: u64,
@@ -440,6 +447,7 @@ impl Timings {
         self.large_in_flight_max += other.large_in_flight_max;
         self.backlog_max += other.backlog_max;
         self.members_in_flight_max += other.members_in_flight_max;
+        self.spool_reserved_max += other.spool_reserved_max;
         self.parts_in_flight_max += other.parts_in_flight_max;
         if self.bottleneck.is_empty() {
             self.bottleneck = other.bottleneck.clone();
