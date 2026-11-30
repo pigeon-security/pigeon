@@ -650,9 +650,19 @@
         if (review.converted) { status.textContent = "The incumbent’s shared Sites ownership is already recorded."; return; }
         if (!review.target) throw new Error("The conversion review did not return an exact account.");
         status.textContent = "";
+        const proof = review.evidence || {};
+        const workers = (proof.workers || []).map((worker) => worker.name);
+        const buckets = (proof.buckets || []).map((bucket) =>
+          bucket.jurisdiction ? `${bucket.name} (${bucket.jurisdiction})` : bucket.name);
+        const hosts = (proof.domains || []).map((domain) => domain.hostname);
+        const mail = (proof.zones || []).map((zone) =>
+          `${zone.name} (${zone.email_routing_enabled ? "enabled" : "disabled"})`);
+        const verified = [
+          ["Workers", workers], ["R2 buckets", buckets], ["Custom domains", hosts], ["Zone Email Routing", mail],
+        ].filter(([, values]) => values.length).map(([label, values]) => [label, values.join(", ")]);
         confirm({
           title: "Convert this account to shared Sites",
-          target: [["Incumbent", code(inst.id)], ["Cloudflare account", code(review.target.account)]],
+          target: [["Incumbent", code(inst.id)], ["Cloudflare account", code(review.target.account)], ...verified],
           diff: [{ op: "add", text: "Reserve the verified Worker, buckets, hostnames, and zones for the incumbent" }],
           effect: "Records existing ownership in Pigeon. The site, storage, DNS and Email Routing stay live on this account.",
           action: "shared-sites-convert", id: review.target, confirmLabel: "Convert with passkey",
