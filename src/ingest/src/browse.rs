@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    decide::Verdict,
     index::{Statement, batches, batches_with_conflict, proves_stored},
     manifest::{ManifestLine, line_id},
     metrics::Kind,
@@ -63,7 +64,7 @@ fn node(id: &str, parent: &str, name: &str, kind: &str, account: &str, bucket: &
 
 struct Entry {
     nodes: Vec<Vec<Value>>,
-    values: Vec<Value>,
+    values: Option<Vec<Value>>,
 }
 
 fn project(line: &ManifestLine) -> Option<Entry> {
@@ -153,18 +154,22 @@ fn project(line: &ManifestLine) -> Option<Entry> {
     }
     nodes.push(leaf);
     ancestors.push(id.clone());
-    let size = i64::try_from(line.size).ok()?;
-    let band = BANDS.iter().rposition(|&minimum| line.size >= minimum)?;
-    let values = vec![
-        json!(id),
-        json!(line.id),
-        json!(line.sha256),
-        json!(size),
-        json!(line.mime),
-        json!(line.kind),
-        json!(band),
-        json!(json!(ancestors).to_string()),
-    ];
+    let values = if line.verdict == Verdict::NotKept {
+        None
+    } else {
+        let size = i64::try_from(line.size).ok()?;
+        let band = BANDS.iter().rposition(|&minimum| line.size >= minimum)?;
+        Some(vec![
+            json!(id),
+            json!(line.id),
+            json!(line.sha256),
+            json!(size),
+            json!(line.mime),
+            json!(line.kind),
+            json!(band),
+            json!(json!(ancestors).to_string()),
+        ])
+    };
     Some(Entry { nodes, values })
 }
 
@@ -182,16 +187,24 @@ pub fn apply_part(part: &str, lines: &[ManifestLine], dry_run: bool) -> Vec<Stat
     let mut entries = Vec::new();
     let mut omitted = 0;
     if !dry_run {
-        for line in lines.iter().filter(|line| proves_stored(line)) {
+        for line in lines.iter().filter(|line| {
+            proves_stored(line) || line.verdict == Verdict::NotKept && line.kind == Kind::Archive
+        }) {
             if let Some(entry) = project(line) {
                 for row in entry.nodes {
                     let id = row[0].as_str().unwrap_or_default().to_owned();
-                    let existing = nodes.entry(id).or_insert_with(|| row.clone());
-                    if existing[9] == 1 && row[9] == 0 {
-                        *existing = row;
+                    use std::collections::btree_map::Entry;
+                    match nodes.entry(id) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(row);
+                        }
+                        Entry::Occupied(mut entry) if entry.get()[9] == 1 && row[9] == 0 => {
+                            entry.insert(row);
+                        }
+                        Entry::Occupied(_) => {}
                     }
                 }
-                entries.push(entry.values);
+                entries.extend(entry.values);
             } else {
                 omitted += 1;
             }
