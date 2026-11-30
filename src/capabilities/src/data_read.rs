@@ -652,7 +652,7 @@ impl Capability for DataRead {
             json!({ "type": "string", "description": "An account id, such as scaleway:personal." });
         let bucket = json!({ "type": "string" });
         let key = json!({ "type": "string" });
-        vec![
+        let mut tools = vec![
             Tool::bare(
                 "data_read_accounts",
                 "List the declared object storage accounts and whether each has its key set.",
@@ -690,11 +690,16 @@ impl Capability for DataRead {
                 }),
                 &["account", "bucket", "key"],
             ),
-        ]
+        ];
+        tools.extend(crate::data_browse::tools());
+        tools
     }
 
     fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
         Box::pin(async move {
+            if let Some(op) = pigeon_ingest::browse_call::Op::ALL.into_iter().find(|op| op.name() == tool) {
+                return crate::data_browse::call(cx, op, args).await;
+            }
             if args.get("instance").is_some() {
                 return self.scoped(cx, tool, args).await;
             }

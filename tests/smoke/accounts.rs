@@ -2712,3 +2712,35 @@ fn linked_callbacks_share_only_with_explicit_account_opt_ins() {
 /// Source reads tried again after a throttling or transient answer.
 #[path = "ingest_source_retry.rs"]
 mod source_retry;
+
+#[test]
+fn data_browse_requires_explicit_instance_delegation_and_pins_signed_scope() {
+    use pigeon_capabilities::{
+        data_browse::{allowed, tools},
+        membership::{Access, Role},
+    };
+    use pigeon_ingest::browse_call::{Op, Request};
+
+    let mut access = Access { admin: true, ..Access::default() };
+    assert!(!allowed(&access, "catalog"));
+    access.roles.insert("catalog".into(), Role::Viewer);
+    assert!(!allowed(&access, "catalog"));
+    access.roles.insert("catalog".into(), Role::Operator);
+    assert!(allowed(&access, "catalog"));
+    assert!(!allowed(&access, "sibling"));
+    access.roles.insert("catalog".into(), Role::Owner);
+    assert!(allowed(&access, "catalog"));
+
+    let mut request = Request {
+        instance:"catalog".into(), op:Op::File, arguments:json!({"sha256":"a".repeat(64)}),
+    };
+    let wire = serde_json::to_vec(&request).unwrap();
+    let round_trip: Request = serde_json::from_slice(&wire).unwrap();
+    assert!(round_trip.valid_for("catalog"));
+    assert!(!round_trip.valid_for("sibling"));
+    request.arguments["worker_url"] = json!("https://unknown.example");
+    assert!(!request.valid_for("catalog"));
+    let registered = tools();
+    assert_eq!(registered.len(), 4);
+    assert!(registered.iter().all(|tool| tool.input_schema["required"][0] == "instance"));
+}

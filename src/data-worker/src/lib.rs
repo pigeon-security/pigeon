@@ -11,6 +11,10 @@
 //! `INGEST_JOB` (the Durable Object, ingest only). It consumes `{instance}-ingest-manifests` and
 //! `{instance}-data-backup`.
 
+mod browse;
+mod browse_file;
+mod browse_projection;
+mod browse_run;
 mod digitalocean_compute;
 mod immutable_multipart;
 mod ingest_job;
@@ -87,6 +91,7 @@ async fn to_job(env: &Env, run: &str, path: &str, body: Vec<u8>) -> Result<Respo
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
     match (req.method(), path.as_str()) {
+        (Method::Post, pigeon_ingest::browse_call::PATH) => browse::fetch(&env, &mut req).await,
         (Method::Post, pigeon_ingest::datastore::CALL_PATH) => {
             let body = match signed_body(&mut req, &env).await? {
                 Ok(b) => b,

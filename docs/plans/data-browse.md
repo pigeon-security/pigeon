@@ -1,0 +1,48 @@
+# Data browse
+
+Data browse lists the original ingest catalog in an instance's standalone Data
+Worker. The tools read catalog metadata and ingest decisions. The stored byte
+streams remain in the instance's Data bucket.
+
+## Calls
+
+| Tool | Example arguments | Result |
+| --- | --- | --- |
+| `data_browse_tree` | `{"instance":"willowgraysen","limit":25}` | One level of accounts, buckets, folders, files, or archive members. Follow an entry's opaque ID with `parent`. |
+| `data_browse_stats` | `{"instance":"willowgraysen","parent":"<folder-id>"}` | Scoped file and byte totals, MIME and kind counts, size buckets, largest files, sources, and top folders. |
+| `data_browse_file` | `{"instance":"willowgraysen","sha256":"<64 lowercase hex characters>","view":"paths"}` | Blob metadata and one page of indexed source locations. A `sighting` ID can select an indexed entry that has no SHA-256. |
+| `data_browse_run_entries` | `{"instance":"willowgraysen","run":"<run-id>","verdict":"failed","limit":25}` | Manifest entries with stored, duplicate, unchanged, failure, skip, or archive decisions and their reasons. |
+
+Tree and stats accept `account` and `bucket` to narrow the source. An
+account can encode the source connection, such as `backblaze:archive`.
+Keep the instance, scope, and filters the same when passing back
+`next_cursor`. File sections `paths`, `runs`, `transforms`, and
+`originals` each have independent cursors. The transform views return
+the recorded relationship strength. A blob shared by several source
+paths contributes one path per indexed sighting.
+
+## Coverage and rollout
+
+The Data Worker keeps tree counts and scoped summaries in a projection and
+uses the existing blob, sighting, and hint tables for file details.
+Logical file counts and bytes count original occurrences, including
+duplicate paths and extracted members. Historical archive sightings can
+identify their parent SHA, member path, index, and depth. An exact member
+chain requires the corresponding manifest occurrence. Run history
+distinguishes data present in the live projection from bounded read-only
+replay of retained manifest parts. Missing records or parts are reported
+through coverage fields.
+
+Core resolves the approved instance and requires an explicit owner or
+operator grant on it. A delegated app also needs its existing instance
+tool access. Core signs a bounded request with that instance's Data Worker
+key. The Worker checks the signed operation and instance binding before
+reading D1 or its own manifest bucket. Error responses omit query values
+and provider details. Catalog rows and names are omitted from logs.
+
+The repository landing deploys the Core tool surface. The owner must
+review and approve the Willow instance's current Data Worker plan to
+apply the browse migrations and upload the matching Worker. Review its
+pinned ingest runtime and the existing Data and Jobs bindings in the
+plan. Finish this rollout before reserving a shared Sites migration
+stage, which limits incumbent Data Worker changes.

@@ -99,6 +99,11 @@ pub const CAPABILITIES: &[Contributor] = &[
         register: crate::data_read::instance_tools,
     },
     Contributor {
+        name: "data-browse",
+        component: crate::data_store::NAME,
+        register: crate::data_browse::instance_tools,
+    },
+    Contributor {
         name: "source",
         component: "source",
         register: crate::source::read::instance_tools,
