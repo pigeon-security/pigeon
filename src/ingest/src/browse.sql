@@ -1,9 +1,3 @@
-CREATE INDEX IF NOT EXISTS browse_sighting_sha_id ON index_sightings(sha256,id);
-
-CREATE INDEX IF NOT EXISTS browse_sighting_sha_run ON index_sightings(sha256,run);
-
-CREATE INDEX IF NOT EXISTS browse_hint_reverse ON index_hints(b,a,kind);
-
 CREATE TABLE IF NOT EXISTS browse_nodes (
   id TEXT PRIMARY KEY,
   parent TEXT NOT NULL,

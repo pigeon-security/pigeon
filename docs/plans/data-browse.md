@@ -18,7 +18,9 @@ account can encode the source connection, such as `backblaze:archive`.
 Keep the instance, scope, and filters the same when passing back
 `next_cursor`. File sections `paths`, `runs`, `transforms`, and
 `originals` each have independent cursors. The transform views return
-the recorded relationship strength. A blob shared by several source
+the recorded relationship strength. Forward transform links use the
+existing original-key index. The reverse view reports when a reverse
+index is unavailable. A blob shared by several source
 paths contributes one path per indexed sighting.
 
 ## Coverage and rollout
@@ -42,7 +44,9 @@ and provider details. Catalog rows and names are omitted from logs.
 
 The repository landing deploys the Core tool surface. The owner must
 review and approve the Willow instance's current Data Worker plan to
-apply the browse migrations and upload the matching Worker. To include
+apply the browse migrations and upload the matching Worker. Catalog
+migrations create indexes only on new projection tables. An existing
+instance may already have supplemental indexes from an earlier apply. To include
 retained history, request `instance_plan` with
 `{"instance":"willowgraysen","data_browse_backfill":true}`. The explicit
 instance owner approves the plan. The replay stores checkpoints on the

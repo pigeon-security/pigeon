@@ -4,7 +4,7 @@ use worker::{Env, Result};
 
 use crate::store::rows;
 
-const PATH_COLUMNS: &str = "s.id AS sighting, s.account, s.bucket, s.key, s.parent_sha256, \
+const PATH_COLUMNS: &str = "s.rowid AS position, s.id AS sighting, s.account, s.bucket, s.key, s.parent_sha256, \
     s.member_path, s.member_index, s.depth, s.size, s.decision, s.reason, s.run, s.seen_ms, \
     n.member_chain, n.parent AS browse_parent";
 
@@ -30,13 +30,13 @@ fn identifier(body: &Value) -> Result<(bool, &str)> {
     }
 }
 
-fn path_statement(field: &str, id: &str, cursor: &str, limit: usize) -> Statement {
+fn path_statement(field: &str, id: &str, cursor: i64, limit: usize) -> Statement {
     select(
         format!(
             "SELECT {PATH_COLUMNS} FROM index_sightings s \
              LEFT JOIN browse_entries e ON e.sighting_id=s.id \
              LEFT JOIN browse_nodes n ON n.id=e.id \
-             WHERE s.{field}=? AND s.id>? ORDER BY s.id LIMIT ?"
+             WHERE s.{field}=? AND s.rowid>? ORDER BY s.rowid LIMIT ?"
         ),
         vec![json!(id), json!(cursor), json!(limit)],
     )
@@ -60,8 +60,10 @@ async fn projected_paths(
             format!(
                 "SELECT e.sighting_id AS sighting, n.account, n.bucket, n.key, n.member_path,
                         e.size, n.member_chain, n.parent AS browse_parent,
+                        s.id AS indexed_sighting,
                         'projected_manifest' AS evidence
                  FROM browse_entries e JOIN browse_nodes n ON n.id=e.id
+                 LEFT JOIN index_sightings s ON s.id=e.sighting_id AND s.sha256=e.sha256
                  WHERE e.{column}=? AND e.sighting_id>? ORDER BY e.sighting_id LIMIT ?"
             ),
             vec![json!(value), json!(cursor), json!(limit)],
@@ -170,17 +172,32 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         return Ok(json!({"found":false,"coverage":"indexed_and_projected_sightings"}));
     }
 
-    let (query, cursor_field) = match view {
+    let projected_cursor = cursor.strip_prefix("projected:");
+    let (query, mut cursor_field) = match view {
         "paths" => {
-            if !cursor.is_empty() && !browse_call::sha256(cursor) {
-                return Err(invalid("Use the previous paths cursor."));
-            }
-            if hash.is_empty() {
-                (path_statement("id", id, cursor, limit + 1), "sighting")
+            if let Some(after) = projected_cursor {
+                if !after.is_empty() && !browse_call::sha256(after) {
+                    return Err(invalid("Use the previous paths cursor."));
+                }
+                (None, "sighting")
             } else {
+                let after = if cursor.is_empty() {
+                    0
+                } else {
+                    cursor
+                        .strip_prefix("indexed:")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .filter(|value| *value > 0)
+                        .ok_or_else(|| invalid("Use the previous paths cursor."))?
+                };
+                let (field, value) = if hash.is_empty() {
+                    ("id", id)
+                } else {
+                    ("sha256", hash)
+                };
                 (
-                    path_statement("sha256", hash, cursor, limit + 1),
-                    "sighting",
+                    Some(path_statement(field, value, after, limit + 1)),
+                    "position",
                 )
             }
         }
@@ -188,22 +205,30 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
             if !cursor.is_empty() && !container_job::valid_run(cursor) {
                 return Err(invalid("Use the previous runs cursor."));
             }
-            let (field, value) = if hash.is_empty() {
-                ("id", id)
-            } else {
-                ("sha256", hash)
-            };
-            let query = select(
-                format!(
-                    "SELECT DISTINCT run FROM index_sightings WHERE {field}=? AND run>? ORDER BY run LIMIT ?"
-                ),
-                vec![json!(value), json!(cursor), json!(limit + 1)],
-            );
-            (query, "run")
+            let key = if hash.is_empty() { id } else { hash };
+            (
+                Some(pigeon_ingest::browse_run::file_runs(
+                    key,
+                    !hash.is_empty(),
+                    cursor,
+                    limit + 1,
+                )),
+                "run",
+            )
         }
         _ => {
             let (other, kind) = transform_cursor(cursor)
                 .ok_or_else(|| invalid("Use the previous transform cursor."))?;
+            if view == "originals" && rows(env, &select(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='browse_hint_reverse'",
+                vec![],
+            )).await?.is_empty() {
+                return Ok(json!({
+                    "found":true, "sha256":(!hash.is_empty()).then_some(hash), "file":metadata,
+                    "view":view, "entries":[], "next_cursor":null,
+                    "coverage":{"transform_originals":"reverse_index_unavailable; browse forward transforms on a known original"}
+                }));
+            }
             let (from, to) = if view == "originals" {
                 ("b", "a")
             } else {
@@ -222,25 +247,25 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
                 ),
                 vec![json!(target), json!(other), json!(kind), json!(limit + 1)],
             );
-            (query, "other")
+            (Some(query), "other")
         }
     };
-    let mut items = rows(env, &query).await?;
-    if view == "paths" {
-        items.extend(projected_paths(env, hash, id, cursor, limit + 1).await?);
-        items.sort_by(|left, right| left["sighting"].as_str().cmp(&right["sighting"].as_str()));
-        items.dedup_by(|left, right| left["sighting"] == right["sighting"]);
-    } else if view == "runs" {
-        let key = if hash.is_empty() { id } else { hash };
-        items.extend(
-            rows(
+    let mut items = match query {
+        Some(query) => rows(env, &query).await?,
+        None => {
+            projected_paths(
                 env,
-                &pigeon_ingest::browse_run::file_runs(key, !hash.is_empty(), cursor, limit + 1),
+                hash,
+                id,
+                projected_cursor.unwrap_or_default(),
+                limit + 1,
             )
-            .await?,
-        );
-        items.sort_by(|left, right| left["run"].as_str().cmp(&right["run"].as_str()));
-        items.dedup();
+            .await?
+        }
+    };
+    if cursor_field == "position" && items.is_empty() {
+        items = projected_paths(env, hash, id, "", limit + 1).await?;
+        cursor_field = "sighting";
     }
     let mut page_bytes = 0;
     let take = items
@@ -256,18 +281,34 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
             "An indexed path exceeds the metadata response size limit.",
         ));
     }
-    let next_cursor = (items.len() > take).then(|| {
+    let next_cursor = if items.len() > take {
         items.truncate(take);
         let last = &items[take - 1];
-        let position = last[cursor_field].as_str().unwrap_or_default();
-        if cursor_field == "other" {
-            format!("{position}.{}", last["kind"].as_str().unwrap_or_default())
-        } else {
-            position.to_owned()
-        }
-    });
+        Some(match cursor_field {
+            "other" => format!(
+                "{}.{}",
+                last["other"].as_str().unwrap_or_default(),
+                last["kind"].as_str().unwrap_or_default()
+            ),
+            "position" => format!("indexed:{}", last["position"].as_i64().unwrap_or_default()),
+            "sighting" => format!(
+                "projected:{}",
+                last["sighting"].as_str().unwrap_or_default()
+            ),
+            _ => last[cursor_field].as_str().unwrap_or_default().to_owned(),
+        })
+    } else if cursor_field == "position" {
+        Some("projected:".into())
+    } else {
+        None
+    };
     if view == "paths" {
+        items.retain(|item| item["indexed_sighting"].is_null());
         for item in &mut items {
+            if let Some(object) = item.as_object_mut() {
+                object.remove("position");
+                object.remove("indexed_sighting");
+            }
             let chain = item["member_chain"]
                 .as_str()
                 .and_then(|chain| serde_json::from_str::<Value>(chain).ok())
@@ -284,7 +325,7 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         "next_cursor":next_cursor,
         "coverage":{
             "paths":"indexed and projected sightings",
-            "runs":"live runs represented by indexed sightings or projected manifest entries; retained run parts may provide additional history",
+            "runs":"live runs represented by projected manifest entries; original blob metadata may also identify its first run",
             "archive_lineage":"exact member chain when projected; parent SHA, path, index and depth are available from older sightings"
         }
     }))

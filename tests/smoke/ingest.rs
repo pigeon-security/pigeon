@@ -6394,3 +6394,44 @@ fn data_browse_history_replay_checkpoints_only_full_lines() {
     assert_eq!(bytes, REPLAY_LINES * 2);
     assert_eq!(replay_frame(b"open line", false), (Vec::new(), 0));
 }
+
+#[test]
+fn data_browse_migration_does_not_build_indexes_over_legacy_rows() {
+    use pigeon_ingest::{browse, datastore, index};
+
+    let db = index_db();
+    let migration = datastore::MIGRATIONS
+        .iter()
+        .find(|m| m.id == browse::MIGRATION)
+        .unwrap();
+    for statement in datastore::migration_statements(migration, "2026-11-30") {
+        if statement
+            .sql
+            .starts_with("INSERT OR IGNORE INTO migrations")
+        {
+            continue;
+        }
+        sql_run(&db, &statement);
+    }
+    let indexes = index::Statement {
+        sql: "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('index_sightings','index_hints') AND name LIKE 'browse_%'".into(),
+        params: Vec::new(),
+    };
+    assert!(sql_rows(&db, &indexes).is_empty());
+    let page = index::Statement {
+        sql: "EXPLAIN QUERY PLAN SELECT id FROM index_sightings WHERE sha256=? AND rowid>? ORDER BY rowid LIMIT ?".into(),
+        params: vec!["a".repeat(64).into(), 0.into(), 50.into()],
+    };
+    let plan = sql_rows(&db, &page);
+    assert!(plan.iter().any(|row| {
+        row["detail"]
+            .as_str()
+            .unwrap()
+            .contains("index_sightings_sha256")
+    }));
+    assert!(
+        !plan
+            .iter()
+            .any(|row| row["detail"].as_str().unwrap().contains("TEMP B-TREE"))
+    );
+}

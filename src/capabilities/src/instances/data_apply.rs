@@ -505,8 +505,17 @@ pub async fn run(
                     .iter()
                     .filter(|m| migrations.iter().any(|id| id == m.id))
                 {
-                    for s in datastore::migration_statements(m, &at) {
-                        d1(t, acc, &db, &s).await?;
+                    for (position, s) in datastore::migration_statements(m, &at)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        d1(t, acc, &db, &s).await.map_err(|error| {
+                            bad(format!(
+                                "migration {} statement {}: {error}",
+                                m.id,
+                                position + 1
+                            ))
+                        })?;
                     }
                 }
                 format!("applied migrations {}", migrations.join(", "))
