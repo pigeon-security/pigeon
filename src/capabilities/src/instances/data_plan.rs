@@ -449,6 +449,13 @@ pub fn data_parts(
     }
     let pending: Vec<String> = datastore::pending_migrations(&seen.applied)
         .iter()
+        .filter(|m| {
+            !crate::data_store::inline(instance)
+                || !matches!(
+                    m.id,
+                    pigeon_ingest::browse::MIGRATION | pigeon_ingest::browse_run::MIGRATION
+                )
+        })
         .map(|m| m.id.to_string())
         .collect();
     steps.push(if pending.is_empty() {

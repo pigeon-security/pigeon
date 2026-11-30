@@ -47,7 +47,11 @@ retained history, request `instance_plan` with
 `{"instance":"willowgraysen","data_browse_backfill":true}`. The explicit
 instance owner approves the plan. The replay stores checkpoints on the
 existing ingest Durable Object and applies bounded, idempotent parts to
-the projection. Browse calls read data without starting a replay.
+the projection. Each alarm reads at most 2 MiB or processes 256 lines
+from one part, with at least two seconds between advances and a hard
+12,000-tick cap. `data_browse_stats` reports replay progress, pauses,
+omissions, and budget exhaustion in coverage. Approve a new plan to resume
+a transient pause. Browse calls read data without starting a replay.
 Review the pinned ingest runtime and the existing Data and Jobs bindings
 in the plan. Finish this rollout before reserving a shared Sites migration
 stage, which limits incumbent Data Worker changes.
