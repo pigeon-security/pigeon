@@ -35,8 +35,11 @@ read scopes. Review the exact plan and passkey approval before creating either r
 The `data_ingest_plan` tool accepts `source: "digitalocean"` and an optional narrower `prefix`.
 It defaults to a dry run with a 32 GiB volume and a 30 minute deadline. Operators may
 specify `scratch_gib` from 8 to 1024 and `max_minutes` from 10 to 360. For large listings,
-provide `size_bytes` for a whole-prefix estimate. Archive containers are always retained.
-Large ZIP runs can request explicit `archive_inflated_gib` and `archive_member_gib` limits.
+provide `size_bytes` for a whole-prefix estimate. Archive containers are kept whole by default;
+`keep_archives: false` stores extracted members only, keeping whole just the ZIPs not opened
+completely (ingest.md 13.2). Large ZIP runs can request explicit `archive_inflated_gib` and
+`archive_member_gib` limits, and `archive_depth` (1 to 20, default 3) opens ZIPs nested deeper.
+A continuation keeps its run's `keep_archives` and depth unless given.
 The planner reserves at least half the usable scratch space for the source archive and
 processing overhead.
 The estimate identifies its transfer assumptions and includes compute and volume at the

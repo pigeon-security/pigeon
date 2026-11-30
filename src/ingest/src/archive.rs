@@ -59,6 +59,10 @@ pub enum Flag {
     /// those (`transform_links.policy` `skip_transformed`): not read
     /// (docs/plans/transform-links.md).
     Transformed,
+    /// A zip whose central directory names more entries than it can list (the same name twice:
+    /// only the last is readable), so not every member was extracted. Added only in a run that
+    /// does not keep archives, whose container is then kept whole (decision 13.2).
+    DuplicateNames,
 }
 
 /// Whether `head` starts like a zip archive (a local file header or an empty archive's end
@@ -120,6 +124,8 @@ impl Budget {
 pub struct Zip<R: Read + Seek> {
     archive: zip::ZipArchive<R>,
     entries: Vec<Entry>,
+    /// The central directory names entries it cannot list (or its count could not be read).
+    hides: bool,
 }
 
 /// The AES extra field id, which marks an encrypted member.
@@ -177,7 +183,9 @@ fn escape_name(raw: &str) -> String {
 impl<R: Read + Seek> Zip<R> {
     /// Reads the central directory. An unreadable one is an [`Error::Archive`]; the caller keeps
     /// the archive as a file with flag `unreadable`.
-    pub fn open(reader: R) -> Result<Self, Error> {
+    pub fn open(mut reader: R) -> Result<Self, Error> {
+        let declared = directory_count(&mut reader);
+        reader.seek(std::io::SeekFrom::Start(0))?;
         let mut archive =
             zip::ZipArchive::new(reader).map_err(|e| Error::Archive(e.to_string()))?;
         let mut entries = Vec::with_capacity(archive.len());
@@ -207,7 +215,19 @@ impl<R: Read + Seek> Zip<R> {
                 flags,
             });
         }
-        Ok(Self { archive, entries })
+        let hides = declared != Some(entries.len() as u64);
+        Ok(Self {
+            archive,
+            entries,
+            hides,
+        })
+    }
+
+    /// Whether some entry of the central directory is not among [`Zip::entries`]: its name
+    /// repeats an earlier one, so its bytes cannot be extracted (or the directory's own count
+    /// could not be read). Such an archive is never complete without its own bytes.
+    pub fn hides_entries(&self) -> bool {
+        self.hides
     }
 
     /// The entries, in directory order.
@@ -281,6 +301,54 @@ impl<R: Read + Seek> Zip<R> {
         }
         Ok(Ok(member))
     }
+}
+
+/// The number of entries the end of central directory record declares (the zip64 record's,
+/// when there is one), as the zip reader takes it; None when it cannot be read.
+fn directory_count<R: Read + Seek>(r: &mut R) -> Option<u64> {
+    use std::io::SeekFrom;
+    let len = r.seek(SeekFrom::End(0)).ok()?;
+    let tail_len = len.min(22 + 0xFFFF);
+    let start = len - tail_len;
+    r.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = vec![0u8; usize::try_from(tail_len).ok()?];
+    r.read_exact(&mut tail).ok()?;
+    // The last record whose comment ends the file exactly, else the last record.
+    let mut found = None;
+    for i in (0..=tail.len().checked_sub(22)?).rev() {
+        if &tail[i..i + 4] != b"PK\x05\x06" {
+            continue;
+        }
+        let comment = usize::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]]));
+        if i + 22 + comment == tail.len() {
+            found = Some(i);
+            break;
+        }
+        found.get_or_insert(i);
+    }
+    let i = found?;
+    let plain = u64::from(u16::from_le_bytes([tail[i + 8], tail[i + 9]]));
+    // A zip64 locator just before the record points at the zip64 record.
+    let at = start + i as u64;
+    if at >= 20 {
+        r.seek(SeekFrom::Start(at - 20)).ok()?;
+        let mut loc = [0u8; 20];
+        r.read_exact(&mut loc).ok()?;
+        if &loc[..4] == b"PK\x06\x07" {
+            let mut off = [0u8; 8];
+            off.copy_from_slice(&loc[8..16]);
+            r.seek(SeekFrom::Start(u64::from_le_bytes(off))).ok()?;
+            let mut rec = [0u8; 40];
+            r.read_exact(&mut rec).ok()?;
+            if &rec[..4] != b"PK\x06\x06" {
+                return None;
+            }
+            let mut n = [0u8; 8];
+            n.copy_from_slice(&rec[32..40]);
+            return Some(u64::from_le_bytes(n));
+        }
+    }
+    Some(plain)
 }
 
 /// A zip that is a document or package format (docs/plans/ingest-archives.md): kept whole as a

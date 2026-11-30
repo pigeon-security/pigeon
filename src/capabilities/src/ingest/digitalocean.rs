@@ -313,13 +313,8 @@ pub(super) async fn plan(
         .get("source")
         .is_some_and(|source| source.as_str() != Some(ADAPTER))
         || args.get("bucket").is_some()
-        || args
-            .get("keep_archives")
-            .is_some_and(|keep| keep.as_bool() != Some(true))
     {
-        return Err(bad(
-            "The approved Spaces bucket is fixed and archive containers are retained.",
-        ));
+        return Err(bad("The approved Spaces bucket is fixed."));
     }
     let prefix = super::spaces_prefix(&binding.prefix, args).map_err(bad)?;
     let link = match super::linked_id(record) {
@@ -386,7 +381,10 @@ pub(super) async fn plan(
         1,
         inflated_gib,
     )?;
+    let (keep_archives, archive_depth) =
+        archive_options(args, continued.as_ref().map(|(prior, _)| prior))?;
     let limits = Limits {
+        max_depth: u32::from(archive_depth),
         max_total_bytes: u64::from(inflated_gib) << 30,
         max_member_bytes: u64::from(member_gib) << 30,
         ..Limits::default()
@@ -590,7 +588,7 @@ pub(super) async fn plan(
             bucket: bucket.name,
         },
         dry_run,
-        keep_archives: true,
+        keep_archives,
         fingerprints: args["fingerprints"].as_bool().unwrap_or(false),
         limits,
         threads: throughput::THREADS,
@@ -639,8 +637,9 @@ pub(super) async fn plan(
             format!("Read Spaces {} in {} under prefix {}.",binding.bucket,binding.region,prefix),
             format!("Run one {} Droplet on {} with {} GiB attached scratch for at most {} minutes before cleanup.",provider::SIZE,provider::IMAGE,volume_gib,max_minutes),
             format!("Build commit {} and write run records to {}.",approval.job.commit,approval.job.dest.bucket),
-            format!("Limit ZIP inflation to {inflated_gib} GiB per archive tree and {member_gib} GiB per member."),
-            if dry_run {"Dry run. Read and report without writing payloads."} else {"Copy exact unique payloads, archive containers, and extracted members."},
+            format!("Limit ZIP inflation to {inflated_gib} GiB per archive tree and {member_gib} GiB per member, opening ZIPs nested up to {archive_depth} levels deep."),
+            archives_line(keep_archives),
+            if dry_run {"Dry run. Read and report without writing payloads."} else if keep_archives {"Copy exact unique payloads, archive containers, and extracted members."} else {"Copy exact unique payloads and extracted members."},
             "Delete the owned Droplet and then the detached scratch volume. Confirm absence and export terminal audit."
         ],
         "estimate":est,
@@ -694,6 +693,41 @@ pub(super) async fn plan(
         "approval":made["record"]["id"],"waits_until_ms":made["record"]["expires_ms"],
         "note":"Passkey approval starts the scheduled run once. Follow it with approvals_status and data_ingest_status.",
     }))
+}
+
+/// The deepest ZIP nesting a plan may open (`archive_depth`).
+pub const MAX_ARCHIVE_DEPTH: u16 = 20;
+
+/// A plan's archive options from its arguments (docs/plans/ingest.md 13.2): `keep_archives`
+/// (default true) and `archive_depth`, how deep nested ZIPs are opened (1 to
+/// [`MAX_ARCHIVE_DEPTH`], default 3). A continuation of `prior` keeps its settings unless given.
+pub fn archive_options(args: &Value, prior: Option<&JobSpec>) -> Result<(bool, u16)> {
+    let keep_archives = match args.get("keep_archives") {
+        None | Some(Value::Null) => prior.is_none_or(|p| p.keep_archives),
+        Some(keep) => keep
+            .as_bool()
+            .ok_or_else(|| bad("keep_archives must be true or false"))?,
+    };
+    let default_depth = prior
+        .map_or(Limits::default().max_depth, |p| p.limits.max_depth)
+        .clamp(1, u32::from(MAX_ARCHIVE_DEPTH));
+    let archive_depth = range(
+        args,
+        "archive_depth",
+        u16::try_from(default_depth).unwrap_or(MAX_ARCHIVE_DEPTH),
+        1,
+        MAX_ARCHIVE_DEPTH,
+    )?;
+    Ok((keep_archives, archive_depth))
+}
+
+/// The plan line for `keep_archives` (docs/plans/ingest.md 13.2).
+pub fn archives_line(keep_archives: bool) -> &'static str {
+    if keep_archives {
+        "Keep each ZIP container whole as well as its extracted members."
+    } else {
+        "Store extracted members only: a ZIP opened completely, every member stored or already held, is not kept; any other ZIP (too deep, too large, a bomb, an unreadable or failed member) is kept whole."
+    }
 }
 
 fn named_bucket(name: &str) -> r2::Bucket {

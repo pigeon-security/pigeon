@@ -706,6 +706,67 @@ fn zip_fate(verdict: Verdict, depth: u32, max_depth: u32, redo: bool) -> Fate {
     f
 }
 
+/// Whether a staged file decided `verdict` at `depth` is a zip whose own write waits on its
+/// members: the run does not keep archives, it is to be opened (spooled, within the depth
+/// limit) and it would be written (decision 13.2). One R2 already holds is not opened again,
+/// as before; a conflicting one is copied aside and opened, as before.
+fn holds(r: &Run<'_>, staged: &Staged, verdict: Verdict, depth: u32) -> bool {
+    !r.job.keep_archives
+        && staged.zip
+        && staged.file.is_some()
+        && matches!(verdict, Verdict::Upload | Verdict::WouldUpload)
+        && depth <= r.job.limits.max_depth
+}
+
+/// Whether a flag on an archive's own line means it was not opened completely.
+fn breaks(flag: Flag) -> bool {
+    matches!(
+        flag,
+        Flag::Unreadable | Flag::BombSuspect | Flag::TooManyEntries | Flag::DuplicateNames
+    )
+}
+
+/// Whether a member decided `verdict` (and written, if it was to be) is held by R2: stored,
+/// already there, or an archive opened completely whose members are.
+fn held_verdict(verdict: Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Upload
+            | Verdict::WouldUpload
+            | Verdict::Duplicate
+            | Verdict::Unchanged
+            | Verdict::NotKept
+    )
+}
+
+/// Whether the archive whose line is first in `lines` (the rest being its members, nested ones
+/// included, at member chains one longer than its `chain_len` for its own) was opened
+/// completely with every member held ([`held_verdict`]): then its own bytes need not be kept.
+fn complete(lines: &[ManifestLine], chain_len: usize) -> bool {
+    let Some((own, rest)) = lines.split_first() else {
+        return false;
+    };
+    !own.flags.iter().any(|f| breaks(*f))
+        && rest
+            .iter()
+            .filter(|l| {
+                l.member
+                    .as_ref()
+                    .is_some_and(|m| m.chain.len() == chain_len + 1)
+            })
+            .all(|l| held_verdict(l.verdict))
+}
+
+/// What recording a listed object changed, for taking it back when the write budget runs out
+/// before the object's own write.
+struct Snapshot {
+    lines: usize,
+    part_bytes: usize,
+    flags: BTreeMap<Flag, u64>,
+    /// The lengths of the conflicts, failures, not opened and too large lists.
+    lists: [usize; 4],
+}
+
 /// What is known of the file or member being handled, before its bytes are read.
 struct Item<'x> {
     origin: &'x Origin,
@@ -740,6 +801,9 @@ struct Engine<'r, 'a> {
     seq: u64,
     after_key: Option<String>,
     seen: HashSet<String>,
+    /// Archives this run opened completely and did not keep (`keep_archives` false): a later
+    /// sighting is `not_kept` too, not opened again.
+    dropped: HashSet<String>,
     names: HashMap<(String, u64), String>,
     sims: Vec<(u64, String)>,
     lines: Vec<ManifestLine>,
@@ -1201,6 +1265,12 @@ enum WalkEvent {
         large: bool,
         asks: bool,
     },
+    /// The archive whose line is numbered `target` is walked (completely or not: its flags
+    /// say), and its spool file is back, to be kept whole if it must be.
+    Closed {
+        target: usize,
+        file: Box<dyn SpoolFile>,
+    },
     /// The walk is over.
     End,
 }
@@ -1349,7 +1419,21 @@ impl Walker<'_, '_, '_> {
     /// ended under it.
     fn walk(
         &mut self,
-        file: Box<dyn SpoolFile>,
+        mut file: Box<dyn SpoolFile>,
+        parent_sha: &str,
+        chain: &[u64],
+        depth: u32,
+        target: usize,
+        budget: &mut Budget,
+    ) -> bool {
+        self.walk_entries(file.as_mut(), parent_sha, chain, depth, target, budget)
+            && self.send(WalkEvent::Closed { target, file })
+    }
+
+    /// [`Walker::walk`] over the borrowed file, before it is handed back.
+    fn walk_entries(
+        &mut self,
+        file: &mut dyn SpoolFile,
         parent_sha: &str,
         chain: &[u64],
         depth: u32,
@@ -1373,6 +1457,15 @@ impl Walker<'_, '_, '_> {
             0,
         );
         if !self.send(WalkEvent::Opened) {
+            return false;
+        }
+        if !r.job.keep_archives
+            && zip.hides_entries()
+            && !self.send(WalkEvent::Flag {
+                target,
+                flag: Flag::DuplicateNames,
+            })
+        {
             return false;
         }
         for entry in zip.entries() {
@@ -1667,6 +1760,23 @@ enum Upload {
     None,
     InFlight,
     Finished(Result<(), Error>),
+    /// A zip whose own write waits on its members ([`holds`]): resolved once it is walked and
+    /// its members are finished ([`Engine::resolve`]).
+    Held(Box<Held>),
+}
+
+/// A zip being walked before its own write is decided.
+#[derive(Default)]
+struct Held {
+    /// Its spool file, back from the walk.
+    file: Option<Box<dyn SpoolFile>>,
+    /// The walk ended without handing it back (it stopped unexpectedly): not complete.
+    broken: bool,
+}
+
+/// Whether an upload is not settled yet: in flight, or held for its members.
+fn unsettled(upload: &Upload) -> bool {
+    matches!(upload, Upload::InFlight | Upload::Held(_))
 }
 
 /// A top-level object decided in listing order, kept until it and everything before it are
@@ -1681,6 +1791,8 @@ struct Pending {
     unit: Vec<UnitEvent>,
     /// Its walk is not over.
     walking: bool,
+    /// The place in `unit` of each walk line, by line number from 1.
+    line_at: Vec<usize>,
 }
 
 impl Pending {
@@ -1694,15 +1806,16 @@ impl Pending {
             upload,
             unit: Vec::new(),
             walking: false,
+            line_at: Vec::new(),
         }
     }
 
     /// Whether it and everything in its walk is finished, so it can be recorded.
     fn finished(&self) -> bool {
-        !matches!(self.upload, Upload::InFlight)
+        !unsettled(&self.upload)
             && !self.walking
             && self.unit.iter().all(|e| match e {
-                UnitEvent::Line(l) => !matches!(l.upload, Upload::InFlight),
+                UnitEvent::Line(l) => !unsettled(&l.upload),
                 _ => true,
             })
     }
@@ -1738,6 +1851,10 @@ struct Walk {
     queue: VecDeque<WalkEvent>,
     /// The nested zip (its place in the unit) the walk waits on, while its upload decides.
     asking: Option<usize>,
+    /// Held zips walked and not yet resolved, innermost last: their place in the unit, none for
+    /// the listed archive. Nothing after them is decided until they are, as the serial engine
+    /// writes (or not) a zip before going on.
+    closing: Vec<Option<usize>>,
 }
 
 /// What was decided for a pending object or member.
@@ -1849,12 +1966,63 @@ impl<'r, 'a> Engine<'r, 'a> {
 
     /// Keeps a line, counting it. Answers its index in the open part.
     fn push_line(&mut self, mut line: ManifestLine, not_opened: bool) -> usize {
+        self.count_line(&mut line, not_opened);
+        self.count_verdict(&line);
+        self.part_bytes += bound_line(&mut line).len() + 1;
+        self.lines.push(line);
+        self.lines.len() - 1
+    }
+
+    /// Keeps the line of an archive whose own fate waits on its members (`keep_archives`
+    /// false), counted but for its verdict: [`Engine::settle_held`] counts that once known.
+    fn place_held(&mut self, mut line: ManifestLine) -> usize {
+        self.count_line(&mut line, false);
+        self.lines.push(line);
+        self.lines.len() - 1
+    }
+
+    /// Gives the held archive line `idx` its verdict, reason, key and error, and counts it.
+    fn settle_held(
+        &mut self,
+        idx: usize,
+        verdict: Verdict,
+        reason: Reason,
+        r2_key: Option<String>,
+        error: Option<String>,
+    ) {
+        let Some(mut line) = self.lines.get(idx).cloned() else {
+            return;
+        };
+        line.verdict = verdict;
+        line.reason = reason;
+        line.r2_key = r2_key;
+        line.error = error;
+        self.count_verdict(&line);
+        self.part_bytes += bound_line(&mut line).len() + 1;
+        self.lines[idx] = line;
+    }
+
+    /// Counts a line but for its verdict: files or members, links, flags, lists.
+    fn count_line(&mut self, line: &mut ManifestLine, not_opened: bool) {
         if line.member.is_some() {
             self.counters.members += 1;
         } else {
             self.counters.files += 1;
-            self.link_line(&mut line);
+            self.link_line(line);
         }
+        for f in &line.flags {
+            *self.flags.entry(*f).or_insert(0) += 1;
+        }
+        if not_opened {
+            self.note_not_opened(line);
+        }
+        if line.not_opened.is_some() {
+            self.counters.containers_kept += 1;
+        }
+    }
+
+    /// Counts a line's verdict: its counters, the report's lists and the duplicate groups.
+    fn count_verdict(&mut self, line: &ManifestLine) {
         match line.verdict {
             Verdict::Upload => {
                 self.counters.uploaded += 1;
@@ -1890,9 +2058,10 @@ impl<'r, 'a> Engine<'r, 'a> {
                     self.too_large.push(line.clone());
                 }
             }
-        }
-        for f in &line.flags {
-            *self.flags.entry(*f).or_insert(0) += 1;
+            Verdict::NotKept => {
+                self.counters.archives_not_kept += 1;
+                self.counters.archives_not_kept_bytes += line.size;
+            }
         }
         if !line.sha256.is_empty()
             && matches!(
@@ -1909,15 +2078,6 @@ impl<'r, 'a> Engine<'r, 'a> {
                 None => {}
             }
         }
-        if not_opened {
-            self.note_not_opened(&line);
-        }
-        if line.not_opened.is_some() {
-            self.counters.containers_kept += 1;
-        }
-        self.part_bytes += bound_line(&mut line).len() + 1;
-        self.lines.push(line);
-        self.lines.len() - 1
     }
 
     /// Counts an archive that was kept but not opened, and lists it.
@@ -2031,6 +2191,21 @@ impl<'r, 'a> Engine<'r, 'a> {
         if staged.over_spool {
             flags.push(Flag::OverSpool);
         }
+        if self.dropped.contains(&sha) {
+            // An archive this run opened completely and did not keep: its members are stored.
+            let line = self.make_line(
+                item,
+                Some(&metrics),
+                Verdict::NotKept,
+                Reason::SeenInRun,
+                flags,
+                Vec::new(),
+                None,
+                None,
+            );
+            self.push_line(line, false);
+            return;
+        }
         let lookup = if first_time {
             let key = blob_key(&sha);
             match retry(|| self.sh.timed(r, Stage::Lookup, 0, || r.dest.head(&key))) {
@@ -2054,6 +2229,25 @@ impl<'r, 'a> Engine<'r, 'a> {
         if writes && too_large(r, metrics.size) {
             flags.push(Flag::TooLarge);
             self.skip(item, flags);
+            return;
+        }
+        if holds(r, &staged, d.verdict, item.depth) {
+            let hints = if first_time {
+                self.hints_for(item, &metrics)
+            } else {
+                Vec::new()
+            };
+            let line = self.make_line(
+                item,
+                Some(&metrics),
+                d.verdict,
+                d.reason,
+                flags,
+                hints,
+                r2_key,
+                None,
+            );
+            self.finish_held(item, staged, line, budget);
             return;
         }
         let mut d = d;
@@ -2110,10 +2304,113 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
     }
 
-    /// Goes through a zip's members, each as a file of its own.
+    /// A zip to open in a run that does not keep archives ([`holds`]), decided `line` (an
+    /// upload or would-be upload): opened first, from its spool file, and only then written,
+    /// unless every member ended stored or already held ([`complete`]), when it is recorded
+    /// `not_kept` instead. Nothing is lost: a container is left unwritten only when each of its
+    /// members is (an archive kept whole counting as stored).
+    fn finish_held(
+        &mut self,
+        item: &Item<'_>,
+        mut staged: Staged,
+        line: ManifestLine,
+        budget: Option<&mut Budget>,
+    ) {
+        let r = self.r;
+        let metrics = staged.metrics.clone();
+        let sha = metrics.sha256.clone();
+        let (verdict, reason, key) = (line.verdict, line.reason, line.r2_key.clone());
+        // A listed archive's lines are taken back if the write budget runs out before its own
+        // write: the continuation records it again whole.
+        let before = (item.depth == 0).then(|| self.snapshot());
+        let idx = self.place_held(line);
+        let mut file = staged.file.take();
+        if let Some(f) = file.take() {
+            file = Some(self.open_zip(f, item, &sha, idx, budget));
+        }
+        if complete(&self.lines[idx..], item.chain.len()) {
+            self.dropped.insert(sha);
+            self.settle_held(idx, Verdict::NotKept, Reason::Extracted, None, None);
+            return;
+        }
+        if self.dry() {
+            self.seen.insert(sha);
+            self.settle_held(idx, verdict, reason, key, None);
+            return;
+        }
+        let Some(k) = key.clone() else {
+            self.settle_held(idx, verdict, reason, key, None);
+            return;
+        };
+        match put(r, self.sh, &k, &mut file, &metrics, item.reopen) {
+            Ok(()) => {
+                self.seen.insert(sha);
+                self.settle_held(idx, verdict, reason, key, None);
+            }
+            Err(Error::Exists) => {
+                self.seen.insert(sha);
+                self.settle_held(idx, Verdict::Duplicate, Reason::InR2, key, None);
+            }
+            Err(Error::Exhausted) if item.depth == 0 => {
+                if let Some(before) = before {
+                    self.restore(before);
+                }
+                self.exhausted = true;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.last_error = Some(msg.clone());
+                self.sh
+                    .watch
+                    .log(&format!("a file of {} bytes failed: {msg}", metrics.size));
+                self.settle_held(idx, Verdict::Failed, Reason::Error, None, Some(msg));
+            }
+        }
+    }
+
+    /// What a listed object's recording changes, to take back ([`Engine::restore`]).
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            lines: self.lines.len(),
+            part_bytes: self.part_bytes,
+            flags: self.flags.clone(),
+            lists: [
+                self.conflicts.len(),
+                self.failures.len(),
+                self.not_opened.len(),
+                self.too_large.len(),
+            ],
+        }
+    }
+
+    /// Takes back the lines and report entries kept since `s`.
+    fn restore(&mut self, s: Snapshot) {
+        self.lines.truncate(s.lines);
+        self.part_bytes = s.part_bytes;
+        self.flags = s.flags;
+        self.conflicts.truncate(s.lists[0]);
+        self.failures.truncate(s.lists[1]);
+        self.not_opened.truncate(s.lists[2]);
+        self.too_large.truncate(s.lists[3]);
+    }
+
+    /// Goes through a zip's members, each as a file of its own. Answers the file back.
     fn open_zip(
         &mut self,
-        file: Box<dyn SpoolFile>,
+        mut file: Box<dyn SpoolFile>,
+        item: &Item<'_>,
+        parent_sha: &str,
+        idx: usize,
+        budget: Option<&mut Budget>,
+    ) -> Box<dyn SpoolFile> {
+        self.walk_zip(file.as_mut(), item, parent_sha, idx, budget);
+        file
+    }
+
+    /// [`Engine::open_zip`] over the borrowed file.
+    fn walk_zip(
+        &mut self,
+        file: &mut dyn SpoolFile,
         item: &Item<'_>,
         parent_sha: &str,
         idx: usize,
@@ -2138,6 +2435,9 @@ impl<'r, 'a> Engine<'r, 'a> {
             }
         };
         self.counters.archives_opened += 1;
+        if !r.job.keep_archives && zip.hides_entries() {
+            self.flag_line(idx, Flag::DuplicateNames, false);
+        }
         for entry in zip.entries() {
             if entry.is_dir {
                 continue;
@@ -2347,6 +2647,12 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
     }
 
+    /// Whether this run needs no existence check for `sha`: it stored or confirmed the blob, or
+    /// opened such an archive completely and did not keep it.
+    fn known(&self, sha: &str) -> bool {
+        self.seen.contains(sha) || self.dropped.contains(sha)
+    }
+
     /// Whether listed object `key` is the one this run records again ([`Engine::redo`]).
     fn redoes(&self, key: &str) -> bool {
         self.redo.as_deref() == Some(key)
@@ -2379,6 +2685,20 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
         // An answer for a hash already seen in this run is not needed any more.
         let answer = flow.hints.remove(&sha);
+        if self.dropped.contains(&sha) {
+            // An archive this run opened completely and did not keep: its members are stored.
+            let outcome = Outcome::Decided {
+                metrics,
+                verdict: Verdict::NotKept,
+                reason: Reason::SeenInRun,
+                flags,
+                r2_key: None,
+                first_time: false,
+                fate: Some(Fate::default()),
+                depth,
+            };
+            return (outcome, Upload::None, None);
+        }
         let lookup = if first_time {
             let head = match answer {
                 Some(answer) => answer,
@@ -2405,6 +2725,24 @@ impl<'r, 'a> Engine<'r, 'a> {
         if writes && too_large(r, metrics.size) {
             flags.push(Flag::TooLarge);
             return (Outcome::Skipped(flags), Upload::None, None);
+        }
+        if holds(r, &staged, d.verdict, depth) {
+            // Walked first; its own write is decided once its members are ([`Engine::resolve`]).
+            let kept = staged.file.take();
+            let outcome = Outcome::Decided {
+                metrics,
+                verdict: d.verdict,
+                reason: d.reason,
+                flags,
+                r2_key,
+                first_time,
+                fate: Some(Fate {
+                    open: true,
+                    ..Fate::default()
+                }),
+                depth,
+            };
+            return (outcome, Upload::Held(Box::default()), kept);
         }
         // Remembered now, so a later sighting is a duplicate; forgotten again if the upload
         // fails (a later sighting of an uploading blob waits for its result).
@@ -2488,6 +2826,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             answers: Some(tx),
             queue: VecDeque::new(),
             asking: None,
+            closing: Vec::new(),
         });
         Ok(())
     }
@@ -2669,7 +3008,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                     UnitEvent::Opened => self.counters.archives_opened += 1,
                     UnitEvent::Flag { target, flag } => {
                         if let Some(&idx) = targets.get(target) {
-                            self.flag_line(idx, flag, true);
+                            self.flag_line(idx, flag, flag != Flag::DuplicateNames);
                         }
                     }
                     UnitEvent::Line(l) => {
@@ -2711,7 +3050,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 _ => None,
             });
             for sha in members.chain(listed) {
-                if !self.seen.contains(sha)
+                if !self.known(sha)
                     && !flow.hints.contains_key(sha)
                     && !flow.uploading.contains_key(sha)
                     && !flow.lookups.asked.contains(sha)
@@ -2744,6 +3083,12 @@ impl<'r, 'a> Engine<'r, 'a> {
             if w.answers.is_none() || w.asking.is_some() {
                 return Ok(());
             }
+            if !w.closing.is_empty() {
+                if self.resolve(flow)? {
+                    continue;
+                }
+                return Ok(());
+            }
             let Some(front) = w.queue.front() else {
                 return Ok(());
             };
@@ -2751,7 +3096,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 let sha = &staged.metrics.sha256;
                 // The same blob is uploading, or a first sighting has no answer yet.
                 if flow.uploading.contains_key(sha)
-                    || (!self.seen.contains(sha) && !flow.hints.contains_key(sha))
+                    || (!self.known(sha) && !flow.hints.contains_key(sha))
                 {
                     return Ok(());
                 }
@@ -2765,6 +3110,58 @@ impl<'r, 'a> Engine<'r, 'a> {
                 .binary_search_by_key(&seq, |p| p.seq)
                 .map_err(|_| Error::Io("an archive's walk lost its object".into()))?;
             let i = flow.pending[at].unit.len();
+            let event = match event {
+                WalkEvent::Closed { target, file } => {
+                    // A held zip is resolved before anything after it is decided.
+                    let p = &mut flow.pending[at];
+                    let spot = match target {
+                        0 => None,
+                        n => p.line_at.get(n - 1).copied(),
+                    };
+                    let upload = match spot {
+                        None if target == 0 => Some(&mut p.upload),
+                        None => None,
+                        Some(u) => match p.unit.get_mut(u) {
+                            Some(UnitEvent::Line(l)) => Some(&mut l.upload),
+                            _ => None,
+                        },
+                    };
+                    if let Some(Upload::Held(h)) = upload {
+                        h.file = Some(file);
+                        if let Some(w) = flow.walk.as_mut() {
+                            w.closing.push(spot);
+                        }
+                    }
+                    continue;
+                }
+                WalkEvent::End => {
+                    // Held zips the walk did not hand back (it stopped unexpectedly): not
+                    // complete, so kept whole (a listed one from its source), outermost first.
+                    let p = &mut flow.pending[at];
+                    let mut open: Vec<Option<usize>> = Vec::new();
+                    if let Upload::Held(h) = &mut p.upload {
+                        h.broken = true;
+                        open.push(None);
+                    }
+                    for (u, e) in p.unit.iter_mut().enumerate() {
+                        if let UnitEvent::Line(l) = e
+                            && let Upload::Held(h) = &mut l.upload
+                        {
+                            h.broken = true;
+                            open.push(Some(u));
+                        }
+                    }
+                    if !open.is_empty()
+                        && let Some(w) = flow.walk.as_mut()
+                    {
+                        w.closing = open;
+                        w.queue.push_front(WalkEvent::End);
+                        continue;
+                    }
+                    WalkEvent::End
+                }
+                other => other,
+            };
             let line = |item, outcome| {
                 UnitEvent::Line(Box::new(MemberLine {
                     item,
@@ -2816,9 +3213,128 @@ impl<'r, 'a> Engine<'r, 'a> {
                     flow.walk = None;
                     return Ok(());
                 }
+                // Handled above.
+                WalkEvent::Closed { .. } => return Ok(()),
             };
-            flow.pending[at].unit.push(step);
+            let p = &mut flow.pending[at];
+            if matches!(step, UnitEvent::Line(_)) {
+                p.line_at.push(i);
+            }
+            p.unit.push(step);
         }
+    }
+
+    /// Resolves the innermost held zip of the walk in progress ([`Walk::closing`]) once every
+    /// line after it is settled: not kept when it was opened completely and every member of it
+    /// is held ([`held_verdict`]), else written whole from its spool file (a listed one, if its
+    /// file is gone, from a verified re-read of its source) as its upload decided. Answers
+    /// whether it was resolved.
+    fn resolve(&mut self, flow: &mut Flow<'_>) -> Result<bool, Error> {
+        let Some(w) = flow.walk.as_ref() else {
+            return Ok(false);
+        };
+        let Some(&spot) = w.closing.last() else {
+            return Ok(false);
+        };
+        let seq = w.seq;
+        let at = flow
+            .pending
+            .binary_search_by_key(&seq, |p| p.seq)
+            .map_err(|_| Error::Io("an archive's walk lost its object".into()))?;
+        let p = &flow.pending[at];
+        let start = spot.map_or(0, |u| u + 1);
+        let after = p.unit.get(start..).unwrap_or_default();
+        if after
+            .iter()
+            .any(|e| matches!(e, UnitEvent::Line(l) if unsettled(&l.upload)))
+        {
+            return Ok(false);
+        }
+        let (number, chain_len) = match spot {
+            None => (0, 0),
+            Some(u) => {
+                let number = p.line_at.binary_search(&u).map_or(usize::MAX, |k| k + 1);
+                let chain = match p.unit.get(u) {
+                    Some(UnitEvent::Line(l)) => l.item.chain.len(),
+                    _ => 0,
+                };
+                (number, chain)
+            }
+        };
+        let flagged = after.iter().any(
+            |e| matches!(e, UnitEvent::Flag { target, flag } if *target == number && breaks(*flag)),
+        );
+        let members_held = after
+            .iter()
+            .filter_map(|e| match e {
+                UnitEvent::Line(l) if l.item.chain.len() == chain_len + 1 => Some(l),
+                _ => None,
+            })
+            .all(|l| match (&l.outcome, &l.upload) {
+                (Outcome::Decided { verdict, .. }, Upload::None | Upload::Finished(Ok(()))) => {
+                    held_verdict(*verdict)
+                }
+                _ => false,
+            });
+        let dry = self.dry();
+        let p = &mut flow.pending[at];
+        let reopen = spot.is_none().then(|| p.obj.key.clone());
+        let (outcome, upload) = match spot {
+            None => (&mut p.outcome, &mut p.upload),
+            Some(u) => match p.unit.get_mut(u) {
+                Some(UnitEvent::Line(l)) => (&mut l.outcome, &mut l.upload),
+                _ => return Err(Error::Io("an archive's walk lost a held zip".into())),
+            },
+        };
+        let Upload::Held(held) = std::mem::replace(upload, Upload::None) else {
+            if let Some(w) = flow.walk.as_mut() {
+                w.closing.pop();
+            }
+            return Ok(true);
+        };
+        let Outcome::Decided {
+            metrics,
+            verdict,
+            reason,
+            r2_key,
+            ..
+        } = outcome
+        else {
+            return Err(Error::Io("a held zip was not decided".into()));
+        };
+        let sha = metrics.sha256.clone();
+        if !held.broken && !flagged && members_held {
+            *verdict = Verdict::NotKept;
+            *reason = Reason::Extracted;
+            *r2_key = None;
+            self.dropped.insert(sha);
+        } else if dry {
+            self.seen.insert(sha);
+        } else if let Some(key) = r2_key.clone() {
+            let id = match spot {
+                None => PutId::Top(seq),
+                Some(u) => PutId::Member(seq, u),
+            };
+            let task = Task::Put {
+                id,
+                key,
+                file: held.file,
+                metrics: metrics.clone(),
+                reopen,
+                keep: false,
+            };
+            if flow.tasks.send(task).is_ok() {
+                self.seen.insert(sha.clone());
+                flow.uploading.insert(sha, id);
+                *upload = Upload::InFlight;
+            } else {
+                *upload = Upload::Finished(Err(Error::Io("the worker pool ended".into())));
+            }
+        }
+        if let Some(w) = flow.walk.as_mut() {
+            w.closing.pop();
+        }
+        Ok(true)
     }
 
     /// Decides every object and member read so far that is next in order: while an archive is
@@ -2860,7 +3376,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                     let sha = &staged.metrics.sha256;
                     (
                         flow.uploading.contains_key(sha),
-                        !self.seen.contains(sha) && !flow.hints.contains_key(sha),
+                        !self.known(sha) && !flow.hints.contains_key(sha),
                     )
                 }
             };
@@ -2917,6 +3433,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                             answers: None,
                             queue: VecDeque::new(),
                             asking: None,
+                            closing: Vec::new(),
                         });
                     }
                 }
@@ -3650,6 +4167,7 @@ pub fn run(run: &Run<'_>) -> Result<Report, Error> {
         seq: cp.seq,
         after_key: cp.after_key,
         seen: HashSet::new(),
+        dropped: HashSet::new(),
         names: HashMap::new(),
         sims: Vec::new(),
         lines: Vec::new(),

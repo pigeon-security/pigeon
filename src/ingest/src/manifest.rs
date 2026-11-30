@@ -97,7 +97,9 @@ pub struct JobSpec {
     pub dest: DestSpec,
     /// Decide and record only; write nothing under `blobs/` or `quarantine/`.
     pub dry_run: bool,
-    /// Keep a zip's own bytes as well as its members (default true).
+    /// Keep a zip's own bytes as well as its members (default true). When false, a zip opened
+    /// completely, every member of it stored or already held, is not written itself (verdict
+    /// `not_kept`); any other zip is still kept whole (decision 13.2).
     pub keep_archives: bool,
     /// Compute SimHash for text-like files.
     pub fingerprints: bool,
@@ -328,6 +330,12 @@ pub struct Counters {
     /// older runs.
     #[serde(default)]
     pub containers_kept: u64,
+    /// Archives opened completely and not written themselves, in a run that does not keep
+    /// archives (verdict `not_kept`), and their bytes. Absent in older runs.
+    #[serde(default)]
+    pub archives_not_kept: u64,
+    #[serde(default)]
+    pub archives_not_kept_bytes: u64,
     /// Originals linked to a transform output by their own name (docs/plans/transform-links.md).
     /// These five are absent in older runs and in runs without `transform_links`.
     #[serde(default)]

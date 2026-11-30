@@ -668,18 +668,43 @@ to review. In a dry run the decisions are the same and nothing is written to `bl
   default true), so nothing depends on re-zipping. Its members then go through 13.1 each, as
   children with `parent_sha256`, `member_path` and `depth`. A zip whose own SHA-256 is already
   in R2 is not opened again.
+- **Not keeping archives** (`keep_archives: false`, for backups of ZIPs nested in ZIPs, where
+  keeping each container and its members multiplies the bytes): a zip to open that R2 does not
+  hold is opened *before* its own write, from its spool file, and written whole afterwards
+  unless it was opened completely: no `unreadable`, `bomb_suspect`, `too_many_entries` or
+  `duplicate_names` flag (a central directory naming more entries than it lists, since only
+  the last of two same-named members can be read), and every member ended held: `upload` (or
+  `would_upload`), `duplicate`, or itself an archive not kept. A member that failed, was
+  skipped (encrypted, symlink, `member_too_large`, a CRC error, too large for the run) or
+  conflicts keeps its archive whole; an archive kept whole (past the depth limit, unreadable,
+  a bomb) counts as held for its parent, so only the archives that need it are kept. The
+  archive opened completely is recorded with verdict `not_kept`, reason `extracted`, no
+  `r2_key`, and its id, origin, hashes, size and kind; its members name it as
+  `parent_sha256`. The order guarantees nothing is lost: members are written (and confirmed)
+  before their archive's fate is decided, nested archives innermost first, and an object's
+  lines are recorded only once the whole object is; a run stopped before that records nothing
+  of it and a continuation reads it again. A later sighting of the same bytes in the run is
+  `not_kept` (reason `seen_in_run`) and not opened again. The zip's own metadata (timestamps,
+  comments, directory entries) is not kept with it. Counters `archives_not_kept` and
+  `archives_not_kept_bytes`. Its spool file is held while it is walked, within the archive's
+  inflation limit. The index records a `not_kept` line as a sighting with no blob, so a later
+  run reads and opens that object again (its members are then duplicates, nothing is
+  written twice) rather than skipping it as `unchanged`. A Data Worker built before the
+  `not_kept` verdict and `duplicate_names` flag skips just those lines when indexing (their
+  members are indexed as usual) until the instance applies the new one.
 - **Limits** (`Limits`, per top-level archive, nested ones included; counted on inflated bytes as
   they stream, never trusting the sizes the headers declare):
 
   | Limit | Default | When exceeded |
   | --- | --- | --- |
-  | nesting depth | 3 | deeper archives are kept as files, not opened (`depth_limit`) |
+  | nesting depth | 3 (a DigitalOcean plan's `archive_depth`, 1 to 20) | deeper archives are kept as files, not opened (`depth_limit`) |
   | entries | 100,000 | the rest are not opened (`too_many_entries`) |
   | one member's inflated size | 8 GiB | that member is skipped (`member_too_large`) |
   | inflated : compressed ratio, for members over 1 MiB | 200 | the archive stops opening (`bomb_suspect`) |
   | total inflated bytes | 32 GiB, and never more than the spool's free space | the archive stops opening (`bomb_suspect`) |
 
-  Members already done stay done; the archive itself is always kept. A stopped archive is
+  Members already done stay done; the archive itself is always kept (whole, also when the run
+  does not keep archives). A stopped archive is
   listed in the report with its flag.
 - **Encrypted** members (general-purpose bit 0, or the AES extra field `0x9901`) are not
   opened: the manifest records the name and declared size with flag `encrypted`, and the
@@ -798,7 +823,8 @@ engine against a fake S3 server; building the Docker image in CI would need a ne
 #### 13.6 How pigeon deploys and drives it
 
 `data_ingest_plan {instance, source, bucket, prefix?, dry_run = true, keep_archives = true,
-fingerprints = false, size?}` reads only, then asks the person: it checks the instance is
+fingerprints = false, size?}` (a DigitalOcean plan also takes `archive_depth`, and
+`keep_archives: false`, shown in its plan lines) reads only, then asks the person: it checks the instance is
 linked, the source account is declared and its key bound, the host and R2 secrets are bound,
 and the instance bucket exists (if not, the plan's first step creates it through the link);
 lists the first page of the source for a sample; and answers the plan lines, the `JobSpec`, the

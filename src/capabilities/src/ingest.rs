@@ -59,6 +59,7 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
             "max_minutes",
             "archive_inflated_gib",
             "archive_member_gib",
+            "archive_depth",
         ],
     },
     crate::instances::tools::Registration {
@@ -651,6 +652,7 @@ impl Ingest {
                 "max_minutes",
                 "archive_inflated_gib",
                 "archive_member_gib",
+                "archive_depth",
             ]
             .iter()
             .any(|key| args.get(key).is_some())
@@ -1875,7 +1877,7 @@ impl Capability for Ingest {
                     "bucket": { "type": "string", "description": "The source bucket (a declared legacy target only)." },
                     "prefix": { "type": "string" },
                     "dry_run": { "type": "boolean", "description": "Default true: decide and record, copy nothing." },
-                    "keep_archives": { "type": "boolean", "description": "Default true." },
+                    "keep_archives": { "type": "boolean", "description": "Default true: keep each ZIP container whole besides its extracted members. DigitalOcean connections accept false: a ZIP opened completely, every member stored or already held, is not kept; any other is kept whole. A continuation keeps its run's setting unless given." },
                     "fingerprints": { "type": "boolean", "description": "Default false." },
                     "size_bytes": { "type": "integer", "description": "The source's whole size, for the estimate." },
                     "objects": { "type": "integer", "description": "The source's whole object count (from the provider's console), for the run time: small files make a run file-count-bound." },
@@ -1890,6 +1892,7 @@ impl Capability for Ingest {
                     "max_minutes": { "type": "integer", "description": "DigitalOcean only: override the computed deadline (1.5 times the slow estimate plus 10 minutes), 10 to 1440 minutes." },
                     "archive_inflated_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP tree, bounded by scratch space." },
                     "archive_member_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP member." },
+                    "archive_depth": { "type": "integer", "description": "DigitalOcean only: how deep nested ZIPs are opened, 1 to 20 (default 3, or the continued run's); deeper ones are kept whole." },
                 }),
                 &["instance"],
             ),

@@ -5644,3 +5644,457 @@ fn ingest_resume_inside_a_split_archive_redoes_it_in_new_parts() {
         }
     }
 }
+
+// ---- archives not kept (keep_archives false, docs/plans/ingest.md 13.2) ----
+
+/// A run that does not keep archives loses nothing: every line written or found is in R2 (a live
+/// run's), and an archive not kept has members, each of them held (stored, already there, or an
+/// archive not kept itself), while its own bytes were not written.
+fn assert_nothing_lost(lines: &[ManifestLine], dest: &MemDest, dry: bool) {
+    let blob = |sha: &str| dest.get(&blob_key(sha)).is_some();
+    let held = [
+        Verdict::Upload,
+        Verdict::WouldUpload,
+        Verdict::Duplicate,
+        Verdict::NotKept,
+    ];
+    for l in lines {
+        let chain = l.member.as_ref().map_or(&[][..], |m| m.chain.as_slice());
+        match (l.verdict, l.reason) {
+            (Verdict::Upload | Verdict::Duplicate, _) if !dry => {
+                assert!(blob(&l.sha256), "{} {:?} is in R2", l.norm_name, l.verdict)
+            }
+            (Verdict::NotKept, Reason::Extracted) => {
+                assert_eq!(l.r2_key, None);
+                if !dry {
+                    assert!(!blob(&l.sha256), "{} was not written", l.norm_name);
+                }
+                let members: Vec<&ManifestLine> = lines
+                    .iter()
+                    .filter(|m| {
+                        m.origin.key == l.origin.key
+                            && m.member.as_ref().is_some_and(|mm| {
+                                mm.parent_sha256 == l.sha256
+                                    && mm.chain.len() == chain.len() + 1
+                                    && mm.chain.starts_with(chain)
+                            })
+                    })
+                    .collect();
+                assert!(!members.is_empty(), "{} has members", l.norm_name);
+                for m in members {
+                    assert!(held.contains(&m.verdict), "{} {:?}", m.norm_name, m.verdict);
+                }
+            }
+            (Verdict::NotKept, reason) => {
+                assert_eq!(reason, Reason::SeenInRun);
+                assert!(
+                    lines
+                        .iter()
+                        .any(|o| o.sha256 == l.sha256 && o.reason == Reason::Extracted),
+                    "{} repeats an archive not kept",
+                    l.norm_name
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// With `keep_archives` false an archive opened completely is not written, its members are, and
+/// its line says `not_kept`; one with a failed, skipped, encrypted, conflicting or unreadable
+/// member, past the depth limit, a bomb or over the entries is written whole. The parallel
+/// engine makes the serial engine's every decision, live and dry.
+#[test]
+fn ingest_drops_archives_opened_completely() {
+    use pigeon_ingest::archive::Flag;
+    let source = archive_planted(false);
+    for dry in [false, true] {
+        let serial_dest = archive_dest();
+        let mut j = archive_job("drop", dry, 1);
+        j.keep_archives = false;
+        let serial = go(&j, &source, &serial_dest);
+        let lines = serial_dest.lines("drop");
+        for threads in [3, 64] {
+            let dest = archive_dest();
+            j.threads = threads;
+            let parallel = go(&j, &source, &dest);
+            let case = format!("dry {dry}, threads {threads}");
+            assert_eq!(serial, parallel, "{case}");
+            assert_eq!(lines, dest.lines("drop"), "{case}");
+            assert_eq!(
+                serial_dest.get(&checkpoint_key("drop")),
+                dest.get(&checkpoint_key("drop")),
+                "{case}"
+            );
+            assert_eq!(
+                stored(&serial_dest, "blobs/"),
+                stored(&dest, "blobs/"),
+                "{case}"
+            );
+        }
+        assert_nothing_lost(&lines, &serial_dest, dry);
+
+        let member = |path: &str| {
+            lines
+                .iter()
+                .find(|l| l.member.as_ref().is_some_and(|m| m.path == path))
+                .unwrap_or_else(|| panic!("{path}"))
+                .clone()
+        };
+        let top = |key: &str| {
+            lines
+                .iter()
+                .find(|l| l.origin.key == key && l.member.is_none())
+                .unwrap()
+                .clone()
+        };
+        let written = if dry {
+            Verdict::WouldUpload
+        } else {
+            Verdict::Upload
+        };
+        // Opened completely: not kept, at every depth.
+        for l in [member("deep2.zip"), member("inner.zip")] {
+            assert_eq!((l.verdict, l.reason), (Verdict::NotKept, Reason::Extracted));
+            assert_eq!(l.r2_key, None);
+            assert_eq!(l.kind, pigeon_ingest::metrics::Kind::Archive);
+            assert!(!l.sha256.is_empty() && !l.blake3.is_empty() && l.size > 0);
+        }
+        assert_eq!(member("level2.txt").member.unwrap().depth, 3);
+        assert_eq!(member("level2.txt").verdict, written);
+        // A listed copy of an archive not kept is not opened again.
+        let copy = top("f/inner-copy.zip");
+        assert_eq!(
+            (copy.verdict, copy.reason),
+            (Verdict::NotKept, Reason::SeenInRun)
+        );
+        assert_eq!(copy.r2_key, None);
+        // Not opened completely: kept whole.
+        assert_eq!(member("deep3.zip").verdict, written);
+        assert!(member("deep3.zip").flags.contains(&Flag::DepthLimit));
+        assert_eq!(member("bad.zip").verdict, written);
+        assert!(member("bad.zip").flags.contains(&Flag::Unreadable));
+        assert_eq!(member("enc.zip").verdict, written, "an encrypted member");
+        assert_eq!(member("links.zip").verdict, written, "a symlink");
+        assert_eq!(
+            top("b/backup.zip").verdict,
+            written,
+            "a conflict or a failure"
+        );
+        assert_eq!(top("d/bomb.zip").verdict, written);
+        assert!(top("d/bomb.zip").flags.contains(&Flag::BombSuspect));
+        assert_eq!(top("e/many.zip").verdict, written);
+        assert!(top("e/many.zip").flags.contains(&Flag::TooManyEntries));
+        // A zip R2 holds is not opened, as before.
+        assert_eq!(top("c/known.zip").reason, Reason::InR2);
+        if !dry {
+            assert_eq!(member("flaky.txt").verdict, Verdict::Failed);
+            for key in ["b/backup.zip", "d/bomb.zip", "e/many.zip"] {
+                assert!(
+                    serial_dest.get(&blob_key(&top(key).sha256)).is_some(),
+                    "{key}"
+                );
+            }
+        }
+        assert_eq!(
+            serial.counters.archives_not_kept, 3,
+            "{:?}",
+            serial.counters
+        );
+        assert_eq!(
+            serial.counters.archives_not_kept_bytes,
+            member("deep2.zip").size + member("inner.zip").size + copy.size
+        );
+        assert_eq!(serial.counters.archives_opened, 7);
+    }
+}
+
+/// A chain of zips `levels` deep, each holding a file of its own and the next.
+fn nested_chain(levels: usize, tag: &str) -> Vec<u8> {
+    let mut inner = zip_with(&[(
+        "leaf.txt",
+        format!("{tag}: the innermost file\n").as_bytes(),
+        true,
+    )]);
+    for level in (0..levels).rev() {
+        let own = format!("{tag}: a file at level {level}\n");
+        inner = zip_with(&[
+            (&format!("level-{level}.txt"), own.as_bytes(), true),
+            (&format!("level-{}.zip", level + 1), &inner, false),
+        ]);
+    }
+    inner
+}
+
+/// A zip with two members of the same name: only one can be listed and extracted.
+fn same_names_zip() -> Vec<u8> {
+    let mut z = zip_with(&[
+        ("twin-a.txt", b"the first twin\n", false),
+        ("twin-b.txt", b"the second twin\n", false),
+    ]);
+    let from = b"twin-b.txt";
+    while let Some(at) = z.windows(from.len()).position(|w| w == from) {
+        z[at..at + from.len()].copy_from_slice(b"twin-a.txt");
+    }
+    z
+}
+
+/// The source the depth and re-run tests read: a chain nested past the default depth, a plain
+/// zip, a zip whose member is too large for the job, a zip with twin names, and loose files.
+fn deep_source() -> MemSource {
+    let mut objs = BTreeMap::new();
+    objs.insert("a/deep.zip".to_string(), nested_chain(7, "deep"));
+    objs.insert(
+        "b/plain.zip".to_string(),
+        zip_with(&[
+            ("one.txt", b"plain one\n", true),
+            ("two.txt", b"plain two\n", true),
+        ]),
+    );
+    objs.insert(
+        "c/large-member.zip".to_string(),
+        zip_with(&[
+            ("small.txt", b"small\n", true),
+            ("large.bin", &noise(3, 8192), false),
+        ]),
+    );
+    objs.insert("d/twins.zip".to_string(), same_names_zip());
+    for i in 0..6 {
+        objs.insert(format!("e/{i}.txt"), format!("loose {i}\n").into_bytes());
+    }
+    MemSource {
+        objs,
+        page: 3,
+        jitter_us: 50,
+    }
+}
+
+fn deep_job(run_id: &str, threads: u32, keep: bool) -> JobSpec {
+    let mut j = job(run_id, false, threads);
+    j.keep_archives = keep;
+    j.limits.max_depth = 20;
+    j.limits.max_member_bytes = 4096;
+    j
+}
+
+/// Zips nested 8 deep open completely under a depth limit of 20 and none of them is kept, at
+/// any level, while every file in them is; a member too large for the job or twin names keep
+/// theirs whole. With `keep_archives` true every zip is kept as before.
+#[test]
+fn ingest_drops_deeply_nested_archives() {
+    use pigeon_ingest::archive::Flag;
+    let source = deep_source();
+    let serial_dest = MemDest::default();
+    let serial = go(&deep_job("deep", 1, false), &source, &serial_dest);
+    let lines = serial_dest.lines("deep");
+    let dest = MemDest::default();
+    assert_eq!(serial, go(&deep_job("deep", 8, false), &source, &dest));
+    assert_eq!(lines, dest.lines("deep"));
+    assert_eq!(stored(&serial_dest, "blobs/"), stored(&dest, "blobs/"));
+    assert_nothing_lost(&lines, &serial_dest, false);
+
+    let in_chain: Vec<&ManifestLine> = lines
+        .iter()
+        .filter(|l| l.origin.key == "a/deep.zip")
+        .collect();
+    let zips: Vec<&&ManifestLine> = in_chain
+        .iter()
+        .filter(|l| l.kind == pigeon_ingest::metrics::Kind::Archive)
+        .collect();
+    assert_eq!(zips.len(), 8, "the listed zip and seven nested");
+    for z in &zips {
+        assert_eq!((z.verdict, z.reason), (Verdict::NotKept, Reason::Extracted));
+        assert!(serial_dest.get(&blob_key(&z.sha256)).is_none());
+    }
+    let deepest = in_chain
+        .iter()
+        .filter_map(|l| l.member.as_ref().map(|m| m.depth))
+        .max();
+    assert_eq!(deepest, Some(8));
+    let files: Vec<&&ManifestLine> = in_chain
+        .iter()
+        .filter(|l| l.kind != pigeon_ingest::metrics::Kind::Archive)
+        .collect();
+    assert_eq!(files.len(), 8, "a file per level and the leaf");
+    assert!(files.iter().all(|l| l.verdict == Verdict::Upload));
+
+    let top = |key: &str| {
+        lines
+            .iter()
+            .find(|l| l.origin.key == key && l.member.is_none())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(top("b/plain.zip").verdict, Verdict::NotKept);
+    let large = top("c/large-member.zip");
+    assert_eq!(large.verdict, Verdict::Upload, "a member too large");
+    assert!(serial_dest.get(&blob_key(&large.sha256)).is_some());
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.flags.contains(&Flag::MemberTooLarge))
+    );
+    let twins = top("d/twins.zip");
+    assert_eq!(
+        twins.verdict,
+        Verdict::Upload,
+        "a member hidden by its twin"
+    );
+    assert!(twins.flags.contains(&Flag::DuplicateNames));
+    assert!(serial_dest.get(&blob_key(&twins.sha256)).is_some());
+    assert_eq!(serial.counters.archives_not_kept, 9);
+    assert_eq!(serial.counters.failed, 0);
+
+    // Kept: every zip is written, and decided as before (no twin flag).
+    let kept_dest = MemDest::default();
+    let kept = go(&deep_job("kept", 4, true), &source, &kept_dest);
+    let kept_lines = kept_dest.lines("kept");
+    assert_eq!(kept.counters.archives_not_kept, 0);
+    assert!(kept_lines.iter().all(|l| l.verdict != Verdict::NotKept));
+    assert!(
+        kept_lines
+            .iter()
+            .all(|l| !l.flags.contains(&Flag::DuplicateNames))
+    );
+    for l in kept_lines
+        .iter()
+        .filter(|l| l.kind == pigeon_ingest::metrics::Kind::Archive)
+    {
+        assert!(
+            kept_dest.get(&blob_key(&l.sha256)).is_some(),
+            "{}",
+            l.norm_name
+        );
+    }
+    assert_eq!(
+        kept.counters.uploaded,
+        serial.counters.uploaded + serial.counters.archives_not_kept,
+        "each zip not kept is kept"
+    );
+}
+
+/// A run again over the same source, and a continuation of a stopped run, store nothing twice
+/// and lose nothing: the archives not kept are opened again, their members found in R2. The
+/// index takes a `not_kept` line as a sighting with no blob, so it is never `unchanged`.
+#[test]
+fn ingest_runs_again_over_archives_not_kept() {
+    let source = deep_source();
+    let dest = MemDest::default();
+    let first = go(&deep_job("first", 4, false), &source, &dest);
+    let puts = dest.blob_puts.load(Ordering::SeqCst);
+    let blobs = stored(&dest, "blobs/");
+    assert_eq!(puts as usize, blobs.len());
+
+    // Again: nothing written, the same archives not kept.
+    let again = go(&deep_job("again", 4, false), &source, &dest);
+    assert_eq!(dest.blob_puts.load(Ordering::SeqCst), puts);
+    assert_eq!(stored(&dest, "blobs/"), blobs);
+    assert_eq!(again.counters.uploaded, 0);
+    assert_eq!(
+        again.counters.archives_not_kept,
+        first.counters.archives_not_kept
+    );
+    assert_nothing_lost(&dest.lines("again"), &dest, false);
+
+    // The index: a sighting for the container, no blob row.
+    let db = index_db();
+    index_run(&db, &dest, "first", false, false);
+    let deep = dest
+        .lines("first")
+        .into_iter()
+        .find(|l| l.origin.key == "a/deep.zip" && l.member.is_none())
+        .unwrap();
+    assert_eq!(
+        sql_count(
+            &db,
+            &format!(
+                "SELECT COUNT(*) FROM index_blobs WHERE sha256 = '{}'",
+                deep.sha256
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        sql_count(
+            &db,
+            &format!(
+                "SELECT COUNT(*) FROM index_sightings WHERE id = '{}' AND decision = 'not_kept'",
+                deep.id
+            )
+        ),
+        1
+    );
+
+    // A run stopped partway, then continued: the same blobs, each written once.
+    let fresh = MemDest::default();
+    let partial = MemSource {
+        objs: source
+            .objs
+            .iter()
+            .take(2)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        page: 3,
+        jitter_us: 0,
+    };
+    go(&deep_job("part", 4, false), &partial, &fresh);
+    let cp: Checkpoint =
+        serde_json::from_slice(&fresh.get(&checkpoint_key("part")).unwrap()).unwrap();
+    assert_eq!(cp.after_key.as_deref(), Some("b/plain.zip"));
+    let mut next = deep_job("rest", 4, false);
+    next.resume = Some(Resume {
+        run: "part".into(),
+        checkpoint: cp,
+    });
+    let rest = go(&next, &source, &fresh);
+    assert_eq!(rest.counters.listed, first.counters.listed);
+    assert_eq!(
+        rest.counters.archives_not_kept,
+        first.counters.archives_not_kept
+    );
+    assert_eq!(stored(&fresh, "blobs/"), blobs);
+    assert_eq!(fresh.blob_puts.load(Ordering::SeqCst), puts);
+}
+
+/// The DigitalOcean plan's archive options: containers kept by default, `keep_archives` false
+/// allowed, nested ZIPs opened 3 deep by default and up to 20, and a continuation keeps its
+/// run's settings unless given.
+#[test]
+fn ingest_digitalocean_plan_archive_options() {
+    use pigeon_capabilities::ingest::digitalocean::{archive_options, archives_line};
+    use serde_json::json;
+    assert_eq!(archive_options(&json!({}), None).unwrap(), (true, 3));
+    assert_eq!(
+        archive_options(&json!({"keep_archives": false, "archive_depth": 20}), None).unwrap(),
+        (false, 20)
+    );
+    assert_eq!(
+        archive_options(&json!({"archive_depth": 1}), None).unwrap(),
+        (true, 1)
+    );
+    for bad in [
+        json!({"archive_depth": 21}),
+        json!({"archive_depth": 0}),
+        json!({"archive_depth": "deep"}),
+        json!({"keep_archives": "no"}),
+    ] {
+        assert!(archive_options(&bad, None).is_err(), "{bad}");
+    }
+    let mut prior = job("prior", false, 4);
+    prior.keep_archives = false;
+    prior.limits.max_depth = 12;
+    assert_eq!(
+        archive_options(&json!({}), Some(&prior)).unwrap(),
+        (false, 12)
+    );
+    assert_eq!(
+        archive_options(
+            &json!({"keep_archives": true, "archive_depth": 5}),
+            Some(&prior)
+        )
+        .unwrap(),
+        (true, 5)
+    );
+    assert!(archives_line(false).contains("not kept"));
+    assert!(archives_line(true).contains("whole"));
+}

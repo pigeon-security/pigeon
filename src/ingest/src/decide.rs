@@ -46,6 +46,11 @@ pub enum Verdict {
     /// Not read: the index holds a stored sighting of the same source key with the same ETag
     /// and size, whose blob R2 holds (docs/plans/ingest-retry.md).
     Unchanged,
+    /// An archive container opened completely in a run that does not keep archives
+    /// (`keep_archives` false): every member was stored or already held, so its own bytes were
+    /// not written (decision 13.2). Its members' lines name it as their `parent_sha256`; its
+    /// line has no `r2_key`.
+    NotKept,
 }
 
 /// Why, in one word, for the manifest and the report.
@@ -68,6 +73,8 @@ pub enum Reason {
     Flagged,
     /// The same key, ETag and size as an indexed sighting of a stored blob.
     SameSource,
+    /// Opened completely and every member stored or already held (`not_kept`).
+    Extracted,
 }
 
 /// One decision.
