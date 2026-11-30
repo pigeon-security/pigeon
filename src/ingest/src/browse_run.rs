@@ -7,6 +7,8 @@ use crate::{
 };
 
 pub const MIGRATION: &str = "0009_data_browse_history";
+pub const BACKFILL_PATH: &str = "/ingest/browse-backfill";
+pub const REPLAY_LINES: usize = 256;
 pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS browse_run_parts (\
     run TEXT NOT NULL, part INTEGER NOT NULL, lines INTEGER NOT NULL, invalid INTEGER NOT NULL, \
     PRIMARY KEY (run, part));\
@@ -56,7 +58,7 @@ impl Query {
     pub fn valid(&self) -> bool {
         crate::container_job::valid_run(&self.run)
             && self.cursor.part <= MAX_PART
-            && self.cursor.line <= crate::manifest::PART_LINES.saturating_mul(2)
+            && self.cursor.line <= crate::managed_destination::MAX_CONTROL as usize
             && self.limit.is_none_or(|n| (1..=MAX_PAGE).contains(&n))
             && self.verdict.as_deref().is_none_or(|s| {
                 matches!(
@@ -146,7 +148,13 @@ pub fn indexed_part(run: &str, part: u32, text: &str, dry_run: bool) -> Vec<Stat
             Err(_) => invalid += 1,
         }
     }
-    let mut statements: Vec<_> = entries
+    let mut statements = indexed_entries(run, part, &entries);
+    statements.push(mark_part(run, part, lines, invalid));
+    statements
+}
+
+pub fn indexed_entries(run: &str, part: u32, entries: &[Value]) -> Vec<Statement> {
+    entries
         .chunks(32)
         .map(|chunk| Statement {
             sql: "INSERT INTO browse_run_entries (run,part,line,verdict,reason,entry) \
@@ -161,10 +169,33 @@ pub fn indexed_part(run: &str, part: u32, text: &str, dry_run: bool) -> Vec<Stat
                 json!(Value::Array(chunk.to_vec()).to_string()),
             ],
         })
-        .collect();
-    statements.push(Statement {
+        .collect()
+}
+
+pub fn mark_part(run: &str, part: u32, lines: usize, invalid: usize) -> Statement {
+    Statement {
         sql: "INSERT INTO browse_run_parts (run,part,lines,invalid) VALUES (?,?,?,?) ON CONFLICT DO NOTHING".into(),
         params: vec![json!(run), json!(part), json!(lines), json!(invalid)],
-    });
-    statements
+    }
+}
+
+/// Frame one bounded byte-range read. Preserve the final partial line until a
+/// subsequent range can read it whole; the caller checkpoints only consumed bytes.
+pub fn replay_frame(bytes: &[u8], eof: bool) -> (Vec<&[u8]>, usize) {
+    let mut consumed = 0;
+    let mut lines = Vec::new();
+    for raw in bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .take(REPLAY_LINES)
+    {
+        if let Some(line) = raw.strip_suffix(b"\n") {
+            lines.push(line);
+        } else if eof {
+            lines.push(raw);
+        } else {
+            break;
+        }
+        consumed += raw.len();
+    }
+    (lines, consumed)
 }

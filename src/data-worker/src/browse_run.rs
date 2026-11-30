@@ -19,7 +19,10 @@ fn statement(sql: &str, params: Vec<Value>) -> Statement {
     }
 }
 
-async fn object_json<T: DeserializeOwned>(bucket: &Bucket, key: String) -> Result<Option<T>> {
+pub(super) async fn object_json<T: DeserializeOwned>(
+    bucket: &Bucket,
+    key: String,
+) -> Result<Option<T>> {
     let Some(object) = bucket.get(key).execute().await? else {
         return Ok(None);
     };
@@ -32,7 +35,7 @@ async fn object_json<T: DeserializeOwned>(bucket: &Bucket, key: String) -> Resul
     Ok(serde_json::from_slice(&body.bytes().await?).ok())
 }
 
-async fn ready(env: &Env) -> bool {
+pub(super) async fn ready(env: &Env) -> bool {
     super::store::rows(
         env,
         &statement(
@@ -53,26 +56,28 @@ pub(crate) async fn live_part(env: &Env, key: &str, text: &str, dry_run: bool) -
     if !ready(env).await {
         return Ok(());
     }
-    let statements = history::indexed_part(run, part, text, dry_run);
-    if statements.is_empty() {
-        return Ok(());
-    }
+    apply_statements(env, history::indexed_part(run, part, text, dry_run)).await
+}
+
+pub(super) async fn apply_statements(env: &Env, statements: Vec<Statement>) -> Result<()> {
     let db = env.d1("DB")?;
-    let prepared = statements
-        .into_iter()
-        .map(|statement| {
-            db.prepare(&statement.sql).bind(
-                &statement
-                    .params
-                    .iter()
-                    .map(super::store::js)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for result in db.batch(prepared).await? {
-        if result.error().is_some() {
-            return Err(super::fail("run history index write failed"));
+    for statements in statements.chunks(50) {
+        let prepared = statements
+            .iter()
+            .map(|statement| {
+                db.prepare(&statement.sql).bind(
+                    &statement
+                        .params
+                        .iter()
+                        .map(super::store::js)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for result in db.batch(prepared).await? {
+            if result.error().is_some() {
+                return Err(super::fail("run history index write failed"));
+            }
         }
     }
     Ok(())
@@ -89,9 +94,10 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
     }
     let bucket = env.bucket("DATA")?;
     let run = &query.run;
+    let instance = env.var("INSTANCE")?.to_string();
     let Some(job) = object_json::<JobSpec>(&bucket, manifest::job_key(run))
         .await?
-        .filter(|job| job.run == *run)
+        .filter(|job| job.run == *run && job.instance == instance)
     else {
         return super::json_answer(404, json!({"error":"run history was not found"}));
     };

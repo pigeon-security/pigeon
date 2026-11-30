@@ -6363,3 +6363,20 @@ fn data_browse_run_history_keeps_outcomes_and_archive_disposition_separate_from_
     assert_eq!(sql_count(&db, "SELECT invalid FROM browse_run_parts"), 1);
     assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM index_blobs"), 0);
 }
+
+#[test]
+fn data_browse_history_replay_checkpoints_only_full_lines() {
+    use pigeon_ingest::browse_run::{REPLAY_LINES, replay_frame};
+
+    let (first, bytes) = replay_frame(b"first\nsecond\npart", false);
+    assert_eq!(first, [b"first".as_slice(), b"second".as_slice()]);
+    assert_eq!(bytes, 13);
+    let (last, bytes) = replay_frame(b"partial now whole", true);
+    assert_eq!(last, [b"partial now whole".as_slice()]);
+    assert_eq!(bytes, 17);
+    let many = b"x\n".repeat(REPLAY_LINES + 1);
+    let (limited, bytes) = replay_frame(&many, true);
+    assert_eq!(limited.len(), REPLAY_LINES);
+    assert_eq!(bytes, REPLAY_LINES * 2);
+    assert_eq!(replay_frame(b"open line", false), (Vec::new(), 0));
+}

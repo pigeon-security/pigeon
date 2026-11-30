@@ -52,6 +52,9 @@ impl DurableObject for IngestJob {
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         match req.path().as_str() {
+            crate::browse_backfill::INTERNAL_PATH => {
+                crate::browse_backfill::command(&self.env, self.state.storage(), &mut req).await
+            }
             "/ready" => json_answer(
                 200,
                 json!({
@@ -84,6 +87,9 @@ impl DurableObject for IngestJob {
     }
 
     async fn alarm(&self) -> Result<Response> {
+        if crate::browse_backfill::alarm(&self.env, self.state.storage()).await? {
+            return Response::empty();
+        }
         let Some(mut run) = self.run().await? else {
             return Response::empty();
         };
