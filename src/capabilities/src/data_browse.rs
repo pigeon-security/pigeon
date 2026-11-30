@@ -58,7 +58,7 @@ pub fn tools() -> Vec<Tool> {
                 ("cursor", Op::RunEntries) => json!({"type":"object","additionalProperties":false,
                     "properties":{"part":{"type":"integer","minimum":0},"line":{"type":"integer","minimum":0}},
                     "required":["part","line"]}),
-                ("view", Op::File) => json!({"enum":["paths","runs","transforms","originals"]}),
+                ("view", Op::File) => json!({"type":"string","enum":["paths","runs","transforms","originals"]}),
                 _ => json!({"type":"string"}),
             };
             properties.insert((*field).into(), schema);

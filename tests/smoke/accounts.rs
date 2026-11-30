@@ -2747,6 +2747,10 @@ fn data_browse_requires_explicit_instance_delegation_and_pins_signed_scope() {
     assert!(!request.valid_for("catalog"));
     let registered = tools();
     assert_eq!(registered.len(), 4);
+    assert_eq!(
+        pigeon_core::mcp::conformance(&registered)["violation_count"],
+        0
+    );
     assert!(
         registered
             .iter()
