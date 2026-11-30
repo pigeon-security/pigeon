@@ -46,7 +46,7 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 /// Runs `statements` as one D1 batch.
-async fn batch(env: &Env, statements: Vec<Statement>) -> Result<()> {
+pub(crate) async fn batch(env: &Env, statements: Vec<Statement>) -> Result<()> {
     let db = env.d1(DB)?;
     let mut prepared: Vec<D1PreparedStatement> = Vec::new();
     for s in statements {

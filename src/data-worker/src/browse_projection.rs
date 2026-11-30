@@ -45,13 +45,18 @@ pub(crate) async fn live_part(
     if !dry_run {
         for slice in lines.chunks(LIVE_SLICE_LINES) {
             let (statements, skipped) = browse::project_lines(slice, false);
-            for batch in statements.chunks(WRITE_BATCH) {
+            let mut statements = statements.into_iter();
+            loop {
+                let batch: Vec<_> = statements.by_ref().take(WRITE_BATCH).collect();
+                if batch.is_empty() {
+                    break;
+                }
                 store::batch(env, batch).await?;
             }
             omitted += skipped;
         }
     }
-    store::batch(env, &[browse::mark_part(key, omitted)]).await
+    store::batch(env, vec![browse::mark_part(key, omitted)]).await
 }
 
 fn valid_id(value: &str) -> bool {
