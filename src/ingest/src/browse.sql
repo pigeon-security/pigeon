@@ -24,6 +24,8 @@ CREATE INDEX IF NOT EXISTS browse_top_children ON browse_nodes(parent, kind, log
 
 CREATE INDEX IF NOT EXISTS browse_top_nodes ON browse_nodes(kind, logical_bytes DESC, id);
 
+CREATE INDEX IF NOT EXISTS browse_account_top_nodes ON browse_nodes(account, kind, logical_bytes DESC, id);
+
 CREATE TABLE IF NOT EXISTS browse_entries (
   id TEXT PRIMARY KEY,
   sighting_id TEXT NOT NULL UNIQUE,

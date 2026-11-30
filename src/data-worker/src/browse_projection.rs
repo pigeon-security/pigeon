@@ -63,7 +63,7 @@ fn valid_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-async fn request(env: &Env, value: Value) -> Result<(Input, String, String)> {
+async fn request(env: &Env, value: Value) -> Result<(Input, String, Value)> {
     let input: Input = serde_json::from_value(value).map_err(|_| fail("Invalid browse scope"))?;
     if input.bucket.is_some() && input.account.is_none() {
         return Err(fail("A browse bucket requires its source account"));
@@ -86,7 +86,7 @@ async fn request(env: &Env, value: Value) -> Result<(Input, String, String)> {
     };
     let scope = input.parent.clone().unwrap_or(inferred);
     if scope.is_empty() {
-        return Ok((input, scope, "root".into()));
+        return Ok((input, scope, json!({"kind":"root"})));
     }
     let node = row(env, browse::node_query(&scope))
         .await?
@@ -96,8 +96,7 @@ async fn request(env: &Env, value: Value) -> Result<(Input, String, String)> {
     {
         return Err(fail("Browse parent does not belong to the requested source"));
     }
-    let kind = node["kind"].as_str().unwrap_or_default().to_owned();
-    Ok((input, scope, kind))
+    Ok((input, scope, node))
 }
 
 async fn summary(env: &Env, scope: &str) -> Result<Value> {
@@ -174,7 +173,8 @@ pub(crate) async fn tree(env: &Env, body: Value) -> Result<Value> {
 }
 
 pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
-    let (input, scope, kind) = request(env, body).await?;
+    let (input, scope, node) = request(env, body).await?;
+    let kind = node["kind"].as_str().unwrap_or_default();
     if input.cursor.is_some() {
         return Err(fail("Browse statistics do not accept a cursor"));
     }
@@ -196,13 +196,16 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
     let mut largest = store::rows(env, &browse::largest_query(&scope, limit + 1)).await?;
     decode_chains(&mut largest);
     let largest_truncated = response_page(&mut largest, limit as usize);
-    let mut top_folders = if scope.is_empty() {
-        store::rows(env, &browse::global_top_query("folder", limit + 1)).await?
-    } else {
-        store::rows(env, &browse::top_query(&scope, "folder", limit + 1)).await?
+    let folders_query = match kind {
+        "root" => browse::global_top_query("folder", limit + 1),
+        "account" => browse::account_top_query(
+            node["account"].as_str().unwrap_or_default(), "folder", limit + 1,
+        ),
+        _ => browse::top_query(&scope, "folder", limit + 1),
     };
+    let mut top_folders = store::rows(env, &folders_query).await?;
     let top_folders_truncated = response_page(&mut top_folders, limit as usize);
-    let mut sources = match kind.as_str() {
+    let mut sources = match kind {
         "root" => store::rows(env, &browse::global_top_query("bucket", limit + 1)).await?,
         "account" => store::rows(env, &browse::top_query(&scope, "bucket", limit + 1)).await?,
         _ => vec![],

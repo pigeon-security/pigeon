@@ -107,7 +107,9 @@ fn project(line: &ManifestLine) -> Option<Entry> {
         }
         prefix_len += segment.len() + 1;
         let folder = identity("folder", &[account, bucket, &key[..prefix_len]]);
-        nodes.push(node(&folder, &parent, segment, "folder", account, bucket));
+        let mut row = node(&folder, &parent, segment, "folder", account, bucket);
+        row[6] = json!(&key[..prefix_len]);
+        nodes.push(row);
         ancestors.push(folder.clone());
         parent = folder;
         name = rest;
@@ -325,6 +327,16 @@ pub fn global_top_query(kind: &str, limit: u32) -> Statement {
              WHERE n.kind=? ORDER BY n.logical_bytes DESC,n.id LIMIT ?"
         ),
         params: vec![json!(kind), json!(limit)],
+    }
+}
+
+pub fn account_top_query(account: &str, kind: &str, limit: u32) -> Statement {
+    Statement {
+        sql: format!(
+            "SELECT {NODE_COLUMNS} FROM browse_nodes n {NODE_JOINS} \
+             WHERE n.account=? AND n.kind=? ORDER BY n.logical_bytes DESC,n.id LIMIT ?"
+        ),
+        params: vec![json!(account), json!(kind), json!(limit)],
     }
 }
 

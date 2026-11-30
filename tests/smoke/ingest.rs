@@ -6209,6 +6209,13 @@ fn data_browse_projects_original_paths_and_distinct_archive_occurrences() {
         root_nodes[1..]
     );
     let folder = root_nodes.iter().find(|r| r["kind"] == "folder").unwrap();
+    assert_eq!(folder["key"], "a/");
+    let top = sql_rows(
+        &db,
+        &browse::account_top_query("digitalocean:mine", "folder", 2),
+    );
+    assert_eq!(top.len(), 2);
+    assert!(top.iter().any(|row| row["key"] == "a//"));
     let empty = sql_rows(
         &db,
         &browse::tree_query(folder["id"].as_str().unwrap(), None, 5),
