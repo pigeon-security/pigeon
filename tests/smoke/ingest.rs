@@ -6256,3 +6256,74 @@ fn data_browse_projects_original_paths_and_distinct_archive_occurrences() {
         bucket
     );
 }
+
+#[test]
+fn data_browse_run_history_keeps_outcomes_and_archive_disposition_separate_from_blobs() {
+    use pigeon_ingest::{archive::Flag, browse_run as history};
+
+    let (source, dest) = planted(1);
+    go(&job("live", false, 1), &source, &dest);
+    let mut line = dest.lines("live")[0].clone();
+    line.error = Some("private diagnostic path not for inspection response".into());
+    let mut rows = Vec::new();
+    for (verdict, reason, flags, expected) in [
+        (Verdict::Upload, Reason::New, vec![], "stored"),
+        (Verdict::Duplicate, Reason::InR2, vec![], "duplicate"),
+        (Verdict::Unchanged, Reason::SameSource, vec![], "unchanged"),
+        (Verdict::Failed, Reason::Error, vec![], "failed"),
+        (
+            Verdict::Skipped,
+            Reason::Flagged,
+            vec![Flag::BombSuspect, Flag::DepthLimit, Flag::TooManyEntries],
+            "skipped",
+        ),
+        (Verdict::NotKept, Reason::Extracted, vec![], "not_kept"),
+    ] {
+        line.verdict = verdict;
+        line.reason = reason;
+        line.flags = flags;
+        let cursor = history::Cursor {
+            part: 3,
+            line: rows.len(),
+        };
+        let row = history::entry(cursor, &line, false);
+        assert_eq!(row["verdict"], expected);
+        assert!(row.get("error").is_none());
+        if expected == "skipped" {
+            let query: history::Query = serde_json::from_value(
+                json!({"run":"live","reason":"bomb_suspect","verdict":"skipped"}),
+            )
+            .unwrap();
+            assert!(query.valid());
+            assert!(query.matches(&row));
+        }
+        if expected == "not_kept" {
+            assert_eq!(row["archive_disposition"], "extracted_not_kept");
+        }
+        rows.push(serde_json::to_string(&line).unwrap());
+    }
+    line.verdict = Verdict::Upload;
+    assert_eq!(
+        history::entry(history::Cursor::default(), &line, true)["verdict"],
+        "would_upload"
+    );
+    assert_eq!(
+        history::part_of("ingest/runs/live/manifest/00000003.jsonl"),
+        Some(("live", 3))
+    );
+    assert!(history::part_of("ingest/runs/../manifest/00000003.jsonl").is_none());
+
+    let db = index_db();
+    db.execute_batch(history::SCHEMA).unwrap();
+    let first = rows.join("\n") + "\n{malformed}\n";
+    for statement in history::indexed_part("live", 3, &first, false) {
+        sql_run(&db, &statement);
+    }
+    let attempted_replacement = first + &serde_json::to_string(&line).unwrap();
+    for statement in history::indexed_part("live", 3, &attempted_replacement, false) {
+        sql_run(&db, &statement);
+    }
+    assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM browse_run_entries"), 6);
+    assert_eq!(sql_count(&db, "SELECT invalid FROM browse_run_parts"), 1);
+    assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM index_blobs"), 0);
+}
