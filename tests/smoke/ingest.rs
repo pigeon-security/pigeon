@@ -6360,7 +6360,20 @@ fn data_browse_run_history_keeps_outcomes_and_archive_disposition_separate_from_
     for statement in history::indexed_part("live", 3, &attempted_replacement, false) {
         sql_run(&db, &statement);
     }
-    assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM browse_run_entries"), 6);
+    let dry = serde_json::to_string(&line).unwrap();
+    for statement in history::indexed_part("dry", 1, &dry, true) {
+        sql_run(&db, &statement);
+    }
+    let expected = vec![json!({"run":"live"})];
+    assert_eq!(
+        sql_rows(&db, &history::file_runs(&line.sha256, true, "", 2)),
+        expected
+    );
+    assert_eq!(
+        sql_rows(&db, &history::file_runs(&line.id, false, "", 2)),
+        expected
+    );
+    assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM browse_run_entries"), 7);
     assert_eq!(sql_count(&db, "SELECT invalid FROM browse_run_parts"), 1);
     assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM index_blobs"), 0);
 }

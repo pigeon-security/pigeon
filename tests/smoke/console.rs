@@ -4137,7 +4137,9 @@ mod email {
                 "0004_backup_progress",
                 "0005_ingest_grants",
                 "0006_immutable_multipart",
-                "0007_ingest_index"
+                "0007_ingest_index",
+                "0008_data_browse",
+                "0009_data_browse_history"
             ]
         );
     }

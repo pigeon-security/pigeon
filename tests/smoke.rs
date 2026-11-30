@@ -3871,7 +3871,11 @@ fn data_read_replaces_storage() {
             "data_read_list_buckets",
             "data_read_list_objects",
             "data_read_head_object",
-            "data_read_get_object"
+            "data_read_get_object",
+            "data_browse_tree",
+            "data_browse_stats",
+            "data_browse_file",
+            "data_browse_run_entries"
         ]
     );
     // Read-only: no tool writes, deletes or puts.
