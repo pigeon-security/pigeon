@@ -736,3 +736,47 @@ fn converted_account_keeps_incumbent_zones_and_allows_a_distinct_sites_tenant() 
             .is_err()
     );
 }
+
+#[test]
+fn shared_sites_conversion_passkey_binds_account_ledger_link_and_provider_evidence() {
+    use pigeon_capabilities::console::write::{Policy, action, digest};
+
+    let action = action("shared-sites-convert").unwrap();
+    assert_eq!(action.policy, Policy::Passkey);
+    let valid = json!({
+        "instance":"owner", "account":"a".repeat(32), "version":5, "linked_ms":17,
+        "ledger_digest":"l".repeat(43), "evidence_digest":"e".repeat(43)
+    });
+    let blank = json!(null);
+    let target = action.target(&valid).unwrap();
+    let original = digest(action, "admin", &target, &blank, None);
+    assert!(
+        action
+            .summary(&target, &blank)
+            .target
+            .contains(&"a".repeat(32))
+    );
+    for (field, value) in [
+        ("account", json!("b".repeat(32))),
+        ("version", json!(6)),
+        ("linked_ms", json!(18)),
+        ("ledger_digest", json!("m".repeat(43))),
+        ("evidence_digest", json!("f".repeat(43))),
+    ] {
+        let mut drift = target.clone();
+        drift[field] = value;
+        assert_ne!(
+            original,
+            digest(
+                action,
+                "admin",
+                &action.target(&drift).unwrap(),
+                &blank,
+                None
+            )
+        );
+    }
+    let mut malformed = target;
+    malformed["provider_credentials"] = json!("unexpected");
+    assert!(action.target(&malformed).is_err());
+}

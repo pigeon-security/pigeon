@@ -212,7 +212,7 @@ async fn reviewed(
         return Err(bad("Choose two distinct Cloudflare accounts."));
     }
     if let Some(group) = tenancy::group(cx.env, &source.account).await?
-        && !group.accepts_incumbent_sibling(&source_record)
+        && group.prepare(&source_record, &[]).is_err()
     {
         return Err(bad("The source account has different approved ownership."));
     }

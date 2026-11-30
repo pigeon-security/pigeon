@@ -44,7 +44,7 @@ impl Directory {
             ));
         }
         if let Some(source_group) = self.linked_group(&source.account, time)?
-            && !source_group.accepts_incumbent_sibling(&source_record)
+            && source_group.prepare(&source_record, &[]).is_err()
         {
             return Ok(json!(
                 "The source account has different approved ownership."

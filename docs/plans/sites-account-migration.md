@@ -55,7 +55,7 @@ R2 buckets, custom domains, provider zones, routes, and Email Routing.
 
 The passkey covers those exact versions and observations. Pigeon verifies
 them again and reserves the incumbent's existing footprint in the account
-inventory. Cloudflare receives only read requests. The approved instance record
+inventory. Pigeon sends only read requests for Cloudflare resources. The approved instance record
 and link stay in place, and the review becomes stale if a checked resource
 changes before approval. The resulting inventory records the evidence digest
 and the reviewed ledger and link versions.

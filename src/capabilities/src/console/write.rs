@@ -1062,6 +1062,12 @@ impl Action {
                     v["version"],
                 )
             }
+            v if self.target == Target::SharedSitesConversion => format!(
+                "{} / Cloudflare account {} (record version {})",
+                v["instance"].as_str().unwrap_or(""),
+                v["account"].as_str().unwrap_or(""),
+                v["version"],
+            ),
             v if self.target == Target::DigitalOceanTeam => format!(
                 "{} / DigitalOcean team {} (record version {})",
                 v["instance"].as_str().unwrap_or(""),

@@ -1462,17 +1462,20 @@ impl Instances {
                 "the plan does not run: {why}. Nothing was changed."
             )));
         }
-        take(cx, approval_id, &digest, &caller.user.id).await?;
         let Some(proof) = proof else {
             return tenancy::conversion::dedicated_write(
                 cx.env,
                 &id,
                 &account.id,
                 Some(instance.version),
-                self.run(cx, &id, &instance, &account, &steps, None),
+                async {
+                    take(cx, approval_id, &digest, &caller.user.id).await?;
+                    self.run(cx, &id, &instance, &account, &steps, None).await
+                },
             )
             .await;
         };
+        take(cx, approval_id, &digest, &caller.user.id).await?;
         let token = pigeon_core::webauthn::random()?;
         tenancy::success(
             directory(
