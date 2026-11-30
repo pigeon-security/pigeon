@@ -5,7 +5,7 @@ use serde_json::Value;
 
 pub const PATH: &str = "/data/browse";
 pub const MAX_REQUEST: usize = 16 * 1024;
-pub const MAX_RESPONSE: usize = 256 * 1024;
+pub const MAX_RESPONSE: usize = 640 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -39,7 +39,9 @@ impl Op {
 
     pub fn accepts(self, arguments: &Value) -> bool {
         arguments.as_object().is_some_and(|arguments| {
-            arguments.keys().all(|key| self.fields().contains(&key.as_str()))
+            arguments
+                .keys()
+                .all(|key| self.fields().contains(&key.as_str()))
         })
     }
 }
@@ -59,5 +61,7 @@ impl Request {
 }
 
 pub fn sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

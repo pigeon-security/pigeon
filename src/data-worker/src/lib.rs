@@ -12,8 +12,8 @@
 //! `{instance}-data-backup`.
 
 mod browse;
-mod browse_file;
 mod browse_backfill;
+mod browse_file;
 mod browse_projection;
 mod browse_run;
 mod digitalocean_compute;
@@ -192,9 +192,9 @@ pub fn parse_lines(text: &str) -> (Vec<ManifestLine>, usize) {
         }
         match serde_json::from_str::<ManifestLine>(line) {
             Ok(l) => lines.push(l),
-            Err(e) => {
+            Err(_) => {
                 bad += 1;
-                console_log!("manifest line {} skipped: {e}", n + 1);
+                console_log!("manifest line {} skipped", n + 1);
             }
         }
     }
@@ -237,12 +237,12 @@ async fn apply(env: &Env, key: &str) -> Result<()> {
         None => None,
     };
     let Some(job) = job.filter(|job| job.run == run) else {
-        console_log!("manifest part {key}: its job is unreadable, not indexed");
+        console_log!("manifest part skipped: unreadable job");
         return Ok(());
     };
     let Some(object) = bucket.get(key).execute().await? else {
         // Gone: nothing to apply, and a retry would not bring it back.
-        console_log!("manifest part {key} is not in the bucket");
+        console_log!("manifest part is no longer available");
         return Ok(());
     };
     let Some(body) = object.body() else {
@@ -256,7 +256,7 @@ async fn apply(env: &Env, key: &str) -> Result<()> {
 pub(crate) async fn index_part(env: &Env, key: &str, text: &str, dry_run: bool) -> Result<()> {
     let (lines, bad) = parse_lines(text);
     if bad > 0 {
-        console_log!("manifest part {key}: {bad} bad lines skipped");
+        console_log!("manifest part: {bad} invalid lines skipped");
     }
     let db = env.d1("DB")?;
     let mut prepared: Vec<D1PreparedStatement> = Vec::new();
@@ -382,8 +382,8 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
         match protocol::parse_event(message.body()) {
             Some(e) if e.is_manifest_part => match apply(&env, &e.key).await {
                 Ok(()) => message.ack(),
-                Err(err) => {
-                    console_log!("applying {} failed: {err}", e.key);
+                Err(_) => {
+                    console_log!("applying manifest part failed");
                     message.retry();
                 }
             },

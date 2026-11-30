@@ -60,7 +60,10 @@ pub(crate) async fn live_part(
 }
 
 fn valid_id(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 async fn request(env: &Env, value: Value) -> Result<(Input, String, Value)> {
@@ -91,10 +94,15 @@ async fn request(env: &Env, value: Value) -> Result<(Input, String, Value)> {
     let node = row(env, browse::node_query(&scope))
         .await?
         .ok_or_else(|| fail("Browse scope was not found"))?;
-    if input.account.as_deref().is_some_and(|s| node["account"] != s)
+    if input
+        .account
+        .as_deref()
+        .is_some_and(|s| node["account"] != s)
         || input.bucket.as_deref().is_some_and(|s| node["bucket"] != s)
     {
-        return Err(fail("Browse parent does not belong to the requested source"));
+        return Err(fail(
+            "Browse parent does not belong to the requested source",
+        ));
     }
     Ok((input, scope, node))
 }
@@ -106,7 +114,9 @@ async fn summary(env: &Env, scope: &str) -> Result<Value> {
 }
 
 async fn coverage(env: &Env) -> Result<Value> {
-    let row = row(env, browse::coverage_query()).await?.unwrap_or_default();
+    let row = row(env, browse::coverage_query())
+        .await?
+        .unwrap_or_default();
     Ok(json!({
         "basis": "stored sightings from projected live manifests",
         "complete_source_inventory": false,
@@ -155,7 +165,9 @@ pub(crate) async fn tree(env: &Env, body: Value) -> Result<Value> {
         }
         None => None,
     };
-    let after = after.as_ref().map(|(name, id)| (name.as_str(), id.as_str()));
+    let after = after
+        .as_ref()
+        .map(|(name, id)| (name.as_str(), id.as_str()));
     let mut entries = store::rows(env, &browse::tree_query(&scope, after, limit + 1)).await?;
     decode_chains(&mut entries);
     let next_cursor = if response_page(&mut entries, limit as usize) {
@@ -182,24 +194,34 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
     let mut mime = store::rows(env, &browse::facets_query(&scope, "mime", limit + 1)).await?;
     let mime_truncated = response_page(&mut mime, limit as usize);
     let kinds = store::rows(env, &browse::facets_query(&scope, "kind", 8)).await?;
-    let bands = store::rows(env, &browse::facets_query(&scope, "size", browse::BANDS.len() as u32)).await?;
-    let histogram: Vec<_> = browse::BANDS.iter().enumerate().map(|(i, minimum)| {
-        let label = i.to_string();
-        let band = bands.iter().find(|value| value["name"] == label);
-        json!({
-            "min_inclusive": minimum,
-            "max_exclusive": browse::BANDS.get(i + 1),
-            "files": band.and_then(|row| row["files"].as_u64()).unwrap_or(0),
-            "bytes": band.and_then(|row| row["bytes"].as_u64()).unwrap_or(0),
+    let bands = store::rows(
+        env,
+        &browse::facets_query(&scope, "size", browse::BANDS.len() as u32),
+    )
+    .await?;
+    let histogram: Vec<_> = browse::BANDS
+        .iter()
+        .enumerate()
+        .map(|(i, minimum)| {
+            let label = i.to_string();
+            let band = bands.iter().find(|value| value["name"] == label);
+            json!({
+                "min_inclusive": minimum,
+                "max_exclusive": browse::BANDS.get(i + 1),
+                "files": band.and_then(|row| row["files"].as_u64()).unwrap_or(0),
+                "bytes": band.and_then(|row| row["bytes"].as_u64()).unwrap_or(0),
+            })
         })
-    }).collect();
+        .collect();
     let mut largest = store::rows(env, &browse::largest_query(&scope, limit + 1)).await?;
     decode_chains(&mut largest);
     let largest_truncated = response_page(&mut largest, limit as usize);
     let folders_query = match kind {
         "root" => browse::global_top_query("folder", limit + 1),
         "account" => browse::account_top_query(
-            node["account"].as_str().unwrap_or_default(), "folder", limit + 1,
+            node["account"].as_str().unwrap_or_default(),
+            "folder",
+            limit + 1,
         ),
         _ => browse::top_query(&scope, "folder", limit + 1),
     };

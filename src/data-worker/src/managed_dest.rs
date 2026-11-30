@@ -421,8 +421,8 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
                 if pigeon_ingest::protocol::is_manifest_part(&key) && crate::index_ready(env).await
                 {
                     let text = String::from_utf8_lossy(&body);
-                    if let Err(e) = crate::index_part(env, &key, &text, grant.dry_run).await {
-                        console_log!("indexing {key} failed: {e}");
+                    if let Err(_) = crate::index_part(env, &key, &text, grant.dry_run).await {
+                        console_log!("indexing manifest part failed");
                     }
                 }
                 return json_answer(200, json!({"stored": true}));

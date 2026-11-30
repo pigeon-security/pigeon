@@ -13,7 +13,10 @@ fn invalid(message: &str) -> worker::Error {
 }
 
 fn select(sql: impl Into<String>, params: Vec<Value>) -> Statement {
-    Statement { sql: sql.into(), params }
+    Statement {
+        sql: sql.into(),
+        params,
+    }
 }
 
 fn identifier(body: &Value) -> Result<(bool, &str)> {
@@ -51,25 +54,46 @@ fn transform_cursor(text: &str) -> Option<(&str, &str)> {
 
 pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
     let (by_sha, id) = identifier(&body)?;
-    let view = body.get("view").map_or(Some("paths"), Value::as_str)
+    let view = body
+        .get("view")
+        .map_or(Some("paths"), Value::as_str)
         .filter(|view| matches!(*view, "paths" | "runs" | "transforms" | "originals"))
         .ok_or_else(|| invalid("Unknown file detail view."))?;
-    let cursor = body.get("cursor").map_or(Some(""), Value::as_str)
+    let cursor = body
+        .get("cursor")
+        .map_or(Some(""), Value::as_str)
         .ok_or_else(|| invalid("Use the previous page cursor."))?;
-    let limit = body.get("limit").map_or(Some(25), Value::as_u64)
+    let limit = body
+        .get("limit")
+        .map_or(Some(25), Value::as_u64)
         .filter(|limit| (1..=50).contains(limit))
         .ok_or_else(|| invalid("File page size must be 1 through 50."))? as usize;
 
     let sighting = if by_sha {
         None
     } else {
-        rows(env, &select("SELECT sha256 FROM index_sightings WHERE id=?", vec![json!(id)]))
-            .await?.into_iter().next()
+        rows(
+            env,
+            &select(
+                "SELECT sha256 FROM index_sightings WHERE id=?",
+                vec![json!(id)],
+            ),
+        )
+        .await?
+        .into_iter()
+        .next()
     };
     if !by_sha && sighting.is_none() {
         return Ok(json!({"found":false,"coverage":"indexed_sightings_only"}));
     }
-    let hash = if by_sha { id } else { sighting.as_ref().and_then(|row| row["sha256"].as_str()).unwrap_or_default() };
+    let hash = if by_sha {
+        id
+    } else {
+        sighting
+            .as_ref()
+            .and_then(|row| row["sha256"].as_str())
+            .unwrap_or_default()
+    };
     let metadata = if hash.is_empty() {
         None
     } else {
@@ -78,8 +102,17 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
             vec![json!(hash)],
         )).await?.into_iter().next()
     };
-    if by_sha && metadata.is_none()
-        && rows(env, &select("SELECT id FROM index_sightings WHERE sha256=? LIMIT 1", vec![json!(hash)])).await?.is_empty()
+    if by_sha
+        && metadata.is_none()
+        && rows(
+            env,
+            &select(
+                "SELECT id FROM index_sightings WHERE sha256=? LIMIT 1",
+                vec![json!(hash)],
+            ),
+        )
+        .await?
+        .is_empty()
     {
         return Ok(json!({"found":false,"coverage":"indexed_sightings_only"}));
     }
@@ -92,24 +125,42 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
             if hash.is_empty() {
                 (path_statement("id", id, cursor, limit + 1), "sighting")
             } else {
-                (path_statement("sha256", hash, cursor, limit + 1), "sighting")
+                (
+                    path_statement("sha256", hash, cursor, limit + 1),
+                    "sighting",
+                )
             }
         }
         "runs" => {
             if !cursor.is_empty() && !container_job::valid_run(cursor) {
                 return Err(invalid("Use the previous runs cursor."));
             }
-            let (field, value) = if hash.is_empty() { ("id", id) } else { ("sha256", hash) };
+            let (field, value) = if hash.is_empty() {
+                ("id", id)
+            } else {
+                ("sha256", hash)
+            };
             let query = select(
-                format!("SELECT DISTINCT run FROM index_sightings WHERE {field}=? AND run>? ORDER BY run LIMIT ?"),
+                format!(
+                    "SELECT DISTINCT run FROM index_sightings WHERE {field}=? AND run>? ORDER BY run LIMIT ?"
+                ),
                 vec![json!(value), json!(cursor), json!(limit + 1)],
             );
             (query, "run")
         }
         _ => {
-            let (other, kind) = transform_cursor(cursor).ok_or_else(|| invalid("Use the previous transform cursor."))?;
-            let (from, to) = if view == "originals" { ("b", "a") } else { ("a", "b") };
-            let target = if hash.is_empty() { format!("sighting:{id}") } else { hash.into() };
+            let (other, kind) = transform_cursor(cursor)
+                .ok_or_else(|| invalid("Use the previous transform cursor."))?;
+            let (from, to) = if view == "originals" {
+                ("b", "a")
+            } else {
+                ("a", "b")
+            };
+            let target = if hash.is_empty() {
+                format!("sighting:{id}")
+            } else {
+                hash.into()
+            };
             let query = select(
                 format!(
                     "SELECT {to} AS other, kind, score, run FROM index_hints \
@@ -122,9 +173,23 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         }
     };
     let mut items = rows(env, &query).await?;
-    let next_cursor = (items.len() > limit).then(|| {
-        items.truncate(limit);
-        let last = &items[limit - 1];
+    let mut page_bytes = 0;
+    let take = items
+        .iter()
+        .take(limit)
+        .take_while(|item| {
+            page_bytes += item.to_string().len() + 1;
+            page_bytes < browse_call::MAX_RESPONSE - 8 * 1024
+        })
+        .count();
+    if take == 0 && !items.is_empty() {
+        return Err(invalid(
+            "An indexed path exceeds the metadata response size limit.",
+        ));
+    }
+    let next_cursor = (items.len() > take).then(|| {
+        items.truncate(take);
+        let last = &items[take - 1];
         let position = last[cursor_field].as_str().unwrap_or_default();
         if cursor_field == "other" {
             format!("{position}.{}", last["kind"].as_str().unwrap_or_default())
@@ -134,8 +199,10 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
     });
     if view == "paths" {
         for item in &mut items {
-            let chain = item["member_chain"].as_str()
-                .and_then(|chain| serde_json::from_str::<Value>(chain).ok()).unwrap_or(Value::Null);
+            let chain = item["member_chain"]
+                .as_str()
+                .and_then(|chain| serde_json::from_str::<Value>(chain).ok())
+                .unwrap_or(Value::Null);
             item["member_chain"] = chain;
         }
     }

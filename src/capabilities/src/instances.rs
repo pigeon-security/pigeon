@@ -949,7 +949,9 @@ impl Instances {
                 && !crate::data_store::inline(&instance)
                 && data_ingest_runtime::configured(&instance).is_some();
             if !ready || group.is_some() {
-                return Err(bad("Catalog backfill needs an approved standalone Data Worker with an ingest runtime, before the account enters shared staging."));
+                return Err(bad(
+                    "Catalog backfill needs an approved standalone Data Worker with an ingest runtime, before the account enters shared staging.",
+                ));
             }
             steps.push(plan::Step::StartBrowseBackfill);
         }
@@ -1299,15 +1301,20 @@ impl Instances {
             .as_ref()
             .ok_or_else(|| bad("the caller acts for no person who could approve this"))?;
         let id = arg(args, "instance")?;
-        let browse_backfill = args.get("data_browse_backfill").map(Value::as_bool)
-            .unwrap_or(Some(false)).ok_or_else(|| bad("Data browse backfill must be true or false."))?;
+        let browse_backfill = args
+            .get("data_browse_backfill")
+            .map(Value::as_bool)
+            .unwrap_or(Some(false))
+            .ok_or_else(|| bad("Data browse backfill must be true or false."))?;
         if browse_backfill {
             crate::data_browse::require_backfill_owner(cx.env, person, id).await?;
         }
         let (instance, account_id, steps, digest) = match one(cx.env, id).await? {
             Some(home) if home.account == record::AccountRef::Home => {
                 if browse_backfill {
-                    return Err(bad("Catalog backfill currently uses a linked Data Worker's ingest runtime."));
+                    return Err(bad(
+                        "Catalog backfill currently uses a linked Data Worker's ingest runtime.",
+                    ));
                 }
                 let h = &home;
                 let (mut steps, account_id) = self
@@ -1324,7 +1331,8 @@ impl Instances {
                 (home, cx.account.id.clone(), steps, digest)
             }
             _ => {
-                let (instance, account, steps, digest, _) = self.planned(cx, id, browse_backfill).await?;
+                let (instance, account, steps, digest, _) =
+                    self.planned(cx, id, browse_backfill).await?;
                 (instance, account.id, steps, digest)
             }
         };
@@ -1447,7 +1455,8 @@ impl Instances {
                 })
                 .await;
         }
-        let (instance, account, steps, digest, proof) = self.planned(cx, &id, browse_backfill).await?;
+        let (instance, account, steps, digest, proof) =
+            self.planned(cx, &id, browse_backfill).await?;
         if let Some(why) = data_plan::data_refusal(&instance, &steps, None) {
             return Err(bad(&format!(
                 "the plan does not run: {why}. Nothing was changed."

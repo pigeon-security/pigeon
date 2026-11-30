@@ -645,10 +645,13 @@ pub async fn run(
             Step::StartBrowseBackfill => {
                 let (url, key) = crate::data_store::reach(a.env, instance).await?;
                 crate::ingest::net::data_post(
-                    &url, pigeon_ingest::browse_run::BACKFILL_PATH, &key,
+                    &url,
+                    pigeon_ingest::browse_run::BACKFILL_PATH,
+                    &key,
                     worker::Date::now().as_millis() as i64,
                     &json!({"action":"start", "instance":instance.id}),
-                ).await?;
+                )
+                .await?;
                 "started or resumed the bounded Data catalog replay".to_string()
             }
             Step::QueueBackupInventory { queue, generation } => {

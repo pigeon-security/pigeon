@@ -697,7 +697,10 @@ impl Capability for DataRead {
 
     fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
         Box::pin(async move {
-            if let Some(op) = pigeon_ingest::browse_call::Op::ALL.into_iter().find(|op| op.name() == tool) {
+            if let Some(op) = pigeon_ingest::browse_call::Op::ALL
+                .into_iter()
+                .find(|op| op.name() == tool)
+            {
                 return crate::data_browse::call(cx, op, args).await;
             }
             if args.get("instance").is_some() {
