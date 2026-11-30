@@ -7,11 +7,14 @@ use pigeon_ingest::Error;
 use pigeon_ingest::engine::{Object, Page, Source};
 
 use crate::client::{Body, Client};
+use crate::source_retry::Retrier;
 
-/// A bucket on an S3-compatible endpoint, read through path-style requests.
+/// A bucket on an S3-compatible endpoint, read through path-style requests. A throttling or
+/// transient answer is tried again before the read fails (see [`crate::source_retry`]).
 pub struct S3Source {
     client: Client,
     prefix: String,
+    retry: Retrier,
 }
 
 impl S3Source {
@@ -20,7 +23,30 @@ impl S3Source {
         Self {
             client: Client::new(endpoint, region, bucket, keys),
             prefix: prefix.to_string(),
+            retry: Retrier::default(),
         }
+    }
+
+    /// The same source, trying reads again per `retry` (tests give it a fake clock).
+    pub fn with_retry(mut self, retry: Retrier) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// One signed GET of `path`, tried again per the retrier; errors read `what` and the reason.
+    fn get(
+        &self,
+        key: Option<&str>,
+        path: &str,
+        query: &[(String, String)],
+        headers: &[(String, String)],
+        what: &str,
+    ) -> Result<ureq::Response, Error> {
+        self.retry.run(key, || {
+            self.client
+                .call("GET", path, query, headers, EMPTY_SHA256, Body::Empty)
+                .map_err(|f| f.for_source(|text| format!("{what}: {text}")))
+        })
     }
 }
 
@@ -31,10 +57,7 @@ impl Source for S3Source {
             query.push(("start-after".into(), a.into()));
         }
         let path = object_path(&self.client.bucket, "");
-        let res = self
-            .client
-            .call("GET", &path, &query, &[], EMPTY_SHA256, Body::Empty)
-            .map_err(|f| Error::Source(format!("listing failed: {}", f.text)))?;
+        let res = self.get(None, &path, &query, &[], "listing failed")?;
         let xml = res
             .into_string()
             .map_err(|e| Error::Source(format!("the listing could not be read: {e}")))?;
@@ -56,10 +79,7 @@ impl Source for S3Source {
 
     fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
         let path = object_path(&self.client.bucket, key);
-        let res = self
-            .client
-            .call("GET", &path, &[], &[], EMPTY_SHA256, Body::Empty)
-            .map_err(|f| Error::Source(format!("cannot read {key}: {}", f.text)))?;
+        let res = self.get(Some(key), &path, &[], &[], &format!("cannot read {key}"))?;
         Ok(Box::new(res.into_reader()))
     }
 
@@ -70,10 +90,7 @@ impl Source for S3Source {
         }
         let path = object_path(&self.client.bucket, key);
         let range = [("range".to_string(), format!("bytes={offset}-"))];
-        let res = self
-            .client
-            .call("GET", &path, &[], &range, EMPTY_SHA256, Body::Empty)
-            .map_err(|f| Error::Source(format!("cannot read {key}: {}", f.text)))?;
+        let res = self.get(Some(key), &path, &[], &range, &format!("cannot read {key}"))?;
         let start = res
             .header("content-range")
             .and_then(|r| r.strip_prefix("bytes "))
@@ -86,5 +103,9 @@ impl Source for S3Source {
             )));
         }
         Ok(Box::new(res.into_reader()))
+    }
+
+    fn source_retries(&self) -> pigeon_ingest::timing::SourceRetries {
+        self.retry.stats()
     }
 }

@@ -55,6 +55,11 @@ pub trait Source: Sync {
     fn managed_source_timings(&self) -> Option<crate::timing::ManagedSourceTimings> {
         None
     }
+    /// The reads this source tried again after a throttling or transient answer. None by
+    /// default.
+    fn source_retries(&self) -> crate::timing::SourceRetries {
+        crate::timing::SourceRetries::default()
+    }
     /// The object's bytes from `offset` on, streamed: how a read that stalled or broke part way
     /// through a large object carries on (docs/plans/ingest-stall.md). A source without ranged
     /// reads answers [`Error::NotBuilt`] past offset 0, and such a read starts over instead.
@@ -3363,6 +3368,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         );
         t.parts_in_flight_max = r.dest.parts_in_flight_max();
         t.managed_source = r.source.managed_source_timings();
+        t.source_retries = r.source.source_retries();
         t
     }
 

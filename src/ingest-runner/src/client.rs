@@ -23,6 +23,27 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub(crate) struct Failure {
     pub status: Option<u16>,
     pub text: String,
+    /// The answer's `Retry-After`, if any.
+    pub retry_after: Option<String>,
+    /// Why the request got no answer, when it got none.
+    pub transport: Option<ureq::ErrorKind>,
+}
+
+impl Failure {
+    /// Whether the call is worth sending again (see `source_retry`), as an error of `what`.
+    pub fn for_source(self, what: impl FnOnce(&str) -> String) -> crate::source_retry::Failure {
+        use crate::source_retry::{self as retry, Verdict};
+        let verdict = match (self.status, self.transport) {
+            (Some(code), _) => retry::status_verdict(code, &self.text),
+            (None, Some(kind)) => retry::transport_verdict(kind),
+            (None, None) => Verdict::Fatal,
+        };
+        retry::Failure {
+            error: pigeon_ingest::Error::Source(what(&self.text)),
+            verdict,
+            retry_after_ms: retry::retry_after_ms(self.retry_after.as_deref()),
+        }
+    }
 }
 
 /// What a call sends as its body.
@@ -113,16 +134,21 @@ impl Client {
         match result {
             Ok(res) => Ok(res),
             Err(ureq::Error::Status(code, res)) => {
+                let retry_after = res.header("retry-after").map(str::to_owned);
                 let mut text = String::new();
                 let _ = res.into_reader().take(4096).read_to_string(&mut text);
                 Err(Failure {
                     status: Some(code),
                     text: parse_error(code, &text),
+                    retry_after,
+                    transport: None,
                 })
             }
             Err(ureq::Error::Transport(t)) => Err(Failure {
                 status: None,
                 text: format!("{method} {} failed: {}", self.endpoint.host(), t.kind()),
+                retry_after: None,
+                transport: Some(t.kind()),
             }),
         }
     }

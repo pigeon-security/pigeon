@@ -389,7 +389,13 @@ struct IngestRunnerState {
     /// Keys per list page.
     page_size: usize,
     next_upload: u32,
+    /// Answers given, in order, to the next object GETs in bucket `src` instead of the object:
+    /// (status, headers, S3 error code).
+    scripted: std::collections::VecDeque<IngestRunnerScripted>,
 }
+
+/// A scripted answer of the fake S3 server: status, headers, S3 error code.
+type IngestRunnerScripted = (u16, Vec<(String, String)>, &'static str);
 
 type IngestRunnerShared = std::sync::Arc<std::sync::Mutex<IngestRunnerState>>;
 
@@ -471,6 +477,15 @@ fn ingest_runner_route(
         })
         .cloned()
         .collect();
+    if method == "GET"
+        && _bucket == "src"
+        && !key.is_empty()
+        && let Some((code, mut h, name)) = st.scripted.pop_front()
+    {
+        let (code, mut eh, body) = err(code, name);
+        eh.append(&mut h);
+        return (code, eh, body);
+    }
     match method {
         "GET" if key.is_empty() => {
             let prefix = qv("prefix").unwrap_or_default();
@@ -2693,3 +2708,7 @@ fn linked_callbacks_share_only_with_explicit_account_opt_ins() {
         &[("unknown".into(), None)]
     ));
 }
+
+/// Source reads tried again after a throttling or transient answer.
+#[path = "ingest_source_retry.rs"]
+mod source_retry;

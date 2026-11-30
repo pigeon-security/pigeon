@@ -197,6 +197,7 @@ impl Stages {
             list: self.time(Stage::List),
             source_open: self.time(Stage::SourceOpen),
             managed_source: None,
+            source_retries: SourceRetries::default(),
             source_read: self.time(Stage::SourceRead),
             spool_write: self.time(Stage::SpoolWrite),
             hash: self.time(Stage::Hash),
@@ -322,6 +323,38 @@ impl ManagedSourceTimings {
     }
 }
 
+/// Source reads tried again after a throttling or transient answer (an HTTP 503, 429 or S3
+/// `SlowDown`, a 500, 502 or 504, or a connection that failed before any byte of the body), as
+/// the source counts them. Absent from `status.json` while all are zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRetries {
+    /// Reads tried again.
+    #[serde(default)]
+    pub retries: u64,
+    /// Of those, the ones after a throttling answer (503, 429, `SlowDown`).
+    #[serde(default)]
+    pub throttled: u64,
+    /// Milliseconds the retrying reads waited, summed over threads.
+    #[serde(default)]
+    pub wait_ms: u64,
+    /// Reads that still failed once their tries or their wait were spent: each failed its file.
+    #[serde(default)]
+    pub gave_up: u64,
+}
+
+impl SourceRetries {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.retries += other.retries;
+        self.throttled += other.throttled;
+        self.wait_ms += other.wait_ms;
+        self.gave_up += other.gave_up;
+    }
+}
+
 /// `timings` in `status.json` and `report.json`: this session's stages.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timings {
@@ -335,6 +368,9 @@ pub struct Timings {
     pub source_open: StageTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_source: Option<ManagedSourceTimings>,
+    /// Source reads tried again after a throttling or transient answer.
+    #[serde(default, skip_serializing_if = "SourceRetries::is_zero")]
+    pub source_retries: SourceRetries,
     pub source_read: StageTime,
     pub spool_write: StageTime,
     pub hash: StageTime,
@@ -399,6 +435,7 @@ impl Timings {
                 .get_or_insert_with(Default::default)
                 .merge(managed);
         }
+        self.source_retries.merge(&other.source_retries);
         // Shards run at once: their peaks add up.
         self.large_in_flight_max += other.large_in_flight_max;
         self.backlog_max += other.backlog_max;
