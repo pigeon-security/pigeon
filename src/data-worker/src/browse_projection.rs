@@ -9,6 +9,7 @@ use crate::{fail, store};
 
 const PAGE_LIMIT: u32 = 100;
 const STATS_LIMIT: u32 = 20;
+const PAGE_BYTES: usize = 384 * 1024;
 
 #[derive(Deserialize)]
 struct Input {
@@ -89,6 +90,24 @@ fn decode_chains(entries: &mut [Value]) {
     }
 }
 
+// Large archive paths can make a short row count unsuitable as a response size limit.
+// Always return at least one bounded stored row so a continuation can advance.
+fn response_page(entries: &mut Vec<Value>, limit: usize) -> bool {
+    let mut bytes = 0usize;
+    let keep = entries
+        .iter()
+        .take(limit)
+        .enumerate()
+        .take_while(|(index, entry)| {
+            bytes += entry.to_string().len() + 1;
+            *index == 0 || bytes <= PAGE_BYTES
+        })
+        .count();
+    let truncated = entries.len() > keep;
+    entries.truncate(keep);
+    truncated
+}
+
 pub(crate) async fn tree(env: &Env, body: Value) -> Result<Value> {
     let (input, scope, _) = request(env, body).await?;
     let limit = input.limit.unwrap_or(50);
@@ -104,13 +123,12 @@ pub(crate) async fn tree(env: &Env, body: Value) -> Result<Value> {
     };
     let after = after.as_ref().map(|(name, id)| (name.as_str(), id.as_str()));
     let mut entries = store::rows(env, &browse::tree_query(&scope, after, limit + 1)).await?;
-    let next_cursor = if entries.len() > limit as usize {
-        entries.pop();
+    decode_chains(&mut entries);
+    let next_cursor = if response_page(&mut entries, limit as usize) {
         entries.last().map(|entry| entry["id"].clone())
     } else {
         None
     };
-    decode_chains(&mut entries);
     Ok(json!({
         "scope": scope,
         "entries": entries,
@@ -127,8 +145,7 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
     }
     let limit = input.limit.unwrap_or(STATS_LIMIT);
     let mut mime = store::rows(env, &browse::facets_query(&scope, "mime", limit + 1)).await?;
-    let mime_truncated = mime.len() > limit as usize;
-    mime.truncate(limit as usize);
+    let mime_truncated = response_page(&mut mime, limit as usize);
     let kinds = store::rows(env, &browse::facets_query(&scope, "kind", 8)).await?;
     let bands = store::rows(env, &browse::facets_query(&scope, "size", browse::BANDS.len() as u32)).await?;
     let histogram: Vec<_> = browse::BANDS.iter().enumerate().map(|(i, minimum)| {
@@ -141,18 +158,21 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
             "bytes": band.and_then(|row| row["bytes"].as_u64()).unwrap_or(0),
         })
     }).collect();
-    let mut largest = store::rows(env, &browse::largest_query(&scope, limit)).await?;
+    let mut largest = store::rows(env, &browse::largest_query(&scope, limit + 1)).await?;
     decode_chains(&mut largest);
-    let top_folders = if scope.is_empty() {
-        store::rows(env, &browse::global_top_query("folder", limit)).await?
+    let largest_truncated = response_page(&mut largest, limit as usize);
+    let mut top_folders = if scope.is_empty() {
+        store::rows(env, &browse::global_top_query("folder", limit + 1)).await?
     } else {
-        store::rows(env, &browse::top_query(&scope, "folder", limit)).await?
+        store::rows(env, &browse::top_query(&scope, "folder", limit + 1)).await?
     };
-    let sources = match kind.as_str() {
-        "root" => store::rows(env, &browse::global_top_query("bucket", limit)).await?,
-        "account" => store::rows(env, &browse::top_query(&scope, "bucket", limit)).await?,
+    let top_folders_truncated = response_page(&mut top_folders, limit as usize);
+    let mut sources = match kind.as_str() {
+        "root" => store::rows(env, &browse::global_top_query("bucket", limit + 1)).await?,
+        "account" => store::rows(env, &browse::top_query(&scope, "bucket", limit + 1)).await?,
         _ => vec![],
     };
+    let sources_truncated = response_page(&mut sources, limit as usize);
     Ok(json!({
         "scope": scope,
         "summary": summary(env, &scope).await?,
@@ -161,8 +181,11 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
         "kinds": kinds,
         "histogram": histogram,
         "largest": largest,
+        "largest_truncated": largest_truncated,
         "top_folders": top_folders,
+        "top_folders_truncated": top_folders_truncated,
         "sources": sources,
+        "sources_truncated": sources_truncated,
         "coverage": coverage(env).await?
     }))
 }

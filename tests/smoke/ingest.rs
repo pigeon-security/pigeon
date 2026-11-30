@@ -6255,6 +6255,35 @@ fn data_browse_projects_original_paths_and_distinct_archive_occurrences() {
         sql_rows(&db, &browse::global_top_query("bucket", 1))[0]["id"],
         bucket
     );
+
+    let mut omitted_archive = make("late.zip", &[], "omitted-archive", Kind::Archive, 100);
+    omitted_archive.verdict = Verdict::NotKept;
+    let (slice, omitted) = browse::project_lines(
+        &[omitted_archive, make("late.zip", &[0], "f", Kind::Text, 10)],
+        false,
+    );
+    for statement in &slice {
+        sql_run(&db, statement);
+    }
+    assert_eq!(sql_rows(&db, &browse::coverage_query())[0]["parts"], 3);
+    sql_run(&db, &browse::mark_part("historical", omitted));
+    let late = sql_rows(&db, &browse::tree_query(&bucket, None, 10))
+        .into_iter()
+        .find(|row| row["name"] == "late.zip")
+        .unwrap();
+    assert_eq!(late["lineage_placeholder"], 0);
+    assert_eq!(late["sha256"], serde_json::Value::Null);
+    assert_eq!(late["logical_files"], 1);
+    assert_eq!(late["logical_bytes"], 10);
+    assert_eq!(sql_rows(&db, &browse::coverage_query())[0]["parts"], 4);
+
+    let mut query = browse::tree_query(&bucket, Some(next), 2);
+    query.sql = format!("EXPLAIN QUERY PLAN {}", query.sql);
+    assert!(
+        sql_rows(&db, &query)
+            .iter()
+            .any(|row| { row["detail"].as_str().unwrap().contains("browse_children") })
+    );
 }
 
 #[test]
