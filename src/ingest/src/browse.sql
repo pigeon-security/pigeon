@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS browse_entries (
   scopes TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS browse_file_paths ON browse_entries(sha256,sighting_id);
+
 CREATE TABLE IF NOT EXISTS browse_sizes (
   scope TEXT NOT NULL,
   id TEXT NOT NULL,

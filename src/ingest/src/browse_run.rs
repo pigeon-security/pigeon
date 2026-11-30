@@ -14,7 +14,11 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS browse_run_parts (\
     PRIMARY KEY (run, part));\
     CREATE TABLE IF NOT EXISTS browse_run_entries (\
     run TEXT NOT NULL, part INTEGER NOT NULL, line INTEGER NOT NULL, verdict TEXT NOT NULL, \
-    reason TEXT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (run, part, line));";
+    reason TEXT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (run, part, line));\
+    CREATE INDEX IF NOT EXISTS browse_file_run_hash \
+    ON browse_run_entries(json_extract(entry, '$.sha256'),run) WHERE json_extract(entry, '$.dry_run')=0;\
+    CREATE INDEX IF NOT EXISTS browse_file_run_sighting \
+    ON browse_run_entries(json_extract(entry, '$.sighting'),run) WHERE json_extract(entry, '$.dry_run')=0;";
 
 /// Bound both per-response work and at-most-once writes to the live projection.
 pub const MAX_PAGE: usize = 50;
@@ -124,13 +128,25 @@ pub fn entry(cursor: Cursor, line: &ManifestLine, dry_run: bool) -> Value {
         None
     };
     json!({
-        "cursor": cursor, "verdict": verdict, "reason": line.reason, "dry_run": dry_run,
+        "cursor": cursor, "sighting": line.id, "verdict": verdict, "reason": line.reason, "dry_run": dry_run,
         "origin": {"account": path(&line.origin.account), "bucket": path(&line.origin.bucket), "key": path(&line.origin.key)},
         "member": line.member.as_ref().map(|member| json!({"path":path(&member.path),"index":member.index,"depth":member.depth})),
         "path_truncated": line.origin.key.len() > 2048 || line.member.as_ref().is_some_and(|m| m.path.len() > 2048),
         "sha256": (line.sha256.len() == 64).then_some(&line.sha256), "size": line.size, "kind": line.kind, "flags": line.flags,
         "archive_disposition": archive_disposition, "not_opened": line.not_opened, "at_ms": line.at_ms,
     })
+}
+
+pub fn file_runs(id: &str, by_hash: bool, after: &str, limit: usize) -> Statement {
+    let key = if by_hash { "$.sha256" } else { "$.sighting" };
+    Statement {
+        sql: format!(
+            "SELECT DISTINCT run FROM browse_run_entries
+             WHERE json_extract(entry, '{key}')=? AND run>? AND json_extract(entry, '$.dry_run')=0
+             ORDER BY run LIMIT ?"
+        ),
+        params: vec![json!(id), json!(after), json!(limit)],
+    }
 }
 
 pub fn indexed_part(run: &str, part: u32, text: &str, dry_run: bool) -> Vec<Statement> {

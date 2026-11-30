@@ -42,6 +42,34 @@ fn path_statement(field: &str, id: &str, cursor: &str, limit: usize) -> Statemen
     )
 }
 
+async fn projected_paths(
+    env: &Env,
+    hash: &str,
+    id: &str,
+    cursor: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let (column, value) = if hash.is_empty() {
+        ("sighting_id", id)
+    } else {
+        ("sha256", hash)
+    };
+    rows(
+        env,
+        &select(
+            format!(
+                "SELECT e.sighting_id AS sighting, n.account, n.bucket, n.key, n.member_path,
+                        e.size, n.member_chain, n.parent AS browse_parent,
+                        'projected_manifest' AS evidence
+                 FROM browse_entries e JOIN browse_nodes n ON n.id=e.id
+                 WHERE e.{column}=? AND e.sighting_id>? ORDER BY e.sighting_id LIMIT ?"
+            ),
+            vec![json!(value), json!(cursor), json!(limit)],
+        ),
+    )
+    .await
+}
+
 fn transform_cursor(text: &str) -> Option<(&str, &str)> {
     if text.is_empty() {
         return Some(("", ""));
@@ -69,7 +97,7 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         .filter(|limit| (1..=50).contains(limit))
         .ok_or_else(|| invalid("File page size must be 1 through 50."))? as usize;
 
-    let sighting = if by_sha {
+    let mut sighting = if by_sha {
         None
     } else {
         rows(
@@ -84,7 +112,19 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         .next()
     };
     if !by_sha && sighting.is_none() {
-        return Ok(json!({"found":false,"coverage":"indexed_sightings_only"}));
+        sighting = rows(
+            env,
+            &select(
+                "SELECT sha256 FROM browse_entries WHERE sighting_id=?",
+                vec![json!(id)],
+            ),
+        )
+        .await?
+        .into_iter()
+        .next();
+    }
+    if !by_sha && sighting.is_none() {
+        return Ok(json!({"found":false,"coverage":"indexed_and_projected_sightings"}));
     }
     let hash = if by_sha {
         id
@@ -94,7 +134,7 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
             .and_then(|row| row["sha256"].as_str())
             .unwrap_or_default()
     };
-    let metadata = if hash.is_empty() {
+    let mut metadata = if hash.is_empty() {
         None
     } else {
         rows(env, &select(
@@ -102,6 +142,19 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
             vec![json!(hash)],
         )).await?.into_iter().next()
     };
+    if metadata.is_none() && !hash.is_empty() {
+        metadata = rows(
+            env,
+            &select(
+                "SELECT sha256,size,mime,kind,'projected_manifest' AS evidence
+             FROM browse_entries WHERE sha256=? ORDER BY sighting_id LIMIT 1",
+                vec![json!(hash)],
+            ),
+        )
+        .await?
+        .into_iter()
+        .next();
+    }
     if by_sha
         && metadata.is_none()
         && rows(
@@ -114,7 +167,7 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         .await?
         .is_empty()
     {
-        return Ok(json!({"found":false,"coverage":"indexed_sightings_only"}));
+        return Ok(json!({"found":false,"coverage":"indexed_and_projected_sightings"}));
     }
 
     let (query, cursor_field) = match view {
@@ -173,6 +226,22 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         }
     };
     let mut items = rows(env, &query).await?;
+    if view == "paths" {
+        items.extend(projected_paths(env, hash, id, cursor, limit + 1).await?);
+        items.sort_by(|left, right| left["sighting"].as_str().cmp(&right["sighting"].as_str()));
+        items.dedup_by(|left, right| left["sighting"] == right["sighting"]);
+    } else if view == "runs" {
+        let key = if hash.is_empty() { id } else { hash };
+        items.extend(
+            rows(
+                env,
+                &pigeon_ingest::browse_run::file_runs(key, !hash.is_empty(), cursor, limit + 1),
+            )
+            .await?,
+        );
+        items.sort_by(|left, right| left["run"].as_str().cmp(&right["run"].as_str()));
+        items.dedup();
+    }
     let mut page_bytes = 0;
     let take = items
         .iter()
@@ -214,8 +283,8 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         "entries":items,
         "next_cursor":next_cursor,
         "coverage":{
-            "paths":"indexed_sightings_only",
-            "runs":"runs represented by indexed sightings; use run entries for canceled, skipped or unchanged history",
+            "paths":"indexed and projected sightings",
+            "runs":"live runs represented by indexed sightings or projected manifest entries; retained run parts may provide additional history",
             "archive_lineage":"exact member chain when projected; parent SHA, path, index and depth are available from older sightings"
         }
     }))
