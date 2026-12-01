@@ -2781,18 +2781,15 @@ impl Directory {
                 if card {
                     let cards: Vec<approval::Record> =
                         self.approvals_where(crate::cards::OPEN_CARDS_SQL, vec![])?;
-                    let want = a["summary"]["key"].as_str();
-                    if let Some(r) = cards
-                        .iter()
-                        .find(|r| want.is_some() && r.summary["key"].as_str() == want)
-                    {
-                        return Ok(json!({ "record": r, "existing": true, "expired": expired }));
-                    }
-                    let mine = cards.iter().filter(|r| r.caller_id == caller).count();
-                    if mine >= crate::cards::MAX_OPEN_PER_CALLER {
-                        return Err(bad(&format!(
-                            "{mine} cards already wait for this caller; discard or decide one first"
-                        )));
+                    let key = a["summary"]["key"].as_str();
+                    match crate::cards::open_for(&cards, key, caller) {
+                        Ok(Some(r)) => {
+                            return Ok(
+                                json!({ "record": r, "existing": true, "expired": expired }),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(why) => return Err(bad(&why)),
                     }
                 }
                 let pending: Vec<approval::Record> = self.approvals_where(
@@ -2839,19 +2836,7 @@ impl Directory {
                     .approval_get(id)?
                     .ok_or_else(|| bad(&approval::Refusal::NotFound(id.into()).to_string()))?;
                 approval::expire(&mut r, t);
-                let refused = if r.kind.name() != crate::cards::KIND {
-                    Some(format!("{id} is not a card"))
-                } else if r.state != approval::State::Pending {
-                    Some(format!(
-                        "card {id} is {}, so it no longer changes",
-                        r.state.name()
-                    ))
-                } else if r.digest != s("was") {
-                    Some(format!("card {id} changed meanwhile; read it again"))
-                } else {
-                    None
-                };
-                if let Some(why) = refused {
+                if let Some(why) = crate::cards::update_refusal(&r, s("was")) {
                     self.approval_put(&r)?;
                     return Ok(json!({ "record": r, "refused": why }));
                 }

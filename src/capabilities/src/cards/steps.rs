@@ -437,8 +437,16 @@ pub fn propose_tool() -> pigeon_core::mcp::Tool {
             "properties": {
                 "instance": { "type": "string", "description": "The space the change is about." },
                 "action": { "type": "string", "description": "A console write made through a card, such as `data-ingest-connection-key-set` or `instance-put`." },
-                "target": { "description": "The write's target: an id, or the object the action takes." },
-                "change": { "description": "The write's change, when you know it; leave it out for a secret." },
+                "target": {
+                    "type": ["string", "object"],
+                    "additionalProperties": true,
+                    "description": "The write's target: an id, or the object the action takes."
+                },
+                "change": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "The write's change, when you know it; leave it out for a secret."
+                },
                 "title": { "type": "string", "description": "A short title for the person." },
                 "why": { "type": "string", "description": "One or two sentences: why the change is needed now." }
             },

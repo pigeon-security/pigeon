@@ -942,6 +942,51 @@ pub fn kept_answer(actions: &[&str], made: &[Value]) -> Value {
     json!({ "writes": writes })
 }
 
+/// What `approval.create` does with a new card for `key` asked by `caller`, given the `open`
+/// cards: answers the one already open for the same request, whoever asked it (Change… twice
+/// opens one card); refuses a caller with [`MAX_OPEN_PER_CALLER`] open already; else `None`, a
+/// new card is made.
+pub fn open_for<'a>(
+    open: &'a [Record],
+    key: Option<&str>,
+    caller: &str,
+) -> std::result::Result<Option<&'a Record>, String> {
+    let open: Vec<&Record> = open
+        .iter()
+        .filter(|r| r.kind.name() == KIND && r.state == Stage::Pending)
+        .collect();
+    if let Some(r) = key.and_then(|k| open.iter().find(|r| r.summary["key"].as_str() == Some(k))) {
+        return Ok(Some(r));
+    }
+    let mine = open.iter().filter(|r| r.caller_id == caller).count();
+    if mine >= MAX_OPEN_PER_CALLER {
+        return Err(format!(
+            "{mine} cards you proposed are still open: discard or decide one, then propose again."
+        ));
+    }
+    Ok(None)
+}
+
+/// Why `approval.card_update` does not replace record `r`'s payload, read with digest `was`:
+/// it is not a card, it is no longer pending, or it changed since.
+pub fn update_refusal(r: &Record, was: &str) -> Option<String> {
+    let id = &r.id;
+    if r.kind.name() != KIND {
+        Some(format!("{id} is not a card."))
+    } else if r.state != Stage::Pending {
+        Some(format!(
+            "Card {id} is {}, so it no longer changes.",
+            r.state.name()
+        ))
+    } else if r.digest != was {
+        Some(format!(
+            "Card {id} changed meanwhile: read it again, then make your change."
+        ))
+    } else {
+        None
+    }
+}
+
 /// Selects the cards the Directory keeps that are open, or could have ended at or after the
 /// time bound to each `?`; [`views`] narrows them by when they ended. Every approval record is
 /// kept as JSON.
