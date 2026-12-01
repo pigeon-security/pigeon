@@ -4620,9 +4620,14 @@ mod email {
         };
         use pigeon_ingest::datastore;
 
-        let instance = pigeon_record(json!({}));
-        let primary = "pigeon-data";
-        let catalog = "pigeon-data-catalog";
+        let instance = pigeon_record(json!({
+            "id": "willowgraysen",
+            "account": { "kind": "linked", "account_id": "3fc9b528b7f9675254a15660a9ac78ed" },
+            "zones": ["willowgraysen.com"],
+            "capabilities": { "data": { "placement": "own_worker" } }
+        }));
+        let primary = "willowgraysen-data";
+        let catalog = "willowgraysen-data-catalog";
         let legacy = SeenData {
             bucket_exists: true,
             database: Some("main-id".into()),
@@ -4759,8 +4764,6 @@ mod email {
                 "bucket",
                 "database",
                 "migrate",
-                "database",
-                "migrate",
                 "worker",
                 "pending",
                 "config",
@@ -4771,17 +4774,15 @@ mod email {
             ]
         );
         assert!(steps.iter().all(|s| !s.stops()));
+        assert!(matches!(&steps[3], Step::UploadDataWorker { name, .. } if name == "pigeon-data"));
         assert!(
-            matches!(&steps[5], Step::UploadDataWorker { name, catalog: Some(catalog), .. } if name == "pigeon-data" && catalog == "pigeon-data-catalog")
-        );
-        assert!(
-            matches!(&steps[9], Step::SetCatchAll { worker, zone, .. } if worker == "pigeon-data" && zone == "pigeon.dev")
+            matches!(&steps[7], Step::SetCatchAll { worker, zone, .. } if worker == "pigeon-data" && zone == "pigeon.dev")
         );
         assert!(data_refusal(&r, &steps, Some(&owned)).is_none());
         let lines = describe(&steps);
-        assert!(lines[6].as_str().unwrap().contains("B2 backup"));
+        assert!(lines[4].as_str().unwrap().contains("B2 backup"));
         assert!(
-            lines[11]
+            lines[9]
                 .as_str()
                 .unwrap()
                 .starts_with("pending: forward destination person@example.com")
@@ -4900,9 +4901,9 @@ mod email {
         for s in &first {
             record(&mut ledger, s);
         }
-        assert_eq!(ledger.databases, ["pigeon-data", "pigeon-data-catalog"]);
+        assert_eq!(ledger.databases, ["pigeon-data"]);
         assert_eq!(ledger.email_zones, ["pigeon.dev"]);
-        let module = match &first[5] {
+        let module = match &first[3] {
             Step::UploadDataWorker { module, .. } => module.clone(),
             _ => unreachable!(),
         };
@@ -4910,19 +4911,14 @@ mod email {
         let done = SeenData {
             bucket_exists: true,
             database: Some("db1".into()),
-            catalog: Some("catalog-id".into()),
-            bound_catalog: Some("catalog-id".into()),
-            catalog_applied: datastore::CATALOG_MIGRATIONS
-                .iter()
-                .map(|m| m.id.to_string())
-                .collect(),
             tables: vec![
                 "items".into(),
                 "sightings".into(),
                 "emails".into(),
                 "migrations".into(),
             ],
-            applied: datastore::main_migrations(true)
+            applied: datastore::MIGRATIONS
+                .iter()
                 .map(|m| m.id.to_string())
                 .collect(),
             worker_exists: true,
@@ -5072,7 +5068,6 @@ mod email {
                 instance: "pigeon.dev",
                 bucket: "pigeon-data",
                 database_id: "db1",
-                catalog_id: Some("catalog-id"),
                 data_key: "k",
                 mail_import: true,
                 backup: Some((&b, "store1", "DATA_B2_PIGEON_DATA")),
@@ -5091,16 +5086,14 @@ mod email {
                 "DB",
                 "INSTANCE",
                 "DATA_KEY",
-                "CATALOG",
                 "MAIL_IMPORT_INSTANCE",
                 "MAIL_IMPORT_KEY",
                 "BACKUP",
                 "B2_KEYS"
             ]
         );
-        assert_eq!(meta["bindings"][4]["id"], "catalog-id");
-        assert_eq!(meta["bindings"][5]["text"], "pigeon.dev");
-        assert_eq!(meta["bindings"][6]["type"], "inherit");
+        assert_eq!(meta["bindings"][4]["text"], "pigeon.dev");
+        assert_eq!(meta["bindings"][5]["type"], "inherit");
         let parts = vec![
             (
                 "shim.mjs".to_string(),
