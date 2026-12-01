@@ -5,28 +5,28 @@ final class TabLayoutTests: XCTestCase {
     private func areas(_ ids: String...) -> [Area] { ids.map { Area(id: $0, title: $0) } }
 
     func testDefaultsPinTheFirstThreeAreas() {
-        let layout = TabLayout.defaults(for: areas("inbox", "overview", "site", "source", "ci"))
-        XCTAssertEqual(layout.pinned, ["inbox", "overview", "site"])
-        XCTAssertEqual(layout.overflow, ["source", "ci"])
+        let layout = TabLayout.defaults(for: areas("access", "overview", "site", "source", "email"))
+        XCTAssertEqual(layout.pinned, ["access", "overview", "site"])
+        XCTAssertEqual(layout.overflow, ["source", "email"])
     }
 
     func testDefaultsWithFewAreasPinThemAll() {
-        let layout = TabLayout.defaults(for: areas("inbox", "site"))
-        XCTAssertEqual(layout.pinned, ["inbox", "site"])
+        let layout = TabLayout.defaults(for: areas("access", "site"))
+        XCTAssertEqual(layout.pinned, ["access", "site"])
         XCTAssertEqual(layout.overflow, [])
     }
 
     func testResolvedDropsAreasTheManifestLacksAndAppendsNewOnes() {
-        let stored = TabLayout(pinned: ["site", "platform", "inbox"], overflow: ["ci", "storage"])
-        let layout = stored.resolved(for: areas("inbox", "site", "ci", "metrics"))
-        XCTAssertEqual(layout.pinned, ["site", "inbox"])
-        XCTAssertEqual(layout.overflow, ["ci", "metrics"])
+        let stored = TabLayout(pinned: ["site", "platform", "access"], overflow: ["email", "storage"])
+        let layout = stored.resolved(for: areas("access", "site", "email", "metrics"))
+        XCTAssertEqual(layout.pinned, ["site", "access"])
+        XCTAssertEqual(layout.overflow, ["email", "metrics"])
     }
 
     func testResolvedFallsBackToDefaultsWhenNothingPinnedIsLeft() {
-        let stored = TabLayout(pinned: ["platform"], overflow: ["inbox"])
-        let layout = stored.resolved(for: areas("inbox", "overview", "site", "ci"))
-        XCTAssertEqual(layout, TabLayout.defaults(for: areas("inbox", "overview", "site", "ci")))
+        let stored = TabLayout(pinned: ["platform"], overflow: ["access"])
+        let layout = stored.resolved(for: areas("access", "overview", "site", "email"))
+        XCTAssertEqual(layout, TabLayout.defaults(for: areas("access", "overview", "site", "email")))
     }
 
     func testResolvedRemovesDuplicatesAndCapsTheBar() {
@@ -51,10 +51,10 @@ final class TabLayoutTests: XCTestCase {
     }
 
     func testUnpinMovesToTheTopOfMoreAndKeepsOneInTheBar() {
-        var layout = TabLayout(pinned: ["inbox", "site"], overflow: ["ci"])
-        layout.unpin("inbox")
+        var layout = TabLayout(pinned: ["access", "site"], overflow: ["email"])
+        layout.unpin("access")
         XCTAssertEqual(layout.pinned, ["site"])
-        XCTAssertEqual(layout.overflow, ["inbox", "ci"])
+        XCTAssertEqual(layout.overflow, ["access", "email"])
         layout.unpin("site")
         XCTAssertEqual(layout.pinned, ["site"])
     }
@@ -72,16 +72,16 @@ final class TabLayoutTests: XCTestCase {
         let suite = "TabLayoutTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let all = areas("inbox", "overview", "site", "source")
+        let all = areas("access", "overview", "site", "source")
 
         let store = TabLayoutStore(defaults: defaults)
-        store.update("one", areas: all) { $0.unpin("inbox") }
+        store.update("one", areas: all) { $0.unpin("access") }
         XCTAssertEqual(store.layout(for: "one", areas: all).pinned, ["overview", "site"])
-        XCTAssertEqual(store.layout(for: "two", areas: all).pinned, ["inbox", "overview", "site"])
+        XCTAssertEqual(store.layout(for: "two", areas: all).pinned, ["access", "overview", "site"])
 
         let reopened = TabLayoutStore(defaults: defaults)
         XCTAssertEqual(reopened.layout(for: "one", areas: all).pinned, ["overview", "site"])
         reopened.reset("one")
-        XCTAssertEqual(reopened.layout(for: "one", areas: all).pinned, ["inbox", "overview", "site"])
+        XCTAssertEqual(reopened.layout(for: "one", areas: all).pinned, ["access", "overview", "site"])
     }
 }

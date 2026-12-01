@@ -67,26 +67,6 @@ struct DiffLine: Hashable, Identifiable {
         .init(kind: .fold, text: text, lines: lines)
     }
 
-    /// A linked plan's lines, as the web's `planLines` (docs/plans/plan-changes-only.md): what
-    /// is in the way, what changes, what waits on the person, then the steps already in place
-    /// folded under their count. A kind it does not know is shown as a change. An approval asked
-    /// before `steps` lists its `plan` in full.
-    static func plan(_ summary: JSON) -> [DiffLine] {
-        let steps = summary["steps"].items
-        if steps.isEmpty {
-            return summary["plan"].items.map { .add($0.text ?? $0.compactText) }
-        }
-        func of(_ keep: (String) -> Bool, _ line: (String) -> DiffLine) -> [DiffLine] {
-            steps.filter { keep($0["kind"].string ?? "") }.map { line($0["text"].text ?? $0["text"].compactText) }
-        }
-        let known = ["stop", "notice", "unchanged"]
-        let unchanged = of({ $0 == "unchanged" }, DiffLine.note)
-        return of({ $0 == "stop" }, DiffLine.stop)
-            + of({ !known.contains($0) }, DiffLine.add)
-            + of({ $0 == "notice" }, DiffLine.note)
-            + (unchanged.isEmpty ? [] : [.fold("\(unchanged.count) already in place, unchanged", unchanged)])
-    }
-
     /// The lines for a summary's `change`: a string is a note; `{path, from, to}` is a removal
     /// of `from` and an addition of `to`, as the web's `summaryNode` draws it.
     static func lines(_ change: JSON) -> [DiffLine] {

@@ -49,15 +49,6 @@ pub const TOOLS: [Registration; 2] = [
     },
 ];
 
-/// The Jobs › Runs view, which any job producer adds.
-pub const VIEWS: &[crate::instances::tools::View] = &[crate::instances::tools::View {
-    area: "jobs",
-    id: "runs",
-    title: "Runs",
-    order: 10,
-    since: None,
-}];
-
 /// Whether the `jobs` capability itself is enabled: it then owns the view and the reads.
 pub fn owned(record: &Instance) -> bool {
     catalogue::hosted_enabled(record, catalogue::JOBS)

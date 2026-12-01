@@ -22,18 +22,14 @@ enum AreaRegistry {
     @ViewBuilder
     static func content(_ context: AreaContext) -> some View {
         switch context.area.id {
-        case "inbox": InboxScreen(context: context)
         case "overview": OverviewScreen(context: context)
         case "capabilities": CapabilitiesScreen(context: context)
         case "site": SiteScreen(context: context)
         case "storage": StorageScreen(context: context)
         case "source": SourceScreen(context: context)
-        case "ci": CIScreen(context: context)
         case "metrics": MetricsScreen(context: context)
-        case "jobs": JobsScreen(context: context)
         case "email": EmailScreen(context: context)
         case "sessions": SessionsScreen(context: context)
-        case "cost": CostScreen(context: context)
         case "access": AccessScreen(context: context)
         case "instances": InstancesScreen(context: context)
         case "platform": PlatformScreen(context: context)
@@ -48,18 +44,14 @@ enum AreaRegistry {
 enum AreaSymbol {
     static func name(for id: String) -> String {
         switch id {
-        case "inbox": return "tray"
         case "overview": return "square.grid.2x2"
         case "site": return "globe"
         case "storage": return "externaldrive"
         case "source": return "arrow.triangle.branch"
-        case "ci": return "checkmark.circle"
         case "metrics": return "chart.xyaxis.line"
-        case "jobs": return "list.bullet.clipboard"
         case "email": return "envelope"
         case "capabilities": return "puzzlepiece.extension"
         case "sessions": return "waveform.path.ecg"
-        case "cost": return "chart.bar"
         case "access": return "key"
         case "instances": return "square.stack"
         case "platform": return "square.3.layers.3d"

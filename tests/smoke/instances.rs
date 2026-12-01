@@ -468,8 +468,10 @@ fn manifest_views<'a>(m: &'a Value, area: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// `console_manifest` for the home instance: Inbox, its instance areas, then the platform
-/// areas the platform capabilities declare views in, each in the stable order with its key.
+/// `console_manifest` for the home instance: its instance areas, then the platform areas the
+/// platform capabilities declare views in, each in the stable order with its key. Inbox and
+/// Cost were retired by the timeline (docs/plans/console-timeline.md, phase 8); `inbox.count`
+/// stays, the badge of what waits.
 #[test]
 fn console_manifest_for_the_home_instance() {
     let m = manifest_of(
@@ -487,29 +489,26 @@ fn console_manifest_for_the_home_instance() {
     assert_eq!(
         manifest_areas(&m),
         [
-            "inbox",
             "overview",
             "metrics",
             "capabilities",
-            "cost",
             "instances",
             "platform"
         ]
     );
     assert_eq!(m["inbox"], json!({ "count": 4 }));
-    let inbox = &m["areas"][0];
-    assert_eq!(inbox["group"], "top");
-    assert_eq!(inbox["key"], "i");
-    assert_eq!(inbox["views"], json!([]));
-    assert_eq!(m["areas"][2]["group"], "instance");
-    assert_eq!(m["areas"][2]["key"], "m");
+    let overview = &m["areas"][0];
+    assert_eq!(overview["group"], "instance");
+    assert_eq!(overview["key"], "v");
+    assert_eq!(overview["views"], json!([]));
+    assert_eq!(m["areas"][1]["group"], "instance");
+    assert_eq!(m["areas"][1]["key"], "m");
     assert_eq!(
-        m["areas"][2]["views"][0],
+        m["areas"][1]["views"][0],
         json!({ "id": "workers", "title": "Workers", "order": 10,
                 "capability": "observability", "upgrade": null })
     );
-    assert_eq!(m["areas"][4]["group"], "platform");
-    assert_eq!(manifest_views(&m, "cost"), ["7d", "today", "all"]);
+    assert_eq!(m["areas"][3]["group"], "platform");
     assert_eq!(manifest_views(&m, "instances"), ["list"]);
     assert_eq!(
         manifest_views(&m, "platform"),
@@ -517,8 +516,8 @@ fn console_manifest_for_the_home_instance() {
     );
 }
 
-/// A linked instance that publishes a passkey-gated site: Site with Sites, Deployments and
-/// Visitors, and no platform areas.
+/// A linked instance that publishes a passkey-gated site: Site with Sites and Visitors (the
+/// timeline retired Deployments), and no platform areas.
 #[test]
 fn console_manifest_for_a_linked_publishing_instance() {
     let mut record = json!({
@@ -530,46 +529,40 @@ fn console_manifest_for_a_linked_publishing_instance() {
     let m = manifest_of(&record, Some(1));
     assert_eq!(m["instance"]["home"], false);
     assert_eq!(m["instance"]["host"], "blog.example.com");
-    assert_eq!(
-        manifest_areas(&m),
-        ["inbox", "overview", "site", "capabilities"]
-    );
-    assert_eq!(
-        manifest_views(&m, "site"),
-        ["sites", "deployments", "visitors"]
-    );
-    assert_eq!(m["areas"][2]["views"][1]["capability"], "publishing");
-    assert_eq!(m["areas"][2]["views"][2]["capability"], "site_passkeys");
+    assert_eq!(manifest_areas(&m), ["overview", "site", "capabilities"]);
+    assert_eq!(manifest_views(&m, "site"), ["sites", "visitors"]);
+    assert_eq!(m["areas"][1]["views"][0]["capability"], "publishing");
+    assert_eq!(m["areas"][1]["views"][1]["capability"], "site_passkeys");
 
     // Without passkeys the site has no Visitors; without publishing, no Site at all, even
     // with a gated site.
     record["sites"][0]["auth"] = Value::Null;
     assert_eq!(
         manifest_views(&manifest_of(&record, None), "site"),
-        ["sites", "deployments"]
+        ["sites"]
     );
     record["sites"][0]["auth"] = json!("passkey");
     record["publishing"] = json!({ "state": "disabled" });
     let m = manifest_of(&record, None);
-    assert_eq!(manifest_areas(&m), ["inbox", "overview", "capabilities"]);
+    assert_eq!(manifest_areas(&m), ["overview", "capabilities"]);
     assert_eq!(m["inbox"], json!({ "count": null }));
 }
 
-/// A record with nothing enabled shows only Inbox, Overview and Capabilities; a disabled
+/// A record with nothing enabled shows only Overview and Capabilities; a disabled
 /// profile hides its area as an absent one does.
 #[test]
 fn console_manifest_with_nothing_enabled() {
     let mut record = json!({ "id": "bare", "title": "Bare", "account": { "kind": "linked" } });
     assert_eq!(
         manifest_areas(&manifest_of(&record, Some(0))),
-        ["inbox", "overview", "capabilities"]
+        ["overview", "capabilities"]
     );
     // The old `storage` and `ingest` fields: a disabled `ingest` reads as absent, and
     // `storage` needs the data store it is now read through (`data.read`).
     record["ingest"] = json!({ "state": "disabled" });
     assert_eq!(
         manifest_areas(&manifest_of(&record, Some(0))),
-        ["inbox", "overview", "capabilities"]
+        ["overview", "capabilities"]
     );
     record["storage"] = json!({ "state": "disabled" });
     assert!(
@@ -599,10 +592,11 @@ fn manifest_by_capability(m: &Value) -> Vec<(String, Vec<String>)> {
 
 /// Capability scoping, M1 (docs/plans/capability-scoping.md): given every hosted capability's
 /// views as the platform Worker has them, each kind of instance today shows exactly the areas
-/// and views it showed when a `group` decided them. Home: its own areas, then every hosted
-/// capability's (home runs the platform), and Cost only while its record enables observability.
-/// A linked instance, publishing or with source alone: only what its record enables, and no
-/// Cost even with observability, since `cost_daily` reads the platform's spend. Each area still carries its group for the iOS app.
+/// and views it showed when a `group` decided them, less what the timeline retired (Inbox,
+/// Sessions › Live, Cost, Site › Deployments; docs/plans/console-timeline.md, phase 8). Home:
+/// its own areas, then every hosted capability's (home runs the platform). A linked instance,
+/// publishing or with source alone: only what its record enables. Each area still carries its
+/// group for the iOS app.
 #[test]
 fn console_manifest_by_capability_per_instance_kind() {
     use pigeon_capabilities::instances::{manifest::manifest, record::Instance, tools::Scope};
@@ -626,19 +620,10 @@ fn console_manifest_by_capability_per_instance_kind() {
     assert_eq!(
         manifest_by_capability(&home),
         expect(&[
-            ("inbox", &[]),
             ("overview", &[]),
             ("metrics", &["workers@observability"]),
             ("capabilities", &[]),
-            ("sessions", &["live@ai-agents", "compare@ai-agents"]),
-            (
-                "cost",
-                &[
-                    "7d@observability",
-                    "today@observability",
-                    "all@observability"
-                ]
-            ),
+            ("sessions", &["compare@ai-agents"]),
             (
                 "access",
                 &["secrets@secrets", "tokens@proxy", "people@users"]
@@ -663,12 +648,11 @@ fn console_manifest_by_capability_per_instance_kind() {
     assert_eq!(
         groups,
         [
-            "top", "instance", "instance", "instance", "platform", "platform", "platform",
-            "platform", "platform"
+            "instance", "instance", "instance", "platform", "platform", "platform", "platform"
         ]
     );
 
-    // Cost follows home's own `observability` toggle, as Metrics does: without it, neither.
+    // Metrics follows home's own `observability` toggle; no Cost either way.
     let home_off = of(json!({
         "id": "example/platform", "title": "Example", "account": { "kind": "home" },
         "zones": ["example.com"], "observability": { "state": "disabled" },
@@ -697,16 +681,8 @@ fn console_manifest_by_capability_per_instance_kind() {
     assert_eq!(
         manifest_by_capability(&publishing),
         expect(&[
-            ("inbox", &[]),
             ("overview", &[]),
-            (
-                "site",
-                &[
-                    "sites@publishing",
-                    "deployments@publishing",
-                    "visitors@site_passkeys"
-                ]
-            ),
+            ("site", &["sites@publishing", "visitors@site_passkeys"]),
             ("storage", &["buckets@data-read"]),
             ("metrics", &["workers@observability"]),
             ("capabilities", &[]),
@@ -721,7 +697,6 @@ fn console_manifest_by_capability_per_instance_kind() {
     assert_eq!(
         manifest_by_capability(&source),
         expect(&[
-            ("inbox", &[]),
             ("overview", &[]),
             ("source", &["repository@source"]),
             ("capabilities", &[]),
@@ -1291,7 +1266,7 @@ fn capability_scoping_enforces_home_only() {
     let hosted = crate::console::hosted_views();
     let scope = Scope::new(&listed).unwrap();
     let m = manifest(&listed, &scope, &hosted, &[], None);
-    assert_eq!(manifest_areas(&m), ["inbox", "overview", "capabilities"]);
+    assert_eq!(manifest_areas(&m), ["overview", "capabilities"]);
     let scope = Scope::new(&plain).unwrap();
     let m = manifest(&plain, &scope, &hosted, &[], None);
     assert_eq!(manifest_views(&m, "instances"), ["list"]);
@@ -1909,12 +1884,12 @@ fn console_manifest_flags_views_that_need_an_upgrade() {
     // Declared views carry no `since` today, so none needs an upgrade.
     let scope = Scope::new(&record).unwrap();
     let m = manifest(&record, &scope, &[], &carried, None);
-    assert!(m["areas"][2]["views"][1]["upgrade"].is_null());
+    assert!(m["areas"][1]["views"][0]["upgrade"].is_null());
     // A view first served at 1.1.0 is flagged on an instance pinned to 1.0.
     let view = pigeon_capabilities::instances::tools::View {
         area: "site",
-        id: "deployments",
-        title: "Deployments",
+        id: "releases",
+        title: "Releases",
         order: 20,
         since: Some("1.1.0"),
     };
@@ -1955,20 +1930,17 @@ fn console_manifest_ids_are_stable_and_data_only() {
     assert_eq!(
         ids,
         [
-            "inbox",
+            // `inbox`, `ci`, `jobs` (and `ingest` before it) and `cost` are gone: the timeline
+            // replaced them, and their URLs redirect to it (docs/plans/console-timeline.md,
+            // phase 8). Their ids and keys are never reused.
             "overview",
             "site",
             "storage",
             "source",
-            "ci",
             "metrics",
-            "jobs",
-            // `ingest` is gone: Jobs › Runs replaced it, and the shell sends its old links
-            // there (docs/plans/jobs-unified.md).
             "email",
             "capabilities",
             "sessions",
-            "cost",
             "access",
             "instances",
             "platform"
@@ -1977,9 +1949,7 @@ fn console_manifest_ids_are_stable_and_data_only() {
     let keys: Vec<&str> = AREAS.iter().map(|a| a.key).collect();
     assert_eq!(
         keys,
-        [
-            "i", "v", "w", "b", "r", "k", "m", "j", "l", "x", "s", "c", "a", "n", "p"
-        ]
+        ["v", "w", "b", "r", "m", "l", "x", "s", "a", "n", "p"]
     );
     let every = json!({
         "id": "all", "title": "All <b>", "account": { "kind": "home" },
@@ -1996,14 +1966,12 @@ fn console_manifest_ids_are_stable_and_data_only() {
     assert_eq!(
         manifest_areas(&m),
         [
-            "inbox",
             "overview",
             "site",
             "storage",
             "source",
             "metrics",
             "capabilities",
-            "cost",
             "instances",
             "platform"
         ]
@@ -4383,10 +4351,10 @@ fn home_site_publishes_from_artifacts_with_a_minted_token() {
     }
     assert!(!routed("sites", "site_render", true));
     assert!(!routed("ci", "site_deploy", true));
-    // The tools and the Deployments view are on for home, bound to it as for a linked record.
+    // The tools and the Sites view are on for home, bound to it as for a linked record.
     let scope = pigeon_capabilities::instances::tools::Scope::new(&home).unwrap();
     assert!(scope.home());
-    assert!(scope.views().iter().any(|v| v.view.id == "deployments"));
+    assert!(scope.views().iter().any(|v| v.view.id == "sites"));
     let bound = pigeon_capabilities::instances::tools::bind_global(
         &home.id,
         Some(&home),
@@ -5241,9 +5209,9 @@ fn home_id_rename_r1() {
     assert_eq!((id.as_str(), rest), (FROM, "/site/visitors"));
     let to = format!("{}/{}{rest}", page::BASE, page::segment(TO));
     assert_eq!(to, "/app/pigeon.dev/site/visitors");
-    assert_eq!(page::url(TO, "inbox", None), "/app/pigeon.dev/inbox");
+    assert_eq!(page::url(TO, "overview", None), "/app/pigeon.dev/overview");
     for p in [
-        "/app/pigeon.dev/inbox",
+        "/app/pigeon.dev/overview",
         "/app/pigeon.dev/site/visitors",
         &to,
     ] {
@@ -5258,16 +5226,14 @@ fn home_id_rename_r1() {
         assert_ne!(Get::route(p, None), Some(Get::App), "{p}");
     }
     assert_eq!(
-        page::page_instance("/app/pigeon.dev/inbox"),
-        Some((TO.to_string(), "/inbox"))
+        page::page_instance("/app/pigeon.dev/overview"),
+        Some((TO.to_string(), "/overview"))
     );
     assert_eq!(page::page_instance("/app"), None);
     assert_eq!(
         Get::route("/app", Some("instance=pigeon.dev&tab=cost")),
-        Some(Get::Bookmark(page::Bookmark::Area {
+        Some(Get::Bookmark(page::Bookmark::Timeline {
             instance: Some(TO.into()),
-            area: "cost",
-            view: None,
         }))
     );
 
@@ -7129,19 +7095,20 @@ fn instance_plan_approvals_show_what_changes() {
         }));
     }
 
-    // The console and the app draw a linked plan from `steps`, folding the unchanged ones, and
-    // fall back to `plan` in full for an approval asked before it.
+    // The console draws a linked plan from `steps`, folding the unchanged ones, and falls back to
+    // `plan` in full for an approval asked before it (the timeline's Needs you, through
+    // `inboxItems`). The app drew it in its Inbox, which the timeline retired
+    // (docs/plans/console-timeline.md, phase 8): its timeline shows the approval's own facts.
     let views = include_str!("../../src/capabilities/src/console/web/views.js");
     assert!(views.contains("const lines = planLines(p.summary);"));
     assert!(views.contains("summary?.steps"));
     assert!(views.contains("already in place, unchanged"));
     let shell = include_str!("../../src/capabilities/src/console/web/shell.js");
     assert!(shell.contains(r#"l.op === "fold""#));
+    let timeline = include_str!("../../src/capabilities/src/console/web/views/timeline.js");
+    assert!(timeline.contains("shell.lib.inboxItems"));
     let api = include_str!("../../ios/Pigeon/Platform/ConsoleAPI.swift");
-    assert!(api.contains("static func plan(_ summary: JSON) -> [DiffLine]"));
-    assert!(api.contains("already in place, unchanged"));
-    let inbox_screen = include_str!("../../ios/Pigeon/Screens/InboxScreen.swift");
-    assert!(inbox_screen.contains(r#"DiffLine.plan(p["summary"])"#));
+    assert!(!api.contains("static func plan(_ summary: JSON)"));
 }
 
 /// A custom domain already served by the instance's own Worker, one pigeon uploaded, but missing

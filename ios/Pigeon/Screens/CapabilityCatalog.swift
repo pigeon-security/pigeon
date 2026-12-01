@@ -172,7 +172,7 @@ struct CapabilitySpec: Identifiable {
 enum CapabilityCatalog {
     static let publishing = CapabilitySpec(
         cap: "publishing", field: "site.publishing", component: "sites",
-        adds: ["Site › Sites", "Site › Deployments"],
+        adds: ["Site › Sites"],
         what: "Publish one of the instance’s sites from its repository")
     static let sitePasskeys = CapabilitySpec(
         cap: "site_passkeys", field: "site.passkeys", component: "site_passkeys",
@@ -191,7 +191,7 @@ enum CapabilityCatalog {
         ),
         "mcp-federation": ([], "Share approved Jobs reads through the platform MCP connection", nil),
         "jobs": (
-            ["Jobs › Runs"], "Inspect this instance’s job history",
+            ["Jobs on the timeline"], "Inspect this instance’s job history",
             "Shows instance-owned job history and exports terminal audit records to one private R2 bucket."
         ),
         "cloud": (
@@ -254,7 +254,7 @@ enum CapabilityCatalog {
             cap: "source", field: "repo.source", component: "source", adds: ["Source › Repository"],
             what: "Read the record’s repository"),
         CapabilitySpec(
-            cap: "ci", field: "ci", component: "ci", adds: ["CI › Jobs"],
+            cap: "ci", field: "ci", component: "ci", adds: ["CI jobs on the timeline"],
             what: "See CI jobs of the record’s repository"),
         CapabilitySpec(
             cap: "observability", field: "observability", component: "observability",

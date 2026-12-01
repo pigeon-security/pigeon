@@ -190,7 +190,7 @@ const SPACES_AND_HEALTH: &[Registration] = &[
 ];
 
 /// With runner checks on an instance with neither the `jobs` capability nor Data Ingest,
-/// Jobs › Runs and its reads are this capability's (docs/plans/jobs-unified.md).
+/// the jobs reads are this capability's (docs/plans/jobs-unified.md).
 const ACCOUNT_HEALTH_JOBS: &[Registration] = &[
     TOOLS[0],
     TOOLS[1],
@@ -211,15 +211,16 @@ const SPACES_HEALTH_JOBS: &[Registration] = &[
 pub fn instance_tools(record: &Instance) -> serde_json::Result<Enabled> {
     let health = health::enabled(record);
     let jobs = health && !crate::jobs::owned(record) && !crate::ingest::data_enabled(record);
-    let (tools, views) = match (spaces::binding(record).is_some(), health, jobs) {
-        (true, _, true) => (SPACES_HEALTH_JOBS, crate::jobs::VIEWS),
-        (false, _, true) => (ACCOUNT_HEALTH_JOBS, crate::jobs::VIEWS),
-        (true, true, false) => (SPACES_AND_HEALTH, &[][..]),
-        (true, false, false) => (SPACES_TOOLS, &[][..]),
-        (false, true, false) => (ACCOUNT_AND_HEALTH, &[][..]),
-        (false, false, false) => (&TOOLS[..], &[][..]),
+    let tools = match (spaces::binding(record).is_some(), health, jobs) {
+        (true, _, true) => SPACES_HEALTH_JOBS,
+        (false, _, true) => ACCOUNT_HEALTH_JOBS,
+        (true, true, false) => SPACES_AND_HEALTH,
+        (true, false, false) => SPACES_TOOLS,
+        (false, true, false) => ACCOUNT_AND_HEALTH,
+        (false, false, false) => &TOOLS[..],
     };
-    Ok(Enabled::when(team(record).is_some(), tools, views))
+    // Jobs › Runs was retired with the console timeline's phase 8: no view, only the reads.
+    Ok(Enabled::when(team(record).is_some(), tools, &[]))
 }
 
 /// Jobs owns historical inspection independently of current provider connections.
@@ -241,7 +242,7 @@ pub fn jobs_instance_tools(record: &Instance) -> serde_json::Result<Enabled> {
     Ok(Enabled::when(
         crate::jobs::owned(record),
         HISTORY_TOOLS,
-        crate::jobs::VIEWS,
+        &[],
     ))
 }
 

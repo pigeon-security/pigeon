@@ -17,7 +17,7 @@ use super::record::Instance;
 use super::tools::Scope;
 use crate::Context;
 use crate::catalogue;
-use crate::console::sections::{AREAS, Section, area_named};
+use crate::console::sections::{AREAS, Section, area_named, retired};
 
 /// The tool's name.
 pub const TOOL: &str = "console_manifest";
@@ -63,8 +63,8 @@ pub fn approval_instance(r: &Record) -> Option<&str> {
     }
 }
 
-/// How many requests wait in `record`'s Inbox: on the home instance every pending approval and
-/// every landing awaiting approval; on any other, only the approvals about it (M6).
+/// How many requests wait for the person on `record`: on the home instance every pending
+/// approval and every landing awaiting approval; on any other, only the approvals about it (M6).
 pub fn inbox_count(record: &Instance, open: &[Record], landings: usize) -> usize {
     let pending = open.iter().filter(|r| r.state == State::Pending);
     if is_home(record) {
@@ -91,11 +91,12 @@ fn host(record: &Instance) -> Option<&str> {
 }
 
 /// The manifest: `record`'s areas in [`AREAS`] order, each with its views sorted by order.
-/// Inbox, Overview and Capabilities are always there; any other area only while a capability
+/// Overview and Capabilities are always there; any other area only while a capability
 /// enabled on the instance adds a view to it: one the record enables, or a hosted one in
 /// `platform` that the catalogue enables there. Each area still carries its `group`, which the
-/// navigation no longer uses, for clients that decode it. `inbox` is None when it could not be
-/// read.
+/// navigation no longer uses, for clients that decode it. `inbox` is how many requests wait for
+/// the person (the badge on the space switcher and the app's timeline tab; the Inbox area
+/// itself was retired by the timeline), None when it could not be read.
 pub fn manifest(
     record: &Instance,
     scope: &Scope,
@@ -117,7 +118,8 @@ pub fn manifest(
         ));
     }
     for (capability, s) in platform {
-        let placed = area_named(s.area).is_some_and(|a| a.id != "inbox");
+        // A Worker built before the timeline's phase 8 still sends Sessions › Live: retired.
+        let placed = area_named(s.area).is_some() && !retired(s.area, Some(s.id));
         let known = views
             .iter()
             .any(|(a, _, v)| *a == s.area && v["id"] == s.id);
@@ -133,7 +135,7 @@ pub fn manifest(
             }),
         ));
     }
-    let always = ["inbox", "overview", "capabilities"];
+    let always = ["overview", "capabilities"];
     let areas: Vec<Value> = AREAS
         .iter()
         .filter_map(|area| {
@@ -162,7 +164,7 @@ pub fn manifest(
 }
 
 /// `console_manifest`: the manifest of the instance `args.instance` names, or of the home
-/// instance. Its Inbox counts what waits for the person the caller is or acts for.
+/// instance. Its `inbox` counts what waits for the person the caller is or acts for.
 pub async fn console_manifest(cx: &Context<'_>, args: &Value) -> Result<Value> {
     // Membership (docs/plans/membership.md): the person needs viewer on the instance; with none
     // named, home if they may see it, else the first instance they may see.

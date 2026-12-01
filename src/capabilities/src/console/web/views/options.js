@@ -247,7 +247,7 @@
     const node = el("div", { class: "diffbar", hidden: readOnly },
       el("div", { class: "diffbar-row" }, el("span", { class: "label", text: "Record diff" }), count, el("span", { class: "grow" }), note),
       lines, problem,
-      el("div", { class: "diffbar-row" }, el("span", { class: "muted grow hint", text: "An agent proposing this with instance_propose would wait in Inbox with the same diff." }), discard, review));
+      el("div", { class: "diffbar-row" }, el("span", { class: "muted grow hint", text: "An agent proposing this with instance_propose would wait on the timeline, under Needs you, with the same diff." }), discard, review));
     return {
       node,
       update(diff, { error = null, version } = {}) {

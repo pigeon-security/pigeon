@@ -790,27 +790,17 @@ impl Service for Agents {
                         }),
                     ),
                 ],
-                // Sessions › Live and Sessions › Compare.
-                sections: vec![
-                    SectionSpec {
-                        tab: "sessions".into(),
-                        id: "live".into(),
-                        title: "Live".into(),
-                        description: "Runs going on now and what they wait for from you.".into(),
-                        order: 10,
-                        cost: None,
-                        view: true,
-                    },
-                    SectionSpec {
-                        tab: "sessions".into(),
-                        id: "compare".into(),
-                        title: "Compare".into(),
-                        description: "Models compared by cost, turns and outcome per role.".into(),
-                        order: 20,
-                        cost: None,
-                        view: true,
-                    },
-                ],
+                // Sessions › Compare. Sessions › Live was retired: the console's timeline shows
+                // live runs (docs/plans/console-timeline.md, phase 8).
+                sections: vec![SectionSpec {
+                    tab: "sessions".into(),
+                    id: "compare".into(),
+                    title: "Compare".into(),
+                    description: "Models compared by cost, turns and outcome per role.".into(),
+                    order: 20,
+                    cost: None,
+                    view: true,
+                }],
                 // Its objects and container come from its wrangler.toml, which the architecture reads.
                 footprint: Value::Null,
                 ..CapabilityManifest::default()

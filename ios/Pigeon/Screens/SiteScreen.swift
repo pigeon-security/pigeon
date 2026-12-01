@@ -1,9 +1,9 @@
 import SwiftUI
 
 /// Site: the views publishing and site_passkeys add to an instance, as the web's `views/site.js`.
-/// - Sites: the sites on the approved record (`instances_list`).
-/// - Deployments: the immutable releases (`site_releases`), live first; Publish is `site-deploy`
-///   and Roll back the destructive `site-rollback`.
+/// - Sites: the sites on the approved record (`instances_list`); Publish is `site-deploy`.
+///   Deployments was retired: the timeline shows each release and rolls back to it
+///   (docs/plans/console-timeline.md, phase 8).
 /// - Visitors: each passkey-protected hostname (`app_site_hosts`) with its visitors
 ///   (`app_site_visitors`), loaded with the view; Invite is `visitor-invite` (its link is shown
 ///   once) and Remove is `visitor-revoke`.
@@ -12,7 +12,6 @@ struct SiteScreen: View {
 
     var body: some View {
         switch context.view?.id ?? "sites" {
-        case "deployments": SiteDeploymentsView(context: context)
         case "visitors": SiteVisitorsView(context: context)
         default: SiteSitesView(context: context)
         }
@@ -25,13 +24,26 @@ struct SiteSitesView: View {
     let context: AreaContext
     @Environment(ConsoleAPI.self) private var api
     @State private var state: Loadable<JSON?> = .loading
+    @State private var publishing: PublishTarget?
+
+    /// The site Publish builds: the one publishing names, once the record is read.
+    private var liveSite: String? {
+        guard case .loaded(let record) = state, let r = record else { return nil }
+        return Self.live(r)
+    }
 
     var body: some View {
         List {
             ViewPickerSection(context: context)
             UpgradeSection(context: context)
             Section {
-                MutedNoteRow("The sites on \(context.instance.title)’s approved record. They change with the record; publish and roll back in Deployments.")
+                HStack(alignment: .center, spacing: 10) {
+                    MutedNoteRow("The sites on \(context.instance.title)’s approved record. They change with the record; each release shows on the timeline, which rolls back to it.")
+                    Spacer(minLength: 8)
+                    Button("Publish…") { publishing = PublishTarget(site: liveSite) }
+                        .buttonStyle(RowButtonStyle(.primary))
+                        .disabled(liveSite == nil)
+                }
             }
             switch state {
             case .loading:
@@ -54,6 +66,11 @@ struct SiteSitesView: View {
         .listStyle(.insetGrouped)
         .refreshable { await load() }
         .task { await load() }
+        .sheet(item: $publishing) { target in
+            PublishSheet(instance: context.instance.id, site: target.site) {
+                Task { await load() }
+            }
+        }
     }
 
     /// The site publishing names, when publishing is enabled (`site.publishing`).
@@ -121,122 +138,12 @@ struct SiteSitesView: View {
     }
 }
 
-// MARK: - Deployments
+// MARK: - Publish
 
-/// Which sheet Deployments shows.
+/// Which site Publish builds.
 private struct PublishTarget: Identifiable {
     let site: String?
     var id: String { site ?? "" }
-}
-
-struct SiteDeploymentsView: View {
-    let context: AreaContext
-    @Environment(ConsoleAPI.self) private var api
-    @State private var releases = OpResource<JSON>("site_releases")
-    @State private var request: WriteRequest?
-    @State private var publishing: PublishTarget?
-
-    private var id: String { context.instance.id }
-
-    var body: some View {
-        List {
-            ViewPickerSection(context: context)
-            UpgradeSection(context: context)
-            Section {
-                HStack(alignment: .center, spacing: 10) {
-                    MutedNoteRow(about)
-                    Spacer(minLength: 8)
-                    Button("Publish…") { publishing = PublishTarget(site: releases.value?["site"].string) }
-                        .buttonStyle(RowButtonStyle(.primary))
-                        .disabled(releases.value == nil)
-                }
-            }
-            LoadableSection(
-                state: releases.state,
-                emptyTitle: "No releases yet",
-                emptyMessage: "Publish makes the first one.",
-                isEmpty: { $0["releases"].items.isEmpty },
-                retry: { await load() }
-            ) { data in
-                Section("Releases") {
-                    ForEach(data["releases"].items, id: \.self) { r in
-                        releaseRow(r, data)
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .refreshable { await load() }
-        .task { await load() }
-        .confirmSheet($request)
-        .sheet(item: $publishing) { target in
-            PublishSheet(instance: id, site: target.site) {
-                Task { await load() }
-            }
-        }
-    }
-
-    private var about: String {
-        guard let data = releases.value, let site = data["site"].string else {
-            return "Immutable releases of this instance’s site, live first."
-        }
-        let shown = data["releases"].items.count
-        if let total = data["total"].int, total > shown {
-            return "Immutable releases of \(site), live first (the newest \(shown) of \(total))."
-        }
-        return "Immutable releases of \(site), live first."
-    }
-
-    private func load() async {
-        await releases.load(api, args: ["instance": .string(id)])
-    }
-
-    private func releaseRow(_ r: JSON, _ data: JSON) -> some View {
-        let live = r["live"].bool ?? false
-        var meta: [String] = [ConsoleFormat.short(r["commit"].string).isEmpty ? "—" : ConsoleFormat.short(r["commit"].string)]
-        if let t = r["template"].string {
-            meta.append([t, r["template_version"].string].compactMap { $0 }.joined(separator: " "))
-        }
-        return VStack(alignment: .leading, spacing: 4) {
-            ListRow(title: ConsoleFormat.short(r["release"].string, 20), subtitle: meta.joined(separator: " · "), monoTitle: true) {
-                if live {
-                    StatusPill("Live", tone: .ok)
-                } else {
-                    Button("Roll back") { rollback(r, data) }
-                        .buttonStyle(RowButtonStyle(.danger))
-                }
-            }
-            if let url = r["base_url"].string, let link = URL(string: url), url.hasPrefix("https://") {
-                Link(destination: link) {
-                    Text(url).idStyle().foregroundStyle(Theme.accent)
-                }
-            }
-        }
-    }
-
-    private func rollback(_ r: JSON, _ data: JSON) {
-        let site = data["site"].string
-        let release = r["release"].string ?? ""
-        var lines: [DiffLine] = []
-        if let live = data["live"].string { lines.append(.remove("live: \(live)")) }
-        lines.append(.add("live: \(release)"))
-        request = WriteRequest(
-            title: "Roll back \(site ?? "the site")",
-            subtitle: "Visitors get this release as soon as it is live. Nothing is deleted: the release live now stays here, and you can roll forward to it the same way.",
-            facts: [
-                Fact("Instance", id, mono: true),
-                Fact("Site", site ?? "—"),
-                Fact("Release", release, mono: true),
-                Fact("Commit", r["commit"].string ?? "—", mono: true),
-            ],
-            lines: lines,
-            action: "site-rollback",
-            target: .string(id),
-            change: ["release": .string(release)],
-            destructive: true,
-            confirmLabel: "Roll back with passkey",
-            onDone: { _ in Task { await load() } })
-    }
 }
 
 /// Publish: the revision to build, then the passkey through `site-deploy`.

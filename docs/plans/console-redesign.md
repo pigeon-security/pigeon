@@ -3,6 +3,9 @@
 Status: phases 1 to 5 built (2026-11-25). Phases 1 to 4 landed on main; phase 5, the
 decommission, is on `claude/console-decommission`, done pending deploy verification (the live
 checks are in the Log). The console is the shell at `/app/<instance>/<area>/<view>`.
+Inbox, CI › Jobs, Jobs › Runs, Sessions › Live, Cost and Site › Deployments were retired by
+[console-timeline.md](console-timeline.md) phase 8 (2026-12-01): their URLs redirect to the
+space's timeline, and the tables below are the record of what they were.
 
 Design: the approved prototype and spec, revision r5 (`console-redesign-r5.html`, a static page
 made in a session; its "Spec & decisions" section is the source of the decisions below). Once
@@ -425,6 +428,11 @@ the first console answers 404.
   parity" above). `/app/op` takes the app's bearer as well as the session; every write the
   mock-up names is allowed by bearer with the session path's binding. No op, argument or
   policy rule changed.
+- 2026-12-01: Inbox, CI › Jobs, Jobs › Runs, Sessions › Live, Cost and Site › Deployments retired
+  by [console-timeline.md](console-timeline.md) phase 8: the timeline replaced them. Their
+  areas (`inbox`, `ci`, `jobs`, `cost`) left `AREAS`, and `/approvals`, `/cost`, `/gateways` and
+  `/app?tab=approvals|cost|sessions` now go to the timeline in one hop;
+  `console_decommissioned` guards both.
 
 ## Archive
 

@@ -926,11 +926,10 @@ fn core_architecture_draws_every_worker_in_the_map() {
     assert!(!second.model.to_string().contains("ci_status"));
 }
 
-/// The Cost area follows the instance record's `observability` toggle, as Metrics does: the
-/// hosted observability capability declares no console sections of its own; home with
-/// observability enabled shows Cost over `cost_daily`'s ranges; home without it, and any linked
-/// instance (whose own cost is a later step), show none. The console's routes and redirects are
-/// checked in `console_decommissioned` (console.rs).
+/// The record's `observability` toggle adds Metrics, on home as on a linked instance, and no Cost
+/// area: Cost was retired when the timeline's summary took it over (docs/plans/console-timeline.md,
+/// phase 8). The hosted observability capability declares no console sections of its own. The
+/// console's routes and redirects are checked in `console_decommissioned` (console.rs).
 #[test]
 fn core_console_cost_views() {
     use pigeon_capabilities::Capability;
@@ -965,10 +964,7 @@ fn core_console_cost_views() {
             "worker": "example-platform"
         })
     };
-    assert_eq!(
-        views(home("enabled")),
-        ["metrics/workers", "cost/7d", "cost/today", "cost/all"]
-    );
+    assert_eq!(views(home("enabled")), ["metrics/workers"]);
     assert!(views(home("disabled")).is_empty());
     let mut unset = home("enabled");
     unset.as_object_mut().unwrap().remove("observability");

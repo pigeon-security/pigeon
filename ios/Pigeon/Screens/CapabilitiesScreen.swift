@@ -91,7 +91,7 @@ struct CapabilitiesScreen: View {
         } header: {
             Text("Enabled · \(enabled.count)")
         } footer: {
-            Text("Every change is one diff of the instance record (version \(data.list.version)), approved with your passkey. Agents propose the same diff; it waits in Inbox.")
+            Text("Every change is one diff of the instance record (version \(data.list.version)), approved with your passkey. Agents propose the same diff; it waits on the timeline, under Needs you.")
         }
         if !available.isEmpty {
             Section("Available · \(available.count)") {

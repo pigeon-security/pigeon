@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// One view of an area, as `console_manifest` lists it (Site › Deployments).
+/// One view of an area, as `console_manifest` lists it (Site › Visitors).
 struct AreaView: Decodable, Hashable, Identifiable {
     let id: String
     let title: String
@@ -22,7 +22,7 @@ struct AreaView: Decodable, Hashable, Identifiable {
 struct Area: Decodable, Hashable, Identifiable {
     let id: String
     let title: String
-    /// `top`, `instance` or `platform`.
+    /// `instance` or `platform` (`top` from a server before the timeline retired Inbox).
     let group: String
     let views: [AreaView]
 
@@ -157,7 +157,7 @@ final class ManifestStore {
     /// The tabs, in manifest order.
     var areas: [Area] { manifest?.areas ?? [] }
 
-    /// The Inbox badge: `inbox.count` of the selected instance's manifest.
+    /// The waiting badge on the timeline's tab: `inbox.count` of the selected instance's manifest.
     var inboxCount: Int { manifest?.inbox?.count ?? 0 }
 
     /// Loads `instances_list`, then the selected instance's `console_manifest`.
@@ -181,7 +181,7 @@ final class ManifestStore {
     }
 
     /// Re-reads the selected instance's manifest (after a write that changes it, or to refresh
-    /// the Inbox badge).
+    /// the waiting badge).
     func refresh(_ api: ConsoleAPI) async {
         guard let id = selected?.id else { return }
         try? await loadManifest(id, api)

@@ -6,6 +6,11 @@ failed-file pick-up; on a Cloudflare Container, a DigitalOcean Droplet or a Scal
 and the DigitalOcean runner checks. It replaces the separate Ingest view. Nothing is migrated:
 each producer keeps its records, and Jobs reads them through one adapter each.
 
+Jobs › Runs, its web view and the iOS `JobsScreen` were retired by
+[console-timeline.md](console-timeline.md) phase 8 (2026-12-01): the timeline's Data group shows
+the runs and offers their plans, and `/app/<id>/jobs…` and `/app/<id>/ingest…` redirect to the
+space's timeline. `jobs_list` and `jobs_get` stay, read by the timeline.
+
 ## Phases
 
 | Slice | What | State |

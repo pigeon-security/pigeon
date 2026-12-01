@@ -3496,11 +3496,11 @@ mod icons {
 
         // The parsers read what is there.
         assert!(
-            icons.contains(&"chev") && icons.contains(&"inbox"),
+            icons.contains(&"chev") && icons.contains(&"overview"),
             "{SHELL}: ICONS not parsed"
         );
         assert!(
-            symbols.contains(&("inbox", "tray")),
+            symbols.contains(&("overview", "square.grid.2x2")),
             "{AREAS_SWIFT}: AreaSymbol not parsed"
         );
 
@@ -3513,6 +3513,21 @@ mod icons {
             assert!(
                 symbols.iter().any(|(s, _)| *s == id),
                 "area `{id}` has no `case \"{id}\":` in AreaSymbol in {AREAS_SWIFT}"
+            );
+        }
+
+        // The areas the timeline retired (phase 8) have neither, and there are no extras.
+        for id in ["inbox", "jobs", "ci", "cost"] {
+            assert!(!icons.contains(&id), "{SHELL}: ICONS keeps retired `{id}`");
+            assert!(
+                !symbols.iter().any(|(s, _)| *s == id),
+                "{AREAS_SWIFT}: AreaSymbol keeps retired `{id}`"
+            );
+        }
+        for (id, _) in &symbols {
+            assert!(
+                AREAS.iter().any(|a| a.id == *id),
+                "{AREAS_SWIFT}: AreaSymbol has `{id}`, which is no area"
             );
         }
 

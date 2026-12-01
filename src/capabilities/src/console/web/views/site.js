@@ -1,7 +1,7 @@
 /* Site: the views publishing and site_passkeys add to an instance (docs/plans/console-redesign.md).
- * - Sites: the sites on the approved record, read from instances_list.
- * - Deployments (Q1): the immutable releases from site_releases, live first; Publish is the
- *   site-deploy write and Rollback the site-rollback write, a destructive confirm.
+ * - Sites: the sites on the approved record, read from instances_list; Publish (the site-deploy
+ *   write) builds the published site at a revision. Deployments was retired: the timeline shows
+ *   each release and rolls back to it (docs/plans/console-timeline.md, phase 8).
  * - Visitors (P7): each passkey-protected hostname (app_site_hosts) with its visitors
  *   (app_site_visitors), loaded with the view; invite is visitor-invite, whose link is shown
  *   once, and Remove is visitor-revoke.
@@ -12,7 +12,6 @@
   if (!shell) return;
   const { register, el, pill, code, button, facts, field, input, dataTable, dialog, confirm, strip } = shell;
 
-  const short = (s, n = 12) => String(s || "").slice(0, n);
   // A link to another view of the console, as the shell's own links behave.
   const go = (ctx, to, text) => el("a", { href: shell.href(to), text, on: { click: (e) => {
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -38,79 +37,33 @@
     return t.hostname || "—";
   }
   function sites(ctx) {
-    return el("div", { class: "view" },
-      el("p", { class: "muted" }, "The sites on ", ctx.instance.title, "’s approved record. They change with the record, in ",
-        go(ctx, { instance: ctx.instance.id, area: "overview" }, "Overview"), "; publish and roll back in ",
-        go(ctx, { instance: ctx.instance.id, area: "site", view: "deployments" }, "Deployments"), "."),
-      dataTable({
-        label: "Sites", noun: "sites", signal: ctx.signal,
-        empty: "This space’s record has no sites yet.",
-        columns: [
-          { label: "Site", cell: (s) => [el("strong", { text: s.name }), s.published ? [" ", pill("Published", "accent")] : null,
-            s.build ? el("span", { class: "sub mono", text: s.build }) : null] },
-          { label: "Bucket", cell: (s) => [code(s.bucket), s.jurisdiction ? el("span", { class: "sub", text: `Jurisdiction ${s.jurisdiction}` }) : null] },
-          { label: "Targets", cell: (s) => (s.targets?.length ? s.targets.map((t) => el("div", { class: "mono" }, targetText(t),
-            t.kind === "zone" ? [" ", pill(t.enabled ? "Route on" : "Route off", t.enabled ? "ok" : "warn")] : null))
-            : el("span", { class: "muted", text: "None" })) },
-          { label: "Visitors", cell: (s) => (s.passkeys
-            ? [pill("Passkey", "info"), el("span", { class: "sub", text: (s.passkeys.allow || []).includes("site") ? "Invited visitors" : `${(s.passkeys.allow || []).length} allowed` })]
-            : pill("Public", "plain")) },
-        ],
-        load: async () => {
-          const r = await recordOf(ctx);
-          const live = publishing(r);
-          return (r?.sites || []).map((s) => ({ ...s, published: s.name === live, passkeys: passkeysOf(r, s.name) }))
-            .sort((a, b) => Number(b.published) - Number(a.published));
-        },
-      }));
-  }
-
-  // ---- Site › Deployments (Q1): immutable releases, live first; Publish and Rollback.
-  function deployments(ctx) {
     const id = ctx.instance.id;
     let site = null;
-    let liveRelease = null;
-    const about = el("p", { class: "muted", text: "Immutable releases of this space’s site, live first." });
-    const publish = button("Publish", () => publishDialog(), { variant: "primary" });
+    const publish = button("Publish", () => publishDialog(), { variant: "primary", disabled: true });
     const table = dataTable({
-      label: "Releases", noun: "releases", filter: "Filter releases", signal: ctx.signal,
-      empty: "No releases yet. Publish makes the first one.",
+      label: "Sites", noun: "sites", signal: ctx.signal,
+      empty: "This space’s record has no sites yet.",
       columns: [
-        { label: "Release", cell: (r) => [code(short(r.release, 20)), r.live ? [" ", pill("Live", "ok")] : null] },
-        { label: "Commit", cls: "mono", cell: (r) => short(r.commit) || "—" },
-        { label: "Template", cell: (r) => (r.template ? [code(r.template), r.template_version ? el("span", { class: "sub mono", text: r.template_version }) : null] : "—") },
-        { label: "", cls: "acts", cell: (r) => (r.live ? el("span", { class: "muted", text: "Serving now" })
-          : button("Roll back", () => rollback(r), { variant: "danger", size: "sm" })) },
+        { label: "Site", cell: (s) => [el("strong", { text: s.name }), s.published ? [" ", pill("Published", "accent")] : null,
+          s.build ? el("span", { class: "sub mono", text: s.build }) : null] },
+        { label: "Bucket", cell: (s) => [code(s.bucket), s.jurisdiction ? el("span", { class: "sub", text: `Jurisdiction ${s.jurisdiction}` }) : null] },
+        { label: "Targets", cell: (s) => (s.targets?.length ? s.targets.map((t) => el("div", { class: "mono" }, targetText(t),
+          t.kind === "zone" ? [" ", pill(t.enabled ? "Route on" : "Route off", t.enabled ? "ok" : "warn")] : null))
+          : el("span", { class: "muted", text: "None" })) },
+        { label: "Visitors", cell: (s) => (s.passkeys
+          ? [pill("Passkey", "info"), el("span", { class: "sub", text: (s.passkeys.allow || []).includes("site") ? "Invited visitors" : `${(s.passkeys.allow || []).length} allowed` })]
+          : pill("Public", "plain")) },
       ],
-      expand: (r) => facts([
-        ["Release", code(r.release)],
-        ["Commit", code(r.commit || "—")],
-        r.template && ["Template", `${r.template} ${r.template_version || ""}`.trim()],
-        r.base_url && ["Address", el("a", { href: r.base_url, text: r.base_url })],
-      ]),
       load: async () => {
-        const data = await ctx.op("site_releases", { instance: id });
-        site = data?.site || null;
-        liveRelease = data?.live || null;
-        const rows = Array.isArray(data?.releases) ? data.releases : [];
-        about.textContent = site
-          ? `Immutable releases of ${site}, live first${data.total > rows.length ? ` (the newest ${rows.length} of ${data.total})` : ""}.`
-          : "Immutable releases of this space’s site, live first.";
-        return rows;
+        const r = await recordOf(ctx);
+        const live = publishing(r);
+        site = live;
+        publish.disabled = !live;
+        return (r?.sites || []).map((s) => ({ ...s, published: s.name === live, passkeys: passkeysOf(r, s.name) }))
+          .sort((a, b) => Number(b.published) - Number(a.published));
       },
     });
     const after = () => setTimeout(() => table.reload(), 0);
-
-    function rollback(r) {
-      confirm({
-        title: `Roll back ${site || "the site"}`,
-        target: [["Space", code(id)], ["Site", site || "—"], ["Release", code(r.release)], ["Commit", code(r.commit || "—")]],
-        diff: [liveRelease && { op: "del", text: `live: ${liveRelease}` }, { op: "add", text: `live: ${r.release}` }].filter(Boolean),
-        effect: "Visitors get this release as soon as it is live. Nothing is deleted: the release live now stays here, and you can roll forward to it the same way.",
-        action: "site-rollback", id, change: { release: r.release }, danger: true,
-        confirmLabel: "Roll back with passkey", onDone: after,
-      });
-    }
     function publishDialog() {
       const rev = input({ value: "main", mono: true, name: "rev", maxlength: 200, autocomplete: "off", spellcheck: "false" });
       const next = button("Review", () => review(), { variant: "primary" });
@@ -127,14 +80,19 @@
           title: `Publish ${site || "the site"}`,
           target: [["Space", code(id)], ["Site", site || "—"], ["Revision", code(value)]],
           diff: [{ op: "add", text: `new release built from ${value}` }, { op: "note", text: "live moves to the new release" }],
-          effect: "Builds the site at this revision, keeps it as a new immutable release and makes it live. The release live now stays available to roll back to.",
+          effect: "Builds the site at this revision, keeps it as a new immutable release and makes it live. The release live now stays available to roll back to, from the timeline.",
           action: "site-deploy", id, change: { rev: value },
           confirmLabel: "Publish with passkey", onDone: after,
         });
       }
     }
-
-    return el("div", { class: "view" }, el("div", { class: "toolbar" }, el("div", { class: "grow" }, about), publish), table);
+    return el("div", { class: "view" },
+      el("div", { class: "toolbar" },
+        el("p", { class: "muted grow" }, "The sites on ", ctx.instance.title, "’s approved record. They change with the record, in ",
+          go(ctx, { instance: id, area: "overview" }, "Overview"), "; each release shows on the ",
+          go(ctx, { instance: id }, "timeline"), ", which rolls back to it."),
+        publish),
+      table);
   }
 
   // ---- Site › Visitors (P7): each protected hostname and its visitors, loaded with the view.
@@ -222,6 +180,5 @@
   }
 
   register("site", "sites", sites);
-  register("site", "deployments", deployments);
   register("site", "visitors", visitors);
 })();

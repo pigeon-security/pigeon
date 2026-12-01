@@ -265,6 +265,16 @@ impl Console {
             };
             return match route {
                 Get::Bookmark(page::Bookmark::Root) => page::redirect(page::BASE),
+                // A view the timeline replaced: the space's timeline, its id renamed if it was.
+                Get::Bookmark(page::Bookmark::Timeline { instance }) => {
+                    let id = match instance {
+                        Some(id) => {
+                            Some(crate::instances::renamed(cx.env, &id).await?.unwrap_or(id))
+                        }
+                        None => None,
+                    };
+                    page::redirect(&page::space_url(id.as_deref()))
+                }
                 Get::Bookmark(page::Bookmark::Area {
                     instance,
                     area,

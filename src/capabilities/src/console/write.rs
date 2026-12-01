@@ -122,7 +122,7 @@ pub enum Change {
     /// `{members}`: 1 to [`MAX_MEMBERS`] ids of the grants an app's dialog listed
     /// (`crate::delegates`), sorted, so the passkey covers exactly those.
     Members,
-    /// `{continue, connection, only?, size_bytes?, max_live_bytes?}`: the plan Jobs › Runs asks
+    /// `{continue, connection, only?, size_bytes?, max_live_bytes?}`: the plan the timeline asks
     /// for after a run (docs/plans/jobs-unified.md): a continuation, or a pick-up of the files a
     /// run skipped as too large (`only: too_large`) or failed (`only: failed`).
     IngestPlan,
@@ -495,8 +495,8 @@ pub const ACTIONS: &[Action] = &[
         Target::Instance,
         Change::Rev,
     )),
-    // Jobs › Runs: plan what follows an ingest run. The plan only asks for the person's passkey
-    // approval (Inbox); nothing runs from here (docs/plans/jobs-unified.md).
+    // The timeline: plan what follows an ingest run. The plan only asks for the person's passkey
+    // approval (Needs you); nothing runs from here (docs/plans/jobs-unified.md).
     act(
         "data-ingest-plan",
         "Plan what follows an ingest run",

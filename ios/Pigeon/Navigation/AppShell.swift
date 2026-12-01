@@ -2,14 +2,15 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// The areas the timeline replaces as navigation (docs/plans/console-timeline.md): they leave the
-/// tab bar and the tab editor, and stay reachable from More until a later change deletes them.
+/// The areas the timeline replaced (docs/plans/console-timeline.md, phase 8): the server no
+/// longer sends them, and the app has no screen for them. A server from before that change still
+/// lists them, so they are left out of the tab bar, More and the tab editor here too.
 enum TimelineNavigation {
-    static let replaced: Set<String> = ["inbox", "jobs", "ci", "sessions", "cost"]
+    static let retired: Set<String> = ["inbox", "jobs", "ingest", "ci", "cost"]
 
-    /// The areas that can sit in the tab bar or More's own list: the manifest's, less `replaced`.
+    /// The areas that can sit in the tab bar or More: the manifest's, less `retired`.
     static func navigable(_ areas: [Area]) -> [Area] {
-        areas.filter { !replaced.contains($0.id) }
+        areas.filter { !retired.contains($0.id) }
     }
 
     /// The SF Symbol of the timeline's tab.
@@ -169,8 +170,8 @@ struct AppShell: View {
     }
 
     /// Opens area `id` of the selected instance: its tab when it is in the bar, else pushed on
-    /// More. Does nothing when the instance has no such area. The Inbox, which the timeline's
-    /// Needs you replaces, opens the timeline.
+    /// More. Does nothing when the instance has no such area. The retired Inbox, which the
+    /// timeline's Needs you replaced, opens the timeline.
     private func openArea(_ id: String) {
         if id == ShellState.timelineTab || id == "inbox" {
             shell.selection = ShellState.timelineTab

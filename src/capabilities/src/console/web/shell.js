@@ -10,8 +10,10 @@
  *   timeline, <base>/<instance>/settings/<tab> the settings sheet over it; pages registered
  *   with page(name, render) draw them ("timeline": views/timeline.js; "settings":
  *   views/settings.js, inside the sheet the shell opens). The areas' own pages stay at
- *   <base>/<instance>/<area>/<view>, from the manifest's stable ids. The
- *   Worker redirects the first console's bookmarks here in one hop (C7). Switching to an instance
+ *   <base>/<instance>/<area>/<view>, from the manifest's stable ids. The views the timeline
+ *   replaced (RETIRED: Inbox, Jobs and Ingest, CI, Sessions › Live, Cost, Site › Deployments)
+ *   open that space's timeline instead, as the Worker redirects them (console-timeline.md,
+ *   phase 8). The Worker redirects the first console's bookmarks here in one hop (C7). Switching to an instance
  *   without the current area opens its Overview and says why in a toast (M5). A view newer
  *   than the instance's selected capability version opens on an upgrade notice (M4).
  * - The footer: the space's site footer, from app_site_footer (T15); nothing when it answers
@@ -48,12 +50,12 @@
 
   // ---- Contract (P15): every op the shell and its views read, and every write they make.
   const READS = Object.freeze(["shared_sites_conversion_status", "shared_sites_status", "console_manifest", "instances_list", "app_inbox", "app_linked_details", "app_jobs_audit_plan", "app_federation_people",
-    "data_read_list_objects", "source_resolve_revision", "source_read_file", "ci_jobs", "ci_status",
-    "observability_worker_metrics", "jobs_list", "jobs_get", "digitalocean_status", "digitalocean_verify",
+    "data_read_list_objects", "source_resolve_revision", "source_read_file", "ci_jobs",
+    "observability_worker_metrics", "jobs_list", "digitalocean_status", "digitalocean_verify",
     "data_email_mailboxes", "data_email_list", "data_email_get", "data_email_status", "data_read_list_buckets", "data_read_get_object",
     "data_ingest_connections", "data_ingest_connection_verify",
     "digitalocean_spaces_status", "digitalocean_spaces_verify", "digitalocean_droplet_status",
-    "ai_agents_status", "ai_agents_compare", "cost_daily", "land_list",
+    "ai_agents_compare",
     "site_releases", "app_site_hosts", "app_site_visitors", "capabilities_versions", "capabilities_upgrade_plan",
     // Capability options: the drawer and the list (views/options.js).
     "capability_options", "capabilities_options",
@@ -62,7 +64,7 @@
     "ai_agents_models", "ai_agents_config",
     // The timeline and the settings sheet (docs/plans/console-timeline.md).
     "timeline_list", "timeline_summary", "app_area_plan", "app_email_forward_plan", "app_site_footer"]);
-  const WRITES = Object.freeze(["approval-approve", "approval-deny", "land-approve", "run-stop", "run-note", "run-extend",
+  const WRITES = Object.freeze(["approval-approve", "approval-deny", "land-approve", "run-stop",
     "instance-put", "shared-sites-admit", "shared-sites-convert", "linked-unlink", "site-deploy", "site-rollback", "visitor-invite", "visitor-revoke",
     // Access and Platform.
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",
@@ -114,19 +116,15 @@
     return node;
   }
   const ICONS = {
-    inbox: "M2 9h3l1 2h4l1-2h3M3.5 3h9L14 9v4H2V9z",
     overview: "M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z",
     site: "M2 8h12M8 2c2.2 2 2.2 10 0 12M8 2c-2.2 2-2.2 10 0 12M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0z",
     storage: "M2 9.5L3.8 4h8.4L14 9.5V13H2zM2 9.5h12M11.5 11.25h.01",
     source: "M5.5 14V2.5M3.5 4.5l2-2 2 2M5.5 10c0-3 2-4.5 5-4.5H13M11 3.5l2 2-2 2",
-    ci: "M5.5 8.2l1.8 1.8 3.2-4M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0z",
     metrics: "M2 2v12h12M4.5 10.5l3-3.5 2 2L13 4.5",
-    jobs: "M6 2h4v2H6zM5 3H3.5v11h9V3H11M5.5 7.5h.01M7.5 7.5h3M5.5 10.5h.01M7.5 10.5h3",
     email: "M2 3.5h12v9H2zM2 3.5l6 5 6-5",
     clip: "M10.5 5.5l-4 4a1.4 1.4 0 0 0 2 2l4.5-4.5a2.8 2.8 0 0 0-4-4L4.5 7.5a4.2 4.2 0 0 0 6 6l3-3",
     capabilities: "M3 5h2.5a1.5 1.5 0 1 1 3 0H11v2.5a1.5 1.5 0 1 1 0 3V13H3z",
     sessions: "M1.5 8h3L6 4l2.5 8L10 8h4.5",
-    cost: "M2 13V9M6 13V5M10 13V7M14 13V3",
     instances: "M3 6h10v8H3zM4.5 4h7M6 2h4",
     access: "M8.5 8H14M12 8v2.5M8.5 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
     platform: "M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3",
@@ -585,13 +583,18 @@
   // ---- Routes. In fixture mode the route lives in the hash, so a static server can serve it.
   // <base>: All spaces. <base>/<instance>: one space's timeline. <base>/<instance>/settings/<tab>:
   // the settings sheet over it. <base>/<instance>/<area>/<view>: an area's page, as before.
-  const STABLE = ["inbox", "overview", "site", "storage", "source", "ci", "metrics", "jobs", "capabilities",
-    "sessions", "cost", "access", "instances", "platform"];
+  const STABLE = ["overview", "site", "storage", "source", "metrics", "email", "capabilities",
+    "sessions", "access", "instances", "platform"];
+  // The views the timeline replaced (phase 8): a whole area (view null), or one view of one. Their
+  // URLs open the space's timeline, as the Worker's redirect does (page.rs RETIRED).
+  const RETIRED = [["inbox", null], ["jobs", null], ["ingest", null], ["ci", null], ["cost", null],
+    ["sessions", "live"], ["site", "deployments"]];
+  const retired = (area, view) => RETIRED.some(([a, v]) => a === area && (v === null || v === view));
   const SETTINGS = "settings";
   function parseRoute() {
     const raw = FIXTURES ? location.hash.replace(/^#\/?/, "") : location.pathname.slice(base.length);
     const [instance, area, view] = raw.split("/").filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return ""; } });
-    if (!area) return { page: "timeline", instance: instance || null, area: null, view: null };
+    if (!area || retired(area, view)) return { page: "timeline", instance: instance || null, area: null, view: null, retired: Boolean(area) };
     if (area === SETTINGS) return { page: SETTINGS, instance, tab: view || null, area: null, view: null };
     return { page: "area", instance: instance || null, area: area || null, view: view || null };
   }
@@ -637,8 +640,6 @@
   let viewLoad = null;
   let switcherOpen = false;
   let accountOpen = false;
-  // What a redirected route presets in the view it opens, taken once.
-  let preset = null;
   let app, top, main, foot;
   // What waits for the person's passkey, per space, as the timeline last read it.
   const waitingBy = new Map();
@@ -694,6 +695,8 @@
     if (asked.page !== "area") {
       const home = list.find(isHome)?.id || null;
       const id = asked.instance || null;
+      // A retired view's URL: the space's timeline, in place of it.
+      if (asked.retired) history.replaceState(null, "", href({ instance: id }));
       if (signal) {
         // A new timeline: All spaces, or one space's.
         current = { page: "timeline", key: id || "*", to: { instance: id }, record: list.find((r) => r.id === id) || null, manifest: null, sheet: null };
@@ -707,13 +710,6 @@
       return;
     }
     closeSheetNode();
-    // Ingest › Runs became Jobs › Runs (docs/plans/jobs-unified.md): an old Ingest link opens
-    // Jobs with Kind preset to Copy.
-    if (asked.area === "ingest") {
-      asked.area = "jobs";
-      asked.view = "runs";
-      preset = { area: "jobs", kind: "copy" };
-    }
     const instanceId = asked.instance || list.find(isHome)?.id || null;
     let manifest;
     try {
@@ -728,7 +724,7 @@
     }
     if (signal.aborted) return;
     const areas = manifest.areas || [];
-    const fallback = areas.find((a) => a.id === (manifest.instance?.home ? "inbox" : "overview")) || areas[0];
+    const fallback = areas.find((a) => a.id === "overview") || areas[0];
     let area = areas.find((a) => a.id === asked.area);
     if (!area) {
       // M5: the space has no such area, so its Overview opens and the toast says why.
@@ -1112,9 +1108,7 @@
       instance: inst, record: current.record, area: area.id, areaTitle: area.title, view, viewCount: views.length, manifest, signal,
       op: (name, args) => op(name, args, signal, true),
       nav, refresh: () => refresh(),
-      preset: preset?.area === area.id ? preset : null,
     };
-    preset = null;
     try {
       const node = await renderer(ctx);
       if (!signal.aborted) outlet.replaceChildren(node);

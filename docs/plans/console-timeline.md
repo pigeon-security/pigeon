@@ -1,6 +1,7 @@
 # The console as one timeline
 
-Status: **planned** (2026-12-01). Nothing built.
+Status: **built** (2026-12-01). Phases 0 to 7 landed on main; phase 8, the retirement of the
+views the timeline replaced, is on `claude/timeline-retire`.
 
 Design: the mock-up made in a session, "Pigeon unified timeline"
 (https://claude.ai/artifact/LjtgfkVvuQfLC1YSnfxWxh), a working draft built from live reads of
@@ -122,11 +123,63 @@ Delete the Inbox, Jobs/Ingest, CI › Jobs, Sessions › Live, Cost and Site ›
 their areas, keeping their redirects; extend `console_decommissioned`; update
 console-redesign.md and jobs-unified.md.
 
+Done on `claude/timeline-retire`:
+
+- Areas: `inbox`, `ci`, `jobs` and `cost` left `console::sections::AREAS` (now 11, the keys
+  `i`, `k`, `j`, `c` with them; `Group::Top` went with Inbox); `ingest` was already gone. No
+  capability declares a view there: publishing declares Site › Sites only, CI and the jobs
+  producers (jobs, data-ingest, digitalocean) none, observability Metrics only (no Cost), and
+  ai-agents Sessions › Compare only. `console_manifest` also drops Sessions › Live when a
+  Worker built before this change still sends it. `inbox.count` stays: it is the badge of what
+  waits. `jobs::VIEWS` in `jobs.rs` is no longer referenced (that file was another builder's in
+  this change); delete it with that file's next change.
+- Web: the Inbox renderer (`views.js` keeps `inboxItems` and `planLines`, which the timeline's
+  Needs you draws through `pigeonShell.lib`, and Instances › All instances), CI › Jobs and
+  Jobs › Runs (`views/data.js`), Sessions › Live and Cost (`views/sessions.js` keeps Compare),
+  Site › Deployments (`views/site.js`; its Publish moved to Site › Sites, since nothing else
+  publishes from the console), the shell's `ingest` → Jobs preset, the retired areas' icons,
+  their CSS (job run columns, stage timings, headline figures) and fixtures (`cost_daily*`,
+  `ai_agents_status`, `land_list`, `ci_status`, `jobs_get*`). The shell no longer reads
+  `cost_daily`, `ai_agents_status`, `land_list`, `ci_status` or `jobs_get`, nor writes
+  `run-note` or `run-extend`.
+- Kept, and why: Sessions › Compare (the timeline does not compare models by cost and
+  outcome, and nothing else does; it links to Platform › Models), now Sessions' only view;
+  Metrics (not replaced by the timeline). A pinned landing that waits for the person now offers **Approve landing**
+  on its card (`land-approve`, from `app_inbox`'s landings): the Inbox was the only place that
+  approved a landing. Every tool read stays on `/app/op`'s `READS`, because that list is also
+  what a viewer may read (`membership::tool_need`) and the timeline reads those tools as the
+  person; only the console's own `app_ingest_runs` (Ingest › Runs, read by nothing) went.
+  `land_list` and `jobs_list` take `since` there, which the timeline passes. The write routes
+  (`run-note`, `run-extend`, `land-approve`, `site-deploy`) stay on the server.
+- Redirects, one 302 each, on the server (`page::bookmark`, `sections::RETIRED`) and in the
+  shell (`RETIRED` in `shell.js`, for links followed inside the page): `/app/<id>/inbox…`,
+  `/app/<id>/jobs…`, `/app/<id>/ingest…`, `/app/<id>/ci…`, `/app/<id>/cost…`,
+  `/app/<id>/sessions/live` and `/app/<id>/site/deployments` → `/app/<id>`, that space's
+  timeline (an old id renamed to its new one in the same hop; an id that cannot be carried, to
+  `/app`). The first console's bookmarks `/approvals`, `/cost`, `/gateways` and
+  `/app?tab=approvals|cost|sessions` → `/app` (with `instance=`, `/app/<id>`);
+  `/app?tab=sessions&subtab=compare` → Sessions › Compare.
+- iOS: `InboxScreen`, `JobsScreen`, `CIScreen` and `CostScreen` deleted; `SessionsScreen` keeps
+  Compare only, which is now an ordinary area in the tab bar or More; More's "Earlier views"
+  went; Site's Deployments view went, with Publish moved to Sites; `AreaSymbol` lost `inbox`,
+  `ci`, `jobs`, `cost`; `TimelineNavigation.retired` hides those areas if an older server still
+  sends them; `DiffLine.plan` (only the Inbox drew linked plans) went. Ships with `ios-check`
+  and a release.
+- Tests: `console_decommissioned` checks each retired area, view, renderer, file and fixture
+  stays gone and each old URL is exactly one redirect to a console page of the timeline; the
+  manifest, icon, jobs and decommission tests follow.
+
 ## Log
 
 - 2026-12-01: planned from the mock-up's 19 revisions with the person. Decided: spine only,
   threads and compact cards, All spaces by default, areas Site, Data, Code and Platform, Email
   under Data, Platform as one area with **Keys & tokens**, audit always on, cost history stored.
+- 2026-12-01: phase 8 on `claude/timeline-retire`, after the person confirmed the timeline
+  console works: Inbox, Jobs (Ingest), CI › Jobs, Sessions › Live, Cost and Site › Deployments
+  removed from the web console, the server's areas and views, and the iOS app; their URLs
+  redirect to the space's timeline in one hop (phase 8 above). Departures: Publish moved to
+  Site › Sites and Approve landing to the timeline's landing card, since nothing else offered
+  them; the tool reads stay on `/app/op` for viewers.
 
 ## Contracts
 
@@ -263,7 +316,7 @@ platform entry `multi-instance` is the hosted side of `instances` and is not a s
 - `/app/<id>/settings/<tab>`: the settings sheet, rendered through a `shell.page("settings", …)`
   hook that slice D's `views/settings.js` registers.
 - No new `AREAS` ids. Old area URLs keep working in this change; nothing in `BOOKMARKS` or
-  `OLD_TABS` changes.
+  `OLD_TABS` changes. (Phase 8 later retired the replaced areas and redirected their URLs.)
 
 ### Slice ownership
 
