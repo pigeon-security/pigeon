@@ -6,7 +6,9 @@ use pigeon_ingest::source_credentials::{self, Bound, Verify};
 pub use pigeon_ingest::source_credentials::{Reference as Pin, valid_generation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use worker::{Env, Method, Result};
+use worker::{Env, Error, Method, Result};
+
+use super::probe::{self, Check, Status};
 
 use crate::{
     Context,
@@ -622,60 +624,20 @@ pub fn provider_refusal(status: u16, body: &str) -> String {
     out
 }
 
-async fn probe(env: &Env, record: &Instance, binding: &Binding, keys: &s3::Keys) -> Result<()> {
-    let (endpoint, region, bucket, prefix) = match binding {
-        // With the team's token, DigitalOcean's own check also proves the key is read-only and
-        // scoped to the bucket. Without one (a key kept in the owning account needs none), a
-        // bounded listing proves it reads the approved prefix, as for the other providers.
-        Binding::DigitalOcean(binding)
-            if crate::digitalocean::team(record).is_some()
-                && crate::digitalocean::open_pat(record, env).await.is_ok() =>
-        {
-            let team = crate::digitalocean::team(record)
-                .ok_or_else(|| super::bad("Approve a DigitalOcean team first."))?;
-            let pat = crate::digitalocean::open_pat(record, env).await?;
-            return digitalocean_spaces::probe(
-                &FetchTransport,
-                team,
-                &pat,
-                binding,
-                keys,
-                super::now_ms(),
-            )
-            .await
-            .map_err(|_| {
-                super::bad("DigitalOcean could not verify the bucket-scoped read-only key.")
-            });
-        }
-        Binding::DigitalOcean(binding) => (
-            format!("https://{}.digitaloceanspaces.com", binding.region),
-            &binding.region,
-            &binding.bucket,
-            &binding.prefix,
-        ),
-        Binding::Backblaze(binding) => (
-            format!("https://s3.{}.backblazeb2.com", binding.region),
-            &binding.region,
-            &binding.bucket,
-            &binding.prefix,
-        ),
-        Binding::Scaleway(binding) => (
-            format!("https://s3.{}.scw.cloud", binding.region),
-            &binding.region,
-            &binding.bucket,
-            &binding.prefix,
-        ),
-    };
+/// The signed S3 listing of at most one object under `prefix` in `bucket` at `base`: the
+/// provider's status and body, as they came.
+async fn list_once(
+    base: String,
+    region: &str,
+    bucket: &str,
+    prefix: &str,
+    keys: &s3::Keys,
+) -> Result<(u16, String)> {
     let endpoint = s3::Endpoint {
-        base: endpoint,
-        region: region.clone(),
+        base,
+        region: region.to_string(),
     };
-    let query = s3::list_objects_query(
-        Some(prefix.as_str()).filter(|p| !p.is_empty()),
-        None,
-        1,
-        None,
-    );
+    let query = s3::list_objects_query(Some(prefix).filter(|p| !p.is_empty()), None, 1, None);
     let path = s3::object_path(bucket, "");
     let date = s3::amz_date(worker::js_sys::Date::now());
     let signed = s3::sign(
@@ -705,18 +667,197 @@ async fn probe(env: &Env, record: &Instance, binding: &Binding, keys: &s3::Keys)
         .collect::<Vec<_>>()
         .join("&");
     let url = format!("{}{path}?{query}", endpoint.base);
-    let (status, body) = super::net::http(Method::Get, &url, &headers, None)
-        .await
-        .map_err(|_| super::bad("The provider could not be reached."))?;
-    if status != 200 {
-        return Err(super::bad(format!(
-            "The provider did not allow a read of the approved bucket prefix ({}).",
-            provider_refusal(status, &body)
-        )));
+    super::net::http(Method::Get, &url, &headers, None).await
+}
+
+/// `b2_authorize_account` with `keys`: Backblaze's status and body, as they came.
+async fn b2_authorize(keys: &s3::Keys) -> Result<(u16, String)> {
+    let basic = pigeon_core::git::base64(
+        format!("{}:{}", keys.access_key_id, keys.secret_access_key).as_bytes(),
+    );
+    super::net::http(
+        Method::Get,
+        probe::B2_AUTHORIZE,
+        &[("authorization", format!("Basic {basic}"))],
+        None,
+    )
+    .await
+}
+
+/// What the provider says of `keys` for connection `name`: for Backblaze its authorization and
+/// the key's scope, for DigitalOcean with the team's token the key's grant, and for every
+/// provider a bounded read of the approved prefix. `exact`: the key must be limited to exactly
+/// the connection (one kept in the owning account). Each refusal is a failed check carrying the
+/// provider's own answer; nothing is stored.
+pub(crate) async fn provider_checks(
+    env: &Env,
+    record: &Instance,
+    name: &str,
+    keys: &s3::Keys,
+    exact: bool,
+) -> Result<Vec<Check>> {
+    let binding = binding(record, name)?;
+    let mut checks = Vec::new();
+    let mut key_bucket = None;
+    let (base, region, bucket, prefix, provider) = match binding {
+        Binding::DigitalOcean(b) => {
+            // With the team's token, DigitalOcean's own check also proves the key is read-only
+            // and scoped to the bucket. Without one (a key kept in the owning account needs
+            // none), the bounded listing below proves it reads the approved prefix.
+            if let Some(team) = crate::digitalocean::team(record)
+                && let Ok(pat) = crate::digitalocean::open_pat(record, env).await
+            {
+                let granted = digitalocean_spaces::probe(
+                    &FetchTransport,
+                    team,
+                    &pat,
+                    b,
+                    keys,
+                    super::now_ms(),
+                )
+                .await;
+                checks.push(probe::from_result(
+                    "grant",
+                    "Spaces key grant",
+                    granted,
+                    &format!(
+                        "DigitalOcean says the key may only read the bucket {}.",
+                        b.bucket
+                    ),
+                    "DigitalOcean could not verify the key as read-only for the approved bucket.",
+                ));
+            }
+            (
+                format!("https://{}.digitaloceanspaces.com", b.region),
+                &b.region,
+                &b.bucket,
+                &b.prefix,
+                "DigitalOcean Spaces",
+            )
+        }
+        Binding::Backblaze(b) => {
+            let base = format!("https://s3.{}.backblazeb2.com", b.region);
+            let Ok((status, body)) = b2_authorize(keys).await else {
+                checks.push(probe::unreachable(
+                    "authorize",
+                    "b2_authorize_account",
+                    "Backblaze",
+                ));
+                return Ok(checks);
+            };
+            let (found, scope) =
+                probe::b2_authorize(status, &body, &base, &b.bucket, &b.prefix, exact);
+            checks.extend(found);
+            let Some(scope) = scope else {
+                checks.push(probe::skipped(
+                    "read-prefix",
+                    "Read the approved bucket prefix",
+                    "Backblaze did not authorize the key.",
+                ));
+                return Ok(checks);
+            };
+            key_bucket = scope.bucket;
+            (base, &b.region, &b.bucket, &b.prefix, "Backblaze")
+        }
+        Binding::Scaleway(b) => (
+            format!("https://s3.{}.scw.cloud", b.region),
+            &b.region,
+            &b.bucket,
+            &b.prefix,
+            "Scaleway",
+        ),
+    };
+    checks.push(match list_once(base, region, bucket, prefix, keys).await {
+        Ok((status, body)) => probe::read_prefix(
+            provider,
+            status,
+            &body,
+            bucket,
+            prefix,
+            key_bucket.as_deref(),
+        ),
+        Err(_) => probe::unreachable("read-prefix", "Read the approved bucket prefix", provider),
+    });
+    Ok(checks)
+}
+
+/// The provider checks of a saved key, refused at the first failure, for the verify read.
+async fn probe_saved(env: &Env, record: &Instance, name: &str, keys: &s3::Keys) -> Result<()> {
+    probe::refuse(&provider_checks(env, record, name, keys, false).await?)
+}
+
+/// Where a checked key will be kept, as the `slot` check: the owning account's staged slot
+/// (the instance's own in a shared account, with a link that may write the Secrets Store), or
+/// sealed by pigeon. A shared account tenant's Backblaze key belongs in the owning account
+/// (docs/plans/shared-tenant-backblaze.md): `make` refuses one that is not staged there, while
+/// a probe warns, since the card's own record change may stage it first (A5).
+async fn slot_check(
+    env: &Env,
+    record: &Instance,
+    name: &str,
+    staged: Option<&Bound>,
+    make: bool,
+) -> Result<Check> {
+    const LABEL: &str = "Where it is kept";
+    if let Some(source) = staged {
+        let slot = format!("slot: {}", source.slot);
+        if let Err(e) = crate::instances::tenancy::require_secret(env, record, &source.slot).await {
+            return Ok(Check::new("slot", LABEL, Status::Fail, e.to_string()).code(slot));
+        }
+        let refusal = match crate::linked::link(env, &record.id).await? {
+            None => Some(format!(
+                "{} is not linked, so pigeon cannot write its Secrets Store. Link it first.",
+                record.id
+            )),
+            Some(l) => crate::linked::capability_refusal(&record.id, "secrets", l.scope.as_deref()),
+        };
+        let check = match refusal {
+            Some(why) => Check::new("slot", LABEL, Status::Fail, why),
+            None => Check::new(
+                "slot",
+                LABEL,
+                Status::Ok,
+                format!(
+                    "Stored as {} in {}'s own Secrets Store; the link may write it.",
+                    source.slot, record.id
+                ),
+            ),
+        };
+        return Ok(check.code(slot));
     }
-    s3::parse_list_objects(&body)
-        .map_err(|_| super::bad("The provider returned an invalid bucket listing."))?;
-    Ok(())
+    Ok(owning_account_check(
+        record.shared_sites && matches!(binding(record, name)?, Binding::Backblaze(_)),
+        make,
+    ))
+}
+
+/// The `slot` check of a key pigeon would keep itself: fine, unless the instance must keep it
+/// in the owning account (`owning_required`: a shared account tenant's Backblaze connection).
+/// Then a probe warns, since a card's record change may set "Use owning account" before the
+/// key is stored (A5), and the write itself (`make`) fails.
+pub fn owning_account_check(owning_required: bool, make: bool) -> Check {
+    const LABEL: &str = "Where it is kept";
+    match (owning_required, make) {
+        (false, _) => Check::new(
+            "slot",
+            LABEL,
+            Status::Ok,
+            "Sealed by pigeon, bound to this connection's bucket and prefix.",
+        ),
+        (true, false) => Check::new(
+            "slot",
+            LABEL,
+            Status::Warn,
+            "This key must be kept in the owning account; this card's record change sets that first.",
+        ),
+        (true, true) => Check::new(
+            "slot",
+            LABEL,
+            Status::Fail,
+            "This key must be kept in the owning account: approve the record change that sets \
+             \u{201c}Use owning account\u{201d} for this connection first.",
+        ),
+    }
 }
 
 pub(super) async fn listings(env: &Env, record: &Instance) -> Result<Value> {
@@ -769,7 +910,7 @@ pub(super) async fn verify(env: &Env, record: &Instance, name: &str) -> Result<V
         return Ok(serde_json::from_str(&text)?);
     }
     let (pin, keys) = open(env, record, name).await?;
-    probe(env, record, binding(record, name)?, &keys).await?;
+    probe_saved(env, record, name, &keys).await?;
     Ok(
         json!({"instance": record.id, "connection": name, "generation": pin.generation, "verified": true}),
     )
@@ -807,17 +948,81 @@ pub(super) async fn check_write(cx: &Context<'_>, write: &Write<'_>) -> Result<V
     Ok(json!({"connection": binding(&record, &name)?}))
 }
 
+/// The record a key write is reviewed against, for a probe: the target's own version, or, in
+/// a card whose record change comes first and stages this connection in the owning account
+/// ("Use owning account", A5), the version that change makes (one on), not staged yet.
+enum Reviewed {
+    Current(Instance, String),
+    StagedByCard(Instance, String),
+}
+
+async fn reviewed(env: &Env, target: &Value) -> std::result::Result<Reviewed, Check> {
+    const LABEL: &str = "Connection";
+    let fail = |e: Error| Check::new("connection", LABEL, Status::Fail, e.to_string());
+    let instance = super::arg(target, "instance").map_err(fail)?;
+    let name = super::arg(target, "name").map_err(fail)?;
+    let record = instances::one(env, instance)
+        .await
+        .map_err(fail)?
+        .ok_or_else(|| fail(super::bad("There is no approved instance.")))?;
+    let version = target["version"].as_u64();
+    if version == Some(record.version + 1) && may_use_owning_account(&record, name) {
+        return Ok(Reviewed::StagedByCard(record, name.into()));
+    }
+    checked_target(env, target)
+        .await
+        .map(|(record, name, _)| Reviewed::Current(record, name))
+        .map_err(fail)
+}
+
+/// `write_probe` of `data-ingest-connection-key-set`: the key's format, what the provider says
+/// of it ([`provider_checks`]), and where it will be kept ([`slot_check`]). Stores nothing.
+pub(super) async fn probe_write(cx: &Context<'_>, write: &Write<'_>) -> Result<Value> {
+    let (record, name, staged_by_card) = match reviewed(cx.env, &write.target).await {
+        Ok(Reviewed::Current(record, name)) => (record, name, false),
+        Ok(Reviewed::StagedByCard(record, name)) => (record, name, true),
+        Err(check) => return Ok(probe::answer(vec![check])),
+    };
+    let (format, keys) = probe::pair(write.change["value"].as_str().unwrap_or_default(), 1024);
+    let Some(keys) = keys else {
+        return Ok(probe::answer(vec![format]));
+    };
+    let owned = owned_binding(&record, &name)?;
+    let exact = staged_by_card || owned.is_some();
+    let mut checks = vec![format];
+    checks.extend(provider_checks(cx.env, &record, &name, &keys, exact).await?);
+    checks.push(if staged_by_card {
+        let shared_backblaze =
+            record.shared_sites && matches!(binding(&record, &name)?, Binding::Backblaze(_));
+        if shared_backblaze {
+            owning_account_check(true, false)
+        } else {
+            Check::new(
+                "slot",
+                "Where it is kept",
+                Status::Ok,
+                "In the owning account's Secrets Store, once this card's record change stages its slot.",
+            )
+        }
+    } else {
+        slot_check(cx.env, &record, &name, owned.as_ref(), false).await?
+    });
+    Ok(probe::answer(checks))
+}
+
+/// `write_make` of `data-ingest-connection-key-set`: the same checks as [`probe_write`], for
+/// the record exactly as approved, refused at the first failure; then the key is stored.
 pub(super) async fn save(cx: &Context<'_>, write: &Write<'_>) -> Result<Value> {
     let (record, name, scope) = checked_target(cx.env, &write.target).await?;
     let pair = super::arg(&write.change, "value")?;
-    if pair.len() > 1024 || pair.chars().any(char::is_control) {
-        return Err(super::bad(
-            "Supply the bucket credential as ACCESS_KEY_ID:SECRET_ACCESS_KEY.",
-        ));
-    }
-    let keys = s3::parse_keys(pair)?;
-    probe(cx.env, &record, binding(&record, &name)?, &keys).await?;
-    if let Some(source) = owned_binding(&record, &name)? {
+    let (format, keys) = probe::pair(pair, 1024);
+    probe::refuse(std::slice::from_ref(&format))?;
+    let keys = keys.ok_or_else(|| super::bad("The key is not ACCESS_KEY_ID:SECRET."))?;
+    let owned = owned_binding(&record, &name)?;
+    let mut checks = provider_checks(cx.env, &record, &name, &keys, owned.is_some()).await?;
+    checks.push(slot_check(cx.env, &record, &name, owned.as_ref(), true).await?);
+    probe::refuse(&checks)?;
+    if let Some(source) = owned {
         return store_owned(cx, &record, &name, &source, pair).await;
     }
     let sealing = crate::linked::sealing_key(cx.env).await?;

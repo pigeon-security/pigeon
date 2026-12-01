@@ -18,6 +18,7 @@ pub mod hosts;
 mod managed_destination;
 pub mod multipart;
 pub mod net;
+pub mod probe;
 pub mod scaleway;
 pub mod scaleway_compute;
 pub mod scaleway_source;
@@ -25,6 +26,18 @@ pub mod throughput;
 
 pub const NAME: &str = "data-ingest";
 pub use declaration::OPTIONS;
+
+/// The `console::write::ACTIONS` ids this capability's `write_check`, `write_probe` and
+/// `write_make` handle; any other is refused. The smoke suite checks every credential a
+/// declaration's Set names is here (or its own capability's), so a Set never goes nowhere.
+pub const WRITES: &[&str] = &[
+    scaleway_compute::STORE,
+    digitalocean_compute::STORE,
+    scaleway_compute::SET,
+    digitalocean_compute::SET,
+    multipart::SET_KEY,
+    connections::SET_KEY,
+];
 const DATA_TOOLS: [crate::instances::tools::Registration; 10] = [
     crate::instances::tools::Registration {
         name: connections::LIST,
@@ -2110,22 +2123,35 @@ impl Capability for Ingest {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
-            if w.action.id == scaleway_compute::STORE {
-                return scaleway_compute::store_check(cx, w).await;
+            match w.action.id {
+                scaleway_compute::STORE => scaleway_compute::store_check(cx, w).await,
+                digitalocean_compute::STORE => digitalocean_compute::store_check(cx, w).await,
+                scaleway_compute::SET => scaleway_compute::check_write(cx, w).await,
+                digitalocean_compute::SET => digitalocean_compute::check_write(cx, w).await,
+                multipart::SET_KEY => multipart::check_write(cx, w).await,
+                connections::SET_KEY => connections::check_write(cx, w).await,
+                other => Err(bad(format!("Data Ingest makes no write `{other}`."))),
             }
-            if w.action.id == digitalocean_compute::STORE {
-                return digitalocean_compute::store_check(cx, w).await;
+        })
+    }
+
+    /// The card checks of each credential write (docs/plans/console-approvals-home.md, A3):
+    /// the same probes `write_make` refuses on, with the provider's own answers.
+    fn write_probe<'a>(
+        &'a self,
+        cx: &'a Context<'a>,
+        w: &'a crate::console::write::Write<'a>,
+    ) -> Call<'a> {
+        Box::pin(async move {
+            match w.action.id {
+                scaleway_compute::STORE => scaleway_compute::store_probe(cx, w).await,
+                digitalocean_compute::STORE => digitalocean_compute::store_probe(cx, w).await,
+                scaleway_compute::SET => scaleway_compute::register_probe(cx, w).await,
+                digitalocean_compute::SET => digitalocean_compute::register_probe(cx, w).await,
+                multipart::SET_KEY => multipart::probe_write(cx, self.host_name(), w).await,
+                connections::SET_KEY => connections::probe_write(cx, w).await,
+                _ => Ok(crate::cards::probe_default(self.write_check(cx, w).await)),
             }
-            if w.action.id == scaleway_compute::SET {
-                return scaleway_compute::check_write(cx, w).await;
-            }
-            if w.action.id == digitalocean_compute::SET {
-                return digitalocean_compute::check_write(cx, w).await;
-            }
-            if w.action.id == multipart::SET_KEY {
-                return multipart::check_write(cx, w).await;
-            }
-            connections::check_write(cx, w).await
         })
     }
 
@@ -2135,22 +2161,15 @@ impl Capability for Ingest {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
-            if w.action.id == scaleway_compute::STORE {
-                return scaleway_compute::store(cx, w).await;
+            match w.action.id {
+                scaleway_compute::STORE => scaleway_compute::store(cx, w).await,
+                digitalocean_compute::STORE => digitalocean_compute::store(cx, w).await,
+                scaleway_compute::SET => scaleway_compute::save(cx, w).await,
+                digitalocean_compute::SET => digitalocean_compute::save(cx, w).await,
+                multipart::SET_KEY => multipart::save(cx, self.host_name(), w).await,
+                connections::SET_KEY => connections::save(cx, w).await,
+                other => Err(bad(format!("Data Ingest makes no write `{other}`."))),
             }
-            if w.action.id == digitalocean_compute::STORE {
-                return digitalocean_compute::store(cx, w).await;
-            }
-            if w.action.id == scaleway_compute::SET {
-                return scaleway_compute::save(cx, w).await;
-            }
-            if w.action.id == digitalocean_compute::SET {
-                return digitalocean_compute::save(cx, w).await;
-            }
-            if w.action.id == multipart::SET_KEY {
-                return multipart::save(cx, self.host_name(), w).await;
-            }
-            connections::save(cx, w).await
         })
     }
 

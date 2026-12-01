@@ -10,6 +10,7 @@ use pigeon_ingest::managed_destination as wire;
 use serde_json::{Value, json};
 use worker::{Env, Result};
 
+use super::probe::{self, Check, Status};
 use super::{bad, net, now_ms};
 use crate::console::write::Write;
 use crate::instances::{self, data_publisher, record::AccountRef, record::Instance};
@@ -134,40 +135,153 @@ pub(super) async fn check_write(cx: &Context<'_>, w: &Write<'_>) -> Result<Value
     Ok(json!({ "instance": record.id, "bucket": data_store::store_name(&record) }))
 }
 
-/// Checks the pasted key (`ACCESS_KEY_ID:SECRET`) against the Data bucket only, writes its
-/// credential to the instance's publisher slot, and answers the fingerprint to propose.
-pub(super) async fn save(cx: &Context<'_>, host: &str, w: &Write<'_>) -> Result<Value> {
-    let record = target(cx.env, w.text()).await?;
-    let pair = super::arg(&w.change, "value")?;
-    if pair.len() > 512 || pair.chars().any(char::is_control) {
-        return Err(bad("Supply the key as ACCESS_KEY_ID:SECRET_ACCESS_KEY."));
-    }
-    let keys = s3::parse_keys(pair)?;
+/// What a checked large-file key needs to be stored: the linked account, its Secrets Store,
+/// the key and the Data bucket it was checked against.
+struct Checked {
+    account: pigeon_core::Account,
+    store: String,
+    keys: s3::Keys,
+    bucket: String,
+}
+
+/// The checks of a pasted large-file key (`ACCESS_KEY_ID:SECRET`) for `record`, each a card's
+/// check (A3): its format, the link and its account, the Data bucket being private, the
+/// linked Secrets Store, and R2's own answer to a write, delete and bucket listing with the
+/// key. Stores nothing but R2's own short-lived check object; the key is used and dropped.
+async fn checks(
+    env: &Env,
+    host: &str,
+    record: &Instance,
+    pair: &str,
+) -> Result<(Vec<Check>, Option<Checked>)> {
+    let (format, keys) = probe::pair(pair, 512);
+    let mut checks = vec![format];
+    let Some(keys) = keys else {
+        return Ok((checks, None));
+    };
     let account =
-        crate::linked::account_for_capability(cx.env, host, &record.id, "secrets").await?;
+        match crate::linked::account_for_capability(env, host, &record.id, "secrets").await {
+            Ok(account) => account,
+            Err(e) => {
+                checks.push(Check::new(
+                    "link",
+                    "Linked account",
+                    Status::Fail,
+                    e.to_string(),
+                ));
+                return Ok((checks, None));
+            }
+        };
     if !matches!(&record.account, AccountRef::Linked { account_id }
         if account_id.as_deref() == Some(account.id.as_str()))
     {
-        return Err(bad(
-            "The linked account does not match the approved instance.",
-        ));
+        checks.push(
+            Check::new(
+                "link",
+                "Linked account",
+                Status::Fail,
+                "The linked account does not match the approved instance. Relink it.",
+            )
+            .code(format!("account_mismatch \u{b7} got {}", account.id)),
+        );
+        return Ok((checks, None));
     }
-    let bucket = data_store::store_name(&record);
-    r2::require_private_bucket(
+    checks.push(
+        Check::new(
+            "link",
+            "Linked account",
+            Status::Ok,
+            "The link reaches the instance's account and may write its Secrets Store.",
+        )
+        .code(format!("account: {}", account.id)),
+    );
+    let bucket = data_store::store_name(record);
+    let private = r2::require_private_bucket(
         &account,
         &r2::Bucket {
             name: bucket.clone(),
             jurisdiction: None,
         },
     )
-    .await
-    .map_err(|_| bad("Could not verify the instance's Data bucket is private."))?;
-    let store = crate::secrets::linked_store(&account)
-        .await?
-        .ok_or_else(|| {
-            bad("Set up the linked instance's Secrets Store first (its plan creates one).")
-        })?;
-    data_publisher::verify_key(&account.id, &bucket, &keys).await?;
+    .await;
+    checks.push(
+        probe::from_result(
+            "bucket",
+            "Data bucket is private",
+            private,
+            &format!("{bucket} has no public access."),
+            &format!("Could not verify that the Data bucket {bucket} is private."),
+        )
+        .code(format!("bucket: {bucket}")),
+    );
+    let store = crate::secrets::linked_store(&account).await?;
+    checks.push(match &store {
+        Some(_) => Check::new(
+            "store",
+            "Secrets Store",
+            Status::Ok,
+            "The linked account has a Secrets Store to keep the key in.",
+        ),
+        None => Check::new(
+            "store",
+            "Secrets Store",
+            Status::Fail,
+            "Set up the linked instance's Secrets Store first (its plan creates one).",
+        ),
+    });
+    let verified = data_publisher::verify_key(&account.id, &bucket, &keys).await;
+    checks.push(
+        probe::from_result(
+            "key",
+            "R2 write, delete and listing",
+            verified,
+            &format!("The key writes and deletes in {bucket}, and reaches no other bucket."),
+            "R2 did not accept the key for the Data bucket alone.",
+        )
+        .code(format!("bucket: {bucket}")),
+    );
+    let ready = (!probe::failed(&checks)).then_some(()).and(store);
+    Ok((
+        checks,
+        ready.map(|store| Checked {
+            account,
+            store,
+            keys,
+            bucket,
+        }),
+    ))
+}
+
+/// `write_probe` of `data-multipart-key-set`: [`checks`] as a card's checks.
+pub(super) async fn probe_write(cx: &Context<'_>, host: &str, w: &Write<'_>) -> Result<Value> {
+    let record = match target(cx.env, w.text()).await {
+        Ok(record) => record,
+        Err(e) => {
+            return Ok(probe::answer(vec![Check::new(
+                "instance",
+                "Instance",
+                Status::Fail,
+                e.to_string(),
+            )]));
+        }
+    };
+    let pair = w.change["value"].as_str().unwrap_or_default();
+    Ok(probe::answer(checks(cx.env, host, &record, pair).await?.0))
+}
+
+/// Checks the pasted key (`ACCESS_KEY_ID:SECRET`) against the Data bucket only, writes its
+/// credential to the instance's publisher slot, and answers the fingerprint to propose.
+pub(super) async fn save(cx: &Context<'_>, host: &str, w: &Write<'_>) -> Result<Value> {
+    let record = target(cx.env, w.text()).await?;
+    let pair = super::arg(&w.change, "value")?;
+    let (checks, checked) = checks(cx.env, host, &record, pair).await?;
+    probe::refuse(&checks)?;
+    let Checked {
+        account,
+        store,
+        keys,
+        bucket,
+    } = checked.ok_or_else(|| bad("The large-file key could not be checked. Try again."))?;
     let (text, fingerprint) = data_publisher::credential(&account.id, &bucket, &keys);
     let slot = data_publisher::slot_for(&record.id, &fingerprint);
     data_publisher::write_slot(&account, &store, &slot, &text).await?;

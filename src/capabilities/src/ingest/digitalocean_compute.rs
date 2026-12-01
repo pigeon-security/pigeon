@@ -5,6 +5,7 @@ use pigeon_core::secrets_store::Writer;
 use serde_json::{Value, json};
 use worker::{Env, Result};
 
+use super::probe::{self, Check, Status};
 use super::{arg, bad, connections, setting};
 use crate::{
     Context,
@@ -280,20 +281,74 @@ pub(super) async fn ready(env: &Env, record: &Instance, region: &str) -> Result<
     Broker::check(env, record, pin, region).await
 }
 
-/// The value a store write carries, checked: printable ASCII, at most 4 KiB, and the
-/// provider's own check against the approved scope.
-async fn stored_value<'v>(scope: &str, w: &'v Write<'_>) -> Result<&'v str> {
-    let value = arg(&w.change, "value")?;
-    if value.is_empty() || value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(bad("invalid DigitalOcean compute credential"));
+/// The checks of a compute token a store write carries, each a card's check (A3): its format
+/// (printable, at most 4 KiB), DigitalOcean's own account answer for the approved `team`, and
+/// the slot it goes in (the instance's own, in a linked Secrets Store the link may write).
+async fn store_checks(
+    cx: &Context<'_>,
+    record: &Instance,
+    team: &str,
+    w: &Write<'_>,
+) -> Result<Vec<Check>> {
+    let value = w.change["value"].as_str().unwrap_or_default();
+    let format = probe::token(value, 4096, Some("dop_v1_"));
+    if format.status == Status::Fail {
+        return Ok(vec![format]);
     }
-    pigeon_cloud::compute::probe_digitalocean(
-        &pigeon_cloud::transport::FetchTransport,
-        scope,
-        value,
-    )
-    .await?;
-    Ok(value)
+    let account = probe::digitalocean_token(value, team).await;
+    let pin = next_pin(&record.id, team, w.target["generation"].as_str());
+    let slot = pin
+        .binding(&record.id)
+        .ok_or_else(|| bad("invalid DigitalOcean compute scope"))?;
+    let ready = async {
+        crate::instances::tenancy::require_secret(cx.env, record, &slot).await?;
+        registration_account(cx, record).await.map(|_| ())
+    }
+    .await;
+    Ok(vec![format, account, probe::linked_slot(&slot, ready)])
+}
+
+/// `write_probe` of the store write: [`store_checks`], and the target's own check first.
+pub(super) async fn store_probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let found = async {
+        let record = checked(cx.env, &w.target).await?;
+        let team = team_scope(&record, arg(&w.target, "name")?)?.0.to_string();
+        Ok::<_, worker::Error>((record, team))
+    }
+    .await;
+    let (record, team) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            return Ok(probe::answer(vec![Check::new(
+                "connection",
+                "Connection",
+                Status::Fail,
+                e.to_string(),
+            )]));
+        }
+    };
+    Ok(probe::answer(store_checks(cx, &record, &team, w).await?))
+}
+
+/// `write_probe` of the register write: the secret already in its slot, read back.
+pub(super) async fn register_probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let found = async {
+        let record = checked(cx.env, &w.target).await?;
+        reviewed(cx, &record, &w.target).await
+    }
+    .await;
+    Ok(probe::answer(vec![match found {
+        Ok((_, registered)) => Check::new(
+            "slot",
+            "Secret in its slot",
+            Status::Ok,
+            format!(
+                "The linked Secrets Store holds generation {} for team {}.",
+                registered.pin.generation, registered.pin.team
+            ),
+        ),
+        Err(e) => Check::new("slot", "Secret in its slot", Status::Fail, e.to_string()),
+    }]))
 }
 
 pub(super) async fn store_check(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
@@ -311,11 +366,13 @@ pub(super) async fn store_check(cx: &Context<'_>, w: &Write<'_>) -> Result<Value
 }
 
 /// Writes the credential to the next slot (creating it, or replacing a value nothing has
-/// registered yet), reads its fingerprint back, and registers that generation.
+/// registered yet), reads its fingerprint back, and registers that generation. Refused first
+/// by any failed [`store_checks`].
 pub(super) async fn store(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     let record = checked(cx.env, &w.target).await?;
     let (team, _) = team_scope(&record, arg(&w.target, "name")?)?;
-    let value = stored_value(team, w).await?;
+    probe::refuse(&store_checks(cx, &record, team, w).await?)?;
+    let value = arg(&w.change, "value")?;
     let pin = next_pin(&record.id, team, w.target["generation"].as_str());
     let slot = pin
         .binding(&record.id)

@@ -4,6 +4,7 @@ use pigeon_ingest::scaleway::{self, ComputePin};
 use serde_json::{Value, json};
 use worker::{Env, Result};
 
+use super::probe::{self, Check, Status};
 use super::{arg, bad, connections, setting};
 use crate::{
     Context,
@@ -342,20 +343,109 @@ pub(super) async fn ready(
     Ok((pin, origin))
 }
 
-/// The value a store write carries, checked: printable ASCII, at most 4 KiB, and the
-/// provider's own check against the approved scope.
-async fn stored_value<'v>(scope: &str, w: &'v Write<'_>) -> Result<&'v str> {
-    let value = arg(&w.change, "value")?;
-    if value.is_empty() || value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(bad("invalid Scaleway compute credential"));
+/// The checks of a compute key a store write carries, each a card's check (A3): its format
+/// (`PROJECT_ID:SECRET_KEY`, printable, at most 4 KiB, for the approved project), Scaleway's
+/// own answer to listing servers and volumes in that project and region, and the slot it goes
+/// in (the instance's own, in a linked Secrets Store the link may write).
+async fn store_checks(
+    cx: &Context<'_>,
+    record: &Instance,
+    project: &str,
+    region: &str,
+    w: &Write<'_>,
+) -> Result<Vec<Check>> {
+    let value = w.change["value"].as_str().unwrap_or_default();
+    let mut format = probe::token(value, 4096, None);
+    if format.status != Status::Fail {
+        format = match scaleway::scaleway_parts(value) {
+            Ok((p, _)) if p == project => {
+                Check::new("format", "Format", Status::Ok, "PROJECT_ID:SECRET_KEY.")
+            }
+            Ok((p, _)) => Check::new(
+                "format",
+                "Format",
+                Status::Fail,
+                format!("The key names the project {p}, not the approved project {project}."),
+            ),
+            Err(why) => Check::new(
+                "format",
+                "Format",
+                Status::Fail,
+                format!("Supply the key as PROJECT_ID:SECRET_KEY: {why}."),
+            ),
+        };
     }
-    let (project, secret) = pigeon_ingest::scaleway::scaleway_parts(value).map_err(bad)?;
-    if project != scope || secret.is_empty() {
-        return Err(bad(
-            "Supply the key as PROJECT_ID:SECRET_KEY for the approved project.",
-        ));
+    if format.status == Status::Fail {
+        return Ok(vec![format]);
     }
-    Ok(value)
+    let secret = scaleway::scaleway_parts(value).map_err(bad)?.1;
+    let reached =
+        pigeon_cloud::scaleway_ingest::check_project(&secret, &scaleway::zone(region), project)
+            .await;
+    let access = probe::from_result(
+        "project",
+        "Instances and Block Storage",
+        reached,
+        &format!("Scaleway lets the key list servers and volumes in project {project}, {region}."),
+        "Scaleway refused the key for the approved project: give it InstancesFullAccess and \
+         BlockStorageFullAccess on that project.",
+    );
+    let pin = next_pin(&record.id, project, w.target["generation"].as_str());
+    let slot = pin
+        .binding(&record.id)
+        .ok_or_else(|| bad("invalid Scaleway compute scope"))?;
+    let ready = async {
+        crate::instances::tenancy::require_secret(cx.env, record, &slot).await?;
+        registration_account(cx, record).await.map(|_| ())
+    }
+    .await;
+    Ok(vec![format, access, probe::linked_slot(&slot, ready)])
+}
+
+/// `write_probe` of the store write: [`store_checks`], and the target's own check first.
+pub(super) async fn store_probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let found = async {
+        let record = checked(cx.env, &w.target).await?;
+        let (project, region) = project_scope(&record, arg(&w.target, "name")?)?;
+        let (project, region) = (project.to_string(), region.to_string());
+        Ok::<_, worker::Error>((record, project, region))
+    }
+    .await;
+    let (record, project, region) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            return Ok(probe::answer(vec![Check::new(
+                "connection",
+                "Connection",
+                Status::Fail,
+                e.to_string(),
+            )]));
+        }
+    };
+    Ok(probe::answer(
+        store_checks(cx, &record, &project, &region, w).await?,
+    ))
+}
+
+/// `write_probe` of the register write: the secret already in its slot, read back.
+pub(super) async fn register_probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let found = async {
+        let record = checked(cx.env, &w.target).await?;
+        reviewed(cx, &record, &w.target).await
+    }
+    .await;
+    Ok(probe::answer(vec![match found {
+        Ok((_, registered)) => Check::new(
+            "slot",
+            "Secret in its slot",
+            Status::Ok,
+            format!(
+                "The linked Secrets Store holds generation {} for project {}.",
+                registered.pin.generation, registered.pin.project
+            ),
+        ),
+        Err(e) => Check::new("slot", "Secret in its slot", Status::Fail, e.to_string()),
+    }]))
 }
 
 pub(super) async fn store_check(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
@@ -373,11 +463,13 @@ pub(super) async fn store_check(cx: &Context<'_>, w: &Write<'_>) -> Result<Value
 }
 
 /// Writes the credential to the next slot (creating it, or replacing a value nothing has
-/// registered yet), reads its fingerprint back, and registers that generation.
+/// registered yet), reads its fingerprint back, and registers that generation. Refused first
+/// by any failed [`store_checks`].
 pub(super) async fn store(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     let record = checked(cx.env, &w.target).await?;
-    let (project, _) = project_scope(&record, arg(&w.target, "name")?)?;
-    let value = stored_value(project, w).await?;
+    let (project, region) = project_scope(&record, arg(&w.target, "name")?)?;
+    probe::refuse(&store_checks(cx, &record, project, region, w).await?)?;
+    let value = arg(&w.change, "value")?;
     let pin = next_pin(&record.id, project, w.target["generation"].as_str());
     let slot = pin
         .binding(&record.id)
