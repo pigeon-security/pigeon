@@ -108,6 +108,22 @@ pub fn host_arg(provider: Option<&str>, args: &Value) -> Result<RunHost, String>
     }
 }
 
+/// [`host_arg`] for `record`: a shared account tenant has no Container runtime, so its Scaleway
+/// connections run on a Scaleway Instance only (docs/plans/shared-tenant-scaleway.md).
+pub fn record_host(
+    record: &Instance,
+    provider: Option<&str>,
+    args: &Value,
+) -> Result<RunHost, String> {
+    match host_arg(provider, args)? {
+        RunHost::Container if record.shared_sites => Err(
+            "A shared account tenant runs Scaleway ingest on a Scaleway Instance only (host \"scaleway\")."
+                .into(),
+        ),
+        host => Ok(host),
+    }
+}
+
 fn valid_prefix(prefix: &str) -> bool {
     prefix.len() <= 1024 && !prefix.chars().any(char::is_control)
 }

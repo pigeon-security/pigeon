@@ -605,7 +605,8 @@ impl Ingest {
             Some(name) if record.capabilities.contains_key(NAME) => {
                 let binding = connections::binding(&record, name)?;
                 let run_host =
-                    scaleway_source::host_arg(Some(binding.provider()), args).map_err(bad)?;
+                    scaleway_source::record_host(&record, Some(binding.provider()), args)
+                        .map_err(bad)?;
                 if args.get("bucket").is_some()
                     || args
                         .get("source")

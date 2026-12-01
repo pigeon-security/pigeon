@@ -37,8 +37,9 @@ pigeon did not create as a conflict, and the account reservation refuses a name 
 Jobs, DigitalOcean ingest and the minted multipart publisher are built in
 [shared-tenant-ingest.md](shared-tenant-ingest.md). Still refused for a tenant:
 
-- **Backblaze and Scaleway ingest**: the Backblaze Container runtime (a Container application)
-  and the Scaleway compute registry.
+- **Backblaze ingest and Scaleway on a Container**: the Container runtime (a Container
+  application). Scaleway on a Scaleway Instance is
+  [shared-tenant-scaleway.md](shared-tenant-scaleway.md).
 - **Backup** (queues and a B2 key slot), **email** (a zone's Email Routing), historical mail
   import, external read, a hand-made multipart publisher and the general Secrets capability.
 

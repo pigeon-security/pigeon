@@ -62,15 +62,18 @@ reserved.
 6. **The Data Worker upload** of a tenant may bind a `publisher` (this account, its own bucket,
    its own namespace) and a `digitalocean_compute` registry (this account, every pin's slot in its
    own compute namespace), and the staged source slots its record derives; every store named must
-   be the recorded one. `backup`, `mail_import`, `mail_import_audit`, a Backblaze
-   `ingest_runtime` (Containers) and `scaleway_compute` stay refused.
+   be the recorded one. `backup`, `mail_import`, `mail_import_audit` and a Backblaze
+   `ingest_runtime` (Containers) stay refused. A `scaleway_compute` registry is allowed on the
+   same terms since [shared-tenant-scaleway.md](shared-tenant-scaleway.md).
 7. **Record rules.** `tenancy::profile_problem` now admits, beside `data` and `mcp-federation`:
    `jobs` (its default audit bucket only), `cloud` and `digitalocean` (inline),
    `data-ingest` with `digitalocean` connections only and `source_generations` naming them, and
    `data.multipart_mint`. Still refused: email, zones, backup, mail import, external read, a
-   hand-made publisher, Backblaze, Scaleway, a Container runtime, the `secrets` capability and
-   anything placed `own_worker` other than Data. The console offers the same options; a record
-   outside these rules fails validation when proposed.
+   hand-made publisher, Backblaze, the single-source Scaleway field, a Container runtime, the
+   `secrets` capability and anything placed `own_worker` other than Data. Named Scaleway
+   connections are admitted since [shared-tenant-scaleway.md](shared-tenant-scaleway.md). The
+   console offers the same options; a record outside these rules fails validation when
+   proposed.
 8. **Incumbent interplay.** `permit_incumbent_step` is unchanged. The incumbent's footprint holds
    no secret claims, but its publisher namespace is implied, so no tenant can claim into it; and
    an incumbent's out-of-plan slot writes are refused only where a tenant's claim covers the slot.
@@ -110,4 +113,6 @@ No D1 migration and no Data Worker change: the Worker already binds slots by nam
 - A store that predates every tenant apply is used without its id being recorded.
 - A tenant that changes its DigitalOcean team keeps earlier compute pins its new claims do not
   cover; its plan is refused until the earlier registry is cleared.
-- Backblaze and Scaleway ingest, backup, email and the general Secrets capability for tenants.
+- Backblaze ingest, Scaleway on a Cloudflare Container, backup, email and the general Secrets
+  capability for tenants. Scaleway on a Scaleway Instance is
+  [shared-tenant-scaleway.md](shared-tenant-scaleway.md).

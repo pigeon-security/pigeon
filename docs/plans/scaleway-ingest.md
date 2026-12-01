@@ -80,3 +80,11 @@ Instance and its disks, and gives the guest only short-lived source and
 destination grants. It retains a durable marker for status and cleanup tied
 to the exact owning account and compute generation. Old runs continue to
 reconcile using the credential recorded when they started.
+
+### Shared account tenants
+
+A tenant of a shared Cloudflare account may run a named Scaleway connection on the Scaleway
+Instance host, never on a Cloudflare Container: its compute slots
+(`SCW_COMPUTE_<sha256(instance:project)>_…`) and staged source slot are claimed to it in the
+account inventory, and every store, registration and Data Worker binding is checked against
+those claims. See [shared-tenant-scaleway.md](shared-tenant-scaleway.md).
