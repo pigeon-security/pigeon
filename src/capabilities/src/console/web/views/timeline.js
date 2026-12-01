@@ -1,6 +1,9 @@
 /* The timeline (docs/plans/console-timeline.md, phase 2): the console's home at /app (All
  * spaces) and /app/<instance> (one space), drawn through the shell's page("timeline") hook.
- * - Needs you (T4): timeline_list's `pinned` rows. A pending approval shows its change (the
+ * - Needs you (T4): timeline_list's `pinned` rows. Cards come first
+ *   (docs/plans/console-approvals-home.md): a row carrying `card` is one change, drawn by the one
+ *   card renderer below, which proposes nothing itself and approves only through card-approve.
+ *   Another pending approval shows its change (the
  *   lines pigeonShell.lib.inboxItems draws from app_inbox) with Deny and Approve with passkey;
  *   live work is a card that opens in place with its actions. A landing that waits for the
  *   person (app_inbox's landings) also offers Approve landing, the land-approve write: the
@@ -101,10 +104,12 @@
 
     // ---- The page's parts.
     const needsCount = el("small");
+    const cardBox = el("div", { class: "needs" });
     const asks = el("div", { class: "needs" });
     const live = el("div", { class: "needs" });
+    const ended = el("div", { class: "needs" });
     const needs = el("section", { class: "section", "aria-labelledby": "h-needs" },
-      el("h2", { id: "h-needs" }, "Needs you ", needsCount), asks, live);
+      el("h2", { id: "h-needs" }, "Needs you ", needsCount), cardBox, asks, live, ended);
     const sumSub = el("small");
     const range = segmented({ label: "Date range", options: RANGES, value: st.range, onChange: (id) => {
       st.range = id;
@@ -181,6 +186,9 @@
             st.pinned = data.pinned.filter((r) => r && (!scope || r.instance === scope));
             ctx.waiting(st.pinned);
             drawNeeds();
+            // The card Settings proposed, or the one Cloudflare's page came back to.
+            const want = cards?.take();
+            if (want) setTimeout(() => jump(want.id, { check: want.check }), 0);
           }
         }
         st.cursor = typeof data?.cursor === "string" && data.cursor ? data.cursor : null;
@@ -243,16 +251,37 @@
       r.subtitle && { op: "add", text: r.subtitle },
       ...(r.facts || []).map(([k, v]) => ({ op: "note", text: `${k}: ${v}` })),
     ].filter(Boolean);
+    // Cards first (open ones), then other approvals, then what runs, then cards that ended.
     function drawNeeds() {
-      const waiting = st.pinned.filter((r) => r.kind === "approval");
-      const running = st.pinned.filter((r) => r.kind !== "approval");
-      needsCount.textContent = [waiting.length ? `${waiting.length} waiting for your passkey` : "nothing waits for your passkey",
-        running.length ? `${running.length} running` : null].filter(Boolean).join(" · ");
+      const cardRows = st.pinned.filter((r) => r.card);
+      const openCards = cardRows.filter((r) => cards?.open(r.card.state));
+      const endedCards = cardRows.filter((r) => !cards?.open(r.card.state));
+      const waiting = st.pinned.filter((r) => !r.card && r.kind === "approval");
+      const running = st.pinned.filter((r) => !r.card && r.kind !== "approval");
+      drawNeedsCount();
+      cardBox.replaceChildren(...openCards.map(cardNode));
       asks.replaceChildren(...waiting.map(ask));
       live.replaceChildren(...running.map((r) => card(r, { live: true })));
+      ended.replaceChildren(...endedCards.map(cardNode));
+      cardBox.hidden = !openCards.length;
       asks.hidden = !waiting.length;
       live.hidden = !running.length;
+      ended.hidden = !endedCards.length;
     }
+    // The heading's line: what waits for this person's passkey, failed checks, drafts, what runs.
+    function drawNeedsCount() {
+      const list = st.pinned.filter((r) => r.card).map((r) => r.card);
+      const approvals = st.pinned.filter((r) => !r.card && r.kind === "approval").length;
+      const running = st.pinned.filter((r) => !r.card && r.kind !== "approval").length;
+      const mine = list.filter((c) => c.state === "ready" && c.may_approve).length + approvals;
+      const failed = list.filter((c) => c.state === "failed").length;
+      const drafts = list.filter((c) => c.state === "draft").length;
+      needsCount.textContent = [mine ? `${mine} waiting for your passkey` : "nothing waits for your passkey",
+        failed ? `${failed} check${failed === 1 ? "" : "s"} failed` : null,
+        drafts ? `${drafts} draft${drafts === 1 ? "" : "s"}` : null,
+        running ? `${running} running` : null].filter(Boolean).join(" · ");
+    }
+
     function ask(r) {
       const item = st.inbox.get(approvalId(r));
       const approve = r.actions?.find((a) => a.action === "approval-approve");
@@ -268,6 +297,408 @@
         lines.length ? el("details", {}, el("summary", { text: "What changes" }), diffBlock(lines)) : null);
     }
 
+    // ---- Cards (docs/plans/console-approvals-home.md): a pinned row that carries `card` is one
+    // change to approve. It opens in place: why, what it waits for, its inputs (drawn by kind),
+    // its checks, its steps, its facts, and a footer by state. Every call answers the card, which
+    // is drawn again from that answer. Secrets stay in the shell's page memory (cards.remember).
+    const cards = shell.cards;
+    const CARD_STATE = {
+      draft: ["plain", "Draft"], checking: ["info", "Checking"], failed: ["bad", "Check failed"], waiting: ["plain", "Waiting"],
+      ready: ["accent", "Ready for your passkey"], applying: ["warn", "Applying"], done: ["ok", "Done"], broken: ["bad", "Broken"],
+      denied: ["plain", "Denied"], expired: ["plain", "Expired"],
+    };
+    const WHO = { owner: "owner’s passkey", operator: "owner or operator" };
+    const LOCKED = new Set(["applying", "done", "broken", "denied", "expired", "checking"]);
+    const MARK = { ok: ["✓", "ok"], fail: ["✕", "bad"], warn: ["!", "warn"], pending: ["–", "no"], running: ["…", "run"] };
+    // What the person changed on each card and has not sent yet: { edits: Map(input index →
+    // value), busy, err }. Secrets are not here.
+    const cardUi = new Map();
+    const uiOf = (id) => {
+      if (!cardUi.has(id)) cardUi.set(id, { edits: new Map(), busy: null, err: null });
+      return cardUi.get(id);
+    };
+    const isRelink = (c) => (c.writes || []).some((w) => w.action === "linked-relink");
+    const cardGroup = (r) => (GROUPS.some((g) => g.id === r.group) && r.group !== "appr" ? r.group
+      : ["credential", "ingest"].includes(r.card.kind) ? "data" : "platform");
+    const inputs = (c) => (Array.isArray(c.inputs) ? c.inputs : []);
+    const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    const dirty = (c, ui) => [...ui.edits].some(([i, v]) => !sameValue(v, inputs(c)[i]?.value));
+    const valueOf = (c, ui, i) => (ui.edits.has(i) ? ui.edits.get(i) : inputs(c)[i]?.value);
+    // The state a card shows: as answered, or Checking while it is, or Draft once an input
+    // changed since its checks.
+    function shownState(c, ui) {
+      if (ui.busy === "checking") return "checking";
+      if (dirty(c, ui) && ["ready", "failed", "waiting"].includes(c.state)) return "draft";
+      return c.state;
+    }
+    function matches(pattern, value) {
+      if (!pattern) return true;
+      try { return new RegExp(pattern, "u").test(value); } catch { return true; }
+    }
+    // Why an input is not ready, or null. A secret is read from the field the person typed in.
+    function problemOf(c, ui, input, i, typed) {
+      if (input.kind === "secret") {
+        const v = typed ?? "";
+        if (!v) return input.required && !cards.has(c.id, input.write) ? "" : null;
+        return matches(input.pattern, v.trim()) ? null : `Doesn’t look right: ${input.hint || `expected ${input.pattern}`}`;
+      }
+      const v = valueOf(c, ui, i);
+      if (input.kind === "multi") return input.required && !(Array.isArray(v) && v.length) ? (/tool/i.test(`${input.label} ${input.path}`) ? "Pick at least one tool." : "Pick at least one.") : null;
+      if (input.kind === "toggle") return null;
+      const s = v == null ? "" : String(v);
+      if (!s) return input.required ? `${input.label} is required.` : null;
+      if (input.kind === "number" && !Number.isFinite(Number(s))) return "A number.";
+      return matches(input.pattern, s) ? null : `Doesn’t look right: ${input.hint || `expected ${input.pattern}`}`;
+    }
+    // The writes with what the person changed: an instance record's change is the record with
+    // each value at its path (as the drawers build it); any other change has it at its path.
+    function setPath(o, path, v) {
+      const keys = path.split(".");
+      const last = keys.pop();
+      let at = o;
+      for (const k of keys) at = at[k] && typeof at[k] === "object" && !Array.isArray(at[k]) ? at[k] : (at[k] = {});
+      at[last] = v;
+    }
+    async function editedWrites(c, ui) {
+      const writes = (c.writes || []).map((w) => ({ action: w.action, target: w.target, change: w.change == null ? null : JSON.parse(JSON.stringify(w.change)) }));
+      const byWrite = new Map();
+      for (const [i, v] of ui.edits) {
+        const input = inputs(c)[i];
+        if (!input || input.kind === "secret" || sameValue(v, input.value)) continue;
+        if (!byWrite.has(input.write)) byWrite.set(input.write, []);
+        byWrite.get(input.write).push([input.path, input.kind === "number" ? Number(v) : v]);
+      }
+      for (const [w, sets] of byWrite) {
+        const write = writes[w];
+        if (write.action === "instance-put") {
+          const list = await ctx.op("instances_list");
+          const record = JSON.parse(JSON.stringify((Array.isArray(list) ? list : []).find((x) => x.id === write.target) || null));
+          if (!record) throw new Error(`The record of ${write.target} couldn’t be read.`);
+          for (const [path, v] of sets) setPath(record, path, v);
+          write.change = { record: JSON.stringify(record) };
+        } else {
+          write.change = write.change && typeof write.change === "object" && !("digest" in write.change) ? write.change : {};
+          for (const [path, v] of sets) setPath(write.change, path, v);
+        }
+      }
+      return writes;
+    }
+    // A card answered by the platform: drawn again where it is.
+    function setCard(card) {
+      if (!card?.id) return;
+      const r = st.pinned.find((x) => x.card?.id === card.id);
+      if (card.state === "discarded") {
+        if (r) st.pinned = st.pinned.filter((x) => x !== r);
+        cardUi.delete(card.id);
+        return drawNeeds();
+      }
+      if (!r) return;
+      r.card = card;
+      redrawCard(r);
+    }
+    function redrawCard(r) {
+      const node = page.querySelector(`.card[data-card="${CSS.escape(r.card.id)}"]`);
+      if (!node) return drawNeeds();
+      const focused = document.activeElement?.id && node.contains(document.activeElement) ? document.activeElement.id : null;
+      node.replaceWith(cardNode(r));
+      drawNeedsCount();
+      if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+    }
+    async function runCheck(r) {
+      const c = r.card;
+      const ui = uiOf(c.id);
+      ui.busy = "checking";
+      ui.err = null;
+      open.add(r.id);
+      redrawCard(r);
+      try {
+        if (dirty(c, ui)) await cards.update(c.id, await editedWrites(c, ui));
+        const card = await cards.check(c.id);
+        ui.edits.clear();
+        ui.busy = null;
+        setCard(card);
+      } catch (err) {
+        ui.busy = null;
+        ui.err = err.message || String(err);
+        redrawCard(r);
+      }
+    }
+    async function discard(r) {
+      const ui = uiOf(r.card.id);
+      try {
+        await cards.discard(r.card.id);
+        toast("Card discarded.");
+      } catch (err) {
+        ui.err = err.message || String(err);
+        redrawCard(r);
+      }
+    }
+    async function relink(r) {
+      const ui = uiOf(r.card.id);
+      ui.err = null;
+      try {
+        await cards.relink(r.card);
+        if (shell.fixtures) {
+          // Fixture mode: as if the person came back from Cloudflare's page.
+          toast("Cloudflare’s consent page would open here (fixture; nothing was sent). Back on Home, the card checks the token.", "info");
+          setTimeout(() => runCheck(r), 600);
+        }
+      } catch (err) {
+        ui.err = err.message || String(err);
+        redrawCard(r);
+      }
+    }
+    function deny(r) {
+      const c = r.card;
+      confirm({
+        title: `Deny: ${c.title}`,
+        target: [[c.label || "Card", c.title], ["Space", code(c.space)], ["Asked by", c.asked?.by || "—"]],
+        effect: "Whoever asked is told it was denied. Nothing runs.",
+        action: "approval-deny", id: c.id, change: null, danger: true, confirmLabel: "Deny with passkey",
+        onDone: () => setTimeout(() => loadList(), 0),
+      });
+    }
+    function approve(r) {
+      cards.approve(r.card, {
+        onDone: (done) => {
+          if (done?.card) setCard(done.card);
+          if (!shell.fixtures) setTimeout(() => { if (!ctx.signal.aborted) loadList(); }, 1500);
+        },
+      });
+    }
+    // A card from another card's waits, or from Settings: open and in view.
+    function jump(id, { check = false } = {}) {
+      const r = st.pinned.find((x) => x.card?.id === id);
+      const node = r && page.querySelector(`.card[data-card="${CSS.escape(id)}"]`);
+      if (!node) return toast("That card isn’t on this page: it may be another space’s, or done.", "info");
+      node.openCard?.();
+      node.scrollIntoView({ block: "center", behavior: reduced() ? "auto" : "smooth" });
+      node.classList.add("flash");
+      setTimeout(() => node.classList.remove("flash"), 1400);
+      node.querySelector(".card-hd")?.focus({ preventScroll: true });
+      if (check) runCheck(r);
+    }
+
+    function inputNode(c, ui, input, i, locked, onProblem) {
+      const id = `in-${c.id}-${i}`.replace(/[^\w-]/g, "_");
+      const err = el("span", { class: "err", role: "status" });
+      const hint = input.hint ? el("small", { text: input.hint }) : null;
+      const say = (text) => {
+        err.textContent = text || "";
+        err.hidden = !text;
+      };
+      if (input.kind === "secret") {
+        const box = el("input", { type: "password", class: "input mono", id, autocomplete: "off", spellcheck: "false", disabled: locked,
+          "aria-label": input.label, placeholder: cards.has(c.id, input.write) ? "Typed · kept in this page only" : null });
+        const check = () => {
+          const v = box.value.trim();
+          const p = problemOf(c, ui, input, i, box.value);
+          box.classList.toggle("bad", Boolean(v) && Boolean(p));
+          say(v ? p : null);
+          onProblem();
+        };
+        box.addEventListener("input", () => {
+          const v = box.value.trim();
+          cards.remember(c.id, input.write, v && matches(input.pattern, v) ? v : null);
+          check();
+        });
+        box.problem = () => problemOf(c, ui, input, i, box.value);
+        say(null);
+        return Object.assign(el("label", { class: "field", for: id }, el("span", { text: input.label }), box, hint, err), { problem: box.problem });
+      }
+      const now = valueOf(c, ui, i);
+      const set = (v, redraw) => {
+        ui.edits.set(i, v);
+        if (redraw) redrawCard(st.pinned.find((x) => x.card?.id === c.id));
+        else { say(problemOf(c, ui, input, i)); onProblem(); }
+      };
+      let node;
+      if (input.kind === "toggle") {
+        const box = el("input", { type: "checkbox", id, checked: Boolean(now), disabled: locked });
+        box.addEventListener("change", () => set(box.checked, true));
+        node = el("div", { class: "field" }, el("label", { class: "ap-tick", for: id }, box, el("span", { text: input.label })), hint);
+      } else if (input.kind === "multi") {
+        const picked = new Set(Array.isArray(now) ? now : []);
+        const boxes = (input.choices || []).map((ch, k) => {
+          const bid = `${id}-${k}`;
+          const box = el("input", { type: "checkbox", id: bid, checked: picked.has(ch), disabled: locked });
+          box.addEventListener("change", () => {
+            if (box.checked) picked.add(ch); else picked.delete(ch);
+            set((input.choices || []).filter((x) => picked.has(x)), true);
+          });
+          return el("label", { class: "ap-tick", for: bid }, box, el("code", { text: ch }));
+        });
+        node = el("div", { class: "field", role: "group", "aria-label": input.label }, el("span", { text: input.label }), boxes, hint, err);
+      } else if (input.kind === "choice") {
+        const select = el("select", { class: "input", id, disabled: locked },
+          now == null ? el("option", { value: "", text: "Choose…", selected: true }) : null,
+          (input.choices || []).map((ch) => el("option", { value: ch, text: ch, selected: String(now) === ch })));
+        select.addEventListener("change", () => set(select.value || null, true));
+        node = el("label", { class: "field", for: id }, el("span", { text: input.label }), select, hint, err);
+      } else {
+        const box = el("input", { type: input.kind === "number" ? "number" : "text", class: input.kind === "number" ? "input num" : "input mono", id,
+          value: now == null ? "" : String(now), autocomplete: "off", spellcheck: "false", disabled: locked });
+        box.addEventListener("input", () => { set(input.kind === "number" ? box.value : box.value.trim(), false); box.classList.toggle("bad", Boolean(problemOf(c, ui, input, i))); });
+        box.addEventListener("change", () => redrawCard(st.pinned.find((x) => x.card?.id === c.id)));
+        node = el("label", { class: "field", for: id }, el("span", { text: input.label }), box, hint, err);
+      }
+      node.problem = () => problemOf(c, ui, input, i);
+      say(locked ? null : node.problem());
+      return node;
+    }
+    const targetText = (t) => (t == null ? "—" : typeof t === "string" ? t : Object.entries(t).filter(([, v]) => v != null).map(([k, v]) => `${k} ${v}`).join(" · "));
+    // A card with nothing to fill in shows its writes as they stand.
+    function writesNode(c) {
+      if (isRelink(c)) {
+        return el("div", { class: "section" },
+          el("p", { class: "ap-empty", text: "Continue at Cloudflare opens its consent page for this space’s account. When you come back here, this card checks the token Cloudflare gave: its account, its scopes and when it expires." }),
+          diffBlock((c.writes || []).map((w) => ({ op: "note", text: `${w.title || w.action} · ${targetText(w.target)}` }))));
+      }
+      const lines = (c.writes || []).flatMap((w) => [
+        { op: "note", text: `${w.title || w.action} · ${targetText(w.target)}` },
+        ...(w.change == null ? [{ op: "note", text: "  filled in on this card" }]
+          : typeof w.change === "object" && !Array.isArray(w.change)
+            ? Object.entries(w.change).map(([k, v]) => ({ op: "add", text: k === "digest" ? "a value, by its digest" : `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}` }))
+            : [{ op: "add", text: JSON.stringify(w.change) }]),
+      ]);
+      return diffBlock(lines);
+    }
+    function checksNode(c, state) {
+      if (state === "checking") {
+        return el("ul", { class: "ck" }, el("li", {}, el("span", { class: "i run", "aria-hidden": "true", text: "…" }),
+          el("div", {}, el("b", { text: isRelink(c) ? "Cloudflare" : "Checking" }), el("small", { text: isRelink(c) ? "Reading the token Cloudflare gave…" : "Asking the provider with what you entered…" }))));
+      }
+      if (!Array.isArray(c.checks)) return el("p", { class: "ap-empty", text: "Not checked yet. Checks run on the server with what you entered, and nothing is stored until you approve." });
+      if (!c.checks.length) return el("p", { class: "ap-empty", text: "Nothing to check." });
+      return el("ul", { class: "ck" }, c.checks.map((k) => {
+        const [mark, tone] = MARK[k.status] || MARK.pending;
+        return el("li", {}, el("span", { class: `i ${tone}`, "aria-label": k.status, text: mark }),
+          el("div", {}, el("b", { text: k.label }), el("small", { text: k.text }), k.code ? el("code", { class: "rc", text: k.code }) : null));
+      }));
+    }
+    function stepsNode(c, state) {
+      const at = state === "applying" ? Number(c.outcome?.step ?? 0) : -1;
+      return el("ol", { class: "ap-steps" }, (c.steps || []).map((s, j) =>
+        el("li", { class: state === "done" || (at >= 0 && j < at) ? "d" : j === at ? "n" : null, text: s })));
+    }
+    function footNode(r, c, ui, state, blocked) {
+      const note = (text, cls = "note") => el("span", { class: cls, text });
+      const relinking = isRelink(c);
+      switch (state) {
+        case "checking":
+          return [el("span", { class: "ap-pk", text: relinking ? "Checking the token from Cloudflare…" : "Checking with the provider…" })];
+        case "draft":
+        case "failed": {
+          const again = state === "failed" || Array.isArray(c.checks);
+          if (relinking) {
+            return [note(state === "failed" ? "Go back to Cloudflare and choose this space’s account." : "Opens Cloudflare’s consent page. When you come back, this card checks the token it got."),
+              button("Discard", () => discard(r), { size: "sm" }),
+              Array.isArray(c.checks) ? button("Check again", () => runCheck(r), { size: "sm" }) : null,
+              button(state === "failed" ? "Try Cloudflare again" : "Continue at Cloudflare", () => relink(r), { variant: "primary", size: "sm", icon: "ext" })];
+          }
+          const check = button(again ? "Check again" : "Run checks", () => runCheck(r), { variant: "primary", size: "sm", disabled: blocked(), "data-act": "check" });
+          return [note(state === "failed" ? "Fix the field and check again. The provider’s answer stays on the card until then." : "Checks run before anyone can approve."),
+            button("Discard", () => discard(r), { size: "sm" }), check];
+        }
+        case "waiting":
+          return [note("Approve unlocks once the cards it waits for are done. Its checks run again then."),
+            button("Approve with passkey", null, { variant: "primary", size: "sm", icon: "key", disabled: true })];
+        case "ready": {
+          if (!c.may_approve) {
+            return [note(c.who === "operator" ? "Only an owner’s or an operator’s passkey approves this kind of card." : "Only the owner’s passkey approves this kind of card."),
+              button("Approve with passkey", null, { variant: "primary", size: "sm", icon: "key", disabled: true })];
+          }
+          const missing = inputs(c).some((i) => i.kind === "secret" && i.required && !cards.has(c.id, i.write));
+          const ok = button("Approve with passkey", () => approve(r), { variant: "primary", size: "sm", icon: "key", disabled: blocked() || missing, "data-act": "approve" });
+          return [note(missing ? "Type the secret again above: pigeon never stored it, and your passkey sends it once." : "Your passkey signs this card: the fields, the check results and the steps."),
+            button("Deny", () => deny(r), { variant: "danger", size: "sm" }), ok];
+        }
+        case "applying":
+          return [note("Applying. The result comes back to this card and to the timeline.")];
+        case "done":
+          return [note(c.outcome?.summary || "Done.")];
+        case "broken":
+          return [note(c.outcome?.error || c.outcome?.summary || "The apply failed.", "note bad-text")];
+        case "denied":
+          return [note("Denied. Nothing ran.")];
+        case "expired":
+          return [note("Expired before anyone approved it. Nothing ran.")];
+        default:
+          return [];
+      }
+    }
+    function cardNode(r) {
+      const c = r.card;
+      const ui = uiOf(c.id);
+      const state = shownState(c, ui);
+      const [tone, word] = CARD_STATE[state] || ["plain", stateWord(state)];
+      const waits = (c.waits || []).filter((w) => w.state !== "done");
+      const pillText = state === "waiting" && waits.length ? `Waits for ${waits.length}` : state === "ready" && !c.may_approve ? (c.who === "owner" ? "Needs the owner" : "Needs an operator") : word;
+      const key = r.id;
+      const detId = `det-${String(c.id).replace(/[^\w-]/g, "_")}`;
+      const asked = c.asked || {};
+      const meta = [
+        !scope && c.space ? el("span", { text: spaceTitle(c.space) }) : null,
+        asked.by ? el("span", { text: `asked by ${asked.via === "agent" ? `agent ${asked.by}` : asked.by}` }) : null,
+        c.created_ms ? el("span", { text: `${hm(c.created_ms)} UTC` }) : null,
+        el("span", { text: WHO[c.who] || c.who }),
+      ];
+      const hd = el("button", { type: "button", class: "card-hd", "aria-expanded": String(open.has(key)), "aria-controls": detId },
+        el("span", { class: "card-t" }, el("span", { class: "k", text: c.label || cards?.KINDS[c.kind] || c.kind }), c.title),
+        pill(pillText, tone), el("span", { class: "card-meta" }, meta));
+      const node = el("div", { class: `card g-${cardGroup(r)}${state === "applying" ? " live" : ""}`, "data-id": r.id, "data-card": c.id, id: `card-${c.id}` }, hd);
+      const detail = () => {
+        const locked = LOCKED.has(state);
+        let foot;
+        const fields = [];
+        const blocked = () => fields.some((f) => f.problem() !== null);
+        const onProblem = () => {
+          const b = foot?.querySelector("[data-act]");
+          if (!b) return;
+          const missing = b.dataset.act === "approve" && inputs(c).some((i) => i.kind === "secret" && i.required && !cards.has(c.id, i.write));
+          b.disabled = blocked() || missing;
+        };
+        const list = inputs(c).map((input, i) => {
+          // A secret is asked for while it can still be sent: before checks, and at approve.
+          if (input.kind === "secret" && locked) return null;
+          const f = inputNode(c, ui, input, i, locked, onProblem);
+          fields.push(f);
+          return f;
+        });
+        foot = el("div", { class: "ap-foot" }, footNode(r, c, ui, state, blocked));
+        const factsList = [
+          ["Space", spaceTitle(c.space)],
+          ["Approves", WHO[c.who] || c.who],
+          ["Write", (c.writes || []).map((w) => w.action).join(", ")],
+          ["Asked", [c.created_ms ? `${hm(c.created_ms)} UTC, ${short(c.created_ms)}` : null, asked.from].filter(Boolean).join(" · ") || "—"],
+          c.expires_ms && CARD_STATE[c.state] && cards?.open(c.state) ? ["Expires", `${short(c.expires_ms)}`] : null,
+        ].filter(Boolean);
+        return el("div", { class: "det ap", id: detId },
+          c.why ? el("p", { class: "ap-why", text: c.why }) : null,
+          waits.length ? el("div", { class: "ap-waits" }, "Waits for ", waits.map((w, k) => [k ? " and " : "",
+            el("a", { href: `#card-${w.id}`, text: w.title, on: { click: (e) => { e.preventDefault(); jump(w.id); } } }),
+            ` (${(CARD_STATE[w.state]?.[1] || stateWord(w.state)).toLowerCase()})`])) : null,
+          el("div", { class: "ap-cols" },
+            el("div", {}, el("div", { class: "ap-h", text: list.some(Boolean) ? "Fields" : "Writes" }), list.some(Boolean) ? list : writesNode(c)),
+            el("div", {}, el("div", { class: "ap-h", text: "Checks" }), checksNode(c, state),
+              el("div", { class: "ap-h", text: state === "done" ? "What ran" : "On approval, pigeon runs" }), stepsNode(c, state))),
+          el("dl", { class: "tl-facts" }, factsList.map(([k, v]) => el("div", { class: String(v).length > 40 ? "wide" : null }, el("dt", { text: k }), el("dd", { text: String(v) })))),
+          ui.err ? el("p", { class: "bad-text", role: "alert", text: ui.err }) : null,
+          foot);
+      };
+      const set = (o) => {
+        if (o) open.add(key); else open.delete(key);
+        node.classList.toggle("open", o);
+        hd.setAttribute("aria-expanded", String(o));
+        node.querySelector(":scope > .det")?.remove();
+        if (o) node.append(detail());
+      };
+      node.openCard = () => set(true);
+      hd.addEventListener("click", () => set(!open.has(key)));
+      if (open.has(key)) set(true);
+      return node;
+    }
+
     // ---- Actions: the one confirm dialog, then the one write path.
     const DANGER = new Set(["approval-deny", "run-stop", "land-cancel", "site-rollback"]);
     const EFFECT = {
@@ -279,7 +710,18 @@
       "site-rollback": "The site serves this release again, now. The newer release is kept.",
       "data-ingest-plan": "Plans the next run. It waits for your approval before anything runs.",
     };
-    function act(r, a, item) {
+    // The one-click actions (A7); any other row action is proposed as a card.
+    const ONE_CLICK = new Set(["approval-approve", "approval-deny", "land-approve", "run-stop", "land-cancel", "site-rollback", "site-deploy"]);
+    async function act(r, a, item) {
+      if (!ONE_CLICK.has(a.action) && cards) {
+        try {
+          const c = await cards.propose({ space: r.instance, title: `${a.label || stateWord(a.action)}: ${r.title}`, why: EFFECT[a.action] || null,
+            writes: [{ action: a.action, target: a.target, change: a.change ?? null }], from: "Home" });
+          return cards.show(c);
+        } catch (err) {
+          return toast(err.message || String(err), "bad");
+        }
+      }
       const target = typeof a.target === "string" ? a.target : JSON.stringify(a.target ?? null);
       const approving = a.action === "approval-approve" || a.action === "land-approve";
       const label = a.label || stateWord(a.action);
@@ -601,6 +1043,15 @@
       node.querySelector("button")?.focus({ preventScroll: true });
     }
 
+    if (cards) {
+      const stop = cards.watch((card) => {
+        if (ctx.signal.aborted || !card) return;
+        if (st.pinned.some((r) => r.card?.id === card.id)) setCard(card);
+        // A card done may let another go on: read them again.
+        if (["done", "broken"].includes(card.state)) setTimeout(() => { if (!ctx.signal.aborted) loadList(); }, 300);
+      });
+      ctx.signal.addEventListener("abort", stop);
+    }
     drawNeeds();
     drawKeys();
     drawRange();

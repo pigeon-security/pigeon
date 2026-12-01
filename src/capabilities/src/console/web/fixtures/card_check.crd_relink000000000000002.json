@@ -1,0 +1,31 @@
+[
+  [
+    {
+      "id": "account",
+      "label": "Account",
+      "status": "fail",
+      "text": "Cloudflare returned a token for a personal account, not the linked one. Choose 45017763…5145 on Cloudflare's page.",
+      "code": "account_mismatch · got 9c1e0b…77"
+    }
+  ],
+  [
+    {
+      "id": "account",
+      "label": "Account",
+      "status": "ok",
+      "text": "45017763d00a05ee9ff3aaaa15f05145, the linked one."
+    },
+    {
+      "id": "scopes",
+      "label": "Scopes",
+      "status": "ok",
+      "text": "All five, including Workers Containers Write."
+    },
+    {
+      "id": "expiry",
+      "label": "Expiry",
+      "status": "ok",
+      "text": "None set; credentials_expiry watches it."
+    }
+  ]
+]

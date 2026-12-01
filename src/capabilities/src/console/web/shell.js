@@ -63,13 +63,21 @@
     "secrets_list", "credentials_expiry", "app_proxy_tokens", "app_people", "architecture_describe", "architecture_draw",
     "ai_agents_models", "ai_agents_config",
     // The timeline and the settings sheet (docs/plans/console-timeline.md).
-    "timeline_list", "timeline_summary", "app_area_plan", "app_email_forward_plan", "app_site_footer"]);
-  const WRITES = Object.freeze(["approval-approve", "approval-deny", "land-approve", "run-stop",
-    "instance-put", "shared-sites-admit", "shared-sites-convert", "linked-unlink", "site-deploy", "site-rollback", "visitor-invite", "visitor-revoke",
+    "timeline_list", "timeline_summary", "app_area_plan", "app_email_forward_plan", "app_site_footer",
+    // Cards on Home (docs/plans/console-approvals-home.md).
+    "app_cards"]);
+  // The write path sends only the one-click actions (A7 of docs/plans/console-approvals-home.md)
+  // and the approval of a card.
+  const WRITES = Object.freeze(["approval-approve", "approval-deny", "land-approve", "card-approve", "run-stop",
+    "land-cancel", "site-deploy", "site-rollback", "digitalocean-droplet-start", "digitalocean-droplet-cancel"]);
+  // Every other change is a card's write (A1): proposed with cards.propose, checked on the server
+  // and approved once, on Home. The write path never sends one of these alone.
+  const CARD_WRITES = Object.freeze(["instance-put", "linked-relink", "shared-sites-admit", "shared-sites-convert", "linked-unlink",
+    "visitor-invite", "visitor-revoke",
     // Access and Platform.
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",
-    "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set", "digitalocean-droplet-start", "digitalocean-droplet-cancel",
-    "data-ingest-plan", "land-cancel"]);
+    "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set",
+    "data-ingest-plan"]);
 
   // The open drawer's declared names: only from an answer op("capability_options") returned.
   const served = new WeakSet();
@@ -530,8 +538,11 @@
     for (const v of named) {
       if (data == null && typeof v === "string" && /^[\w-]+$/.test(v)) data = await read(`${name}.${v}`).catch(() => null);
     }
+    // Cards come from the simulated store, which starts as fixtures/app_cards.json.
+    if (name === "app_cards") return [...(await fxStore()).values()].filter((c) => !args?.space || c.space === args.space).map(fxClone);
     data ??= await read(name);
     if (data && typeof data === "object" && typeof data._recorded_ms === "number") data = shiftTimes(data, Date.now() - data._recorded_ms);
+    if (name === "timeline_list") data = await fixturePinned(data);
     if (forView && fixtureState === "empty") data = emptied(data);
     return data;
   }
@@ -554,6 +565,16 @@
     const body = { target, change: change ?? null };
     if (FIXTURES) {
       const on = typeof target === "string" ? target : Object.values(target || {}).join(" / ");
+      if (action === "card-approve") {
+        await new Promise((r) => setTimeout(r, 250));
+        onSummary?.(`Recorded: approve the card ${on}.`);
+        await new Promise((r) => setTimeout(r, 450));
+        const card = await fixtureApprove(target);
+        const shows = card.writes.map((w) => w.action).find((a) => REVEALS.has(a));
+        const res = shows ? await fetch(new URL(`${FIXTURES}write.${shows}.json`, location.href)).catch(() => null) : null;
+        const recorded = res?.ok ? await res.json().catch(() => ({})) : {};
+        return { message: `Approved: ${card.title} (fixture; nothing was sent).`, ...recorded, card };
+      }
       await new Promise((r) => setTimeout(r, 250));
       onSummary?.(`Recorded: ${action} on ${on}.`);
       await new Promise((r) => setTimeout(r, 450));
@@ -581,6 +602,331 @@
     return post("finish", { ...body, challenge_id: begin.challenge_id, ...assertion });
   }
 
+  // ---- Cards (docs/plans/console-approvals-home.md): every change that is not one click is a
+  // card on Home. propose, update, check and discard are same-origin JSON POSTs to
+  // /console/card/<route>, each answering the card as it now stands; approving is the write
+  // card-approve, through ConfirmDialog and the passkey. A secret the person types is kept only
+  // in this page's memory, by card and write index, sent to check and again at approve, and
+  // forgotten once approved or discarded: never in storage, the URL or a log.
+  const CARD_ROUTES = Object.freeze(["propose", "update", "check", "discard"]);
+  const CARD_OPEN = new Set(["draft", "failed", "waiting", "ready", "applying"]);
+  const CARD_KINDS = { credential: "Credential", link: "Cloudflare link", record: "Record change", plan: "Plan",
+    ingest: "Ingest run", access: "Access", setting: "Platform setting" };
+  const STATE_WORDS = { draft: "draft", failed: "check failed", waiting: "waiting", ready: "ready for a passkey", applying: "applying" };
+  const secretsBy = new Map();
+  const cardWatchers = new Set();
+  let cardLists = new Map();
+  // The card Home opens to next: { id, check } (after a proposal, or back from Cloudflare at
+  // /app/<instance>#card-<id>).
+  let cardFocus = null;
+  {
+    const at = location.hash.match(/#card-([\w-]+)$/);
+    if (at) {
+      cardFocus = { id: at[1], check: true };
+      history.replaceState(null, "", location.pathname + location.search + (FIXTURES ? location.hash.slice(0, at.index) : ""));
+    }
+  }
+  function cardsChanged(card) {
+    cardLists = new Map();
+    for (const fn of cardWatchers) { try { fn(card || null); } catch { /* A watcher's own problem. */ } }
+  }
+  async function cardPost(route, body) {
+    if (!CARD_ROUTES.includes(route)) throw new Error(`Unknown card route: ${route}`);
+    if (FIXTURES) return fixtureCard(route, body);
+    const res = await fetch(`/console/card/${route}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 401) signIn();
+    if (!res.ok || json.error) throw new Error(json.error || `The platform answered ${res.status}.`);
+    return json;
+  }
+  const answered = (json) => {
+    if (!json?.card?.id) throw new Error("The platform answered no card.");
+    cardsChanged(json.card);
+    return json.card;
+  };
+  const secretValues = (id) => {
+    const mem = secretsBy.get(id);
+    return mem?.size ? Object.fromEntries([...mem].map(([i, value]) => [String(i), { value }])) : null;
+  };
+  // A write a card may hold, as the console names it: { action, target, change|null }.
+  function cardWrite(w) {
+    if (!CARD_WRITES.includes(w?.action)) throw new Error(`The console cannot propose the write ${w?.action}.`);
+    return { action: w.action, target: w.target, change: w.change ?? null };
+  }
+  const sameTarget = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  // The open card already proposed for these writes, as Change… twice opens one card. A record
+  // change also matches by title, as one space has many.
+  function findCard(list, { space, writes, title }) {
+    return (list || []).find((c) => c && CARD_OPEN.has(c.state) && c.space === space && c.writes?.length === writes.length
+      && c.writes.every((w, i) => w.action === writes[i].action && sameTarget(w.target, writes[i].target))
+      && (writes[0]?.action !== "instance-put" || !title || c.title === title)) || null;
+  }
+  function cardsFor(space) {
+    const key = space || "";
+    if (!cardLists.has(key)) {
+      const load = op("app_cards", space ? { space } : {}).then((v) => (Array.isArray(v) ? v : []));
+      cardLists.set(key, load);
+      load.catch(() => cardLists.delete(key));
+    }
+    return cardLists.get(key);
+  }
+  // Home, scrolled to the card and open; `check` runs its checks there.
+  function showCard(card, { check = false } = {}) {
+    cardFocus = { id: card.id, check };
+    if (current) current.key = null;
+    sheetBack = null;
+    nav({ instance: card.space || null });
+  }
+  const cards = Object.freeze({
+    KINDS: CARD_KINDS,
+    open: (state) => CARD_OPEN.has(state),
+    list: (space) => cardsFor(space),
+    find: findCard,
+    async propose({ space, kind, title, why, writes, waits, from }) {
+      const body = { space, writes: writes.map(cardWrite) };
+      if (kind) body.kind = kind;
+      if (title) body.title = title;
+      if (why) body.why = why;
+      if (waits?.length) body.waits = waits;
+      if (from) body.from = from;
+      return answered(await cardPost("propose", body));
+    },
+    async update(id, writes) {
+      return answered(await cardPost("update", { id, writes: writes.map(cardWrite) }));
+    },
+    async check(id) {
+      const values = secretValues(id);
+      return answered(await cardPost("check", values ? { id, values } : { id }));
+    },
+    async discard(id) {
+      await cardPost("discard", { id });
+      secretsBy.delete(id);
+      cardsChanged({ id, state: "discarded" });
+    },
+    // A secret typed into a card: in this page's memory only.
+    remember(id, index, value) {
+      if (!secretsBy.has(id)) secretsBy.set(id, new Map());
+      if (value) secretsBy.get(id).set(index, value);
+      else secretsBy.get(id).delete(index);
+    },
+    has: (id, index) => Boolean(secretsBy.get(id)?.has(index)),
+    // Approve: the card's digest under the passkey, the secrets again (their digest at begin).
+    approve(card, { onDone } = {}) {
+      const values = secretValues(card.id);
+      const targetText = (t) => (typeof t === "string" ? t : Object.values(t || {}).filter((v) => v != null).join(" / "));
+      return confirm({
+        title: `Approve: ${card.title}`,
+        target: [[card.label || "Card", card.title], ["Space", code(card.space)], ["Card", code(card.id)]],
+        diff: (card.writes || []).map((w) => ({ op: "add", text: `${w.action} on ${targetText(w.target)}` })),
+        effect: "Your passkey signs this card: its writes, the check results and the steps. pigeon makes the writes in order, now, as you.",
+        action: "card-approve", id: card.id, change: values ? { values } : {},
+        prepare: values ? async () => {
+          const begin = {};
+          for (const [i, v] of Object.entries(values)) begin[i] = { digest: await sha256(v.value) };
+          return { begin: { values: begin } };
+        } : null,
+        confirmLabel: "Approve with passkey",
+        onDone: (done) => {
+          secretsBy.delete(card.id);
+          if (done?.card?.id) cardsChanged(done.card);
+          onDone?.(done);
+        },
+      });
+    },
+    // Continue at Cloudflare: the relink's consent page, which comes back to
+    // /app/<instance>#card-<id>.
+    async relink(card) {
+      const instance = card.writes?.find((w) => w.action === "linked-relink")?.target || card.space;
+      if (FIXTURES) return null;
+      const passkey = window.pigeonPasskey;
+      if (!passkey) throw new Error("Linking is not available on this page.");
+      const begin = await passkey.post("/linked/begin", { instance, card: card.id });
+      if (!begin?.url) throw new Error("Cloudflare’s page didn’t answer.");
+      location.assign(begin.url);
+      return begin;
+    },
+    show: showCard,
+    // The card Home should open now, once.
+    take() { const f = cardFocus; cardFocus = null; return f; },
+    watch(fn) { cardWatchers.add(fn); return () => cardWatchers.delete(fn); },
+    // Change… (or Relink…, Enable…, Add…): proposes the writes (a list, or a function that
+    // answers one when clicked), or opens the card already open for them, which the note beside
+    // it names ("On Home: draft"). `match` names the writes when they are only known on click.
+    control({ space, writes, title, kind, why, from, label = "Change…", match, variant, size = "sm", disabled = false }) {
+      const known = match || (Array.isArray(writes) ? writes : null);
+      let existing = null;
+      const note = el("span", { class: "oncard", hidden: true });
+      const btn = button(label, async () => {
+        if (existing) return showCard(existing);
+        btn.disabled = true;
+        try {
+          const list = typeof writes === "function" ? await writes() : writes;
+          if (!list) return;
+          const card = await cards.propose({ space, kind, title, why, writes: list, from });
+          toast(card.state === "draft" ? "A draft card is on Home." : "The card is on Home.");
+          showCard(card);
+        } catch (err) {
+          toast(err.message || String(err), "bad");
+        } finally {
+          btn.disabled = disabled;
+        }
+      }, { size, variant, disabled });
+      if (known && space) {
+        cardsFor(space).then((list) => {
+          existing = findCard(list, { space, writes: known, title });
+          if (!existing) return;
+          const link = el("a", { href: href({ instance: space }), text: STATE_WORDS[existing.state] || existing.state });
+          link.addEventListener("click", (e) => {
+            if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            showCard(existing);
+          });
+          note.replaceChildren("On Home: ", link);
+          note.hidden = false;
+          btn.lastChild.textContent = "Open card";
+        }, () => {});
+      }
+      return el("span", { class: "change" }, btn, note);
+    },
+  });
+
+  // ---- Cards in fixture mode: fixtures/app_cards.json stands for the platform's store.
+  // Propose, update, check, discard and approve are simulated; a check answers
+  // fixtures/card_check.<id>.json (a list of checks per attempt, the last repeating), else passes.
+  let fxCards = null;
+  const fxTries = new Map();
+  async function fxStore() {
+    if (!fxCards) {
+      const res = await fetch(new URL(`${FIXTURES}app_cards.json`, location.href));
+      const list = res.ok ? await res.json().catch(() => []) : [];
+      fxCards = new Map((Array.isArray(list) ? list : []).map((c) => [c.id, c]));
+    }
+    return fxCards;
+  }
+  const fxClone = (v) => JSON.parse(JSON.stringify(v));
+  const fxGet = (o, path) => path.split(".").reduce((x, k) => (x == null ? undefined : x[k]), o);
+  function fxKind(writes) {
+    const a = writes.map((w) => w.action);
+    if (a.includes("linked-relink") || a.includes("linked-unlink")) return "link";
+    if (a.some((x) => /key-set|token-set|secret-set|compute|register/.test(x))) return "credential";
+    if (a.includes("data-ingest-plan")) return "ingest";
+    if (a.some((x) => /^(token|invite|passkey|person|member|user|app-|visitor)/.test(x))) return "access";
+    if (a.some((x) => /^(model|agents|apple)/.test(x))) return "setting";
+    return "record";
+  }
+  const fxSecret = (w) => /key-set|token-set|secret-set/.test(w.action) && w.change == null;
+  function fxView(store, c) {
+    c.waits = (c.waits || []).map((w) => ({ ...w, state: store.get(w.id)?.state || "done" }));
+    return fxClone(c);
+  }
+  async function fixtureCard(route, body) {
+    const store = await fxStore();
+    await new Promise((r) => setTimeout(r, route === "check" ? 700 : 250));
+    if (route === "propose") {
+      const writes = body.writes;
+      const open = findCard([...store.values()], { space: body.space, writes, title: body.title });
+      if (open) return { card: fxView(store, open) };
+      const kind = body.kind || fxKind(writes);
+      const id = `crd_fx${Date.now().toString(36)}${store.size}`;
+      const card = {
+        id, space: body.space, kind, label: CARD_KINDS[kind] || kind,
+        title: body.title || writes.map((w) => w.action).join(", "),
+        why: body.why || "Proposed from the console. Run its checks; nobody can approve it before then.",
+        asked: { by: person, via: "settings", ...(body.from ? { from: body.from } : {}) },
+        state: "draft", who: kind === "ingest" || kind === "plan" ? "operator" : "owner", may_approve: false,
+        writes: writes.map((w) => ({ ...w, title: w.action })),
+        inputs: writes.flatMap((w, i) => (fxSecret(w) ? [{ write: i, kind: "secret", path: "value", label: "Value", hint: "Typed here, checked, then sent again with your passkey. Never stored before then.", required: true, value: null }] : [])),
+        checks: null, steps: writes.map((w) => `Make ${w.action} on ${typeof w.target === "string" ? w.target : Object.values(w.target || {}).join(" / ")}`),
+        waits: (body.waits || []).map((w) => ({ id: w, title: store.get(w)?.title || w, state: store.get(w)?.state || "done" })),
+        outcome: null, created_ms: Date.now(), expires_ms: Date.now() + 7 * 864e5,
+      };
+      store.set(id, card);
+      return { card: fxView(store, card) };
+    }
+    const card = store.get(body.id);
+    if (!card) throw new Error("No such card (fixture).");
+    if (route === "discard") { store.delete(body.id); return { ok: true }; }
+    if (route === "update") {
+      card.writes = body.writes.map((w, i) => ({ ...w, title: card.writes[i]?.title || w.action }));
+      for (const input of card.inputs) {
+        if (input.kind === "secret") continue;
+        const change = card.writes[input.write]?.change;
+        let v = change == null ? undefined : fxGet(change, input.path);
+        if (v === undefined && typeof change?.record === "string") { try { v = fxGet(JSON.parse(change.record), input.path); } catch { v = undefined; } }
+        if (v !== undefined) input.value = v;
+      }
+      Object.assign(card, { checks: null, state: "draft", may_approve: false });
+      return { card: fxView(store, card) };
+    }
+    if (route === "check") {
+      const n = fxTries.get(card.id) || 0;
+      fxTries.set(card.id, n + 1);
+      let checks = null;
+      try {
+        const res = await fetch(new URL(`${FIXTURES}card_check.${card.id}.json`, location.href));
+        const tries = res.ok ? await res.json() : null;
+        if (Array.isArray(tries) && tries.length) checks = tries[Math.min(n, tries.length - 1)];
+      } catch { checks = null; }
+      const missing = card.inputs.filter((i) => i.kind === "secret" && i.required && !body.values?.[String(i.write)]?.value);
+      if (missing.length) checks = missing.map((i) => ({ id: "value", label: i.label, status: "fail", text: "Nothing was typed." }));
+      checks ??= [{ id: "check", label: "Check", status: "ok", text: "The write’s own check passed (fixture; nothing was sent)." }];
+      card.checks = checks;
+      const waiting = (card.waits || []).some((w) => (store.get(w.id)?.state || "done") !== "done");
+      card.state = checks.some((c) => c.status === "fail") ? "failed" : waiting ? "waiting" : "ready";
+      card.may_approve = card.state === "ready";
+      return { card: fxView(store, card) };
+    }
+    throw new Error(`No card route ${route}.`);
+  }
+  // Approve in fixture mode: applying, a step at a time, then done; a card that waited on it
+  // moves on.
+  async function fixtureApprove(id) {
+    const store = await fxStore();
+    const card = store.get(id);
+    if (!card) throw new Error("No such card (fixture).");
+    Object.assign(card, { state: "applying", may_approve: false, outcome: { status: "applying", step: 0, summary: null, error: null, finished_ms: null } });
+    const tick = () => {
+      if (!store.has(id)) return;
+      card.outcome.step += 1;
+      if (card.outcome.step < card.steps.length) {
+        cardsChanged(fxView(store, card));
+        setTimeout(tick, 700);
+        return;
+      }
+      Object.assign(card, { state: "done", outcome: { status: "done", summary: "Applied (fixture; nothing was sent).", error: null, finished_ms: Date.now() } });
+      for (const other of store.values()) {
+        if (!other.waits?.some((w) => w.id === id)) continue;
+        fxView(store, other);
+        if (other.state === "waiting" && other.waits.every((w) => w.state === "done")) {
+          other.checks = (other.checks || []).map((c) => (c.status === "pending" ? { ...c, status: "ok", text: `Checked again once “${card.title}” was done.` } : c));
+          Object.assign(other, { state: "ready", may_approve: true });
+        }
+      }
+      cardsChanged(fxView(store, card));
+    };
+    setTimeout(tick, 700);
+    return fxView(store, card);
+  }
+  // timeline_list's pinned cards, as the simulated store has them now; a card proposed here
+  // joins them.
+  async function fixturePinned(data) {
+    if (!data || !Array.isArray(data.pinned)) return data;
+    const store = await fxStore();
+    const pinned = data.pinned.filter((r) => !r.card || store.has(r.card.id))
+      .map((r) => (r.card ? { ...r, card: fxView(store, store.get(r.card.id)) } : r));
+    const shown = new Set(pinned.filter((r) => r.card).map((r) => r.card.id));
+    for (const c of store.values()) {
+      if (shown.has(c.id) || !CARD_OPEN.has(c.state)) continue;
+      pinned.unshift({ id: `approval:${c.id}`, group: c.kind === "credential" || c.kind === "ingest" ? "data" : "platform", kind: "approval",
+        instance: c.space, title: c.title, subtitle: c.label, state: "pending", tone: "warn", started_ms: c.created_ms, ended_ms: null,
+        at_ms: c.created_ms, usd: null, by: c.asked?.by || null, facts: [], children: [], approved_by: null, actions: [],
+        links: { approval: c.id }, card: fxView(store, c) });
+    }
+    return { ...data, pinned };
+  }
+
   // ---- Routes. In fixture mode the route lives in the hash, so a static server can serve it.
   // <base>: All spaces. <base>/<instance>: one space's timeline. <base>/<instance>/settings/<tab>:
   // the settings sheet over it. <base>/<instance>/<area>/<view>: an area's page, as before.
@@ -593,7 +939,7 @@
   const retired = (area, view) => RETIRED.some(([a, v]) => a === area && (v === null || v === view));
   const SETTINGS = "settings";
   function parseRoute() {
-    const raw = FIXTURES ? location.hash.replace(/^#\/?/, "") : location.pathname.slice(base.length);
+    const raw = FIXTURES ? location.hash.replace(/^#\/?/, "").replace(/#.*$/, "") : location.pathname.slice(base.length);
     const [instance, area, view] = raw.split("/").filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return ""; } });
     if (!area || retired(area, view)) return { page: "timeline", instance: instance || null, area: null, view: null, retired: Boolean(area) };
     if (area === SETTINGS) return { page: SETTINGS, instance, tab: view || null, area: null, view: null };
@@ -830,7 +1176,10 @@
   // The timeline reports what it pinned: pending approvals per space.
   function setWaiting(scope, pinned) {
     const counts = new Map();
-    for (const r of pinned || []) if (r?.kind === "approval") counts.set(r.instance, (counts.get(r.instance) || 0) + 1);
+    // A card counts when it is ready for this person's passkey; another approval, always.
+    for (const r of pinned || []) {
+      if (r?.card ? r.card.state === "ready" && r.card.may_approve : r?.kind === "approval") counts.set(r.instance, (counts.get(r.instance) || 0) + 1);
+    }
     if (!scope) waitingBy.clear();
     else waitingBy.delete(scope);
     for (const [id, n] of counts) waitingBy.set(id, n);
@@ -1273,6 +1622,7 @@
     register, op: (name, args) => op(name, args), el, icon, pill, tag, code, button, facts, segmented, input, field,
     panel, strip, bar, meter, diffBlock, dataTable, toast, dialog, confirm, sha256, showOnce, copyField, href,
     mailFrame, saveFile, allowDeclared, page, lib, svg,
+    cards,
     get fixtures() { return Boolean(FIXTURES); },
   });
 

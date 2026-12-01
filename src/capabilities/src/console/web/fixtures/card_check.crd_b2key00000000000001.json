@@ -1,0 +1,28 @@
+[
+  [
+    {
+      "id": "format",
+      "label": "Format",
+      "status": "ok",
+      "text": "KEY_ID:APPLICATION_KEY."
+    },
+    {
+      "id": "authorize",
+      "label": "b2_authorize_account",
+      "status": "ok",
+      "text": "200 · region ca-east-006 · listBuckets, listFiles, readFiles."
+    },
+    {
+      "id": "read-prefix",
+      "label": "Read the approved bucket prefix",
+      "status": "ok",
+      "text": "b2_list_file_names returned 2019/01/IMG_0001.heic (2.1 MB)."
+    },
+    {
+      "id": "owning",
+      "label": "Owning account",
+      "status": "ok",
+      "text": "The slot is in dawnajones's Secrets Store; the link has Secrets Store Write."
+    }
+  ]
+]

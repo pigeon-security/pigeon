@@ -1,0 +1,22 @@
+[
+  [
+    {
+      "id": "record",
+      "label": "Record",
+      "status": "ok",
+      "text": "The record validates, and the options have no problem."
+    },
+    {
+      "id": "tools",
+      "label": "Tools served",
+      "status": "ok",
+      "text": "dawnajones serves every picked tool at its pinned version."
+    },
+    {
+      "id": "read-only",
+      "label": "Read-only",
+      "status": "ok",
+      "text": "Every picked tool only reads."
+    }
+  ]
+]
