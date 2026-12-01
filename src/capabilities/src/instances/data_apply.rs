@@ -193,7 +193,9 @@ pub async fn observe(
                 .map(str::to_string);
         }
     }
-    if !crate::data_store::inline(instance) {
+    if !crate::data_store::inline(instance)
+        && instance.account != crate::instances::record::AccountRef::Home
+    {
         let catalog = datastore::catalog_name(&name);
         seen.catalog = find_database(token, a, &catalog).await?;
         if let Some(db) = &seen.catalog {
@@ -449,7 +451,9 @@ pub async fn run(
     let (t, acc) = (a.token, a.account_id);
     let name = crate::data_store::store_name(instance);
     let catalog = datastore::catalog_name(&name);
-    let standalone = !crate::data_store::inline(instance);
+    let home = instance.account == crate::instances::record::AccountRef::Home;
+    let inline = crate::data_store::inline(instance);
+    let standalone = !inline && !home;
     let mut database = None;
     let mut catalog_database = None;
     let mut done = Vec::new();
@@ -492,7 +496,11 @@ pub async fn run(
                 let (found, available): (_, Vec<_>) = if database_name == &name {
                     (
                         &mut database,
-                        datastore::main_migrations(standalone).collect(),
+                        if home && !inline {
+                            datastore::MIGRATIONS.iter().collect()
+                        } else {
+                            datastore::main_migrations(standalone).collect()
+                        },
                     )
                 } else if standalone && database_name == &catalog {
                     (
@@ -605,14 +613,20 @@ pub async fn run(
                     .built
                     .filter(|b| &b.digest == artifact)
                     .ok_or_else(|| bad("the approved build is no longer the newest: plan again"))?;
-                if name != database_name || catalog_name.as_deref() != Some(catalog.as_str()) {
+                if name != database_name
+                    || catalog_name.as_deref() != standalone.then_some(catalog.as_str())
+                {
                     return Err(bad(
                         "the approved Data Worker database bindings changed: plan again",
                     ));
                 }
                 let db = database_id(t, acc, database_name, &mut database).await?;
-                let catalog_id = database_id(t, acc, &catalog, &mut catalog_database).await?;
-                if db == catalog_id {
+                let catalog_id = if standalone {
+                    Some(database_id(t, acc, &catalog, &mut catalog_database).await?)
+                } else {
+                    None
+                };
+                if catalog_id.as_ref() == Some(&db) {
                     return Err(bad(
                         "the Data Worker needs separate main and catalog databases",
                     ));
@@ -651,7 +665,7 @@ pub async fn run(
                     built,
                     &db,
                     UploadOptions {
-                        catalog_id: &catalog_id,
+                        catalog_id: catalog_id.as_deref(),
                         backup: backup.is_some(),
                         ingest_runtime: ingest_runtime.as_ref(),
                         publisher: publisher.as_ref(),
@@ -1219,7 +1233,7 @@ const INLINE_MAIN: &str = "worker.js";
 const INLINE_SITE: &str = "site.js";
 
 struct UploadOptions<'a> {
-    catalog_id: &'a str,
+    catalog_id: Option<&'a str>,
     backup: bool,
     ingest_runtime: Option<&'a pigeon_ingest::container_job::Runtime>,
     publisher: Option<&'a super::data_publisher::Publisher>,
@@ -1271,7 +1285,7 @@ async fn upload(
         instance: &instance.id,
         bucket: name,
         database_id,
-        catalog_id: Some(catalog_id),
+        catalog_id,
         data_key: &key,
         mail_import: crate::data_store::mail_import_enabled(instance),
         backup: settings

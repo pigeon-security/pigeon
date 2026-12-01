@@ -459,17 +459,22 @@ pub fn data_parts(
     }
     // Legacy 0010 already created all authoritative archive deletion tables. Avoid
     // allocating even a migration marker in an existing full primary database.
+    let home = instance.account == super::record::AccountRef::Home;
     let needs_archive_state = !inline
         && !seen
             .applied
             .iter()
             .any(|id| id == pigeon_ingest::archive_delete::MIGRATION);
-    steps.push(migration_step(
-        &name,
-        &seen.applied,
-        datastore::main_migrations(needs_archive_state),
-    ));
-    let catalog = (!inline).then(|| datastore::catalog_name(&name));
+    steps.push(if home && !inline {
+        migration_step(&name, &seen.applied, datastore::MIGRATIONS.iter())
+    } else {
+        migration_step(
+            &name,
+            &seen.applied,
+            datastore::main_migrations(needs_archive_state),
+        )
+    });
+    let catalog = (!inline && !home).then(|| datastore::catalog_name(&name));
     if let Some(catalog) = &catalog {
         steps.push(
             match (seen.catalog.is_some(), ledger.databases.contains(catalog)) {
@@ -582,9 +587,13 @@ pub fn data_parts(
                 mail_import,
                 mail_import_audit.as_deref(),
             );
-            let module = pigeon_core::oauth::hash(
-                &json!({ "data_worker": module, "catalog": catalog }).to_string(),
-            );
+            let module = if let Some(catalog) = &catalog {
+                pigeon_core::oauth::hash(
+                    &json!({ "data_worker": module, "catalog": catalog }).to_string(),
+                )
+            } else {
+                module
+            };
             let module = if let Some(publisher) = publisher {
                 pigeon_core::oauth::hash(
                     &json!({ "data_worker": module, "multipart_publisher": publisher }).to_string(),
@@ -666,8 +675,8 @@ pub fn data_parts(
                 (false, _) => upload(false),
                 (true, Some(d))
                     if d == module
-                        && seen.catalog.is_some()
-                        && seen.catalog == seen.bound_catalog
+                        && (catalog.is_none()
+                            || (seen.catalog.is_some() && seen.catalog == seen.bound_catalog))
                         && (ingest_runtime.is_none() || seen.ingest_container) =>
                 {
                     Step::Ok {
