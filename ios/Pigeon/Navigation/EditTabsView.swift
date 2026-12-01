@@ -7,11 +7,15 @@ struct EditTabsView: View {
     let manifest: ConsoleManifest
     @Environment(TabLayoutStore.self) private var layouts
 
-    private var layout: TabLayout { layouts.layout(for: manifest.instance.id, areas: manifest.areas) }
+    /// The areas that can sit in the bar: the timeline is always first, and the areas it
+    /// replaces are only in More.
+    private var areas: [Area] { TimelineNavigation.navigable(manifest.areas) }
+
+    private var layout: TabLayout { layouts.layout(for: manifest.instance.id, areas: areas) }
 
     private func change(_ edit: (inout TabLayout) -> Void) {
         withAnimation {
-            layouts.update(manifest.instance.id, areas: manifest.areas, edit)
+            layouts.update(manifest.instance.id, areas: areas, edit)
         }
     }
 
@@ -32,7 +36,7 @@ struct EditTabsView: View {
                     Text("\(layout.pinned.count) of \(TabLayout.maxPinned)")
                 }
             } footer: {
-                Text("These sit beside the switcher. More always comes last.")
+                Text("These sit after the switcher and Timeline. More always comes last.")
             }
 
             Section {
