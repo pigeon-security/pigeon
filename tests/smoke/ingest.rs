@@ -7571,13 +7571,15 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
     for want in [
         "403 forbidden",
         "AccessDenied",
-        "\u{201c}not entitled\u{201d}",
         "bucket: custodial-1bnc2a-duck-jellyfish",
         "prefix: exports/",
         "key bucket: custodial-archive",
     ] {
         assert!(code.contains(want), "{want} not in {code}");
     }
+    // Never the S3 `Message`: it can echo request details such as the key ID
+    // (`connections::provider_refusal`'s rule).
+    assert!(!code.contains("not entitled"), "{code}");
     // The write refuses with the check's own words and code.
     let refused = probe::refuse(&[format.clone(), read.clone()]).unwrap_err();
     assert!(refused.to_string().contains("AccessDenied"), "{refused}");

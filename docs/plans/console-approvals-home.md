@@ -131,6 +131,10 @@ Where the building departed from the contract above, or left something open:
   suite; the scenarios cover the pure rules, `pigeon_core::approval`'s steps and the Directory's
   SQL. A live check on `dawnajones` is the first thing to do after deploy: the B2 key card, the
   relink card, the plan and the dry-run ingest card, in that order.
+- Main's `connections::provider_refusal` (landed alongside) set the rule that a refused S3
+  listing names the HTTP status and the provider's `Code`, never its `Message`, which can echo
+  the key ID. The `read-prefix` check follows it: its code is the status, the S3 code, the bucket,
+  the prefix and the key's bucket.
 - Fixture mode shows the sample cards under All spaces: their spaces are not in
   `instances_list.json`.
 

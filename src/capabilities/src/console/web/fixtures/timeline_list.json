@@ -107,7 +107,7 @@
             "label": "Read the approved bucket prefix",
             "status": "fail",
             "text": "Backblaze refused b2_list_file_names on custodial-1bnc2a-duck-jellyfish. This key only covers the bucket custodial-archive.",
-            "code": "401 unauthorized · “not entitled” · key bucket: custodial-archive"
+            "code": "403 forbidden · AccessDenied · bucket: custodial-1bnc2a-duck-jellyfish · key bucket: custodial-archive"
           },
           {
             "id": "owning",
