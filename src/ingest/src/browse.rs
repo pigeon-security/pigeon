@@ -222,7 +222,7 @@ pub fn indexed_file_lineage(sightings: &[&str]) -> Statement {
               FROM browse_entries e LEFT JOIN browse_nodes n ON n.id=e.id
               WHERE e.sighting_id IN (SELECT value FROM json_each(?))"
             .into(),
-        params: vec![json!(json!(sightings).to_string())],
+        params: vec![json!(sightings)],
     }
 }
 
@@ -231,7 +231,7 @@ pub fn projected_file_index_identities(sightings: &[&str]) -> Statement {
     Statement {
         sql: "SELECT id, sha256 FROM index_sightings WHERE id IN (SELECT value FROM json_each(?))"
             .into(),
-        params: vec![json!(json!(sightings).to_string())],
+        params: vec![json!(sightings)],
     }
 }
 
