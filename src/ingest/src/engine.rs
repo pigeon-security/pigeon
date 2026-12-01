@@ -117,6 +117,11 @@ pub trait Dest: Sync {
     fn parts_in_flight_max(&self) -> u64 {
         0
     }
+    /// The writes it tried again after a busy or transient answer, for the run's timings. None
+    /// by default.
+    fn destination_retries(&self) -> crate::timing::SourceRetries {
+        crate::timing::SourceRetries::default()
+    }
     /// Writes a small object (a manifest part, a checkpoint, the status, the report).
     fn put_object(&self, key: &str, body: &[u8], content_type: &str) -> Result<(), Error>;
     /// Reads a small object, or none.
@@ -4243,6 +4248,7 @@ impl<'r, 'a> Engine<'r, 'a> {
         t.parts_in_flight_max = r.dest.parts_in_flight_max();
         t.managed_source = r.source.managed_source_timings();
         t.source_retries = r.source.source_retries();
+        t.destination_retries = r.dest.destination_retries();
         t
     }
 

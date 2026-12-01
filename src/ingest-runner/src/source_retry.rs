@@ -68,6 +68,18 @@ pub fn status_verdict(code: u16, body: &str) -> Verdict {
     }
 }
 
+/// The verdict on a Data Worker's error status (a source signing or a managed-destination
+/// write): 429 and 503 (a busy run budget, Cloudflare's 1102) are throttling; every other 5xx
+/// but 501 is transient; any other status (a 403, a 409) fails at once.
+pub fn worker_verdict(code: u16) -> Verdict {
+    match code {
+        429 | 503 => Verdict::Throttled,
+        501 => Verdict::Fatal,
+        500..=599 => Verdict::Transient,
+        _ => Verdict::Fatal,
+    }
+}
+
 /// The verdict on a connection-level failure: a request that never got its response.
 pub fn transport_verdict(kind: ureq::ErrorKind) -> Verdict {
     use ureq::ErrorKind::*;
@@ -159,6 +171,8 @@ pub struct Retrier {
     throttled: AtomicU64,
     wait_ms: AtomicU64,
     gave_up: AtomicU64,
+    /// What it retries, for its log line: `source` reads or `destination` writes.
+    what: &'static str,
 }
 
 impl Default for Retrier {
@@ -183,7 +197,14 @@ impl Retrier {
             throttled: AtomicU64::new(0),
             wait_ms: AtomicU64::new(0),
             gave_up: AtomicU64::new(0),
+            what: "source",
         }
+    }
+
+    /// The same retrier, logging its throttling as `what`'s (`destination`).
+    pub fn named(mut self, what: &'static str) -> Self {
+        self.what = what;
+        self
     }
 
     /// What it has counted so far.
@@ -264,9 +285,11 @@ impl Retrier {
         {
             let s = self.stats();
             println!(
-                "ingest runner: the source is throttling ({why}); source reads pause about {wait} ms \
-                 and are tried again ({} retries, {} gave up so far)",
-                s.retries, s.gave_up
+                "ingest runner: the {what} is throttling ({why}); {what} requests pause about \
+                 {wait} ms and are tried again ({} retries, {} gave up so far)",
+                s.retries,
+                s.gave_up,
+                what = self.what
             );
         }
     }

@@ -200,6 +200,7 @@ impl Stages {
             source_open: self.time(Stage::SourceOpen),
             managed_source: None,
             source_retries: SourceRetries::default(),
+            destination_retries: SourceRetries::default(),
             source_read: self.time(Stage::SourceRead),
             spool_write: self.time(Stage::SpoolWrite),
             hash: self.time(Stage::Hash),
@@ -374,6 +375,11 @@ pub struct Timings {
     /// Source reads tried again after a throttling or transient answer.
     #[serde(default, skip_serializing_if = "SourceRetries::is_zero")]
     pub source_retries: SourceRetries,
+    /// Managed-destination writes tried again after a busy or transient Data Worker answer (a
+    /// 503 `run write budget is busy`, Cloudflare's 1102, another 5xx, a failure in transit),
+    /// counted as `source_retries` are. Absent while all are zero.
+    #[serde(default, skip_serializing_if = "SourceRetries::is_zero")]
+    pub destination_retries: SourceRetries,
     pub source_read: StageTime,
     pub spool_write: StageTime,
     pub hash: StageTime,
@@ -443,6 +449,7 @@ impl Timings {
                 .merge(managed);
         }
         self.source_retries.merge(&other.source_retries);
+        self.destination_retries.merge(&other.destination_retries);
         // Shards run at once: their peaks add up.
         self.large_in_flight_max += other.large_in_flight_max;
         self.backlog_max += other.backlog_max;

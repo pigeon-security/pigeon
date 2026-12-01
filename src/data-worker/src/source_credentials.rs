@@ -11,21 +11,45 @@ use worker::{Env, Method, Request, Response, Result};
 use crate::fail;
 
 pub(crate) async fn open(env: &Env, reference: &Reference) -> Result<(Bound, s3::Keys)> {
-    let config = env.var(SOURCES_BINDING)?.to_string();
-    let sources: Vec<Bound> = serde_json::from_str(&config)?;
+    open_coded(env, reference)
+        .await
+        .map_err(|(_, code)| fail(format!("the source is unavailable ({code})")))
+}
+
+/// [`open`], with why it failed as a status and a reason code: 409 when the deployment or the
+/// owning account's slot does not hold the approved source (not worth trying again), 503 when
+/// the Secrets Store did not answer (a runner tries again).
+async fn open_coded(
+    env: &Env,
+    reference: &Reference,
+) -> std::result::Result<(Bound, s3::Keys), (u16, &'static str)> {
+    let config = env
+        .var(SOURCES_BINDING)
+        .map_err(|_| (409, "source_not_bound"))?
+        .to_string();
+    let sources: Vec<Bound> =
+        serde_json::from_str(&config).map_err(|_| (409, "source_not_bound"))?;
     let Some(bound) = sources
         .into_iter()
         .find(|bound| &bound.reference == reference)
     else {
-        return Err(fail("the reviewed source generation is not bound here"));
+        return Err((409, "source_not_bound"));
     };
     let value = env
-        .secret_store(&bound.slot)?
+        .secret_store(&bound.slot)
+        .map_err(|_| (409, "source_slot_not_bound"))?
         .get()
-        .await?
-        .ok_or_else(|| fail("the source key is not set in the owning account"))?;
-    let keys = s3::parse_keys(&value).map_err(|_| fail("the source credential is invalid"))?;
+        .await
+        .map_err(|_| (503, "source_key_unavailable"))?
+        .ok_or((409, "source_key_not_set"))?;
+    let keys = s3::parse_keys(&value).map_err(|_| (409, "source_key_invalid"))?;
     Ok((bound, keys))
+}
+
+/// A runner read refused with `status` and the reason `code` (never an object key), as JSON
+/// `{"error": "<code>: <text>"}`: the runner keeps both in its error.
+fn refuse(status: u16, code: &str, text: &str) -> Result<Response> {
+    Ok(Response::from_json(&json!({ "error": format!("{code}: {text}") }))?.with_status(status))
 }
 
 /// Verify read access with one bounded listing. The result never includes object names or keys.
@@ -177,12 +201,18 @@ pub(crate) async fn runner_read(req: &mut Request, env: &Env) -> Result<Response
     let Ok(read) = serde_json::from_slice::<wire::Read>(&body) else {
         return Response::error("invalid source read", 400);
     };
-    let (bound, keys) = match open(env, &grant.reference).await {
+    let (bound, keys) = match open_coded(env, &grant.reference).await {
         Ok(source) => source,
-        Err(_) => return Response::error("the approved source generation is unavailable", 409),
+        Err((status, code)) => {
+            return refuse(
+                status,
+                code,
+                "the approved source generation is unavailable",
+            );
+        }
     };
     if !grant.permits(&bound, &grant.prefix) {
-        return Response::error("source scope changed", 409);
+        return refuse(409, "source_scope_changed", "source scope changed");
     }
     let Some(base) = bound.endpoint() else {
         return Response::error("invalid source endpoint", 409);
@@ -225,9 +255,12 @@ pub(crate) async fn runner_read(req: &mut Request, env: &Env) -> Result<Response
                 _ => Response::error("the provider did not return a scoped listing", 502),
             }
         }
-        wire::Read::Get { key } if !key.is_empty() && grant.permits(&bound, &key) => {
+        wire::Read::Get { key } => {
+            if let Some(code) = wire::key_refusal(&grant, &bound, &key) {
+                return refuse(403, code, "the object key cannot be signed");
+            }
             let Some(lifetime) = grant.get_lifetime(crate::now_ms()) else {
-                return Response::error("source grant expired", 401);
+                return refuse(401, "grant_expired", "source grant expired");
             };
             let path = s3::object_path(&bound.bucket, &key);
             let url = s3::presign_get(
@@ -242,13 +275,21 @@ pub(crate) async fn runner_read(req: &mut Request, env: &Env) -> Result<Response
             Ok(response)
         }
         // Many single-object URLs in one request: the same check and signature per key, one
-        // Secrets Store read for the batch (docs/plans/ingest-bytes.md).
-        wire::Read::GetMany { keys: wanted }
-            if wire::valid_batch(&wanted)
-                && wanted.iter().all(|key| grant.permits(&bound, key)) =>
-        {
+        // Secrets Store read for the batch (docs/plans/ingest-bytes.md). A batch with a key
+        // refused is refused whole, with that key's reason; the runner signs its keys singly.
+        wire::Read::GetMany { keys: wanted } => {
+            if !wire::valid_batch(&wanted) {
+                // Not 400: a runner reads 400 as a Data Worker without `get_many`.
+                return refuse(403, "invalid_batch", "invalid source download batch");
+            }
+            if let Some(code) = wanted
+                .iter()
+                .find_map(|key| wire::key_refusal(&grant, &bound, key))
+            {
+                return refuse(403, code, "a key of the batch cannot be signed");
+            }
             let Some(lifetime) = grant.get_lifetime(crate::now_ms()) else {
-                return Response::error("source grant expired", 401);
+                return refuse(401, "grant_expired", "source grant expired");
             };
             let date = s3::amz_date(worker::js_sys::Date::now());
             let mut urls = Vec::with_capacity(wanted.len());
@@ -260,6 +301,5 @@ pub(crate) async fn runner_read(req: &mut Request, env: &Env) -> Result<Response
             response.headers_mut().set("cache-control", "no-store")?;
             Ok(response)
         }
-        _ => Response::error("object is outside the approved source prefix", 403),
     }
 }

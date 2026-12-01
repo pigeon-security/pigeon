@@ -119,7 +119,7 @@ impl RunGrant {
         self.reference == bound.reference
             && self.prefix.starts_with(&bound.prefix)
             && key.starts_with(&self.prefix)
-            && valid_read_path(key)
+            && read_key_refusal(key).is_none()
     }
 
     pub fn get_lifetime(&self, now: i64) -> Option<u32> {
@@ -128,16 +128,51 @@ impl RunGrant {
     }
 }
 
-/// A key or prefix a grant may name: at most 1024 bytes, no `.`/`..` segment, and no ASCII
-/// control character (C0 or DEL, so no CR, LF or NUL). C1 controls (U+0080 to U+009F) are
-/// allowed: keys written through Windows-1252 carry them (U+0092 for a curly apostrophe), and
-/// signed paths percent-encode every non-ASCII byte.
+/// A prefix a grant may name: at most 1024 bytes, no `.`/`..` segment, and no ASCII control
+/// character (C0 or DEL, so no CR, LF or NUL). C1 controls (U+0080 to U+009F) are allowed: keys
+/// written through Windows-1252 carry them (U+0092 for a curly apostrophe), and signed paths
+/// percent-encode every non-ASCII byte. An object key is held to less ([`read_key_refusal`]).
 pub fn valid_read_path(value: &str) -> bool {
     value.len() <= 1024
         && !value.chars().any(|c| c.is_ascii_control())
         && !value
             .split('/')
             .any(|segment| matches!(segment, "." | ".."))
+}
+
+/// Why an object key cannot be signed for a read, as a short reason code (never the key), or
+/// none. A signed path percent-encodes every byte but `A-Za-z0-9-._~` and `/`, so spaces, `+`,
+/// `#`, `?`, `%`, apostrophes, any Unicode (either normal form) and control characters sign as
+/// they are: macOS names a folder's custom icon `Icon\r`, and a bucket backed up from a Mac
+/// holds one for each such folder (the likely 32 keys a DigitalOcean run was refused twice over).
+/// What is refused:
+/// - `key_too_long`: over S3's 1024 bytes;
+/// - `nul_character`: a NUL, which no provider stores and an XML listing cannot carry;
+/// - `dot_segment`: a `.` or `..` segment, which an HTTP client resolves away (percent-encoded
+///   too), so the object read would not be the one signed.
+pub fn read_key_refusal(key: &str) -> Option<&'static str> {
+    if key.len() > 1024 {
+        Some("key_too_long")
+    } else if key.contains('\0') {
+        Some("nul_character")
+    } else if key.split('/').any(|segment| matches!(segment, "." | "..")) {
+        Some("dot_segment")
+    } else {
+        None
+    }
+}
+
+/// Why the owning Data Worker refuses to sign a download of `key` for `grant` under `bound`: a
+/// short reason code it answers with HTTP 403 (never the key), or none when it signs it. The
+/// same check as [`RunGrant::permits`], with the reason said.
+pub fn key_refusal(grant: &RunGrant, bound: &Bound, key: &str) -> Option<&'static str> {
+    if grant.reference != bound.reference || !grant.prefix.starts_with(&bound.prefix) {
+        return Some("source_scope_changed");
+    }
+    if key.is_empty() {
+        return Some("empty_key");
+    }
+    read_key_refusal(key).or_else(|| (!key.starts_with(&grant.prefix)).then_some("outside_prefix"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
