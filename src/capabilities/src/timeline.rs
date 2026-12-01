@@ -1237,6 +1237,27 @@ async fn within<T>(ms: u64, work: impl std::future::Future<Output = Result<T>>) 
     }
 }
 
+/// `args` for `tool`, narrowed to a range starting at `since` (`jobs_list` and `land_list` take
+/// it) when the person may pass it: an operator of the space the tool reads may pass any
+/// argument; anyone else only what the console reads the tool with
+/// ([`crate::console::ops::allowed`]), so a viewer reads the tool whole rather than be refused.
+/// Never a null `since`. Pure.
+pub fn narrowed(tool: &str, mut args: Value, since: Option<i64>, operator: bool) -> Value {
+    let Some(since) = since.filter(|s| *s > 0) else {
+        return args;
+    };
+    if !matches!(tool, crate::jobs::LIST | "land_list") {
+        return args;
+    }
+    let plain = args.clone();
+    args["since"] = json!(since);
+    if operator || crate::console::ops::allowed(tool, &args) {
+        args
+    } else {
+        plain
+    }
+}
+
 fn missing(source: &str, why: impl std::fmt::Display) -> Value {
     json!({ "source": source, "why": why.to_string() })
 }
@@ -1255,6 +1276,7 @@ struct Gathered {
 async fn gather(
     cx: &Context<'_>,
     args: &Value,
+    since: Option<i64>,
     groups: Option<&BTreeSet<&'static str>>,
 ) -> Result<Gathered> {
     let person = cx
@@ -1284,10 +1306,12 @@ async fn gather(
     let records = within(SOURCE_MS, async { Ok(records.await) })
         .await
         .unwrap_or_default();
+    let since = since.filter(|s| *s > 0);
     let bound = |tool: &str, extra: Value| -> Vec<(String, Value)> {
         records
             .iter()
             .filter_map(|(id, rec)| {
+                let extra = narrowed(tool, extra.clone(), since, operator(&access, id));
                 let args =
                     crate::instances::tools::bind_global(id, rec.as_ref(), tool, &extra).ok()?;
                 Some((id.clone(), args))
@@ -1312,12 +1336,12 @@ async fn gather(
         futures_util::future::join_all(all).await
     };
     let platform = home.is_some() && wants("platform");
-    let since = args["from_ms"].as_i64();
+    let on_home = home.as_deref().is_some_and(|h| operator(&access, h));
+    let land_args = narrowed("land_list", json!({ "limit": 50 }), since, on_home);
     let landings = async {
         if !platform {
             return None;
         }
-        let land_args = json!({ "limit": 50, "since": since });
         let ci_args = json!({ "limit": 200 });
         let (l, c) = futures_util::future::join(
             within(SOURCE_MS, crate::dispatch(cx, "land_list", &land_args)),
@@ -1334,10 +1358,7 @@ async fn gather(
         Some(within(SOURCE_MS, crate::dispatch(cx, "ai_agents_status", &a)).await)
     };
     let none = json!({});
-    let decided_since = args["from_ms"]
-        .as_i64()
-        .unwrap_or(0)
-        .max(now_ms() - 31 * DAY_MS);
+    let decided_since = since.unwrap_or(0).max(now_ms() - 31 * DAY_MS);
     let approvals = futures_util::future::join(
         within(SOURCE_MS, crate::dispatch(cx, "approvals_list", &none)),
         within(
@@ -1463,7 +1484,7 @@ async fn add_plans(cx: &Context<'_>, access: &Access, page: &mut [Row]) {
 
 async fn timeline_list(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let query = Query::parse(args).map_err(bad)?;
-    let g = gather(cx, args, query.groups.as_ref()).await?;
+    let g = gather(cx, args, Some(query.from_ms), query.groups.as_ref()).await?;
     let (pinned, rest) = split_pinned(g.rows);
     let (mut rows, cursor) = page(rest, &query);
     add_plans(cx, &g.access, &mut rows).await;
@@ -1488,7 +1509,7 @@ async fn timeline_summary(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let now = now_ms();
     let (from, to) =
         range_bounds(range, now).ok_or_else(|| bad(format!("`range` is {}", RANGES.join(", "))))?;
-    let g = gather(cx, args, None).await?;
+    let g = gather(cx, args, Some(from), None).await?;
     let mut unavailable = g.unavailable;
     let platform = g
         .access

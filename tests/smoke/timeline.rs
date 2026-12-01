@@ -708,3 +708,53 @@ fn timeline_fixtures_follow_the_contract() {
         assert!(summary["cost"]["by_group"][g]["by_day"].is_object(), "{g}");
     }
 }
+
+/// The timeline narrows `jobs_list` and `land_list` to its range with `since` wherever the person
+/// may pass it (an operator; anyone where the console's read takes it), never with a null, and
+/// reads them whole otherwise. `jobs_list` keeps the jobs that may reach `since`: started at
+/// most two days before it.
+#[test]
+fn timeline_passes_its_range_to_the_producers() {
+    use pigeon_capabilities::jobs::{LIST as JOBS, LONGEST_MS, TOOLS, reaches, since_arg};
+    use timeline::narrowed;
+
+    let from = 1_700_000_000_000_i64;
+    let jobs = narrowed(JOBS, json!({}), Some(from), true);
+    assert_eq!(jobs, json!({ "since": from }));
+    let land = narrowed("land_list", json!({ "limit": 50 }), Some(from), true);
+    assert_eq!(land, json!({ "limit": 50, "since": from }));
+    // A viewer passes it only where the console's read takes it, so the read is never refused.
+    for tool in [JOBS, "land_list"] {
+        let viewer = narrowed(tool, json!({ "limit": 50 }), Some(from), false);
+        let with = json!({ "limit": 50, "since": from });
+        if allowed(tool, &with) {
+            assert_eq!(viewer, with, "{tool}");
+        } else {
+            assert_eq!(viewer, json!({ "limit": 50 }), "{tool}");
+        }
+    }
+    // No range start (All time), or a tool that takes none: unchanged, never `"since": null`.
+    for since in [None, Some(0)] {
+        assert_eq!(
+            narrowed("land_list", json!({ "limit": 50 }), since, true),
+            json!({ "limit": 50 })
+        );
+    }
+    assert_eq!(
+        narrowed("site_releases", json!({ "limit": 50 }), Some(from), true),
+        json!({ "limit": 50 })
+    );
+    // `jobs_list` takes `since` on the instance endpoint, beside its filters.
+    let reg = TOOLS.iter().find(|r| r.name == JOBS).unwrap();
+    assert!(reg.arguments.contains(&"since"));
+    assert_eq!(since_arg(&json!({})), Ok(None));
+    assert_eq!(since_arg(&json!({ "since": null })), Ok(None));
+    assert_eq!(since_arg(&json!({ "since": from })), Ok(Some(from)));
+    assert!(since_arg(&json!({ "since": "yesterday" })).is_err());
+    assert!(since_arg(&json!({ "since": -1 })).is_err());
+    assert!(reaches(0, None));
+    assert!(reaches(from, Some(from)));
+    assert!(reaches(from - LONGEST_MS, Some(from)));
+    assert!(!reaches(from - LONGEST_MS - 1, Some(from)));
+    assert_eq!(LONGEST_MS, 2 * 86_400_000);
+}

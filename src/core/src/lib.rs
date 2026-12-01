@@ -23,6 +23,7 @@ pub mod custom_domain;
 pub mod design;
 pub mod durable;
 pub mod expiry;
+pub mod fanout;
 pub mod git;
 pub mod github_app;
 pub mod gitobj;
