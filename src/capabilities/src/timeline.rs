@@ -1342,7 +1342,7 @@ async fn gather(
         within(SOURCE_MS, crate::dispatch(cx, "approvals_list", &none)),
         within(
             SOURCE_MS,
-            crate::approvals::decided_for(cx.env, &person, decided_since),
+            crate::approvals::decided_for(cx.env, person, decided_since),
         ),
     );
     let (jobs, sites, landings, agents, approvals) = futures_util::future::join5(
