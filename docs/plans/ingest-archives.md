@@ -98,8 +98,10 @@ has a thread for uploads: no deadlock.
 **Bounds.** Members extracted and not yet finished (waiting for a decision or uploading) are
 bounded by the in-flight window (`threads × 4`) and members over one multipart part by the
 large-object bound; the walk waits for room before extracting the next member, so spool and
-memory stay bounded however large the archive. The budget's `max_total_bytes` (at most the
-spool's free bytes) bounds the inflated bytes as before.
+memory stay bounded however large the archive. The budget's `max_total_bytes` (the job's,
+within the spool, or 4 times the archive's own size, whichever is more: ingest.md 13.2) bounds
+the inflated bytes; a zip whose own bytes and largest member do not fit the spool together is
+not walked (`over_scratch`).
 
 **Recording and the checkpoint.** An archive's line and all its members' lines are recorded
 together, in walk order, once the walk has ended and every member upload has its result, then

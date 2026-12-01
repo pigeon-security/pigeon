@@ -344,13 +344,13 @@ fn ingest_spool_admission_waits_for_room_rather_than_failing() {
     assert_eq!(disk.held.load(Ordering::SeqCst), 0);
 }
 
-/// An archive member larger than the whole spool fails at once with the reason, before a byte
-/// of it is inflated, in the serial and the parallel engine; the rest of the archive is stored,
-/// and the archive itself is kept whole. A listed object larger than the spool is still copied,
-/// hashed while streaming and read again, with no byte spooled. The walk's inflating counts as
-/// the run's progress.
+/// An archive with a member larger than the whole spool is not walked: it is kept whole with
+/// `over_scratch` (its own bytes and largest member cannot be in the spool together), before a
+/// byte of any member is inflated, in the serial and the parallel engine, and no member fails
+/// (docs/plans/ingest.md 13.2). A listed object larger than the spool is still copied, hashed
+/// while streaming and read again, with no byte spooled.
 #[test]
-fn ingest_a_member_larger_than_the_spool_fails_unread() {
+fn ingest_a_member_larger_than_the_spool_keeps_its_archive_whole() {
     let zeros = vec![0u8; 3 * MIB as usize];
     let archive = zip_of(&[("huge.bin", &zeros), ("small.txt", b"a small member\n")]);
     assert!((archive.len() as u64) < MIB);
@@ -377,47 +377,25 @@ fn ingest_a_member_larger_than_the_spool_fails_unread() {
         .unwrap();
         assert_eq!(report.state, RunState::Done, "threads {threads}");
         let lines = dest.lines(&j.run);
-        let huge = lines
-            .iter()
-            .find(|l| l.member.as_ref().is_some_and(|m| m.path == "huge.bin"))
-            .unwrap();
-        assert_eq!(huge.verdict, Verdict::Failed);
-        let error = huge.error.clone().unwrap_or_default();
         assert!(
-            error.contains(&format!(
-                "too large for scratch: {} bytes > spool {} bytes",
-                3 * MIB,
-                MIB
-            )),
-            "{error}"
+            lines.iter().all(|l| l.member.is_none()),
+            "no member is read"
         );
-        let small = lines
-            .iter()
-            .find(|l| l.member.as_ref().is_some_and(|m| m.path == "small.txt"))
-            .unwrap();
-        assert_eq!(small.verdict, Verdict::Upload);
-        // Not a byte of the huge member was inflated: only the small one went to the spool.
-        assert!(
-            disk.written.load(Ordering::SeqCst) < 1024,
-            "{} bytes spooled",
-            disk.written.load(Ordering::SeqCst)
-        );
+        // Not a byte of any member was inflated.
+        assert_eq!(disk.written.load(Ordering::SeqCst), 0);
         let own = lines
             .iter()
-            .find(|l| l.origin.key == "a.zip" && l.member.is_none());
-        assert_eq!(
-            own.unwrap().verdict,
-            Verdict::Upload,
-            "the archive is kept whole"
-        );
+            .find(|l| l.origin.key == "a.zip" && l.member.is_none())
+            .unwrap();
+        assert_eq!(own.verdict, Verdict::Upload, "the archive is kept whole");
+        assert_eq!(own.flags, vec![Flag::OverScratch]);
         let giant = lines
             .iter()
             .find(|l| l.origin.key == "b-giant.bin")
             .unwrap();
         assert_eq!(giant.verdict, Verdict::Upload);
         assert!(giant.flags.contains(&Flag::OverSpool));
-        assert_eq!(report.counters.failed, 1);
-        assert!(watch.activity().bytes_extracted > 0);
+        assert_eq!(report.counters.failed, 0);
         assert_eq!(disk.held.load(Ordering::SeqCst), 0);
     }
 }

@@ -39,6 +39,13 @@ provide `size_bytes` for a whole-prefix estimate. Archive containers are kept wh
 `keep_archives: false` stores extracted members only, keeping whole just the ZIPs not opened
 completely (ingest.md 13.2). Large ZIP runs can request explicit `archive_inflated_gib` and
 `archive_member_gib` limits, and `archive_depth` (1 to 20, default 3) opens ZIPs nested deeper.
+A ZIP may always inflate to 4 times its own size, whatever `archive_inflated_gib` says; one
+whose own bytes and largest member do not fit in scratch together is kept whole
+(`over_scratch`). `reopen_kept_archives: true` reads and opens again the ZIPs an earlier run
+stored whole without opening them completely, instead of skipping them as unchanged; with
+`keep_archives: false` one now opened completely is recorded `not_kept` with its `extracted`
+proof, its blob left in R2 (ingest.md 13.2). It needs the Data Worker built with it (an
+instance apply); an older one reopens nothing.
 A continuation keeps its run's `keep_archives` and depth unless given.
 
 `size` picks the Droplet: the default `s-4vcpu-8gb`, or one of the Basic Premium Intel sizes

@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
+/// How many times its own size an archive may inflate to in all, nested archives included,
+/// before it stops opening (`bomb_suspect`), when that is more than [`Limits::max_total_bytes`]
+/// (docs/plans/ingest.md 13.2). Four: an archive of photos and videos, as a Google Takeout zip
+/// is, stores its members about 1:1, and a nested zip counts twice (its own bytes as a member,
+/// then its members'), so 4 leaves room for that and for documents and text that deflate 2 to 3
+/// times, while an archive inflating to many times its size in small members (each under the
+/// ratio check's floor) still stops. Bombs are caught member by member by the ratio check.
+pub const EXPANSION_FACTOR: u64 = 4;
+
 /// The limits for one top-level archive, nested archives included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -18,7 +27,25 @@ pub struct Limits {
     /// Inflated over compressed, checked for members over [`Limits::ratio_floor`] bytes.
     pub max_ratio: u64,
     pub ratio_floor: u64,
+    /// Inflated bytes in all: the floor of an archive's budget, see [`Limits::for_archive`].
     pub max_total_bytes: u64,
+}
+
+impl Limits {
+    /// The limits a top-level archive of `compressed` bytes is opened under, in a spool that
+    /// holds `capacity` bytes: its total inflated bytes may reach [`Limits::max_total_bytes`]
+    /// (no more than the spool holds) or [`EXPANSION_FACTOR`] times the archive's own size,
+    /// whichever is more. Members stream through the spool one at a time, each admitted before
+    /// it is inflated, so the total bounds inflation, not the disk; it is still bounded by the
+    /// spool, since an archive larger than the spool is never opened (`over_spool`).
+    pub fn for_archive(&self, compressed: u64, capacity: u64) -> Limits {
+        let mut limits = self.clone();
+        limits.max_total_bytes = self
+            .max_total_bytes
+            .min(capacity)
+            .max(compressed.saturating_mul(EXPANSION_FACTOR));
+        limits
+    }
 }
 
 impl Default for Limits {
@@ -63,6 +90,27 @@ pub enum Flag {
     /// only the last is readable), so not every member was extracted. Added only in a run that
     /// does not keep archives, whose container is then kept whole (decision 13.2).
     DuplicateNames,
+    /// A zip that fits the spool but whose walk does not: its own bytes and its largest member
+    /// together are more than the spool holds. Kept whole and not opened, no member failing;
+    /// a later run with more scratch can open it (`reopen_kept_archives`).
+    OverScratch,
+}
+
+impl Flag {
+    /// Whether a zip's own line with this flag says it was kept whole, not opened completely, so
+    /// a run with `reopen_kept_archives` reads and opens it again rather than skipping it as
+    /// `unchanged` (docs/plans/ingest.md 13.2): it was not opened (`not_opened`, `over_spool`,
+    /// `over_scratch`) or stopped part way (`bomb_suspect`, `too_many_entries`).
+    pub fn reopens(self) -> bool {
+        matches!(
+            self,
+            Flag::NotOpened
+                | Flag::OverSpool
+                | Flag::OverScratch
+                | Flag::BombSuspect
+                | Flag::TooManyEntries
+        )
+    }
 }
 
 /// Whether `head` starts like a zip archive (a local file header or an empty archive's end
@@ -233,6 +281,23 @@ impl<R: Read + Seek> Zip<R> {
     /// The entries, in directory order.
     pub fn entries(&self) -> Vec<Entry> {
         self.entries.clone()
+    }
+
+    /// The largest declared size among the entries that would be extracted (not directories,
+    /// encrypted members or symlinks): the spool room its walk needs for one member at once.
+    pub fn largest_member(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| {
+                !e.is_dir
+                    && !e
+                        .flags
+                        .iter()
+                        .any(|f| matches!(f, Flag::Encrypted | Flag::Symlink))
+            })
+            .map(|e| e.declared_size)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Inflates entry `index` into `out`, charging `budget`. Answers the bytes written, or the

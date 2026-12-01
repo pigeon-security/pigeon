@@ -12,10 +12,15 @@
 //! providers, whose ETag changes with every write of a key, whether it is an MD5 or (as for a
 //! Backblaze B2 or S3 multipart upload) an opaque id that is not a content hash. `revalidate`
 //! re-reads and re-hashes everything.
+//!
+//! One exception, opt-in: with `reopen_kept_archives` a sighting whose stored line says its zip
+//! was kept whole without being opened completely ([`Known::kept_whole`]) is not unchanged; the
+//! object is read and opened again under the run's limits (docs/plans/ingest.md 13.2).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::archive::Flag;
 use crate::index::{MAX_PARAMS, Statement};
 use crate::manifest::{Origin, line_id};
 use crate::metrics::Kind;
@@ -35,6 +40,27 @@ pub struct Known {
     pub blake3: String,
     pub mime: String,
     pub kind: Kind,
+    /// The flags of the stored sighting, as the index keeps them; those this build does not know
+    /// are left out. Absent from an older Data Worker's reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<Flag>,
+}
+
+impl Known {
+    /// Whether the sighting is a zip an earlier run kept whole without opening it completely
+    /// ([`Flag::reopens`]): what a run with `reopen_kept_archives` reads and opens again instead
+    /// of recording it `unchanged` (docs/plans/ingest.md 13.2).
+    pub fn kept_whole(&self) -> bool {
+        self.mime == "application/zip" && self.flags.iter().any(|f| f.reopens())
+    }
+}
+
+/// The flags of a sighting's comma-separated `flags` column; unknown names are left out.
+pub fn parse_flags(text: &str) -> Vec<Flag> {
+    text.split(',')
+        .filter(|f| !f.is_empty())
+        .filter_map(|f| serde_json::from_value(Value::String(f.to_string())).ok())
+        .collect()
 }
 
 /// A `sightings-many` request: keys of one source of the run's job.
@@ -99,7 +125,7 @@ pub fn statements(account: &str, bucket: &str, keys: &[String]) -> Vec<Statement
             params.extend(chunk.iter().map(|k| json!(sighting_id(account, bucket, k))));
             Statement {
                 sql: format!(
-                    "SELECT s.key, s.etag, s.size, s.sha256, b.blake3, b.mime, b.kind \
+                    "SELECT s.key, s.etag, s.size, s.sha256, b.blake3, b.mime, b.kind, s.flags \
 FROM index_sightings s JOIN index_blobs b ON b.sha256 = s.sha256 \
 WHERE s.account = ? AND s.bucket = ? AND s.id IN ({}) AND s.depth = 0 \
 AND s.decision IN ('upload', 'duplicate') \
@@ -113,7 +139,7 @@ AND NOT EXISTS (SELECT 1 FROM index_runs r WHERE r.run = s.run AND r.dry_run = 1
 }
 
 /// The reply for `keys` from the rows of [`statements`] (`key, etag, size, sha256, blake3, mime,
-/// kind`, as D1 answers them), in `keys` order.
+/// kind, flags`, as D1 answers them), in `keys` order.
 pub fn reply(keys: &[String], rows: &[Value]) -> SightingsReply {
     let mut by_key = std::collections::HashMap::new();
     for row in rows {
@@ -139,6 +165,7 @@ pub fn reply(keys: &[String], rows: &[Value]) -> SightingsReply {
                     .unwrap_or("application/octet-stream")
                     .to_string(),
                 kind,
+                flags: parse_flags(row["flags"].as_str().unwrap_or_default()),
             },
         );
     }

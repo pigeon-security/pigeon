@@ -701,11 +701,42 @@ to review. In a dry run the decisions are the same and nothing is written to `bl
   | entries | 100,000 | the rest are not opened (`too_many_entries`) |
   | one member's inflated size | 8 GiB | that member is skipped (`member_too_large`) |
   | inflated : compressed ratio, for members over 1 MiB | 200 | the archive stops opening (`bomb_suspect`) |
-  | total inflated bytes | 32 GiB, and never more than the spool's free space | the archive stops opening (`bomb_suspect`) |
+  | total inflated bytes | 32 GiB (a DigitalOcean plan's `archive_inflated_gib`) within the spool, or 4 times the archive's own size, whichever is more (`Limits::for_archive`, `EXPANSION_FACTOR`) | the archive stops opening (`bomb_suspect`) |
+  | its own bytes and its largest declared member together | the spool's capacity | the archive is not opened, kept whole (`over_scratch`) |
 
   Members already done stay done; the archive itself is always kept (whole, also when the run
   does not keep archives). A stopped archive is
   listed in the report with its flag.
+
+  The total once was a flat 32 GiB, so Google Takeout zips of 40 to 54 GB (photos and videos
+  stored about 1:1) stopped as `bomb_suspect` and were kept whole (willowgraysen, 2026-11). The
+  factor 4 covers media at 1:1, a nested zip counted twice (its own bytes, then its members'),
+  and documents that deflate 2 to 3 times; bombs are caught member by member by the ratio,
+  which is unchanged. The total bounds inflation, not the disk: members pass through the spool
+  one at a time, each admitted before it is inflated, while the archive's own file is held; so
+  a zip whose own bytes and largest member cannot be in the spool together is kept whole
+  (`over_scratch`, counted not opened) rather than having members fail for want of room, and
+  one larger than the spool is never spooled (`over_spool`). Neither fails the run.
+- **Opening again what was kept whole** (`reopen_kept_archives`, a DigitalOcean plan
+  argument, default false, kept by a continuation): a listed zip whose stored sighting is a
+  zip (`application/zip`) flagged `not_opened`, `over_spool`, `over_scratch`, `bomb_suspect` or
+  `too_many_entries` is not `unchanged` (`unchanged::Known::kept_whole`, from the sighting's
+  `flags`, which `sightings-many` now returns); it is read, found `duplicate` in R2, and opened
+  under the run's limits, its members deduplicated as usual. With `keep_archives` false it is
+  held like an upload: opened completely, it is recorded `not_kept`, reason `extracted`, with
+  `extracted.reopened` true, its blob left in R2; otherwise it stays `duplicate` and nothing is
+  written. The sighting of the first run stays (sightings are insert-once), so a later run with
+  the flag reads it again. A Data Worker built before this returns no flags and reopens
+  nothing.
+- **The proof of a complete extraction** (`ManifestLine::extracted`): every line `not_kept`
+  with reason `extracted` carries `"extracted": {"members": N, "member_bytes": B}` (and
+  `"reopened": true` when an earlier run stored it whole). It is written only when no flag
+  stopped the walk (`unreadable`, `bomb_suspect`, `too_many_entries`, `duplicate_names`,
+  `over_scratch`) and each of its N direct members' lines (same object, `member.parent_sha256`
+  its SHA-256, `member.chain` one longer than its own) ended `upload`, `would_upload`,
+  `duplicate`, `unchanged` or `not_kept`, their sizes adding up to B. A tool deleting a
+  reopened archive's blob checks `verdict`, `reason`, `extracted.reopened` and the N member
+  lines in the same run's manifest.
 - **Encrypted** members (general-purpose bit 0, or the AES extra field `0x9901`) are not
   opened: the manifest records the name and declared size with flag `encrypted`, and the
   archive is kept whole. No password is ever tried.

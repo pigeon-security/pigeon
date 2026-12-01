@@ -18,9 +18,9 @@ use crate::admission::{Admission, Admitted, Ticket};
 use crate::archive::{Budget, Container, Entry, Flag, NotOpened, NotOpenedReason, Zip, classify};
 use crate::decide::{Head, Lookup, Reason, Verdict, decide};
 use crate::manifest::{
-    Checkpoint, Counters, Hint, JobSpec, ManifestLine, Member, Origin, PART_BYTES, PART_LINES,
-    Report, RunState, SourceSpec, Status, bound_line, checkpoint_key, line_id, part_key,
-    quarantine_key, report_key, status_key,
+    Checkpoint, Counters, Extracted, Hint, JobSpec, ManifestLine, Member, Origin, PART_BYTES,
+    PART_LINES, Report, RunState, SourceSpec, Status, bound_line, checkpoint_key, line_id,
+    part_key, quarantine_key, report_key, status_key,
 };
 use crate::metrics::{Hasher, Kind, Metrics, hamming, normalise};
 use crate::timing::{Peak, Stage, Stages};
@@ -507,6 +507,9 @@ struct Shared {
     watch: Arc<crate::watch::Watch>,
     /// Disk spool reservations (docs/plans/ingest-stall.md, spool admission).
     admission: Arc<Admission>,
+    /// The listed keys the index knows as zips an earlier run kept whole, which this run reads
+    /// and opens again rather than recording them `unchanged` (`job.reopen_kept_archives`).
+    reopen: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -519,7 +522,13 @@ impl Shared {
             links: Mutex::new(HashMap::new()),
             watch,
             admission: Admission::new(),
+            reopen: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Whether listed object `key` is a zip kept whole that this run opens again.
+    fn reopens(&self, key: &str) -> bool {
+        self.reopen.lock().is_ok_and(|keys| keys.contains(key))
     }
 
     /// A spool file within `ticket`'s reservation.
@@ -728,6 +737,8 @@ struct Fate {
     open: bool,
     /// It is a document or package format, kept whole.
     note: Option<NotOpened>,
+    /// A held zip opened completely and not kept: the proof ([`ManifestLine::extracted`]).
+    extracted: Option<Extracted>,
 }
 
 /// The [`Fate`] of a file at `depth` with these facts, decided `verdict`: a document or package
@@ -735,12 +746,7 @@ struct Fate {
 /// (or any zip, with `redo`) is opened, unless nested deeper than `max_depth`; another archive
 /// is kept unopened.
 fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32, redo: bool) -> Fate {
-    let mut f = Fate {
-        flags: Vec::new(),
-        not_opened: false,
-        open: false,
-        note: None,
-    };
+    let mut f = Fate::default();
     if let Some(format) = staged.container {
         f.flags.push(Flag::NotOpened);
         f.note = Some(NotOpened {
@@ -760,8 +766,8 @@ fn fate(staged: &Staged, verdict: Verdict, depth: u32, max_depth: u32, redo: boo
 
 /// The [`Fate`] of a zip to open at `depth`, decided `verdict`: opened unless R2 already held
 /// it (it was opened when it was stored) or it is nested deeper than `max_depth`. With `redo`
-/// (the listed object a resumed run records again, [`Checkpoint::inside`]) a held zip is opened
-/// too: the run that stored it stopped before its members were all recorded.
+/// (the listed object a resumed run records again, [`Checkpoint::inside`], or a zip kept whole
+/// that a run with `reopen_kept_archives` opens again) a held zip is opened too.
 fn zip_fate(verdict: Verdict, depth: u32, max_depth: u32, redo: bool) -> Fate {
     let mut f = Fate::default();
     if verdict == Verdict::Duplicate && !redo {
@@ -778,12 +784,16 @@ fn zip_fate(verdict: Verdict, depth: u32, max_depth: u32, redo: bool) -> Fate {
 /// Whether a staged file decided `verdict` at `depth` is a zip whose own write waits on its
 /// members: the run does not keep archives, it is to be opened (spooled, within the depth
 /// limit) and it would be written (decision 13.2). One R2 already holds is not opened again,
-/// as before; a conflicting one is copied aside and opened, as before.
-fn holds(r: &Run<'_>, staged: &Staged, verdict: Verdict, depth: u32) -> bool {
+/// as before, unless `again`: a listed zip kept whole by an earlier run that this run opens
+/// again (`reopen_kept_archives`), whose fate also waits on its members, though nothing is
+/// written if it is still not opened completely. A conflicting one is copied aside and opened,
+/// as before.
+fn holds(r: &Run<'_>, staged: &Staged, verdict: Verdict, depth: u32, again: bool) -> bool {
     !r.job.keep_archives
         && staged.zip
         && staged.file.is_some()
-        && matches!(verdict, Verdict::Upload | Verdict::WouldUpload)
+        && (matches!(verdict, Verdict::Upload | Verdict::WouldUpload)
+            || (again && depth == 0 && verdict == Verdict::Duplicate))
         && depth <= r.job.limits.max_depth
 }
 
@@ -791,7 +801,11 @@ fn holds(r: &Run<'_>, staged: &Staged, verdict: Verdict, depth: u32) -> bool {
 fn breaks(flag: Flag) -> bool {
     matches!(
         flag,
-        Flag::Unreadable | Flag::BombSuspect | Flag::TooManyEntries | Flag::DuplicateNames
+        Flag::Unreadable
+            | Flag::BombSuspect
+            | Flag::TooManyEntries
+            | Flag::DuplicateNames
+            | Flag::OverScratch
     )
 }
 
@@ -810,20 +824,31 @@ fn held_verdict(verdict: Verdict) -> bool {
 
 /// Whether the archive whose line is first in `lines` (the rest being its members, nested ones
 /// included, at member chains one longer than its `chain_len` for its own) was opened
-/// completely with every member held ([`held_verdict`]): then its own bytes need not be kept.
-fn complete(lines: &[ManifestLine], chain_len: usize) -> bool {
-    let Some((own, rest)) = lines.split_first() else {
-        return false;
+/// completely with every member held ([`held_verdict`]): then its own bytes need not be kept,
+/// and the answer is the proof, its direct members counted. `reopened`: it is a zip kept whole
+/// by an earlier run, opened again.
+fn complete(lines: &[ManifestLine], chain_len: usize, reopened: bool) -> Option<Extracted> {
+    let (own, rest) = lines.split_first()?;
+    if own.flags.iter().any(|f| breaks(*f)) {
+        return None;
+    }
+    let mut proof = Extracted {
+        members: 0,
+        member_bytes: 0,
+        reopened,
     };
-    !own.flags.iter().any(|f| breaks(*f))
-        && rest
-            .iter()
-            .filter(|l| {
-                l.member
-                    .as_ref()
-                    .is_some_and(|m| m.chain.len() == chain_len + 1)
-            })
-            .all(|l| held_verdict(l.verdict))
+    for l in rest.iter().filter(|l| {
+        l.member
+            .as_ref()
+            .is_some_and(|m| m.chain.len() == chain_len + 1)
+    }) {
+        if !held_verdict(l.verdict) {
+            return None;
+        }
+        proof.members += 1;
+        proof.member_bytes += l.size;
+    }
+    Some(proof)
 }
 
 /// What recording a listed object changed, for taking it back when the write budget runs out
@@ -924,7 +949,9 @@ fn source_of(job: &JobSpec) -> (&str, &str) {
 /// The objects of `objects` the index knows unchanged (same key, ETag and size as a stored
 /// sighting), by key: asked in batches, one round trip each. None when the job revalidates, or
 /// after [`INDEX_STRIKES`] failed lookups in a row; a failed batch knows nothing, so its objects
-/// are read as before (docs/plans/ingest-retry.md).
+/// are read as before (docs/plans/ingest-retry.md). With `reopen_kept_archives`, a zip kept whole
+/// ([`Known::kept_whole`]) is not among them: its key goes to `sh.reopen`, to be read and opened
+/// again.
 fn known_of<'o>(
     r: &Run<'_>,
     sh: &Shared,
@@ -950,11 +977,19 @@ fn known_of<'o>(
             Ok(known) if known.len() == chunk.len() => {
                 sh.index_strikes.store(0, Ordering::SeqCst);
                 for (o, k) in chunk.iter().zip(known) {
-                    if let Some(k) = k
-                        && crate::unchanged::same(&k, o.etag.as_deref(), o.size)
-                    {
-                        out.insert(o.key.clone(), k);
+                    let Some(k) =
+                        k.filter(|k| crate::unchanged::same(k, o.etag.as_deref(), o.size))
+                    else {
+                        continue;
+                    };
+                    if r.job.reopen_kept_archives && k.kept_whole() {
+                        // Kept whole by an earlier run: read and opened again.
+                        if let Ok(mut keys) = sh.reopen.lock() {
+                            keys.insert(o.key.clone());
+                        }
+                        continue;
                     }
+                    out.insert(o.key.clone(), k);
                 }
             }
             _ => {
@@ -1565,6 +1600,7 @@ impl Walker<'_, '_, '_> {
     ) -> bool {
         let r = self.r;
         let opened = r.clock.now_us();
+        let own = spooled_size(file);
         let mut zip = match Zip::open(file) {
             Ok(z) => z,
             Err(_) => {
@@ -1579,6 +1615,13 @@ impl Walker<'_, '_, '_> {
             r.clock.now_us().saturating_sub(opened),
             0,
         );
+        if over_scratch(r, own, &zip) {
+            // Kept whole, not opened: the run goes on.
+            return self.send(WalkEvent::Flag {
+                target,
+                flag: Flag::OverScratch,
+            });
+        }
         if !self.send(WalkEvent::Opened) {
             return false;
         }
@@ -1755,13 +1798,29 @@ fn member_item(entry: &Entry, parent_sha: &str, chain: &[u64], depth: u32) -> Me
     }
 }
 
-/// The budget of a listed archive and the archives nested in it: the job's limits, and no more
-/// inflated bytes in all than the spool holds at once (each member is also admitted against the
-/// spool before it is inflated).
-fn archive_budget(r: &Run<'_>) -> Budget {
-    let mut limits = r.job.limits.clone();
-    limits.max_total_bytes = limits.max_total_bytes.min(r.spool.capacity());
-    Budget::new(limits)
+/// The budget of a listed archive of `compressed` bytes and the archives nested in it, which
+/// share it: the job's limits, with inflated bytes in all up to the job's `max_total_bytes` (no
+/// more than the spool holds) or [`crate::archive::EXPANSION_FACTOR`] times the archive's size,
+/// whichever is more ([`crate::archive::Limits::for_archive`]). Each member is also admitted
+/// against the spool before it is inflated, and given back once it is decided or written, so
+/// the total never sits in the spool at once.
+fn archive_budget(r: &Run<'_>, compressed: u64) -> Budget {
+    Budget::new(r.job.limits.for_archive(compressed, r.spool.capacity()))
+}
+
+/// The size of a spool file, left rewound; 0 when it cannot be read.
+fn spooled_size(file: &mut dyn SpoolFile) -> u64 {
+    let size = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    size
+}
+
+/// Whether a zip of `own` bytes cannot be walked in the spool: its own bytes, held while it is
+/// walked, and its largest member, admitted before it is inflated, together are more than the
+/// spool holds. Such a zip is kept whole (`over_scratch`) rather than opened, so no member of
+/// it fails for want of room and its walk never waits for room that cannot come.
+fn over_scratch<R: Read + Seek>(r: &Run<'_>, own: u64, zip: &Zip<R>) -> bool {
+    own.saturating_add(zip.largest_member()) > r.spool.capacity()
 }
 
 /// A worker thread: takes tasks until the coordinator hangs up or cancels what is queued.
@@ -1828,10 +1887,11 @@ fn worker(
             }
             Task::Walk {
                 seq,
-                file,
+                mut file,
                 parent_sha,
                 answers,
             } => {
+                let mut budget = archive_budget(r, spooled_size(file.as_mut()));
                 let mut walker = Walker {
                     r,
                     sh,
@@ -1842,7 +1902,6 @@ fn worker(
                     cancel,
                     lines: 0,
                 };
-                let mut budget = archive_budget(r);
                 let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     walker.walk(file, &parent_sha, &[], 0, 0, &mut budget)
                 }));
@@ -2084,6 +2143,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             at_ms: self.r.clock.now_ms(),
             not_opened: None,
             transform: Vec::new(),
+            extracted: None,
         }
     }
 
@@ -2380,7 +2440,8 @@ impl<'r, 'a> Engine<'r, 'a> {
             self.skip(item, flags);
             return;
         }
-        if holds(r, &staged, d.verdict, item.depth) {
+        let again = item.depth == 0 && self.sh.reopens(&item.origin.key);
+        if holds(r, &staged, d.verdict, item.depth, again) {
             let hints = if first_time {
                 self.hints_for(item, &metrics)
             } else {
@@ -2477,12 +2538,17 @@ impl<'r, 'a> Engine<'r, 'a> {
         if let Some(f) = file.take() {
             file = Some(self.open_zip(f, item, &sha, idx, budget));
         }
-        if complete(&self.lines[idx..], item.chain.len()) {
+        // Held though R2 holds it: a zip kept whole by an earlier run, opened again.
+        let reopened = verdict == Verdict::Duplicate;
+        if let Some(proof) = complete(&self.lines[idx..], item.chain.len(), reopened) {
             self.dropped.insert(sha);
+            self.lines[idx].extracted = Some(proof);
             self.settle_held(idx, Verdict::NotKept, Reason::Extracted, None, None);
             return;
         }
-        if self.dry() {
+        if reopened || self.dry() {
+            // Still not opened completely: R2 already holds it whole (or a dry run writes
+            // nothing).
             self.seen.insert(sha);
             self.settle_held(idx, verdict, reason, key, None);
             return;
@@ -2566,13 +2632,12 @@ impl<'r, 'a> Engine<'r, 'a> {
         budget: Option<&mut Budget>,
     ) {
         let r = self.r;
+        let size = spooled_size(file);
         let mut own;
         let budget = match budget {
             Some(b) => b,
             None => {
-                let mut limits = r.job.limits.clone();
-                limits.max_total_bytes = limits.max_total_bytes.min(r.spool.capacity());
-                own = Budget::new(limits);
+                own = archive_budget(r, size);
                 &mut own
             }
         };
@@ -2583,6 +2648,11 @@ impl<'r, 'a> Engine<'r, 'a> {
                 return;
             }
         };
+        if over_scratch(r, size, &zip) {
+            // Kept whole, not opened: the run goes on.
+            self.flag_line(idx, Flag::OverScratch, true);
+            return;
+        }
         self.counters.archives_opened += 1;
         if !r.job.keep_archives && zip.hides_entries() {
             self.flag_line(idx, Flag::DuplicateNames, false);
@@ -2807,9 +2877,10 @@ impl<'r, 'a> Engine<'r, 'a> {
         self.seen.contains(sha) || self.dropped.contains(sha)
     }
 
-    /// Whether listed object `key` is the one this run records again ([`Engine::redo`]).
+    /// Whether listed object `key` is the one this run records again ([`Engine::redo`]), or a
+    /// zip kept whole that it opens again ([`Shared::reopens`]): its held zips are opened.
     fn redoes(&self, key: &str) -> bool {
-        self.redo.as_deref() == Some(key)
+        self.redo.as_deref() == Some(key) || self.sh.reopens(key)
     }
 
     /// Decides a staged file or member in order, with the rules and state of
@@ -2889,7 +2960,10 @@ impl<'r, 'a> Engine<'r, 'a> {
             flags.push(Flag::TooLarge);
             return (Outcome::Skipped(flags), Upload::None, None);
         }
-        if holds(r, &staged, d.verdict, depth) {
+        // A listed zip kept whole by an earlier run, opened again (`reopen` names a listed
+        // object's key).
+        let again = depth == 0 && reopen.as_deref().is_some_and(|k| self.sh.reopens(k));
+        if holds(r, &staged, d.verdict, depth, again) {
             // Walked first; its own write is decided once its members are ([`Engine::resolve`]).
             pin(true);
             let kept = staged.file.take();
@@ -3140,6 +3214,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                         None,
                     );
                     line.not_opened = fate.note;
+                    line.extracted = fate.extracted;
                     self.push_line(line, fate.not_opened)
                 }
             },
@@ -3447,17 +3522,23 @@ impl<'r, 'a> Engine<'r, 'a> {
         let flagged = after.iter().any(
             |e| matches!(e, UnitEvent::Flag { target, flag } if *target == number && breaks(*flag)),
         );
+        // Its direct members, every one held, counted with their bytes ([`complete`]); else none.
         let members_held = after
             .iter()
             .filter_map(|e| match e {
                 UnitEvent::Line(l) if l.item.chain.len() == chain_len + 1 => Some(l),
                 _ => None,
             })
-            .all(|l| match (&l.outcome, &l.upload) {
-                (Outcome::Decided { verdict, .. }, Upload::None | Upload::Finished(Ok(()))) => {
-                    held_verdict(*verdict)
+            .try_fold((0u64, 0u64), |(n, bytes), l| {
+                match (&l.outcome, &l.upload) {
+                    (
+                        Outcome::Decided {
+                            verdict, metrics, ..
+                        },
+                        Upload::None | Upload::Finished(Ok(())),
+                    ) if held_verdict(*verdict) => Some((n + 1, bytes + metrics.size)),
+                    _ => None,
                 }
-                _ => false,
             });
         let dry = self.dry();
         let p = &mut flow.pending[at];
@@ -3480,18 +3561,29 @@ impl<'r, 'a> Engine<'r, 'a> {
             verdict,
             reason,
             r2_key,
+            fate,
             ..
         } = outcome
         else {
             return Err(Error::Io("a held zip was not decided".into()));
         };
         let sha = metrics.sha256.clone();
-        if !held.broken && !flagged && members_held {
+        // Held though R2 holds it: a zip kept whole by an earlier run, opened again.
+        let reopened = *verdict == Verdict::Duplicate;
+        let proof = members_held.filter(|_| !held.broken && !flagged);
+        if let Some((members, member_bytes)) = proof {
             *verdict = Verdict::NotKept;
             *reason = Reason::Extracted;
             *r2_key = None;
             self.dropped.insert(sha);
-        } else if dry {
+            fate.get_or_insert_with(Fate::default).extracted = Some(Extracted {
+                members,
+                member_bytes,
+                reopened,
+            });
+        } else if reopened || dry {
+            // Still not opened completely: R2 already holds it whole (or a dry run writes
+            // nothing).
             self.seen.insert(sha);
         } else if let Some(key) = r2_key.clone() {
             let id = match spot {

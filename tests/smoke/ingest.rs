@@ -256,6 +256,7 @@ fn job(run_id: &str, dry: bool, threads: u32) -> JobSpec {
         only_keys: None,
         revalidate: false,
         transform_links: None,
+        reopen_kept_archives: false,
     }
 }
 
@@ -2543,6 +2544,7 @@ fn ingest_unchanged_rule_needs_etag_and_size() {
         blake3: "b".repeat(64),
         mime: "text/plain".into(),
         kind: Kind::Text,
+        flags: Vec::new(),
     };
     assert!(same(&k, Some("\"abc\""), 10));
     assert!(!same(&k, Some("\"abd\""), 10));
@@ -2696,6 +2698,7 @@ fn head_of_line(wait_for: u64) -> (MemSource, Gated) {
                     blake3: m.blake3,
                     mime: m.mime,
                     kind: m.kind,
+                    flags: Vec::new(),
                 },
             )
         })
@@ -4768,6 +4771,11 @@ mod stall;
 #[path = "ingest_spool.rs"]
 mod spool;
 
+/// Large archives: the budget sized to the archive, too big for scratch, opened again
+/// (docs/plans/ingest.md 13.2).
+#[path = "ingest_reopen.rs"]
+mod reopen;
+
 /// A managed source key may carry C1 controls (Windows-1252 text read as Latin-1: U+0092 for a
 /// curly apostrophe), which the signed path percent-encodes; ASCII controls and dot segments are
 /// still refused.
@@ -5670,7 +5678,11 @@ fn assert_nothing_lost(lines: &[ManifestLine], dest: &MemDest, dry: bool) {
             }
             (Verdict::NotKept, Reason::Extracted) => {
                 assert_eq!(l.r2_key, None);
-                if !dry {
+                let proof = l
+                    .extracted
+                    .clone()
+                    .unwrap_or_else(|| panic!("{} carries its proof", l.norm_name));
+                if !dry && !proof.reopened {
                     assert!(!blob(&l.sha256), "{} was not written", l.norm_name);
                 }
                 let members: Vec<&ManifestLine> = lines
@@ -5685,6 +5697,13 @@ fn assert_nothing_lost(lines: &[ManifestLine], dest: &MemDest, dry: bool) {
                     })
                     .collect();
                 assert!(!members.is_empty(), "{} has members", l.norm_name);
+                assert_eq!(proof.members, members.len() as u64, "{}", l.norm_name);
+                assert_eq!(
+                    proof.member_bytes,
+                    members.iter().map(|m| m.size).sum::<u64>(),
+                    "{}",
+                    l.norm_name
+                );
                 for m in members {
                     assert!(held.contains(&m.verdict), "{} {:?}", m.norm_name, m.verdict);
                 }

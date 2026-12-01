@@ -6775,6 +6775,7 @@ fn scaleway_canary_job() -> pigeon_ingest::manifest::JobSpec {
         only_keys: None,
         revalidate: false,
         transform_links: None,
+        reopen_kept_archives: false,
     }
 }
 
