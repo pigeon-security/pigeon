@@ -7499,3 +7499,192 @@ fn ingest_key_check_names_the_providers_refusal() {
     assert_eq!(provider_refusal(500, ""), "HTTP 500");
     assert!(!provider_refusal(403, body).contains("006e8e"));
 }
+
+// ---- credential probes (docs/plans/console-approvals-home.md, A3) ----
+
+/// A Backblaze key limited to another bucket: `b2_authorize_account` says which, the scope
+/// check fails naming it, and the refused read of the approved prefix carries Backblaze's own
+/// status, code and message, the bucket and prefix asked for and the key's bucket, where the
+/// old write said only "The provider did not allow a read of the approved bucket prefix". The
+/// write refuses with the same words; no check ever holds the key.
+#[test]
+fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
+    use pigeon_capabilities::cards::Status;
+    use pigeon_capabilities::ingest::probe;
+    let endpoint = "https://s3.ca-east-006.backblazeb2.com";
+    let (bucket, prefix) = ("custodial-1bnc2a-duck-jellyfish", "exports/");
+    let secret = "K006abcdefghijklmnopqrstuvwxyz1";
+    let (format, keys) = probe::pair(&format!("0061f2c3a4b5c6d70000000001:{secret}"), 1024);
+    assert_eq!(format.status, Status::Ok);
+    assert!(keys.is_some());
+    let (bad, none) = probe::pair("no-colon-here", 1024);
+    assert_eq!(bad.status, Status::Fail);
+    assert!(none.is_none());
+
+    let authorized = serde_json::json!({
+        "accountId": "1f2c3a4b5c6d",
+        "apiInfo": {"storageApi": {
+            "s3ApiUrl": endpoint,
+            "allowed": {
+                "buckets": [{"id": "b1", "name": "custodial-archive"}],
+                "capabilities": ["listBuckets", "listFiles", "readFiles"],
+                "namePrefix": null
+            }
+        }}
+    })
+    .to_string();
+    let (checks, scope) = probe::b2_authorize(200, &authorized, endpoint, bucket, prefix, false);
+    let scope = scope.expect("authorized");
+    assert_eq!(scope.bucket.as_deref(), Some("custodial-archive"));
+    assert_eq!(checks[0].id, "authorize");
+    assert_eq!(checks[0].status, Status::Ok);
+    assert!(checks[0].text.contains("region ca-east-006"), "{}", checks[0].text);
+    assert_eq!(checks[1].id, "scope");
+    assert_eq!(checks[1].status, Status::Fail);
+    assert!(checks[1].text.contains("custodial-archive"));
+    assert!(
+        checks[1]
+            .code
+            .as_deref()
+            .unwrap()
+            .contains("key bucket: custodial-archive")
+    );
+
+    let denied = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code>\
+                  <Message>not entitled</Message></Error>";
+    let read = probe::read_prefix(
+        "Backblaze",
+        403,
+        denied,
+        bucket,
+        prefix,
+        scope.bucket.as_deref(),
+    );
+    assert_eq!(read.id, "read-prefix");
+    assert_eq!(read.status, Status::Fail);
+    assert!(read.text.contains(bucket) && read.text.contains("custodial-archive"));
+    let code = read.code.clone().unwrap();
+    for want in [
+        "403 forbidden",
+        "AccessDenied",
+        "\u{201c}not entitled\u{201d}",
+        "bucket: custodial-1bnc2a-duck-jellyfish",
+        "prefix: exports/",
+        "key bucket: custodial-archive",
+    ] {
+        assert!(code.contains(want), "{want} not in {code}");
+    }
+    // The write refuses with the check's own words and code.
+    let refused = probe::refuse(&[format.clone(), read.clone()]).unwrap_err();
+    assert!(refused.to_string().contains("AccessDenied"), "{refused}");
+
+    // A key Backblaze does not accept: its status, code and message.
+    let (checks, scope) = probe::b2_authorize(
+        401,
+        r#"{"status":401,"code":"unauthorized","message":"key is not valid"}"#,
+        endpoint,
+        bucket,
+        prefix,
+        false,
+    );
+    assert!(scope.is_none());
+    assert_eq!(checks[0].status, Status::Fail);
+    assert_eq!(
+        checks[0].code.as_deref(),
+        Some("401 unauthorized \u{b7} \u{201c}key is not valid\u{201d}")
+    );
+
+    // Exactly the approved bucket and prefix, read-only: what a key kept in the owning account
+    // must be. Wider is a warning for a key pigeon keeps, a failure for an owned one.
+    let exact = |p: serde_json::Value, caps: serde_json::Value| {
+        serde_json::json!({"apiInfo": {"storageApi": {"s3ApiUrl": endpoint, "allowed": {
+            "buckets": [{"id": "b2", "name": bucket}], "capabilities": caps, "namePrefix": p
+        }}}})
+        .to_string()
+    };
+    let (ok, _) = probe::b2_authorize(
+        200,
+        &exact(serde_json::json!(prefix), serde_json::json!(["listFiles", "readFiles"])),
+        endpoint,
+        bucket,
+        prefix,
+        true,
+    );
+    assert_eq!(ok[1].status, Status::Ok, "{:?}", ok[1]);
+    let wide = exact(serde_json::Value::Null, serde_json::json!(["listFiles", "readFiles", "writeFiles"]));
+    let (warned, _) = probe::b2_authorize(200, &wide, endpoint, bucket, prefix, false);
+    assert_eq!(warned[1].status, Status::Warn, "{:?}", warned[1]);
+    let (failed, _) = probe::b2_authorize(200, &wide, endpoint, bucket, prefix, true);
+    assert_eq!(failed[1].status, Status::Fail);
+
+    // A listing that worked.
+    let listed = "<ListBucketResult><Name>b</Name><Contents><Key>exports/a.zip</Key>\
+                  <Size>3</Size></Contents></ListBucketResult>";
+    let read = probe::read_prefix("Backblaze", 200, listed, bucket, prefix, None);
+    assert_eq!(read.status, Status::Ok, "{read:?}");
+
+    // No value anywhere in what a card keeps.
+    let all = serde_json::to_string(&probe::answer(vec![format, read])).unwrap();
+    assert!(!all.contains(secret));
+}
+
+/// "Use owning account" folded into one card (A5): a shared account tenant's Backblaze key that
+/// the record does not keep in the owning account yet is a warning in the probe (the card's
+/// record change comes first), and a failure only when the key itself is written.
+#[test]
+fn ingest_owning_account_is_a_warning_to_probe_and_a_refusal_to_make() {
+    use pigeon_capabilities::cards::Status;
+    use pigeon_capabilities::ingest::connections::owning_account_check;
+    let warned = owning_account_check(true, false);
+    assert_eq!(warned.status, Status::Warn);
+    assert_eq!(
+        warned.text,
+        "This key must be kept in the owning account; this card's record change sets that first."
+    );
+    assert_eq!(owning_account_check(true, true).status, Status::Fail);
+    assert_eq!(owning_account_check(false, true).status, Status::Ok);
+}
+
+/// A DigitalOcean token is checked against the approved team with `GET /v2/account`: a token
+/// of another team, or one DigitalOcean refuses, fails with DigitalOcean's own answer.
+#[test]
+fn ingest_digitalocean_token_probe_keeps_digitalocean_answer() {
+    use pigeon_capabilities::cards::Status;
+    use pigeon_capabilities::ingest::probe;
+    let team = "5d2e8f1a-0000-4000-8000-00000000abcd";
+    let body = |uuid: &str| {
+        serde_json::json!({"account": {"status": "active", "droplet_limit": 25, "email": "x@example.com",
+            "team": {"uuid": uuid, "name": "dawna-data"}}})
+        .to_string()
+    };
+    let ok = probe::digitalocean_account(200, &body(team), team);
+    assert_eq!(ok.status, Status::Ok, "{ok:?}");
+    assert!(ok.text.contains("dawna-data") && ok.text.contains("Droplet limit 25"));
+    assert!(!serde_json::to_string(&ok).unwrap().contains("x@example.com"));
+    let other = probe::digitalocean_account(200, &body("someone-else"), team);
+    assert_eq!(other.status, Status::Fail);
+    assert!(other.code.unwrap().contains("team: someone-else"));
+    let refused = probe::digitalocean_account(
+        401,
+        r#"{"id":"unauthorized","message":"Unable to authenticate you"}"#,
+        team,
+    );
+    assert_eq!(refused.status, Status::Fail);
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("401 unauthorized \u{b7} \u{201c}Unable to authenticate you\u{201d}")
+    );
+    assert_eq!(
+        probe::token("dop_v1_abc", 512, Some("dop_v1_")).status,
+        Status::Ok
+    );
+    assert_eq!(
+        probe::token("has space", 512, Some("dop_v1_")).status,
+        Status::Fail
+    );
+    // A secret's format, with no provider to ask.
+    use pigeon_capabilities::secrets::secret_format;
+    assert_eq!(secret_format("  ").status, Status::Fail);
+    assert_eq!(secret_format("two\nlines").status, Status::Fail);
+    assert_eq!(secret_format("abc").status, Status::Ok);
+}

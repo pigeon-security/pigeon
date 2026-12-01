@@ -84,8 +84,13 @@ pub fn quote(text: &str) -> String {
 /// A provider's code: the status, then each part that is there, joined with ` · `.
 /// `401 unauthorized · "not entitled" · key bucket: custodial-archive`.
 pub fn code(status: u16, error: Option<&str>, message: Option<&str>, more: &[String]) -> String {
-    let mut parts = vec![status_word(status)];
-    if let Some(e) = error.map(quote).filter(|e| !e.is_empty()) {
+    let word = status_word(status);
+    let mut parts = vec![word.clone()];
+    // Backblaze's `unauthorized` beside `401 unauthorized` says nothing more.
+    if let Some(e) = error
+        .map(quote)
+        .filter(|e| !e.is_empty() && !word.ends_with(e.as_str()))
+    {
         parts.push(e);
     }
     if let Some(m) = message.map(quote).filter(|m| !m.is_empty()) {
