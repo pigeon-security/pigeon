@@ -556,39 +556,7 @@ async fn forget_matching(
     if usage != AccountUse::Dedicated {
         return Ok(kept_grant(instance, usage));
     }
-    let revoked =
-        async {
-            let k = sealing_key(env).await?;
-            let tokens: Tokens = serde_json::from_slice(
-                &crypto::open(&k, &link.sealed, instance.as_bytes()).await?,
-            )?;
-            let (client, secret) = client(env, host).await?;
-            let Some(refresh) = tokens.refresh else {
-                return Ok(Some(AccountUse::Unknown));
-            };
-            let lease = pigeon_core::webauthn::random()?;
-            let usage: AccountUse = serde_json::from_value(
-                directory(
-                    env,
-                    "linked.revoke.claim",
-                    json!({
-                        "instance": instance, "account": link.account_id, "lease": lease,
-                    }),
-                )
-                .await?,
-            )?;
-            if usage != AccountUse::Dedicated {
-                return Ok(Some(usage));
-            }
-            let revoked = oauth::revoke(&client.client_id, &secret, &refresh).await;
-            // If release fails, the short lease expires and subsequent link attempts can proceed.
-            let _ = directory(env, "setting.replace", json!({
-            "key": revoke_key(&link.account_id), "previous": lease, "value": "", "ttl_ms": 1,
-        })).await;
-            revoked?;
-            Ok::<_, Error>(None)
-        }
-        .await;
+    let revoked = revoke_grant(env, host, instance, &link).await;
     Ok(match revoked {
         Ok(Some(usage)) => kept_grant(instance, usage),
         Ok(None) => format!(
@@ -598,6 +566,261 @@ async fn forget_matching(
             format!("{instance} is unlinked. Cloudflare did not confirm revocation of its grant.")
         }
     })
+}
+
+/// Revokes `link`'s refresh token at Cloudflare, once the Directory confirms (under a short
+/// lease that holds off a new link for the account meanwhile) that `instance` still uses its
+/// account alone. `Ok(None)`: revoked; `Ok(Some(usage))`: kept, and why.
+async fn revoke_grant(
+    env: &Env,
+    host: &str,
+    instance: &str,
+    link: &Link,
+) -> Result<Option<AccountUse>> {
+    let k = sealing_key(env).await?;
+    let tokens: Tokens =
+        serde_json::from_slice(&crypto::open(&k, &link.sealed, instance.as_bytes()).await?)?;
+    let (client, secret) = client(env, host).await?;
+    let Some(refresh) = tokens.refresh else {
+        return Ok(Some(AccountUse::Unknown));
+    };
+    let lease = pigeon_core::webauthn::random()?;
+    let usage: AccountUse = serde_json::from_value(
+        directory(
+            env,
+            "linked.revoke.claim",
+            json!({
+                "instance": instance, "account": link.account_id, "lease": lease,
+            }),
+        )
+        .await?,
+    )?;
+    if usage != AccountUse::Dedicated {
+        return Ok(Some(usage));
+    }
+    let revoked = oauth::revoke(&client.client_id, &secret, &refresh).await;
+    // If release fails, the short lease expires and subsequent link attempts can proceed.
+    let _ = directory(
+        env,
+        "setting.replace",
+        json!({
+            "key": revoke_key(&link.account_id), "previous": lease, "value": "", "ttl_ms": 1,
+        }),
+    )
+    .await;
+    revoked?;
+    Ok(None)
+}
+
+// ---- relink through a card (docs/plans/console-approvals-home.md, "Relink through a card") ----
+
+/// The console write that unlinks an instance.
+pub const UNLINK: &str = "linked-unlink";
+/// The card write that swaps in the link Cloudflare answered for a card ([`Pending`]).
+pub const RELINK: &str = "linked-relink";
+/// The `console::write::ACTIONS` ids this capability makes; any other is refused.
+pub const WRITES: &[&str] = &[UNLINK, RELINK];
+/// How long a pending link waits for its card's approval.
+pub const PENDING_TTL_MS: i64 = 30 * 60_000;
+
+/// Where an instance's pending link is kept.
+pub fn pending_key(instance: &str) -> String {
+    format!("linked:pending:{instance}")
+}
+
+/// A link Cloudflare answered for a relink card, kept sealed (its tokens as a [`Link`] keeps
+/// them) until the card is approved, or for [`PENDING_TTL_MS`]. Never saved as the instance's
+/// link by the callback.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Pending {
+    /// The card that asked for it.
+    pub card: String,
+    /// The digest of the link it replaces, as it was when the person was sent to Cloudflare.
+    pub previous: Option<String>,
+    /// When Cloudflare answered.
+    pub answered_ms: i64,
+    pub link: Link,
+}
+
+/// Whether `s` is a card id as a write target names one: 1 to 200 base64url characters.
+fn card_id(s: &str) -> bool {
+    (1..=200).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Where a card's page is: the instance's app page, at the card.
+pub fn card_url(instance: &str, card: &str) -> String {
+    format!("/app/{instance}#card-{card}")
+}
+
+/// The scopes `record`'s capabilities need its link to grant, beyond the base ones every link
+/// has: those its Data store, backup, owned ingest keys, multipart key minting, Backblaze runner
+/// and email need, as the data plan asks for them (`instances.rs`, `linked_data`), and Secrets
+/// Store Write for keys stored in its account.
+pub fn needed_scopes(record: &instances::record::Instance) -> Vec<&'static CapabilityScope> {
+    use crate::instances::{data_ingest_runtime, data_mint};
+    let mut wanted: Vec<&str> = Vec::new();
+    if crate::data_store::enabled(record) {
+        wanted.push(crate::data_store::NAME);
+        let backup = crate::data_store::backup(record).is_some();
+        if backup {
+            wanted.push(crate::data_store::BACKUP_SCOPES);
+        }
+        if backup
+            || crate::ingest::connections::uses_owned_credentials(record)
+            || data_mint::wanted(record)
+        {
+            wanted.push("secrets");
+        }
+        if data_mint::mints(record) {
+            wanted.push(data_mint::SCOPE);
+        }
+        if data_ingest_runtime::configured(record).is_some() {
+            wanted.push(data_ingest_runtime::SCOPE);
+        }
+    }
+    if crate::email::enabled(record) {
+        wanted.push(crate::email::NAME);
+    }
+    CAPABILITY_SCOPES
+        .iter()
+        .filter(|c| wanted.contains(&c.capability))
+        .collect()
+}
+
+/// The checks of a pending link for `record` at `now_ms` (`write_probe` of [`RELINK`]): that
+/// Cloudflare answered, for the record's account, with every scope the instance needs, and
+/// until when it waits. Pure, so the smoke suite runs it on made-up links.
+pub fn relink_checks(
+    record: &instances::record::Instance,
+    pending: Option<&Pending>,
+    now_ms: i64,
+) -> Vec<crate::cards::Check> {
+    use crate::cards::{Check, Status};
+    let Some(p) = pending else {
+        return vec![Check::new(
+            "pending",
+            "Cloudflare",
+            Status::Pending,
+            "Waiting for Cloudflare: press Continue at Cloudflare on this card and allow access.",
+        )];
+    };
+    let mut checks = vec![Check::new(
+        "pending",
+        "Cloudflare",
+        Status::Ok,
+        format!(
+            "Cloudflare answered for {} ({}).",
+            p.link.account_name, p.link.account_id
+        ),
+    )];
+    let wanted = match &record.account {
+        AccountRef::Linked { account_id } => account_id.as_deref(),
+        AccountRef::Home => None,
+    };
+    checks.push(match wanted {
+        Some(id) if id != p.link.account_id => Check::new(
+            "account",
+            "Account",
+            Status::Fail,
+            format!(
+                "Cloudflare granted another account than {}'s. Continue at Cloudflare again and pick the shared account {id}.",
+                record.id
+            ),
+        )
+        .code(format!("account_mismatch \u{b7} got {}", p.link.account_id)),
+        Some(id) => Check::new(
+            "account",
+            "Account",
+            Status::Ok,
+            format!("The account {id}, as the record names."),
+        ),
+        None => Check::new(
+            "account",
+            "Account",
+            Status::Ok,
+            format!(
+                "The record names no account; the link takes {}.",
+                p.link.account_id
+            ),
+        ),
+    });
+    let needed = needed_scopes(record);
+    let lacking: Vec<&&CapabilityScope> = needed
+        .iter()
+        .filter(|c| grants(p.link.scope.as_deref(), c.scope) == Some(false))
+        .collect();
+    let names = |list: &[&&CapabilityScope]| {
+        list.iter()
+            .map(|c| c.permission)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    checks.push(if p.link.scope.is_none() {
+        Check::new(
+            "scope",
+            "Scopes",
+            Status::Warn,
+            "Cloudflare did not say which scopes it granted; a capability that lacks one will ask to relink.",
+        )
+    } else if lacking.is_empty() {
+        let all: Vec<&&CapabilityScope> = needed.iter().collect();
+        Check::new(
+            "scope",
+            "Scopes",
+            Status::Ok,
+            if all.is_empty() {
+                "Every base scope; no capability on this instance needs more.".to_string()
+            } else {
+                format!("Every scope this instance needs: {}.", names(&all))
+            },
+        )
+    } else {
+        Check::new(
+            "scope",
+            "Scopes",
+            Status::Fail,
+            format!(
+                "The new link lacks {}. Continue at Cloudflare again and allow {}.",
+                names(&lacking),
+                if lacking.len() == 1 { "it" } else { "them" }
+            ),
+        )
+        .code(format!(
+            "missing: {}",
+            lacking
+                .iter()
+                .map(|c| c.scope)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    });
+    let left = (p.answered_ms + PENDING_TTL_MS - now_ms) / 60_000;
+    checks.push(if left <= 0 {
+        Check::new(
+            "expiry",
+            "Expiry",
+            Status::Fail,
+            "Cloudflare's answer is no longer held. Continue at Cloudflare again.",
+        )
+    } else {
+        Check::new(
+            "expiry",
+            "Expiry",
+            Status::Ok,
+            format!("Held for {left} more minutes: approve before then."),
+        )
+    });
+    checks
+}
+
+async fn pending(env: &Env, instance: &str) -> Result<Option<Pending>> {
+    Ok(setting(env, &pending_key(instance))
+        .await?
+        .filter(|text| !text.is_empty())
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?)
 }
 
 /// A secret this capability keeps, through its binding; `None` until the binding exists.
@@ -851,9 +1074,16 @@ impl Linked {
     }
 
     /// Starts linking `instance`: its record must be a linked one; answers Cloudflare's consent
-    /// URL with a state that only this callback, within ten minutes, will take.
+    /// URL with a state that only this callback, within ten minutes, will take. With `card` (a
+    /// relink card's id), the callback keeps Cloudflare's answer pending for that card instead
+    /// of saving it ([`Pending`]).
     async fn begin(&self, env: &Env, body: &Value, person: &crate::users::User) -> Result<Value> {
         let instance = arg(body, "instance")?;
+        let card = match &body["card"] {
+            Value::Null => None,
+            Value::String(c) if card_id(c) => Some(c.clone()),
+            _ => return Err(bad("`card` is not a card's id")),
+        };
         // Linking an account is a write to the instance: operator or above on it
         // (docs/plans/membership.md).
         crate::membership::require(
@@ -876,10 +1106,13 @@ impl Linked {
         let state = pigeon_core::webauthn::random()?;
         let previous = saved_link(env, instance).await?;
         let previous_digest = previous.as_deref().map(pigeon_core::oauth::hash);
-        let pending = json!({
+        let mut pending = json!({
             "instance": instance, "version": record.version, "verifier": verifier,
             "person": person.name, "person_id": person.id, "previous": previous_digest,
         });
+        if let Some(card) = card {
+            pending["card"] = json!(card);
+        }
         keep(
             env,
             &format!("linked:state:{state}"),
@@ -891,8 +1124,10 @@ impl Linked {
     }
 
     /// The consent screen's redirect: checks the state, exchanges the code, checks the account
-    /// against the record, and keeps the link. Answers a page that says what happened.
-    async fn callback(&self, env: &Env, query: &str) -> Result<String> {
+    /// against the record, and keeps the link. Answers a page that says what happened. When the
+    /// state names a card, the link is kept pending for it instead ([`Pending`]), even for
+    /// another account (the card's check says so), and `back` is set to the card's page.
+    async fn callback(&self, env: &Env, query: &str, back: &mut Option<String>) -> Result<String> {
         let (code, state) = oauth::callback_params(query).map_err(|e| bad(&e))?;
         let skey = format!("linked:state:{state}");
         let pending: Value = serde_json::from_str(
@@ -908,6 +1143,10 @@ impl Linked {
                 bad("This linking request predates authenticated ownership. Start linking again.")
             })?;
         let instance = pending["instance"].as_str().unwrap_or_default();
+        let card = pending["card"].as_str().filter(|c| card_id(c));
+        if let Some(card) = card {
+            *back = Some(card_url(instance, card));
+        }
         let record = instances::one(env, instance)
             .await?
             .filter(|record| pending["version"].as_u64() == Some(record.version))
@@ -929,8 +1168,13 @@ impl Linked {
         let granted = oauth::granted_accounts(&tokens.access).await?;
         // An unbound grant may cover sibling accounts. Only an exclusive, installed link
         // reaches the explicit unlink revocation path.
-        let (account_id, account_name) =
-            choose_account(wanted.as_deref(), &granted).map_err(|why| bad(&why))?;
+        let (account_id, account_name) = match choose_account(wanted.as_deref(), &granted) {
+            Ok(chosen) => chosen,
+            // For a card, another account is kept pending all the same: its check names the
+            // account Cloudflare granted, so the person is told to pick the shared one.
+            Err(_) if card.is_some() && granted.len() == 1 => granted[0].clone(),
+            Err(why) => return Err(bad(&why)),
+        };
         let k = sealing_key(env).await?;
         let sealed = crypto::seal(&k, &serde_json::to_vec(&tokens)?, instance.as_bytes()).await?;
         let l = Link {
@@ -946,6 +1190,25 @@ impl Linked {
             refreshed_ms: None,
             failed: None,
         };
+        if let Some(card) = card {
+            let held = Pending {
+                card: card.into(),
+                previous: previous_digest,
+                answered_ms: now_ms() as i64,
+                link: l,
+            };
+            keep(
+                env,
+                &pending_key(instance),
+                &serde_json::to_string(&held)?,
+                PENDING_TTL_MS,
+            )
+            .await?;
+            return Ok(format!(
+                "Cloudflare answered for {account_name} ({account_id}). Nothing is changed yet: \
+                 go back to the card on {instance} to check and approve the new link."
+            ));
+        }
         directory(
             env,
             "linked.save",
@@ -974,18 +1237,96 @@ impl Linked {
         }))
     }
 
+    /// The approved relink of `instance` ([`RELINK`]): its pending link must pass every check of
+    /// [`relink_checks`] now, and the link it replaces must be the one the person left from.
+    /// Then it is saved as the callback saves a link (`linked.save` with the previous link),
+    /// the pending one is dropped, and the old grant is revoked as unlink revokes it: only
+    /// while the instance uses its account alone.
+    async fn relink(
+        &self,
+        cx: &Context<'_>,
+        w: &crate::console::write::Write<'_>,
+    ) -> Result<Value> {
+        let instance = w.text();
+        let record = instances::one(cx.env, instance)
+            .await?
+            .ok_or_else(|| bad("no such instance"))?;
+        let held = pending(cx.env, instance).await?.ok_or_else(|| {
+            bad("Cloudflare has not answered for this card: Continue at Cloudflare first.")
+        })?;
+        let now = now_ms() as i64;
+        crate::ingest::probe::refuse(&relink_checks(&record, Some(&held), now))?;
+        let previous = saved_link(cx.env, instance).await?;
+        if previous.as_deref().map(pigeon_core::oauth::hash) != held.previous {
+            return Err(bad(
+                "The instance's link changed since Cloudflare answered. Continue at Cloudflare again.",
+            ));
+        }
+        let mut next = held.link.clone();
+        next.linked_ms = now;
+        directory(
+            cx.env,
+            "linked.save",
+            json!({
+                "value": serde_json::to_string(&next)?,
+                "previous": previous, "version": record.version,
+            }),
+        )
+        .await?;
+        keep(cx.env, &pending_key(instance), "", 1).await?;
+        let linked = format!(
+            "{instance} is relinked to the Cloudflare account {} ({}).",
+            next.account_name, next.account_id
+        );
+        let Some(old) = previous
+            .as_deref()
+            .map(serde_json::from_str::<Link>)
+            .transpose()?
+        else {
+            return Ok(json!({ "message": linked }));
+        };
+        let usage = account_use(cx.env, instance, &old.account_id)
+            .await
+            .unwrap_or(AccountUse::Unknown);
+        let kept = |usage| match usage {
+            AccountUse::Shared => "The old grant was kept: other instances use the same account.",
+            _ => "The old grant was kept: exclusive use of its account could not be confirmed.",
+        };
+        let then = if usage != AccountUse::Dedicated {
+            kept(usage).to_string()
+        } else {
+            match revoke_grant(cx.env, &self.host, instance, &old).await {
+                Ok(None) => "The old token was revoked.".to_string(),
+                Ok(Some(usage)) => kept(usage).to_string(),
+                Err(_) => "Cloudflare did not confirm revocation of the old token.".to_string(),
+            }
+        };
+        Ok(json!({ "message": format!("{linked} {then}") }))
+    }
+
     async fn serve(&self, cx: &Context<'_>, mut req: Request) -> Result<Response> {
         let path = req.path();
         if req.method() == Method::Get && path == "/linked/callback" {
             // route: OAuth
             let query = req.url()?.query().unwrap_or_default().to_string();
-            let text = match self.callback(cx.env, &query).await {
+            let mut back = None;
+            let answered = self.callback(cx.env, &query, &mut back).await;
+            let headers = Headers::new();
+            headers.set("Cache-Control", "no-store")?;
+            // A relink card's answer links back to the card; the app's keeps its plain page.
+            if let Some(url) = back {
+                let text = match answered {
+                    Ok(done) => done,
+                    Err(e) => format!("Linking failed: {e}"),
+                };
+                headers.set("Content-Type", "text/html; charset=utf-8")?;
+                return Ok(Response::ok(card_page(&text, &url))?.with_headers(headers));
+            }
+            let text = match answered {
                 Ok(done) => format!("{done} You can close this page."),
                 Err(e) => format!("Linking failed: {e}"),
             };
-            let headers = Headers::new();
             headers.set("Content-Type", "text/plain; charset=utf-8")?;
-            headers.set("Cache-Control", "no-store")?;
             return Ok(Response::ok(text)?.with_headers(headers));
         }
         if req.method() != Method::Post {
@@ -1013,6 +1354,23 @@ impl Linked {
                 .with_headers(headers)),
         }
     }
+}
+
+/// The callback's page for a relink card: what happened, and a link back to the card.
+pub fn card_page(text: &str, url: &str) -> String {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" \
+         content=\"width=device-width\"><title>Cloudflare link</title>\
+         <p>{}</p><p><a href=\"{}\">Back to the card</a></p>",
+        esc(text),
+        esc(url)
+    )
 }
 
 /// A new 32-byte sealing key, base64url.
@@ -1204,6 +1562,23 @@ impl Capability for Linked {
     ) -> Call<'a> {
         Box::pin(async move {
             let instance = w.text();
+            match w.action.id {
+                UNLINK => {}
+                RELINK => {
+                    let record = instances::one(cx.env, instance)
+                        .await?
+                        .ok_or_else(|| bad("no such instance"))?;
+                    if !matches!(record.account, AccountRef::Linked { .. }) {
+                        return Err(bad(
+                            "this instance runs in the platform's own account: there is nothing to link",
+                        ));
+                    }
+                    let held = pending(cx.env, instance).await?;
+                    let checks = relink_checks(&record, held.as_ref(), now_ms() as i64);
+                    return Ok(json!({ "relink": checks }));
+                }
+                other => return Err(bad(&format!("linked makes no write `{other}`"))),
+            }
             if unlink_digest(cx.env, instance).await?.as_deref() != w.change["link_digest"].as_str()
             {
                 return Err(bad("the instance link changed; review unlink again"));
@@ -1230,9 +1605,41 @@ impl Capability for Linked {
     ) -> Call<'a> {
         Box::pin(async move {
             match w.action.id {
-                "linked-unlink" => self.unlink(cx, w).await,
+                UNLINK => self.unlink(cx, w).await,
+                RELINK => self.relink(cx, w).await,
                 other => Err(bad(&format!("linked makes no write `{other}`"))),
             }
+        })
+    }
+
+    /// `linked-relink` for a card: the pending link's checks ([`relink_checks`]). Unlink keeps
+    /// the default.
+    fn write_probe<'a>(
+        &'a self,
+        cx: &'a Context<'a>,
+        w: &'a crate::console::write::Write<'a>,
+    ) -> Call<'a> {
+        Box::pin(async move {
+            if w.action.id != RELINK {
+                return Ok(crate::cards::probe_default(self.write_check(cx, w).await));
+            }
+            let instance = w.text();
+            let Some(record) = instances::one(cx.env, instance).await? else {
+                return Ok(crate::ingest::probe::answer(vec![
+                    crate::cards::Check::new(
+                        "instance",
+                        "Instance",
+                        crate::cards::Status::Fail,
+                        format!("There is no instance {instance}."),
+                    ),
+                ]));
+            };
+            let held = pending(cx.env, instance).await?;
+            Ok(crate::ingest::probe::answer(relink_checks(
+                &record,
+                held.as_ref(),
+                now_ms() as i64,
+            )))
         })
     }
 
