@@ -7141,6 +7141,11 @@ fn instance_plan_approvals_show_what_changes() {
 /// alone.
 #[test]
 fn plan_adopts_a_domain_served_by_pigeons_own_worker() {
+    use pigeon_capabilities::instances::{
+        plan::{self, Ledger, Observed, SeenDomain, Step},
+        record::Instance,
+    };
+
     let record: Instance = serde_json::from_value(json!({
         "id":"example", "title":"Example", "version": 3,
         "account":{"kind":"linked","account_id":"a".repeat(32)},
