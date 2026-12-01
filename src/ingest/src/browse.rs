@@ -189,6 +189,52 @@ pub fn part_query(part: &str) -> Statement {
     }
 }
 
+/// Main D1 paths retain the legacy rowid cursor. The catalog is read separately for lineage.
+pub fn indexed_file_paths(key: &str, by_sha: bool, cursor: i64, limit: usize) -> Statement {
+    let field = if by_sha { "sha256" } else { "id" };
+    Statement {
+        sql: format!(
+            "SELECT rowid AS position, id AS sighting, account, bucket, key, parent_sha256, +             member_path, member_index, depth, size, decision, reason, run, seen_ms +             FROM index_sightings WHERE {field}=? AND rowid>? ORDER BY rowid LIMIT ?"
+        ),
+        params: vec![json!(key), json!(cursor), json!(limit)],
+    }
+}
+
+/// Catalog D1 paths keep a stable sighting cursor independently of index rowids.
+pub fn projected_file_paths(key: &str, by_sha: bool, cursor: &str, limit: usize) -> Statement {
+    let column = if by_sha { "sha256" } else { "sighting_id" };
+    Statement {
+        sql: format!(
+            "SELECT e.sighting_id AS sighting, n.account, n.bucket, n.key, n.member_path,
+                    e.size, n.member_chain, n.parent AS browse_parent, e.sha256,
+                    'projected_manifest' AS evidence
+             FROM browse_entries e JOIN browse_nodes n ON n.id=e.id
+             WHERE e.{column}=? AND e.sighting_id>? ORDER BY e.sighting_id LIMIT ?"
+        ),
+        params: vec![json!(key), json!(cursor), json!(limit)],
+    }
+}
+
+/// Catalog lineage for one page of main D1 sightings.
+pub fn indexed_file_lineage(sightings: &[&str]) -> Statement {
+    Statement {
+        sql: "SELECT e.sighting_id AS sighting, n.member_chain, n.parent AS browse_parent
+              FROM browse_entries e LEFT JOIN browse_nodes n ON n.id=e.id
+              WHERE e.sighting_id IN (SELECT value FROM json_each(?))"
+            .into(),
+        params: vec![json!(json!(sightings).to_string())],
+    }
+}
+
+/// Main D1 identities for one catalog page; use the hash as well as the sighting to deduplicate.
+pub fn projected_file_index_identities(sightings: &[&str]) -> Statement {
+    Statement {
+        sql: "SELECT id, sha256 FROM index_sightings WHERE id IN (SELECT value FROM json_each(?))"
+            .into(),
+        params: vec![json!(json!(sightings).to_string())],
+    }
+}
+
 /// Project a complete manifest part. Use `project_lines` and `mark_part` separately
 /// when the coordinator checkpoints bounded slices of one part.
 pub fn apply_part(part: &str, lines: &[ManifestLine], dry_run: bool) -> Vec<Statement> {

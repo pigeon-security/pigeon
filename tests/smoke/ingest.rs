@@ -6398,6 +6398,65 @@ fn data_browse_run_history_keeps_outcomes_and_archive_disposition_separate_from_
 }
 
 #[test]
+fn data_browse_file_paths_read_independent_databases() {
+    use pigeon_ingest::browse;
+    use serde_json::json;
+
+    let main = index_db();
+    let catalog = rusqlite::Connection::open_in_memory().unwrap();
+    catalog.execute_batch(browse::SCHEMA).unwrap();
+    for (id, hash) in [("a", "payload"), ("b", "older"), ("d", "payload")] {
+        main.execute(
+            "INSERT INTO index_sightings
+             (id,sha256,account,bucket,key,depth,norm_name,size,decision,reason,flags,run,seen_ms)
+             VALUES (?,?,'source','bucket','archive.zip',1,'member.txt',1,'upload','new','[]','run',1)",
+            [id, hash],
+        )
+        .unwrap();
+    }
+    for id in ["a", "b", "c"] {
+        catalog.execute(
+            "INSERT INTO browse_nodes
+             (id,parent,name,kind,account,bucket,key,member_path,member_chain,synthetic)
+             VALUES (?,'container','member.txt','file','source','bucket','archive.zip','member.txt','[2]',0)",
+            [id],
+        )
+        .unwrap();
+        catalog
+            .execute(
+                "INSERT INTO browse_entries (id,sighting_id,sha256,size,mime,kind,band,scopes)
+             VALUES (?1,?1,'payload',1,'text/plain','file',0,'[]')",
+                [id],
+            )
+            .unwrap();
+    }
+
+    let indexed = sql_rows(&main, &browse::indexed_file_paths("payload", true, 0, 1));
+    assert_eq!(indexed[0]["sighting"], "a");
+    let next = indexed[0]["position"].as_i64().unwrap();
+    assert_eq!(
+        sql_rows(&main, &browse::indexed_file_paths("payload", true, next, 1))[0]["sighting"],
+        "d"
+    );
+    assert_eq!(
+        sql_rows(&catalog, &browse::indexed_file_lineage(&["a", "d"])),
+        [json!({"sighting":"a","member_chain":"[2]","browse_parent":"container"})]
+    );
+
+    let projected = sql_rows(
+        &catalog,
+        &browse::projected_file_paths("payload", true, "a", 2),
+    );
+    assert_eq!(projected[0]["sighting"], "b");
+    assert_eq!(projected[1]["sighting"], "c");
+    // A prior hash on the same sighting cannot suppress the catalog's current path,
+    // and a catalog-only sighting contributes no identity from main.
+    let identities = sql_rows(&main, &browse::projected_file_index_identities(&["b", "c"]));
+    assert_eq!(identities, [json!({"id":"b","sha256":"older"})]);
+    assert_ne!(identities[0]["sha256"], projected[0]["sha256"]);
+}
+
+#[test]
 fn data_browse_history_replay_checkpoints_only_full_lines() {
     use pigeon_ingest::browse_run::{REPLAY_LINES, replay_frame};
 

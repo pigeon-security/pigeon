@@ -1,13 +1,10 @@
 use std::collections::HashMap;
 
-use pigeon_ingest::{browse_call, container_job, index::Statement};
+use pigeon_ingest::{browse, browse_call, container_job, index::Statement};
 use serde_json::{Value, json};
 use worker::{Env, Result};
 
 use crate::store::{catalog_rows, rows};
-
-const PATH_COLUMNS: &str = "s.rowid AS position, s.id AS sighting, s.account, s.bucket, s.key, s.parent_sha256, \
-    s.member_path, s.member_index, s.depth, s.size, s.decision, s.reason, s.run, s.seen_ms";
 
 fn invalid(message: &str) -> worker::Error {
     worker::Error::RustError(message.into())
@@ -31,39 +28,18 @@ fn identifier(body: &Value) -> Result<(bool, &str)> {
     }
 }
 
-fn path_statement(field: &str, id: &str, cursor: i64, limit: usize) -> Statement {
-    select(
-        format!(
-            "SELECT {PATH_COLUMNS} FROM index_sightings s \
-             WHERE s.{field}=? AND s.rowid>? ORDER BY s.rowid LIMIT ?"
-        ),
-        vec![json!(id), json!(cursor), json!(limit)],
-    )
-}
-
-fn sighting_keys(items: &[Value]) -> Value {
-    // D1 accepts a JSON array as a single bound parameter. Only page-sized batches reach here.
-    let ids = items
+fn sighting_keys(items: &[Value]) -> Vec<&str> {
+    items
         .iter()
         .filter_map(|item| item["sighting"].as_str())
-        .collect::<Vec<_>>();
-    Value::String(json!(ids).to_string())
+        .collect()
 }
 
 async fn enrich_indexed_paths(env: &Env, items: &mut [Value]) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    let projected = catalog_rows(
-        env,
-        &select(
-            "SELECT e.sighting_id AS sighting, n.member_chain, n.parent AS browse_parent
-         FROM browse_entries e LEFT JOIN browse_nodes n ON n.id=e.id
-         WHERE e.sighting_id IN (SELECT value FROM json_each(?))",
-            vec![sighting_keys(items)],
-        ),
-    )
-    .await?;
+    let projected = catalog_rows(env, &browse::indexed_file_lineage(&sighting_keys(items))).await?;
     let projected: HashMap<_, _> = projected
         .iter()
         .filter_map(|row| row["sighting"].as_str().map(|id| (id, row)))
@@ -83,23 +59,11 @@ async fn projected_paths(
     cursor: &str,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let (column, value) = if hash.is_empty() {
-        ("sighting_id", id)
-    } else {
-        ("sha256", hash)
-    };
+    let by_sha = !hash.is_empty();
+    let key = if by_sha { hash } else { id };
     let mut items = catalog_rows(
         env,
-        &select(
-            format!(
-                "SELECT e.sighting_id AS sighting, n.account, n.bucket, n.key, n.member_path,
-                        e.size, n.member_chain, n.parent AS browse_parent, e.sha256,
-                        'projected_manifest' AS evidence
-                 FROM browse_entries e JOIN browse_nodes n ON n.id=e.id
-                 WHERE e.{column}=? AND e.sighting_id>? ORDER BY e.sighting_id LIMIT ?"
-            ),
-            vec![json!(value), json!(cursor), json!(limit)],
-        ),
+        &browse::projected_file_paths(key, by_sha, cursor, limit),
     )
     .await?;
     if items.is_empty() {
@@ -107,10 +71,7 @@ async fn projected_paths(
     }
     let indexed = rows(
         env,
-        &select(
-            "SELECT id, sha256 FROM index_sightings WHERE id IN (SELECT value FROM json_each(?))",
-            vec![sighting_keys(&items)],
-        ),
+        &browse::projected_file_index_identities(&sighting_keys(&items)),
     )
     .await?;
     let indexed: HashMap<_, _> = indexed
@@ -256,13 +217,10 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
                         .filter(|value| *value > 0)
                         .ok_or_else(|| invalid("Use the previous paths cursor."))?
                 };
-                let (field, value) = if hash.is_empty() {
-                    ("id", id)
-                } else {
-                    ("sha256", hash)
-                };
+                let by_sha = !hash.is_empty();
+                let key = if by_sha { hash } else { id };
                 (
-                    Some(path_statement(field, value, after, limit + 1)),
+                    Some(browse::indexed_file_paths(key, by_sha, after, limit + 1)),
                     "position",
                 )
             }

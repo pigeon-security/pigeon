@@ -280,14 +280,16 @@ pub(crate) async fn index_part(env: &Env, key: &str, text: &str, dry_run: bool) 
             return Err(fail(format!("D1: {e}")));
         }
     }
-    // A transient projection failure is retried by the existing manifest queue. The
-    // immutable manifest remains authoritative for replay and for per-run history.
-    browse_projection::live_part(env, key, &lines, dry_run, bad).await?;
-    browse_run::live_part(env, key, text, dry_run).await?;
-    if deletions && !dry_run {
-        archive_delete::live_part(env, key, &lines, bad).await?;
-    }
-    Ok(())
+    // Each projection can advance independently after the main DB commits. The queue
+    // retries transient failures from the immutable manifest.
+    let browse = browse_projection::live_part(env, key, &lines, dry_run, bad).await;
+    let history = browse_run::live_part(env, key, text, dry_run).await;
+    let archive = if deletions && !dry_run {
+        archive_delete::live_part(env, key, &lines, bad).await
+    } else {
+        Ok(())
+    };
+    browse.and(history).and(archive)
 }
 
 mod backup;
@@ -396,8 +398,8 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
         match protocol::parse_event(message.body()) {
             Some(e) if e.is_manifest_part => match apply(&env, &e.key).await {
                 Ok(()) => message.ack(),
-                Err(_) => {
-                    console_log!("applying manifest part failed");
+                Err(error) => {
+                    console_log!("applying manifest part failed: {error}");
                     message.retry();
                 }
             },
