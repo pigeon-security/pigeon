@@ -589,6 +589,39 @@ pub async fn open_pinned(env: &Env, record: &Instance, pin: &Pin) -> Result<s3::
     Ok(keys)
 }
 
+/// Why an S3-compatible provider refused a listing, for the person: the HTTP status and the
+/// provider's own error `Code` (such as `SignatureDoesNotMatch` or `InvalidAccessKeyId`), and a
+/// redirect's target region when it names one. Never the key, the bucket listing or the message
+/// text, which can echo request details.
+pub fn provider_refusal(status: u16, body: &str) -> String {
+    let tag = |name: &str| {
+        let open = format!("<{name}>");
+        let close = format!("</{name}>");
+        body.find(&open).and_then(|start| {
+            let rest = &body[start + open.len()..];
+            rest.find(&close).map(|end| rest[..end].to_string())
+        })
+    };
+    let clean = |v: String| -> Option<String> {
+        let v: String = v
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        (!v.is_empty()).then_some(v)
+    };
+    let mut out = format!("HTTP {status}");
+    if let Some(code) = tag("Code").and_then(clean) {
+        out.push_str(": ");
+        out.push_str(&code);
+    }
+    if let Some(region) = tag("Region").and_then(clean) {
+        out.push_str(", region ");
+        out.push_str(&region);
+    }
+    out
+}
+
 async fn probe(env: &Env, record: &Instance, binding: &Binding, keys: &s3::Keys) -> Result<()> {
     let (endpoint, region, bucket, prefix) = match binding {
         // With the team's token, DigitalOcean's own check also proves the key is read-only and
@@ -676,9 +709,10 @@ async fn probe(env: &Env, record: &Instance, binding: &Binding, keys: &s3::Keys)
         .await
         .map_err(|_| super::bad("The provider could not be reached."))?;
     if status != 200 {
-        return Err(super::bad(
-            "The provider did not allow a read of the approved bucket prefix.",
-        ));
+        return Err(super::bad(&format!(
+            "The provider did not allow a read of the approved bucket prefix ({}).",
+            provider_refusal(status, &body)
+        )));
     }
     s3::parse_list_objects(&body)
         .map_err(|_| super::bad("The provider returned an invalid bucket listing."))?;

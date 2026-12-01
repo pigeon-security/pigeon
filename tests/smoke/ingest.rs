@@ -7480,3 +7480,22 @@ fn legacy_catalog_cleanup_retries_only_a_busy_d1() {
         r#"query: 400: [{"code":7500,"message":"no such table: browse_nodes"}]"#
     ));
 }
+
+/// A refused key check names the provider's HTTP status and S3 error code (and a redirect's
+/// region), never the message text, the key or a listing.
+#[test]
+fn ingest_key_check_names_the_providers_refusal() {
+    use pigeon_capabilities::ingest::connections::provider_refusal;
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code><Message>Signature validation failed for key 006e8e64a0937fe000000001f</Message></Error>"#;
+    assert_eq!(
+        provider_refusal(403, body),
+        "HTTP 403: SignatureDoesNotMatch"
+    );
+    let moved = "<Error><Code>PermanentRedirect</Code><Region>us-west-004</Region></Error>";
+    assert_eq!(
+        provider_refusal(301, moved),
+        "HTTP 301: PermanentRedirect, region us-west-004"
+    );
+    assert_eq!(provider_refusal(500, ""), "HTTP 500");
+    assert!(!provider_refusal(403, body).contains("006e8e"));
+}
