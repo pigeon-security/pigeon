@@ -66,10 +66,10 @@
           ...changes.flatMap((c) => [c.from != null && { op: "del", text: `${c.path}: ${show(c.from)}` },
             c.to != null && { op: "add", text: `${c.path}: ${show(c.to)}` }].filter(Boolean))];
         return {
-          id: d.id, kind: "Instance change", instance: d.instance, title: [el("span", { text: "Change " }), el("strong", { text: d.instance })],
+          id: d.id, kind: "Space change", instance: d.instance, title: [el("span", { text: "Change " }), el("strong", { text: d.instance })],
           plain: `change to ${d.instance}`, by: by(d.caller, d.acting_for), since: d.created_ms, expires: d.expires_ms,
           action: "approval-approve", deny: true, diff,
-          effect: "Approving applies exactly these changes now, unless the instance changed since this was proposed. Then the instance is planned: a plan with something to do comes back here for your approval.",
+          effect: "Approving applies exactly these changes now, unless the space changed since this was proposed. Then the space is planned: a plan with something to do comes back here for your approval.",
           detail: () => diffBlock(diff),
         };
       }),
@@ -113,7 +113,7 @@
     const all = Boolean(ctx.instance.home);
     const decide = (item, approve) => confirm({
       title: approve ? `Approve ${item.kind.toLowerCase()}` : `Deny ${item.kind.toLowerCase()}`,
-      target: [["Request", item.plain], ["Instance", code(item.instance)], ["Requested by", item.by], ["Id", code(item.id)]],
+      target: [["Request", item.plain], ["Space", code(item.instance)], ["Requested by", item.by], ["Id", code(item.id)]],
       diff: approve ? item.diff : null,
       effect: approve ? item.effect : "The caller is told it was denied. Nothing runs.",
       action: approve ? item.action : "approval-deny", id: item.id, danger: !approve,
@@ -127,7 +127,7 @@
     const columns = [
       { label: "Kind", cell: (i) => tag(i.kind) },
       { label: "Request", cell: (i) => i.title },
-      all && { label: "Instance", cls: "mono", cell: (i) => i.instance },
+      all && { label: "Space", cls: "mono", cell: (i) => i.instance },
       { label: "Requested by", cell: (i) => i.by },
       { label: "Waiting", cls: "num", cell: (i) => ago(i.since) },
       { label: "Expires", cls: "num", cell: (i) => {
@@ -149,7 +149,7 @@
       columns: [
         { label: "Result", cell: (r) => pill(...(STATUS[r.status] || [r.status, "plain"])) },
         { label: "What ran", cell: (r) => [code(r.tool), el("span", { class: "sub mono", text: r.subject })] },
-        all && { label: "Instance", cls: "mono", cell: (r) => r.instance || "—" },
+        all && { label: "Space", cls: "mono", cell: (r) => r.instance || "—" },
         { label: "Outcome", cell: (r) => r.error || r.summary || (r.status === "running" ? "Running now." : "—") },
         { label: "When", cls: "num", cell: (r) => ago(r.finished_ms || r.started_ms) },
         { label: "Next", cls: "acts", cell: (r) => {
@@ -190,16 +190,16 @@
       ran);
   }
 
-  // ---- Instances › All instances: every instance, home first, as group rows.
+  // ---- Instances › All instances: every space, home first, as group rows.
   function instancesList(ctx) {
     const sections = (r) => {
       const caps = Object.keys(r).filter((k) => ["publishing", "site_passkeys", "storage", "source", "ci", "observability", "ingest"].includes(k) && r[k]);
       return caps.length ? caps.map((c) => tag(c)) : el("span", { class: "muted", text: "—" });
     };
     return dataTable({
-      label: "Instances", noun: "instances", filter: "Filter instances", empty: "No instances yet.", signal: ctx.signal,
+      label: "Spaces", noun: "spaces", filter: "Filter spaces", empty: "No spaces yet.", signal: ctx.signal,
       columns: [
-        { label: "Instance", cell: (r) => [ctx.nav ? el("a", { href: shell.href({ instance: r.id, area: "overview" }), text: r.title || r.id,
+        { label: "Space", cell: (r) => [ctx.nav ? el("a", { href: shell.href({ instance: r.id, area: "overview" }), text: r.title || r.id,
           on: { click: (e) => { if (e.button === 0 && !e.metaKey && !e.ctrlKey) { e.preventDefault(); ctx.nav({ instance: r.id, area: "overview" }); } } } }) : r.title,
         el("span", { class: "sub mono", text: r.id })] },
         { label: "Host", cls: "mono", cell: (r) => r.zones?.[0] || "—" },
@@ -218,6 +218,10 @@
       },
     });
   }
+
+  // The timeline's Needs you draws a pending approval's change from the same lines.
+  shell.lib.inboxItems = inboxItems;
+  shell.lib.planLines = planLines;
 
   register("inbox", null, inbox);
   register("instances", "list", instancesList);

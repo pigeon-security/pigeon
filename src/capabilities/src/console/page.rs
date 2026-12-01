@@ -10,7 +10,8 @@ use worker::{Headers, Response, Result};
 /// system; images also from `data:` URLs, for profile pictures.
 pub const CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// Where the console is served: its pages are `/app/<instance>/<area>/<view>`.
+/// Where the console is served: `/app` (All spaces), `/app/<instance>` (a space's timeline),
+/// `/app/<instance>/settings/<tab>` and `/app/<instance>/<area>/<view>`.
 pub const BASE: &str = "/app"; // route: open
 
 /// The shell's assets, in load order: one stylesheet and its scripts. Its fixtures
@@ -266,6 +267,26 @@ pub fn url(instance: &str, area: &str, view: Option<&str>) -> String {
     match view {
         Some(v) => format!("{BASE}/{instance}/{area}/{}", segment(v)),
         None => format!("{BASE}/{instance}/{area}"),
+    }
+}
+
+/// The console's URL for a space's timeline (docs/plans/console-timeline.md), or the All spaces
+/// timeline at [`BASE`] for none. The id is one segment and its dots are spelled `%2E`, as the
+/// shell spells them: [`is_page`] serves a dotted last segment as a file, never a page, so the
+/// home space's `pigeon.dev` timeline is `/app/pigeon%2Edev`.
+pub fn space_url(instance: Option<&str>) -> String {
+    match instance {
+        Some(id) => format!("{BASE}/{}", segment(id).replace('.', "%2E")),
+        None => BASE.to_string(),
+    }
+}
+
+/// The console's URL for a space's settings sheet, open on `tab` when given.
+pub fn settings_url(instance: &str, tab: Option<&str>) -> String {
+    let instance = segment(instance);
+    match tab {
+        Some(t) => format!("{BASE}/{instance}/settings/{}", segment(t)),
+        None => format!("{BASE}/{instance}/settings"),
     }
 }
 

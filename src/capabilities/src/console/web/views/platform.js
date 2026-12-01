@@ -196,10 +196,10 @@
     const rows = [
       { title: "Direct platform", note: "Every tool you may call", url: `https://${host}/mcp` },
       labels.length >= 3 && { title: "Cloudflare Access portal", note: "Through the MCP server portal", url: `https://mcp.${labels.slice(1).join(".")}/mcp` },
-      ...all.filter((r) => r !== home).map((r) => ({ title: r.title || r.id, note: "Instance-scoped", url: `https://${host}/mcp?instance=${encodeURIComponent(r.id)}` })),
+      ...all.filter((r) => r !== home).map((r) => ({ title: r.title || r.id, note: "Space-scoped", url: `https://${host}/mcp?instance=${encodeURIComponent(r.id)}` })),
     ].filter(Boolean);
     return el("div", { class: "view" },
-      el("p", { class: "muted", text: "Copy a URL into your MCP client. The client still needs authorization. An instance-scoped endpoint exposes only the tools its enabled capabilities register." }),
+      el("p", { class: "muted", text: "Copy a URL into your MCP client. The client still needs authorization. A space-scoped endpoint exposes only the tools its enabled capabilities register." }),
       dataTable({
         label: "MCP endpoints", noun: "endpoints", signal: ctx.signal, load: rows,
         columns: [

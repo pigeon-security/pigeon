@@ -44,7 +44,7 @@
         go(ctx, { instance: ctx.instance.id, area: "site", view: "deployments" }, "Deployments"), "."),
       dataTable({
         label: "Sites", noun: "sites", signal: ctx.signal,
-        empty: "This instance’s record has no sites yet.",
+        empty: "This space’s record has no sites yet.",
         columns: [
           { label: "Site", cell: (s) => [el("strong", { text: s.name }), s.published ? [" ", pill("Published", "accent")] : null,
             s.build ? el("span", { class: "sub mono", text: s.build }) : null] },
@@ -70,7 +70,7 @@
     const id = ctx.instance.id;
     let site = null;
     let liveRelease = null;
-    const about = el("p", { class: "muted", text: "Immutable releases of this instance’s site, live first." });
+    const about = el("p", { class: "muted", text: "Immutable releases of this space’s site, live first." });
     const publish = button("Publish", () => publishDialog(), { variant: "primary" });
     const table = dataTable({
       label: "Releases", noun: "releases", filter: "Filter releases", signal: ctx.signal,
@@ -95,7 +95,7 @@
         const rows = Array.isArray(data?.releases) ? data.releases : [];
         about.textContent = site
           ? `Immutable releases of ${site}, live first${data.total > rows.length ? ` (the newest ${rows.length} of ${data.total})` : ""}.`
-          : "Immutable releases of this instance’s site, live first.";
+          : "Immutable releases of this space’s site, live first.";
         return rows;
       },
     });
@@ -104,7 +104,7 @@
     function rollback(r) {
       confirm({
         title: `Roll back ${site || "the site"}`,
-        target: [["Instance", code(id)], ["Site", site || "—"], ["Release", code(r.release)], ["Commit", code(r.commit || "—")]],
+        target: [["Space", code(id)], ["Site", site || "—"], ["Release", code(r.release)], ["Commit", code(r.commit || "—")]],
         diff: [liveRelease && { op: "del", text: `live: ${liveRelease}` }, { op: "add", text: `live: ${r.release}` }].filter(Boolean),
         effect: "Visitors get this release as soon as it is live. Nothing is deleted: the release live now stays here, and you can roll forward to it the same way.",
         action: "site-rollback", id, change: { release: r.release }, danger: true,
@@ -125,7 +125,7 @@
         if (!/^[A-Za-z0-9._/-]{1,200}$/.test(value)) return d.say("A revision is a commit or a branch name.", true);
         confirm({
           title: `Publish ${site || "the site"}`,
-          target: [["Instance", code(id)], ["Site", site || "—"], ["Revision", code(value)]],
+          target: [["Space", code(id)], ["Site", site || "—"], ["Revision", code(value)]],
           diff: [{ op: "add", text: `new release built from ${value}` }, { op: "note", text: "live moves to the new release" }],
           effect: "Builds the site at this revision, keeps it as a new immutable release and makes it live. The release live now stays available to roll back to.",
           action: "site-deploy", id, change: { rev: value },
@@ -159,7 +159,7 @@
       },
     });
     const after = () => setTimeout(() => table.reload(), 0);
-    const where = [["Hostname", code(address)], ["Site", site], ["Instance", code(ctx.instance.id)]];
+    const where = [["Hostname", code(address)], ["Site", site], ["Space", code(ctx.instance.id)]];
 
     function revoke(v) {
       confirm({
