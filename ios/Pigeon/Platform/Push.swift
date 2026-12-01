@@ -126,7 +126,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         [.banner, .sound, .badge]
     }
 
-    /// A tap, or the Review action, opens the Inbox (and the approval's confirm sheet there).
+    /// A tap, or the Review action, opens Needs you (and the approval's confirm sheet there).
     /// Nothing is approved or denied from the notification (decision A6).
     func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse

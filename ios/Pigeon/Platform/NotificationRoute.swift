@@ -3,9 +3,9 @@ import Observation
 import UserNotifications
 
 /// Where a tapped notification takes the app. Decision A6: a notification never approves or
-/// denies by itself. Tapping it, or its one Review action, opens the Inbox; when it names an
-/// approval, the Inbox opens that approval's confirm sheet (the person still confirms there,
-/// with the passkey).
+/// denies by itself. Tapping it, or its one Review action, opens the timeline's Needs you; when
+/// it names an approval, the timeline opens that approval's confirm sheet (the person still
+/// confirms there, with the passkey).
 ///
 /// The platform's approval push (`approvals.rs`) carries `link: pigeon://approvals` and the
 /// collapse id `approval:<id>`, which iOS uses as the request's identifier. The Review button
@@ -19,18 +19,18 @@ final class NotificationRoute {
     nonisolated static let approvalCategory = "APPROVAL"
     nonisolated static let reviewAction = "REVIEW"
 
-    /// Bumped each time a notification asks to open the Inbox; `AppShell` follows it.
+    /// Bumped each time a notification asks to open Needs you; `AppShell` follows it.
     private(set) var serial = 0
-    /// The approval the last notification named, until the Inbox takes it.
+    /// The approval the last notification named, until the timeline takes it.
     private(set) var pendingApprovalID: String?
 
-    /// Asks the shell to open the Inbox, and the Inbox to review `approvalID` when given.
+    /// Asks the shell to open the timeline, and the timeline to review `approvalID` when given.
     func open(approvalID: String?) {
         pendingApprovalID = approvalID
         serial += 1
     }
 
-    /// The approval to review, once: the Inbox calls this when it appears or `serial` changes,
+    /// The approval to review, once: the timeline calls this when it appears or `serial` changes,
     /// and presents that approval's confirm sheet if it lists it.
     func takeApproval() -> String? {
         let id = pendingApprovalID
@@ -60,7 +60,7 @@ final class NotificationRoute {
         return nil
     }
 
-    /// Whether a notification should open the Inbox: an approval, or a link to approvals or
+    /// Whether a notification should open Needs you: an approval, or a link to approvals or
     /// landings.
     nonisolated static func opensInbox(identifier: String, userInfo: [AnyHashable: Any]) -> Bool {
         if approvalID(identifier: identifier, userInfo: userInfo) != nil { return true }

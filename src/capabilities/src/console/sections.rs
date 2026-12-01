@@ -13,8 +13,6 @@ use serde::Serialize;
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Group {
-    /// Above every instance: Inbox.
-    Top,
     /// The selected instance's own areas.
     Instance,
     /// Areas the home instance's platform capabilities fill today.
@@ -41,20 +39,18 @@ const fn area(id: &'static str, title: &'static str, group: Group, key: &'static
     }
 }
 
-/// Every area, in the navigation's order.
-pub const AREAS: [Area; 15] = [
-    area("inbox", "Inbox", Group::Top, "i"),
+/// Every area, in the navigation's order. Inbox, CI, Jobs (and Ingest before it) and Cost were
+/// retired when the timeline replaced them (docs/plans/console-timeline.md, phase 8); their URLs
+/// redirect to the space's timeline ([`RETIRED`]). Their ids are never given to another area.
+pub const AREAS: [Area; 11] = [
     area("overview", "Overview", Group::Instance, "v"),
     area("site", "Site", Group::Instance, "w"),
     area("storage", "Storage", Group::Instance, "b"),
     area("source", "Source", Group::Instance, "r"),
-    area("ci", "CI", Group::Instance, "k"),
     area("metrics", "Metrics", Group::Instance, "m"),
-    area("jobs", "Jobs", Group::Instance, "j"),
     area("email", "Email", Group::Instance, "l"),
     area("capabilities", "Capabilities", Group::Instance, "x"),
     area("sessions", "Sessions", Group::Platform, "s"),
-    area("cost", "Cost", Group::Platform, "c"),
     area("access", "Access", Group::Platform, "a"),
     area("instances", "Instances", Group::Platform, "n"),
     area("platform", "Platform", Group::Platform, "p"),
@@ -63,6 +59,26 @@ pub const AREAS: [Area; 15] = [
 /// The area with id `id`, if any.
 pub fn area_named(id: &str) -> Option<&'static Area> {
     AREAS.iter().find(|a| a.id == id)
+}
+
+/// The views the timeline replaced (docs/plans/console-timeline.md, phase 8): an area, all of
+/// it when the view is none, or one view of an area that stays. A console URL naming one goes
+/// to the space's timeline in one redirect (`page::bookmark`), and the shell does the same.
+pub const RETIRED: &[(&str, Option<&str>)] = &[
+    ("inbox", None),
+    ("jobs", None),
+    ("ingest", None),
+    ("ci", None),
+    ("cost", None),
+    ("sessions", Some("live")),
+    ("site", Some("deployments")),
+];
+
+/// Whether `area`, with `view` when the URL names one, is a view the timeline replaced.
+pub fn retired(area: &str, view: Option<&str>) -> bool {
+    RETIRED
+        .iter()
+        .any(|(a, v)| *a == area && (v.is_none() || *v == view))
 }
 
 /// A view a hosted capability adds to one of the areas.

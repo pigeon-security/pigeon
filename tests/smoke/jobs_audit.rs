@@ -533,10 +533,11 @@ fn jobs_view_and_reads_follow_any_producer_for_viewers() {
             .map(|v| format!("{}:{}/{}", v.capability, v.view.area, v.view.id))
             .collect::<Vec<_>>()
     };
-    // Data Ingest alone: it brings Jobs › Runs and the two reads.
+    // Data Ingest alone: it brings the two reads. Jobs › Runs, the view they fed, was retired
+    // by the timeline (docs/plans/console-timeline.md, phase 8): no producer adds a view.
     let ingest = record(json!({ "data": { "tier": "lite" }, "data-ingest": {} }));
     let v = views(&ingest);
-    assert!(v.contains(&"data-ingest:jobs/runs".to_string()), "{v:?}");
+    assert!(v.iter().all(|v| !v.contains("jobs/")), "{v:?}");
     let args = json!({ "instance": "demo", "kind": "copy" });
     assert!(bind_global("demo", Some(&ingest), "jobs_list", &args).is_ok());
     assert!(bind_global("demo", Some(&ingest), "jobs_get", &json!({ "id": "r" })).is_ok());
@@ -553,11 +554,10 @@ fn jobs_view_and_reads_follow_any_producer_for_viewers() {
     // The jobs capability owns them when enabled, beside the runner-check history.
     let both = record(json!({ "jobs": {}, "data": { "tier": "lite" }, "data-ingest": {} }));
     let v = views(&both);
-    assert!(v.contains(&"jobs:jobs/runs".to_string()), "{v:?}");
-    assert!(!v.contains(&"data-ingest:jobs/runs".to_string()));
+    assert!(v.iter().all(|v| !v.contains("jobs/")), "{v:?}");
     assert!(bind_global("demo", Some(&both), "jobs_list", &json!({})).is_ok());
     assert!(bind_global("demo", Some(&both), "digitalocean_droplet_jobs", &json!({})).is_ok());
-    // No producer: no Jobs.
+    // No producer: no reads.
     let none = record(json!({}));
     assert!(views(&none).iter().all(|v| !v.contains("jobs/")));
     assert!(bind_global("demo", Some(&none), "jobs_list", &json!({})).is_err());
@@ -565,7 +565,7 @@ fn jobs_view_and_reads_follow_any_producer_for_viewers() {
     // Viewers read them from the console; anything else the tool takes needs an operator.
     assert_eq!(
         read_keys("jobs_list"),
-        Some(&["instance", "kind", "provider", "state"][..])
+        Some(&["instance", "kind", "provider", "state", "since"][..])
     );
     assert!(allowed(
         "jobs_get",
@@ -625,23 +625,19 @@ fn jobs_console_replaces_ingest_and_plans_only_through_the_write_path() {
             .unwrap()
             .2
     };
-    // Ingest left the nav; an old Ingest link opens Jobs with Kind preset to Copy.
-    assert!(area_named("ingest").is_none());
+    // Ingest left the nav, and Jobs › Runs after it (docs/plans/console-timeline.md, phase 8):
+    // an old Ingest or Jobs link opens the space's timeline, which shows ingest runs and offers
+    // their plans.
+    assert!(area_named("ingest").is_none() && area_named("jobs").is_none());
     let shell = asset("/shell.js");
-    let redirect = shell
-        .find("asked.area === \"ingest\"")
-        .expect("the old route");
-    let body = &shell[redirect..redirect + 300];
-    assert!(body.contains("asked.area = \"jobs\""), "{body}");
-    assert!(body.contains("kind: \"copy\""), "{body}");
-    assert!(shell.contains("preset: preset?.area === area.id ? preset : null"));
+    assert!(shell.contains(r#"["jobs", null], ["ingest", null]"#));
+    assert!(!shell.contains("preset"));
     let data = asset("/views/data.js");
-    assert!(data.contains("register(\"jobs\", \"runs\", jobs)"));
-    assert!(!data.contains("register(\"ingest\""));
-    assert!(data.contains("ctx.preset?.kind"));
-    assert!(data.contains("ctx.op(\"jobs_list\""));
+    assert!(!data.contains("register(\"jobs\"") && !data.contains("register(\"ingest\""));
+    let timeline = asset("/views/timeline.js");
+    assert!(timeline.contains("\"data-ingest-plan\""));
 
-    // The plan buttons: a passkey write that calls data_ingest_plan for an operator, with only
+    // The plan actions: a passkey write that calls data_ingest_plan for an operator, with only
     // a run, its connection, a pick-up and sizes.
     let plan = action("data-ingest-plan").unwrap();
     assert_eq!(plan.handler, Handler::Tool("data_ingest_plan"));

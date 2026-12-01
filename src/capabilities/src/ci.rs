@@ -143,18 +143,14 @@ pub const SCOPED_TOOLS: &[crate::instances::tools::Registration] = &[
     },
 ];
 
+/// CI's tools on an instance whose record scopes it. It adds no console view: CI › Jobs was
+/// retired, and the timeline shows each landing with its CI jobs (docs/plans/console-timeline.md,
+/// phase 8).
 pub fn instance_tools(instance: &Record) -> serde_json::Result<crate::instances::tools::Enabled> {
-    const VIEWS: &[crate::instances::tools::View] = &[crate::instances::tools::View {
-        area: "ci",
-        id: "jobs",
-        title: "Jobs",
-        order: 10,
-        since: None,
-    }];
     Ok(crate::instances::tools::Enabled::when(
         scope(instance).ok().flatten().is_some(),
         SCOPED_TOOLS,
-        VIEWS,
+        &[],
     ))
 }
 

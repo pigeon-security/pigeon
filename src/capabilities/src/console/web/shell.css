@@ -238,24 +238,6 @@ svg.bar .fill.muted { fill: var(--line-strong); }
 .meter .num { text-align: left; }
 .tbl .sub svg.bar { margin-top: 4px; }
 
-/* Jobs › Runs: an expanded run's columns, stage timings and runner-check timeline */
-.tbl td.nowrap { white-space: nowrap; }
-.jobrun { display: flex; flex-wrap: wrap; gap: 24px; }
-.jobcol { flex: 1 1 240px; display: grid; gap: 8px; align-content: start; }
-.jobcol.wide { flex: 1 1 320px; gap: 6px; }
-.jobcol.narrow { flex: 0 1 220px; gap: 6px; justify-items: start; }
-.stage { display: grid; grid-template-columns: 110px 72px 1fr; gap: 10px; align-items: center; color: var(--ink-2); }
-.stage.slowest > span:first-child { color: var(--ink); font-weight: 500; }
-.stage .muted { font-size: var(--fs-sm); }
-.timeline { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-.timeline .tag { font-family: var(--font-mono); }
-
-/* Figures: a row of headline numbers above a table */
-.figs { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); }
-.fig { display: grid; gap: 2px; min-width: 0; }
-.fig strong { font-size: var(--fs-xl); font-weight: 600; font-variant-numeric: tabular-nums; }
-.fig small { color: var(--muted); font-size: var(--fs-xs); }
-
 /* Facts, code, diffs */
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; margin: 0; }
 .facts dt { color: var(--muted); font-size: var(--fs-sm); padding-top: 1px; }

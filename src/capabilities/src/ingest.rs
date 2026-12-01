@@ -94,8 +94,8 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 10] = [
     crate::data_archive_delete::REGISTRATIONS[1],
 ];
 
-/// The ingest tools and Jobs' reads, for an instance whose `jobs` capability is off: Jobs ›
-/// Runs is then this capability's (docs/plans/jobs-unified.md).
+/// The ingest tools and the jobs reads, for an instance whose `jobs` capability is off: they are
+/// then this capability's (docs/plans/jobs-unified.md).
 const DATA_AND_JOBS: [crate::instances::tools::Registration; 12] = [
     DATA_TOOLS[0],
     DATA_TOOLS[1],
@@ -122,7 +122,7 @@ pub fn data_instance_tools(
     Ok(if crate::jobs::owned(instance) {
         crate::instances::tools::Enabled::when(on, &DATA_TOOLS, &[])
     } else {
-        crate::instances::tools::Enabled::when(on, &DATA_AND_JOBS, crate::jobs::VIEWS)
+        crate::instances::tools::Enabled::when(on, &DATA_AND_JOBS, &[])
     })
 }
 
@@ -334,7 +334,7 @@ async fn runs_of(env: &Env, instance: &str) -> Result<Vec<String>> {
 }
 
 /// The records of `instance`'s runs, oldest first. It only reads: unlike `data_ingest_status` for
-/// one run, it never deletes a VM, so the console lists runs with it (`app_ingest_runs`).
+/// one run, it never deletes a VM, so the jobs list (`jobs_list`) reads runs with it.
 pub async fn runs(env: &Env, instance: &str) -> Result<Vec<RunRecord>> {
     let mut out = Vec::new();
     for id in runs_of(env, instance).await? {

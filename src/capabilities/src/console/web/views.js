@@ -1,33 +1,25 @@
-/* The views of the console shell at /app. Each area/view id console_manifest can send has a
- * renderer here or in views/*.js (views/data.js: Storage, Source, CI, Metrics, Ingest;
- * views/sessions.js: Sessions, Cost; views/site.js: Site; views/capabilities.js: Overview,
- * Capabilities; views/access.js: Access; views/platform.js: Platform). tests/smoke/console.rs
- * (P15) reads every register call and checks them against the manifest's ids. */
+/* The views of the console shell at /app that live in no other file, and the helpers views share.
+ * Each area/view id console_manifest can send has a renderer here or in views/*.js
+ * (views/data.js: Storage, Source, Metrics, Email; views/sessions.js: Sessions › Compare;
+ * views/site.js: Site; views/capabilities.js: Overview, Capabilities; views/access.js: Access;
+ * views/platform.js: Platform). tests/smoke/console.rs (P15) reads every register call and
+ * checks them against the manifest's ids. The Inbox view was retired: the timeline's Needs you
+ * draws what waits, from inboxItems below (docs/plans/console-timeline.md, phase 8). */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
   if (!shell) return;
-  const { register, el, pill, tag, code, button, facts, diffBlock, dataTable, confirm } = shell;
+  const { register, el, tag, code, facts, diffBlock, dataTable } = shell;
 
-  const minutes = (ms) => Math.max(0, Math.round(ms / 60000));
-  function ago(ms) {
-    if (!ms) return "—";
-    const m = minutes(Date.now() - ms);
-    return m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h` : `${Math.floor(m / 1440)} d`;
-  }
-  function left(ms) {
-    if (!ms) return null;
-    const m = minutes(ms - Date.now());
-    return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h`;
-  }
   const when = (ms) => (ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "—");
   const short = (s, n = 12) => String(s || "").slice(0, n);
   const branch = (b) => String(b || "").replace(/^refs\/heads\//, "");
   const show = (v) => (v === undefined || v === null ? "none" : JSON.stringify(v));
 
-  // ---- Inbox (P5, M6): every request that waits for this person's passkey, as one table.
-  // app_inbox answers approvals_list's calls, drafts, plans, other and landings, filtered to an
-  // instance when it names one (landings only on home); a landing has no deny.
+  // ---- What waits (P5, M6): every request that waits for this person's passkey, as items the
+  // timeline's Needs you draws. app_inbox answers approvals_list's calls, drafts, plans, other
+  // and landings, filtered to an instance when it names one (landings only on home); a landing
+  // has no deny.
   // A linked plan's lines (docs/plans/plan-changes-only.md): what is in the way, what changes,
   // what waits on the person, and the steps already in place folded under their count. The
   // digest covers every step; an approval asked before `steps` lists its `plan` in full.
@@ -109,87 +101,6 @@
     return items.sort((a, b) => end(a) - end(b) || (a.since || 0) - (b.since || 0));
   }
 
-  function inbox(ctx) {
-    const all = Boolean(ctx.instance.home);
-    const decide = (item, approve) => confirm({
-      title: approve ? `Approve ${item.kind.toLowerCase()}` : `Deny ${item.kind.toLowerCase()}`,
-      target: [["Request", item.plain], ["Space", code(item.instance)], ["Requested by", item.by], ["Id", code(item.id)]],
-      diff: approve ? item.diff : null,
-      effect: approve ? item.effect : "The caller is told it was denied. Nothing runs.",
-      action: approve ? item.action : "approval-deny", id: item.id, danger: !approve,
-      confirmLabel: approve ? "Approve with passkey" : "Deny with passkey",
-      // An approved request runs on its own: read again once it has had time to.
-      onDone: () => {
-        setTimeout(ctx.refresh, 0);
-        if (approve) setTimeout(() => { if (!ctx.signal?.aborted) ctx.refresh(); }, 4000);
-      },
-    });
-    const columns = [
-      { label: "Kind", cell: (i) => tag(i.kind) },
-      { label: "Request", cell: (i) => i.title },
-      all && { label: "Space", cls: "mono", cell: (i) => i.instance },
-      { label: "Requested by", cell: (i) => i.by },
-      { label: "Waiting", cls: "num", cell: (i) => ago(i.since) },
-      { label: "Expires", cls: "num", cell: (i) => {
-        const l = left(i.expires);
-        return l ? pill(l, minutes(i.expires - Date.now()) < 10 ? "bad" : "warn") : "—";
-      } },
-      { label: "", cls: "acts", cell: (i) => [
-        button("Approve", () => decide(i, true), { variant: "primary", size: "sm" }),
-        i.deny ? button("Deny", () => decide(i, false), { size: "sm" }) : null,
-      ] },
-    ].filter(Boolean);
-    // One read for both tables: what waits, and what ran on approval in the last day.
-    let read = null;
-    const load = () => (read ||= ctx.op("app_inbox", all ? {} : { instance: ctx.instance.id }));
-    const STATUS = { running: ["Running", "info"], done: ["Done", "ok"], failed: ["Failed", "bad"] };
-    const ran = dataTable({
-      label: "Ran on approval", noun: "runs", signal: ctx.signal,
-      empty: "Nothing has run on approval in the last day.",
-      columns: [
-        { label: "Result", cell: (r) => pill(...(STATUS[r.status] || [r.status, "plain"])) },
-        { label: "What ran", cell: (r) => [code(r.tool), el("span", { class: "sub mono", text: r.subject })] },
-        all && { label: "Space", cls: "mono", cell: (r) => r.instance || "—" },
-        { label: "Outcome", cell: (r) => r.error || r.summary || (r.status === "running" ? "Running now." : "—") },
-        { label: "When", cls: "num", cell: (r) => ago(r.finished_ms || r.started_ms) },
-        { label: "Next", cls: "acts", cell: (r) => {
-          if (!r.next) return "—";
-          const next = r.nextItem;
-          return next
-            ? button("Approve next", () => decide(next, true), { variant: "primary", size: "sm" })
-            : el("span", { class: "muted mono", text: r.next });
-        } },
-      ].filter(Boolean),
-      expand: (r) => el("div", { class: "section" },
-        facts([["Approval", code(r.id)], ["Kind", r.kind], ["Started", when(r.started_ms)], ["Finished", when(r.finished_ms)],
-          r.next && ["Next approval", code(r.next)]]),
-        r.error ? el("p", { class: "muted", text: r.error }) : null),
-      load: async () => {
-        const data = await load();
-        const waiting = inboxItems(data, ctx.instance.id);
-        const rows = (data.recent || []).map((r) => ({ ...r, nextItem: r.next_waits ? waiting.find((i) => i.id === r.next) : null }));
-        // A run still going is read again until it ends.
-        if (rows.some((r) => r.status === "running")) setTimeout(() => { if (!ctx.signal?.aborted) ctx.refresh(); }, 5000);
-        return rows;
-      },
-    });
-    return el("div", { class: "view" },
-      el("p", { class: "muted", text: all ? "Every request that waits for your passkey." : `Requests for ${ctx.instance.title}.` }),
-      dataTable({
-        columns, label: "Pending requests", noun: "requests", filter: "Filter requests", signal: ctx.signal,
-        empty: "Nothing waits for you here.",
-        expand: (i) => el("div", { class: "section" }, i.detail(), el("p", { class: "muted mono", text: i.id })),
-        load: async () => {
-          // Home shows every request (M6); another instance asks for its own only.
-          const data = await load();
-          return inboxItems(data, ctx.instance.id);
-        },
-      }),
-      el("h3", { text: "Ran on approval" }),
-      el("p", { class: "muted", text: "Once you approve, the platform runs the request itself, as the caller that asked. When a run asks for the next approval, approve it here." }),
-      ran);
-  }
-
   // ---- Instances › All instances: every space, home first, as group rows.
   function instancesList(ctx) {
     const sections = (r) => {
@@ -223,6 +134,5 @@
   shell.lib.inboxItems = inboxItems;
   shell.lib.planLines = planLines;
 
-  register("inbox", null, inbox);
   register("instances", "list", instancesList);
 })();

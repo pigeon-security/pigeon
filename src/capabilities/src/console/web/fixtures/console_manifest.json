@@ -7,13 +7,6 @@
   },
   "areas": [
     {
-      "id": "inbox",
-      "title": "Inbox",
-      "group": "top",
-      "key": "i",
-      "views": []
-    },
-    {
       "id": "overview",
       "title": "Overview",
       "group": "instance",
@@ -30,13 +23,6 @@
           "id": "sites",
           "title": "Sites",
           "order": 10,
-          "capability": "publishing",
-          "upgrade": null
-        },
-        {
-          "id": "deployments",
-          "title": "Deployments",
-          "order": 20,
           "capability": "publishing",
           "upgrade": null
         },
@@ -80,21 +66,6 @@
       ]
     },
     {
-      "id": "ci",
-      "title": "CI",
-      "group": "instance",
-      "key": "k",
-      "views": [
-        {
-          "id": "jobs",
-          "title": "Jobs",
-          "order": 10,
-          "capability": "ci",
-          "upgrade": null
-        }
-      ]
-    },
-    {
       "id": "metrics",
       "title": "Metrics",
       "group": "instance",
@@ -105,21 +76,6 @@
           "title": "Workers",
           "order": 10,
           "capability": "observability",
-          "upgrade": null
-        }
-      ]
-    },
-    {
-      "id": "jobs",
-      "title": "Jobs",
-      "group": "instance",
-      "key": "j",
-      "views": [
-        {
-          "id": "runs",
-          "title": "Runs",
-          "order": 10,
-          "capability": "data-ingest",
           "upgrade": null
         }
       ]
@@ -138,46 +94,10 @@
       "key": "s",
       "views": [
         {
-          "id": "live",
-          "title": "Live",
-          "order": 10,
-          "capability": "ai-agents",
-          "upgrade": null
-        },
-        {
           "id": "compare",
           "title": "Compare",
           "order": 20,
           "capability": "ai-agents",
-          "upgrade": null
-        }
-      ]
-    },
-    {
-      "id": "cost",
-      "title": "Cost",
-      "group": "platform",
-      "key": "c",
-      "views": [
-        {
-          "id": "7d",
-          "title": "7 days",
-          "order": 10,
-          "capability": "observability",
-          "upgrade": null
-        },
-        {
-          "id": "today",
-          "title": "Today",
-          "order": 20,
-          "capability": "observability",
-          "upgrade": null
-        },
-        {
-          "id": "all",
-          "title": "30 days",
-          "order": 30,
-          "capability": "observability",
           "upgrade": null
         }
       ]

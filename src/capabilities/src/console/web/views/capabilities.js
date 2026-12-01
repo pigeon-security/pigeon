@@ -114,7 +114,7 @@
   // A declared one (console/options.rs) keeps only its field, how it is on and its row text:
   // its drawer draws its settings, and capabilities_options says what it needs and removes.
   const CAPS = [
-    { cap: "publishing", field: "site.publishing", component: "sites", adds: ["Site › Sites", "Site › Deployments"],
+    { cap: "publishing", field: "site.publishing", component: "sites", adds: ["Site › Sites"],
       what: "Publish one of the instance’s sites from its repository" },
     { cap: "site_passkeys", field: "site.passkeys", component: "site_passkeys", adds: ["Site › Visitors"],
       what: "Require visitor passkeys for a platform subdomain or path mount",
@@ -130,8 +130,8 @@
       ] },
     { cap: "source", field: "repo.source", component: "source", adds: ["Source › Repository"],
       what: "Read the record’s repository", needs: (r) => (r.repo?.kind ? null : "a repository in the record"), fields: () => [] },
-    { cap: "ci", field: "ci", component: "ci", adds: ["CI › Jobs"],
-      what: "See CI jobs of the record’s repository" },
+    { cap: "ci", field: "ci", component: "ci", adds: ["CI jobs on the timeline"],
+      what: "See CI jobs of the record’s repository, with their landings on the timeline" },
     { cap: "observability", field: "observability", component: "observability", adds: ["Metrics › Workers"],
       what: "Read metrics of the instance’s Worker", needs: (r) => (r.worker ? null : "a Worker in the record"), fields: () => [] },
     { cap: "redirects", field: "network.redirects", component: "instances", adds: [],
@@ -457,7 +457,7 @@
         title: `${verb} ${c.cap} on ${inst.title}`,
         body: [...controls.map(({ f, control }) => field({ label: f.label, hint: f.hint, control })),
           el("div", { class: "section" }, el("div", { class: "label", text: "Record diff" }), preview),
-          el("p", { class: "muted", text: "An agent proposing this with instance_propose would wait in Inbox with the same diff." })],
+          el("p", { class: "muted", text: "An agent proposing this with instance_propose would wait on the timeline, under Needs you, with the same diff." })],
         actions: [button("Cancel", () => d.close()), button("Review", review, { variant: "primary" })],
       });
       d.content.addEventListener("input", update);
@@ -493,7 +493,7 @@
 
     return el("div", { class: "view" },
       strip("neutral", el("span", { class: "grow" }, "This is the only place capabilities change. Enable, Configure, Upgrade and Disable each make one diff of the instance record, which you approve with your passkey. Agents propose the same diff with ",
-        code("instance_propose"), ", and it waits in ", go(ctx, { instance: inst.id, area: "inbox" }, "Inbox"), ".")),
+        code("instance_propose"), ", and it waits on the ", go(ctx, { instance: inst.id }, "timeline"), ", under Needs you.")),
       table);
   }
 

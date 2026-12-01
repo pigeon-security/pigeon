@@ -40,10 +40,15 @@ pub const READS: &[(&str, &[&str])] = &[
     ),
     (crate::console::areas::SITE_FOOTER, &["instance"]),
     (crate::instances::tenancy::conversion::TOOL, &["instance"]),
-    // Inbox (P5): what waits, filtered by instance, and landings.
+    // What waits (P5), filtered by instance, and landings: the timeline's Needs you draws each
+    // pending approval's change from `app_inbox`. The views that read the rest here (Inbox,
+    // Sessions › Live, Cost, CI › Jobs, Jobs › Runs) were retired by the timeline
+    // (docs/plans/console-timeline.md, phase 8), but every tool read stays listed: this list is
+    // also what a viewer may read (`membership::tool_need`), and the timeline reads them as the
+    // person.
     ("app_inbox", &["instance"]),
     ("approvals_list", &[]),
-    ("land_list", &["limit", "state"]),
+    ("land_list", &["limit", "state", "since"]),
     ("ai_agents_inbox", &["since", "brief", "report", "fields"]),
     // Instances: the list, a record's overview, its link, its capabilities.
     ("instances_list", &[]),
@@ -67,7 +72,7 @@ pub const READS: &[(&str, &[&str])] = &[
         &["instance", "capability"],
     ),
     (crate::console::options_read::LIST, &["instance"]),
-    // Site: deployments (immutable releases and the live pointer) and visitors.
+    // Site: releases (immutable, and the live pointer) and visitors.
     ("site_releases", &["instance", "limit"]),
     ("app_site_hosts", &["instance"]),
     (
@@ -114,13 +119,11 @@ pub const READS: &[(&str, &[&str])] = &[
     ("data_ingest_connection_verify", &["instance", "connection"]),
     // Data's large-file key: its state and verify (capability options, phase 5).
     ("data_ingest_multipart_check", &["instance"]),
-    // Ingest › Runs lists an instance's runs here: `data_ingest_status` would also delete the VM of
-    // a run that has ended, so the console never calls it.
-    ("app_ingest_runs", &["instance"]),
-    // Jobs › Runs (docs/plans/jobs-unified.md): every job of the instance, and one job.
+    // Every job of the instance, and one job (docs/plans/jobs-unified.md): the timeline's Data
+    // group and the data-ingest drawer's "Last ingest run" check.
     (
         crate::jobs::LIST,
-        &["instance", "kind", "provider", "state"],
+        &["instance", "kind", "provider", "state", "since"],
     ),
     (crate::jobs::GET, &["instance", "id"]),
     // Email (docs/plans/email.md): the instance's mailboxes and messages, read from its data
@@ -132,7 +135,7 @@ pub const READS: &[(&str, &[&str])] = &[
         &["instance", "mailbox", "since", "from", "cursor", "limit"],
     ),
     ("data_email_get", &["instance", "id"]),
-    // Sessions, cost and compare.
+    // Sessions › Compare; runs and cost, which the timeline reads.
     (
         "ai_agents_status",
         &["run", "limit", "live", "turns", "brief", "report", "fields"],
@@ -306,19 +309,6 @@ async fn bound(cx: &Context<'_>, name: &str, args: &Value) -> Result<Value> {
         .ok_or_else(|| bad("`instance` must be an instance id"))?;
     let record = crate::instances::one(cx.env, id).await?;
     crate::instances::tools::bind_global(id, record.as_ref(), name, args).map_err(|why| bad(&why))
-}
-
-/// Ingest › Runs: the runs of one instance whose record enables ingest. Reads only.
-async fn ingest_runs(cx: &Context<'_>, args: &Value) -> Result<Value> {
-    let id = args["instance"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| bad("expected an instance ID"))?;
-    let record = crate::instances::one(cx.env, id).await?;
-    // The instance's own data_ingest_report must be available to it, as on its MCP endpoint.
-    crate::instances::tools::bind_global(id, record.as_ref(), "data_ingest_report", &json!({}))
-        .map_err(|why| bad(&why))?;
-    Ok(json!({ "instance": id, "runs": crate::ingest::runs(cx.env, id).await? }))
 }
 
 /// Access › Tokens: the live proxy credentials and those that ended in the last two weeks, by
@@ -521,7 +511,6 @@ pub(super) async fn serve(
             "app_people" => people(&person_cx, &caller.user.id).await,
             "app_site_hosts" => site_access::site_hosts(host, cx.env, args).await,
             "app_site_visitors" => site_access::visitors(host, cx.env, args).await,
-            "app_ingest_runs" => ingest_runs(&person_cx, args).await,
             crate::console::areas::AREA_PLAN => {
                 crate::console::areas::area_plan(&person_cx, args).await
             }

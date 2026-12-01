@@ -7,13 +7,6 @@
   },
   "areas": [
     {
-      "id": "inbox",
-      "title": "Inbox",
-      "group": "top",
-      "key": "i",
-      "views": []
-    },
-    {
       "id": "overview",
       "title": "Overview",
       "group": "instance",
@@ -31,21 +24,6 @@
           "title": "Repository",
           "order": 10,
           "capability": "source",
-          "upgrade": null
-        }
-      ]
-    },
-    {
-      "id": "jobs",
-      "title": "Jobs",
-      "group": "instance",
-      "key": "j",
-      "views": [
-        {
-          "id": "runs",
-          "title": "Runs",
-          "order": 10,
-          "capability": "jobs",
           "upgrade": null
         }
       ]

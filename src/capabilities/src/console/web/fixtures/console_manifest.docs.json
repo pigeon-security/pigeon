@@ -7,13 +7,6 @@
   },
   "areas": [
     {
-      "id": "inbox",
-      "title": "Inbox",
-      "group": "top",
-      "key": "i",
-      "views": []
-    },
-    {
       "id": "overview",
       "title": "Overview",
       "group": "instance",
@@ -30,13 +23,6 @@
           "id": "sites",
           "title": "Sites",
           "order": 10,
-          "capability": "publishing",
-          "upgrade": null
-        },
-        {
-          "id": "deployments",
-          "title": "Deployments",
-          "order": 20,
           "capability": "publishing",
           "upgrade": null
         },
@@ -63,21 +49,6 @@
           "title": "Buckets",
           "order": 10,
           "capability": "data-read",
-          "upgrade": null
-        }
-      ]
-    },
-    {
-      "id": "ci",
-      "title": "CI",
-      "group": "instance",
-      "key": "k",
-      "views": [
-        {
-          "id": "jobs",
-          "title": "Jobs",
-          "order": 10,
-          "capability": "ci",
           "upgrade": null
         }
       ]

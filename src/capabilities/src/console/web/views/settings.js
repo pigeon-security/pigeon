@@ -122,10 +122,11 @@
         link("overview", "Overview"),
         ...(on.length ? on.map((a) => link(a.id, a.title)) : [el("span", { class: "muted", text: "None on" })]));
       const area = areaOf(tab);
-      const heading = (text) => el("div", { class: "page-head" }, el("h2", {}, text, el("span", { class: "muted", text: ` · ${title()}` })));
-      if (tab === "access") body.replaceChildren(heading("Access"), accessPage());
-      else if (area) body.replaceChildren(heading(area.title), areaPage(area));
-      else body.replaceChildren(heading("Overview"), overview());
+      // Not `heading`: that name is the sheet's title, set at the top of this same function.
+      const pageHead = (text) => el("div", { class: "page-head" }, el("h2", {}, text, el("span", { class: "muted", text: ` · ${title()}` })));
+      if (tab === "access") body.replaceChildren(pageHead("Access"), accessPage());
+      else if (area) body.replaceChildren(pageHead(area.title), areaPage(area));
+      else body.replaceChildren(pageHead("Overview"), overview());
     }
 
     // ---- Access: people, passkeys and apps.

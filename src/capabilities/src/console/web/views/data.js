@@ -1,9 +1,9 @@
 /* The console's read-only data views of one instance: Storage › Buckets, Source › Repository,
- * CI › Jobs, Metrics › Workers, Jobs › Runs and Email › Mailboxes. Each reads only through /app/op with the
- * selected instance, which binds the call to that instance's approved record exactly as its MCP
- * endpoint does (console/web/ops.rs), so no view can name another bucket,
- * repository, Worker or job. None of them writes, but for Jobs' plan buttons, which go through
- * the console's one write path and only make a plan for the person's passkey. */
+ * Metrics › Workers and Email › Mailboxes. Each reads only through /app/op with the selected
+ * instance, which binds the call to that instance's approved record exactly as its MCP endpoint
+ * does (console/web/ops.rs), so no view can name another bucket, repository or Worker. None of
+ * them writes. CI › Jobs and Jobs › Runs were retired: the timeline shows landings with their
+ * CI jobs, and ingest runs (docs/plans/console-timeline.md, phase 8). */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
@@ -11,13 +11,6 @@
   const { register, el, pill, tag, code, button, facts, panel, strip, segmented, input, field, dataTable, icon, mailFrame, saveFile } = shell;
 
   // ---- Formatting.
-  const minutes = (ms) => Math.max(0, Math.round(ms / 60000));
-  function ago(ms) {
-    if (!ms) return "—";
-    const m = minutes(Date.now() - ms);
-    return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`;
-  }
-  const when = (ms) => (ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "—");
   const iso = (s) => (s ? String(s).replace("T", " ").replace(/\.\d+Z?$|Z$/, "").slice(0, 16) + " UTC" : "—");
   const short = (s, n = 12) => String(s || "").slice(0, n);
   const count = (n) => (Number.isFinite(Number(n)) ? Math.round(Number(n)).toLocaleString("en-US") : "—");
@@ -28,11 +21,6 @@
     let i = 0;
     while (n >= 1000 && i < units.length - 1) { n /= 1000; i += 1; }
     return `${i ? n.toFixed(n < 10 ? 1 : 0) : n} ${units[i]}`;
-  }
-  function duration(ms) {
-    if (ms == null || !Number.isFinite(Number(ms))) return "—";
-    const s = Math.round(Number(ms) / 1000);
-    return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
   }
   const ms = (v) => (Number.isFinite(Number(v)) ? `${Number(v).toFixed(Number(v) < 10 ? 1 : 0)} ms` : "—");
   const percent = (r) => (Number.isFinite(Number(r)) ? `${(Number(r) * 100).toFixed(Number(r) < 0.01 ? 2 : 1)}%` : "—");
@@ -209,67 +197,6 @@
       file);
   }
 
-  // ---- CI › Jobs: the instance's jobs (its repository and approved job names only), newest
-  // first; a row expands into the job's status, its changes and its output.
-  const CI_STATES = ["queued", "dispatched", "running", "succeeded", "failed", "cancelled", "timed_out", "error"];
-  const ciTone = (s) => ({ succeeded: "ok", failed: "bad", error: "bad", timed_out: "bad", running: "info", dispatched: "info", queued: "warn" })[s] || "plain";
-  const ciState = (s) => pill(String(s || "unknown").replace(/_/g, " "), ciTone(s));
-  function ciJob(ctx, row) {
-    const node = el("div", { class: "section" });
-    loadInto(node, () => ctx.op("ci_status", { instance: ctx.instance.id, id: row.id }), (j) => {
-      const link = typeof j.url === "string" && j.url.startsWith("https://") ? el("a", { href: j.url, text: j.connector || "Open" }) : j.connector;
-      const out = j.output == null || j.output === "" ? null : typeof j.output === "string" ? j.output : JSON.stringify(j.output, null, 2);
-      return [
-        el("div", { class: "cols" }, facts([
-          ["Job", code(j.job)], ["Id", code(j.id)], ["State", ciState(j.state)],
-          ["Commit", code(j.commit)], j.task && ["Task", j.task], ["Attempt", String(j.attempt ?? "—")],
-          ["Connector", link || "—"], j.image && ["Image", code(j.image)],
-        ]), facts([
-          ["Created", when(j.created_at)], j.started_at && ["Started", when(j.started_at)],
-          j.finished_at && ["Finished", when(j.finished_at)], ["Duration", duration(j.duration_ms)],
-          j.exit_code != null && ["Exit code", code(j.exit_code)], j.detail && ["Detail", j.detail],
-          j.excluded?.length && ["Excluded connectors", j.excluded.join(", ")],
-        ])),
-        j.events?.length ? dataTable({
-          label: "Changes", noun: "changes", load: j.events,
-          columns: [{ label: "At", cell: (e) => when(e.at) }, { label: "State", cell: (e) => ciState(e.state) },
-            { label: "Detail", cell: (e) => e.detail || "—" }],
-        }) : null,
-        out ? el("pre", { class: "code", tabindex: "0", "aria-label": "Output", text: out }) : null,
-      ];
-    }, "the job");
-    return node;
-  }
-  function ci(ctx) {
-    let state = "";
-    const select = el("select", { class: "input", "aria-label": "State", on: { change: () => { state = select.value; table.reload(); } } },
-      el("option", { value: "", text: "Every state" }), CI_STATES.map((s) => el("option", { value: s, text: s.replace(/_/g, " ") })));
-    const table = dataTable({
-      label: "CI jobs", noun: "CI jobs", filter: "Filter jobs", signal: ctx.signal,
-      empty: "No jobs for this space yet.",
-      expand: (row) => ciJob(ctx, row),
-      columns: [
-        { label: "Job", cls: "nowrap", cell: (j) => [code(j.job), el("span", { class: "sub mono", text: short(j.id, 16) })] },
-        { label: "State", cell: (j) => ciState(j.state) },
-        { label: "Commit", cls: "mono", cell: (j) => short(j.commit, 9) },
-        { label: "Task", cell: (j) => j.task || "—" },
-        { label: "Caller", cell: (j) => j.caller_name || j.caller || "—" },
-        { label: "Created", cls: "num", cell: (j) => ago(j.created_at) },
-        { label: "Took", cls: "num", cell: (j) => duration(j.duration_ms) },
-      ],
-      load: async () => {
-        const args = { instance: ctx.instance.id, limit: 50 };
-        if (state) args.state = state;
-        const data = await ctx.op("ci_jobs", args);
-        return data.jobs || [];
-      },
-    });
-    return el("div", { class: "view" },
-      el("div", { class: "toolbar" }, readOnly("Read-only. Jobs of this space’s repository and approved job names, newest first."),
-        el("span", { class: "grow" }), select),
-      table);
-  }
-
   // ---- Metrics › Workers: the instance's approved Worker over a window of hours; on the home
   // instance every platform Worker, in total and one row each (`workers`).
   const dollars = (v) => (Number.isFinite(Number(v)) ? `$${Number(v).toFixed(Number(v) < 1 ? 4 : 2)}` : "—");
@@ -335,154 +262,6 @@
         : "Read-only. Request counts, errors and time for the space’s approved Worker."),
         el("span", { class: "grow" }), el("span", { class: "label", text: "Window" }), windows),
       body);
-  }
-
-  // ---- Jobs › Runs (docs/plans/jobs-unified.md): everything the instance ran on temporary
-  // compute, newest first, from jobs_list; a row expands to jobs_get. Read-only, but for the
-  // plans a person can ask for next, each a console write of data_ingest_plan that only makes
-  // an approval for their passkey (Inbox); nothing runs from here.
-  const estimatedUsd = (amount) => typeof amount === "number" && Number.isFinite(amount)
-    ? (amount > 0 && amount < 0.01 ? "<0.01 USD" : `${amount.toFixed(2)} USD`) : "—";
-  const AUDIT = {
-    not_configured: ["No audit bucket", "plain"],
-    retrying: ["Delivery failed · retry scheduled", "warn"],
-    pending: ["Pending", "info"],
-    stored: ["Stored in R2", "ok"],
-    verified: ["Verified in R2", "ok"],
-  };
-  const auditPill = (status) => (status ? pill(...(AUDIT[status] || [status, "plain"])) : "—");
-  const STATE_TONE = { queued: "info", running: "info", cleaning_up: "info", done: "ok", failed: "bad", stopped: "warn", gone: "plain" };
-  const BAR_TONE = { done: "ok", failed: "bad", stopped: "warn" };
-  const PROVIDERS = { cloudflare: "Cloudflare", digitalocean: "DigitalOcean", scaleway: "Scaleway" };
-  const MACHINES = { container: "Container", droplet: "Droplet", instance: "Instance" };
-  const KIND_LABEL = {
-    copy: "Copy", dry_run: "Dry run", continuation: "Copy · continuation",
-    too_large_pickup: "Large-file pick-up", failed_pickup: "Failed-file pick-up", runner_check: "Runner check",
-  };
-  const kindLabel = (j) => (j.kind === "dry_run" && j.continues ? "Dry run · continuation" : KIND_LABEL[j.kind] || j.kind);
-  const KINDS = [
-    { id: "all", title: "All" }, { id: "copy", title: "Copy" }, { id: "dry_run", title: "Dry run" },
-    { id: "pickup", title: "Large-file pick-up" }, { id: "check", title: "Runner check" },
-  ];
-  const KIND_OF = { copy: ["copy", "continuation"], dry_run: ["dry_run"], pickup: ["too_large_pickup", "failed_pickup"], check: ["runner_check"] };
-  const HOSTS = [{ id: "all", title: "Any host" }, { id: "cloudflare", title: "Cloudflare" }, { id: "digitalocean", title: "DigitalOcean" }];
-  const statePill = (j) => pill(j.label || j.state, STATE_TONE[j.state] || "plain");
-  const shortId = (id) => (String(id).length > 24 ? `${String(id).slice(0, 12)}…${String(id).slice(-4)}` : String(id));
-  function progressCell(j) {
-    const p = j.progress;
-    if (!p) return j.kind === "runner_check" ? (j.provider_state || "—") : "—";
-    return [el("span", { text: `${count(p.files_done)} files · ${bytes(p.bytes_done)}` }),
-      p.percent != null ? el("span", { class: "sub" }, shell.bar([{ value: p.percent / 100, tone: BAR_TONE[j.state] || null }],
-        { label: `${p.percent}% of the listed files` })) : null];
-  }
-  // The plans a finished run offers, each through the one write path.
-  function planButton(ctx, job, actions, label, only, primary) {
-    const change = { continue: job.id, connection: actions.connection };
-    if (only) change.only = only;
-    if (actions.size_bytes) { change.size_bytes = actions.size_bytes; change.max_live_bytes = actions.size_bytes; }
-    return button(label, () => shell.confirm({
-      title: label, action: "data-ingest-plan", id: ctx.instance.id, change,
-      target: [["Space", ctx.instance.id], ["After run", code(job.id)], ["Connection", actions.connection]],
-      effect: "This makes a plan and asks for your passkey approval in Inbox. Nothing runs until you approve it there.",
-      confirmLabel: "Make the plan with passkey",
-    }), { size: "sm", variant: primary ? "primary" : null });
-  }
-  function runFacts(j, d) {
-    const r = d.run;
-    if (!r) return readOnly("No counts yet: the run has not written its status.");
-    return facts([
-      ["Files", `${count(r.files_done)} of ${count(r.files_listed)}`],
-      j.dry_run ? ["Would copy", `${count(r.would_upload)} · ${bytes(r.would_upload_bytes)}`]
-        : ["Uploaded", `${count(r.uploaded)} · ${bytes(r.uploaded_bytes)}`],
-      ["Duplicates", count(r.duplicates)],
-      ["Too large", count(r.too_large)],
-      ["Failed", r.failed ? pill(count(r.failed), "bad") : "0"],
-      d.continues ? ["Continues", code(`…${shortId(d.continues).split("…").pop()}`)] : null,
-      ["Audit export", auditPill(j.audit_status)],
-      d.last_error ? ["Last error", d.last_error] : null,
-    ]);
-  }
-  const latency = (v) => (Number(v) >= 1000 ? `${(Number(v) / 1000).toFixed(Number(v) < 10000 ? 1 : 0).replace(/\.0$/, "")} s` : ms(v));
-  function stageRows(t) {
-    if (!t?.stages?.length) return readOnly("No stage timings were recorded.");
-    return t.stages.slice(0, 5).map((s) => el("div", { class: s.slowest ? "stage slowest" : "stage" },
-      el("span", { text: s.label }),
-      shell.bar([{ value: s.share, tone: s.slowest ? "bad" : null }], { label: `${s.label}: ${Math.round(s.share * 100)}% of the slowest stage` }),
-      el("span", { class: "muted", text: [s.p50_ms != null && `p50 ${latency(s.p50_ms)}`, s.p95_ms != null && `p95 ${latency(s.p95_ms)}`,
-        s.bytes ? bytes(s.bytes) : null, s.slowest && "slowest"].filter(Boolean).join(" · ") || duration(s.ms) })));
-  }
-  function ingestDetail(ctx, j, d) {
-    const a = d.actions || {};
-    const t = d.timings;
-    const plans = [
-      a.continue ? planButton(ctx, j, a, "Plan continue", null, !a.too_large) : null,
-      a.too_large ? planButton(ctx, j, a, `Plan pick-up of ${count(a.too_large)} large files`, "too_large", true) : null,
-      a.failed ? planButton(ctx, j, a, `Plan retry of ${count(a.failed)} failed files`, "failed", !a.too_large) : null,
-    ].filter(Boolean);
-    return [
-      el("div", { class: "jobrun" },
-        el("div", { class: "jobcol" }, el("span", { class: "label", text: "Run" }), runFacts(j, d)),
-        el("div", { class: "jobcol wide" },
-          el("span", { class: "label", text: t ? `Stage timings · ${count(t.workers)} workers · ${percent(t.busy_share)} busy` : "Stage timings" }),
-          stageRows(t)),
-        plans.length ? el("div", { class: "jobcol narrow" }, el("span", { class: "label", text: "Next (a plan for your passkey)" }), ...plans) : null),
-      d.shards?.length ? dataTable({
-        label: "Shards", noun: "shards", load: d.shards,
-        columns: [
-          { label: "Shard", cls: "mono", cell: (s) => code(s.id) },
-          { label: "State", cell: statePill },
-          { label: "Progress", cell: progressCell },
-        ],
-      }) : null,
-    ];
-  }
-  function checkDetail(j, d) {
-    const events = d.events || [];
-    return el("div", { class: "jobcol" },
-      el("span", { class: "label", text: "Runner stages" }),
-      events.length ? el("div", { class: "timeline" }, events.map((e, i) => el("span", {},
-        tag(`${e.stage} ${e.outcome}`), i < events.length - 1 ? el("span", { class: "muted", "aria-hidden": "true", text: " → " }) : null)))
-        : readOnly("No runner stages have been recorded."),
-      el("p", { class: "muted" }, `Provider state ${j.provider_state || "—"}`,
-        d.provider_observed_ms ? ` · checked ${ago(d.provider_observed_ms)}` : "", " · audit ", auditPill(j.audit_status)),
-      d.error ? el("p", { class: "error", text: d.error }) : null);
-  }
-  function jobDetail(ctx, j) {
-    const node = el("div", { class: "section" });
-    loadInto(node, () => ctx.op("jobs_get", { instance: ctx.instance.id, id: j.id }),
-      (d) => (j.kind === "runner_check" ? checkDetail(d.job || j, d) : ingestDetail(ctx, d.job || j, d)), "the job");
-    return node;
-  }
-  function jobs(ctx) {
-    let kind = KIND_OF[ctx.preset?.kind] ? ctx.preset.kind : "all";
-    let host = "all";
-    let all = null;
-    const table = dataTable({
-      label: "Jobs", noun: "jobs", filter: "Filter jobs", signal: ctx.signal,
-      empty: "Nothing has run on temporary compute for this space yet.",
-      expand: (j) => jobDetail(ctx, j),
-      columns: [
-        { label: "Job", cls: "nowrap", cell: (j) => [code(shortId(j.id)), el("span", { class: "sub mono", text: j.revision ? short(j.revision, 9) : "—" })] },
-        { label: "Kind", cell: (j) => tag(kindLabel(j)) },
-        { label: "Host", cls: "nowrap", cell: (j) => [PROVIDERS[j.provider] || j.provider,
-          el("span", { class: "sub", text: [MACHINES[j.machine] || j.machine, j.region].filter(Boolean).join(" · ") })] },
-        { label: "Subject", cls: "mono", cell: (j) => j.subject || "—" },
-        { label: "State", cell: statePill },
-        { label: "Progress", cls: "nowrap", cell: progressCell },
-        { label: "Estimated cost", cls: "num", cell: (j) => estimatedUsd(j.estimated_usd) },
-        { label: "Started", cls: "num", cell: (j) => ago(j.started_ms) },
-      ],
-      load: async () => {
-        all ??= (await ctx.op("jobs_list", { instance: ctx.instance.id })).jobs || [];
-        return all.filter((j) => (kind === "all" || KIND_OF[kind].includes(j.kind)) && (host === "all" || j.provider === host));
-      },
-    });
-    const kinds = segmented({ label: "Kind", options: KINDS, value: kind, onChange: (id) => { kind = id; table.reload(); } });
-    const hosts = segmented({ label: "Host", options: HOSTS, value: host, onChange: (id) => { host = id; table.reload(); } });
-    table.querySelector("[data-filter]")?.after(kinds, hosts);
-    return el("div", { class: "view" },
-      readOnly("Read-only. Everything this space ran on temporary compute — copy runs, dry runs, large-file pick-ups and runner checks — newest first. Starting and stopping a run stay in MCP."),
-      table);
   }
 
   // ---- Email › Mailboxes (docs/plans/email.md): mailboxes on the left with their counts, the
@@ -578,8 +357,6 @@
 
   register("storage", "buckets", storage);
   register("source", "repository", source);
-  register("ci", "jobs", ci);
   register("metrics", "workers", metrics);
-  register("jobs", "runs", jobs);
   register("email", "mailboxes", email);
 })();

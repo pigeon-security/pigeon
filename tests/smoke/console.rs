@@ -2085,17 +2085,11 @@ fn console_ops_allow_the_reads_the_console_needs_and_nothing_else() {
             "data_ingest_report",
             json!({ "instance": "blog", "run": "r1" }),
         ),
-        ("app_ingest_runs", json!({ "instance": "blog" })),
     ] {
         assert!(allowed(op, &args), "{op} {args}");
     }
-    assert!(
-        !allowed(
-            "app_ingest_runs",
-            &json!({ "instance": "blog", "run": "r1" })
-        ),
-        "listing runs never names one"
-    );
+    // Ingest › Runs' own read went with the view (console-timeline.md, phase 8).
+    assert!(!allowed("app_ingest_runs", &json!({ "instance": "blog" })));
     for op in INSTANCE_OPS {
         assert!(
             read_keys(op).is_some_and(|keys| keys.contains(&"instance")),
@@ -2294,15 +2288,15 @@ fn jobs_view_and_reads_are_opt_in_per_instance() {
     );
     assert!(scope.bind(JOBS, &json!({"id":"older"})).is_err());
 
+    // Jobs › Runs was retired by the console timeline (phase 8): the reads stay, no view.
     let value = manifest(&record, &scope, &[], &[], None);
-    let area = value["areas"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|area| area["id"] == "jobs")
-        .unwrap();
-    assert_eq!(area["views"][0]["id"], "runs");
-    assert_eq!(area["views"][0]["capability"], "jobs");
+    assert!(
+        value["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|area| area["id"] != "jobs")
+    );
 }
 
 /// Every area and view `console_manifest` can send: its answer for a home instance with every
@@ -2861,7 +2855,7 @@ fn console_shell_contract() {
         assert!(m["inbox"]["count"].is_u64(), "{name}: inbox.count");
         let home = m["instance"]["home"].as_bool().unwrap();
         let areas = m["areas"].as_array().unwrap();
-        assert_eq!(areas[0]["id"], "inbox", "{name}: Inbox comes first");
+        assert_eq!(areas[0]["id"], "overview", "{name}: Overview comes first");
         for a in areas {
             let id = a["id"].as_str().unwrap();
             let declared = area_named(id).unwrap_or_else(|| panic!("{name}: no area {id}"));
@@ -3033,7 +3027,7 @@ fn console_shell_contract() {
     for path in [
         "/app",
         "/app/",
-        "/app/home/inbox",
+        "/app/home/overview",
         "/app/docs/site/visitors",
     ] {
         assert_eq!(Get::route(path, None), Some(Get::App), "GET {path}");
@@ -3111,7 +3105,7 @@ fn console_timeline_home_routes_reads_and_tokens() {
         page::space_url(Some("pigeon.dev")),
         page::settings_url("pigeon.dev", Some("access")),
         page::settings_url("home", None),
-        page::url("home", "inbox", None),
+        page::url("home", "overview", None),
         page::url("pigeon.dev", "site", Some("visitors")),
     ] {
         assert_eq!(Get::route(&path, None), Some(Get::App), "GET {path}");
@@ -3387,23 +3381,31 @@ fn console_decommissioned() {
         .is_empty()
     );
 
-    // Each old bookmark: one redirect to a page of the console, at a view the manifest sends.
+    // Each old bookmark: one redirect to a page of the console, at a view the manifest sends, or
+    // to the timeline when the view it went to was retired.
     let every = console_every_view();
-    let lands = |area: &str, view: Option<&str>| {
-        assert!(area_named(area).is_some(), "{area}");
-        if let Some(v) = view {
-            assert!(every[area].iter().any(|w| w == v), "{area}/{v}");
+    let lands = |to: page::To| match to {
+        page::To::Timeline => {
+            for to in [page::space_url(None), page::space_url(Some("home"))] {
+                assert_eq!(Get::route(&to, None), Some(Get::App), "{to}");
+            }
         }
-        let to = page::url("home", area, view);
-        assert!(to.starts_with("/app/home/") && !to.contains('?'), "{to}");
-        // The page it lands on is the console's, not another bookmark.
-        assert_eq!(Get::route(&to, None), Some(Get::App), "{to}");
+        page::To::Area(area, view) => {
+            assert!(area_named(area).is_some(), "{area}");
+            if let Some(v) = view {
+                assert!(every[area].iter().any(|w| w == v), "{area}/{v}");
+            }
+            let to = page::url("home", area, view);
+            assert!(to.starts_with("/app/home/") && !to.contains('?'), "{to}");
+            // The page it lands on is the console's, not another bookmark.
+            assert_eq!(Get::route(&to, None), Some(Get::App), "{to}");
+        }
     };
-    for (_, area, view) in BOOKMARKS {
-        lands(area, *view);
+    for (_, to) in BOOKMARKS {
+        lands(*to);
     }
-    for (.., area, view) in OLD_TABS {
-        lands(area, *view);
+    for (.., to) in OLD_TABS {
+        lands(*to);
     }
     let area = |path: &str, query: Option<&str>| match Get::route(path, query) {
         Some(Get::Bookmark(Bookmark::Area {
@@ -3413,22 +3415,28 @@ fn console_decommissioned() {
         })) => Some((instance, area, view)),
         _ => None,
     };
+    let timeline = |instance: Option<&str>| {
+        Some(Get::Bookmark(Bookmark::Timeline {
+            instance: instance.map(String::from),
+        }))
+    };
     assert_eq!(Get::route("/", None), Some(Get::Bookmark(Bookmark::Root)));
     for (path, to) in [
-        ("/approvals", ("inbox", None)),
         ("/instances", ("instances", Some("list"))),
         ("/architecture", ("platform", Some("architecture"))),
         ("/access", ("access", None)),
         ("/settings/", ("access", None)),
         ("/secrets", ("access", Some("secrets"))),
         ("/tokens", ("access", Some("tokens"))),
-        ("/cost", ("cost", None)),
-        ("/gateways", ("cost", None)),
     ] {
         assert_eq!(area(path, None), Some((None, to.0, to.1)), "{path}");
     }
+    // Inbox and Cost were retired (docs/plans/console-timeline.md, phase 8): their bookmarks
+    // open the All spaces timeline.
+    for path in ["/approvals", "/cost", "/gateways", "/cost/"] {
+        assert_eq!(Get::route(path, None), timeline(None), "{path}");
+    }
     for (query, instance, to) in [
-        ("tab=approvals", None, ("inbox", None)),
         (
             "tab=management&subtab=credentials",
             None,
@@ -3440,9 +3448,11 @@ fn console_decommissioned() {
             None,
             ("access", Some("people")),
         ),
-        ("tab=cost&subtab=today", None, ("cost", Some("today"))),
-        ("tab=cost&subtab=bogus", None, ("cost", None)),
-        ("tab=sessions&subtab=main", None, ("sessions", Some("live"))),
+        (
+            "tab=sessions&subtab=compare",
+            None,
+            ("sessions", Some("compare")),
+        ),
         (
             "instance=docs&tab=settings&subtab=site",
             Some("docs"),
@@ -3450,8 +3460,6 @@ fn console_decommissioned() {
         ),
         ("instance=docs&tab=home", Some("docs"), ("overview", None)),
         ("instance=docs", Some("docs"), ("overview", None)),
-        // An instance id that is not one is dropped, not carried into the Location.
-        ("instance=a%0d%0aX:1&tab=cost", None, ("cost", None)),
     ] {
         assert_eq!(
             area("/app", Some(query)),
@@ -3459,10 +3467,26 @@ fn console_decommissioned() {
             "/app?{query}"
         );
     }
+    for (query, instance) in [
+        ("tab=approvals", None),
+        ("tab=cost&subtab=today", None),
+        ("tab=cost&subtab=bogus", None),
+        ("tab=sessions&subtab=main", None),
+        ("tab=sessions", None),
+        ("instance=docs&tab=cost", Some("docs")),
+        // An instance id that is not one is dropped, not carried into the Location.
+        ("instance=a%0d%0aX:1&tab=cost", None),
+    ] {
+        assert_eq!(
+            Get::route("/app", Some(query)),
+            timeline(instance),
+            "/app?{query}"
+        );
+    }
     // The console's own pages are no bookmark, with or without a query.
     assert_eq!(Get::route("/app", Some("fixtures=1")), Some(Get::App));
     assert_eq!(
-        Get::route("/app/home/inbox", Some("tab=cost")),
+        Get::route("/app/home/overview", Some("tab=cost")),
         Some(Get::App)
     );
     // The console answers exactly these paths: its own, and the bookmarks.
@@ -3489,6 +3513,243 @@ fn console_decommissioned() {
             "/gateways",
         ]
     );
+
+    // ---- The views the timeline replaced (docs/plans/console-timeline.md, phase 8): Inbox,
+    // Jobs (Ingest), CI › Jobs, Sessions › Live, Cost and Site › Deployments.
+    use pigeon_capabilities::console::sections::{RETIRED, retired};
+
+    // No area, and no view any capability declares, is one of them.
+    for id in ["inbox", "jobs", "ingest", "ci", "cost"] {
+        assert!(area_named(id).is_none(), "area `{id}` is back");
+        assert!(retired(id, None) && retired(id, Some("x")), "{id}");
+    }
+    assert!(retired("sessions", Some("live")) && !retired("sessions", Some("compare")));
+    assert!(retired("site", Some("deployments")) && !retired("site", Some("sites")));
+    assert!(!retired("sessions", None) && !retired("site", None));
+    for (area, views) in &every {
+        assert!(!retired(area, None), "area `{area}` is back");
+        for v in views {
+            assert!(!retired(area, Some(v)), "{area}/{v} is back");
+        }
+    }
+    assert_eq!(
+        every["sessions"],
+        ["compare"],
+        "Sessions keeps Compare only"
+    );
+    assert_eq!(every["site"], ["sites", "visitors"]);
+    // A Worker built before phase 8 still sends Sessions › Live: the manifest leaves it out.
+    {
+        use pigeon_capabilities::console::sections::Section;
+        use pigeon_capabilities::instances::{manifest::manifest, record::Instance, tools::Scope};
+        let record: Instance = serde_json::from_value(json!({
+            "id": "home", "title": "Home", "account": { "kind": "home" },
+            "capabilities": { "ai-agents": {} }
+        }))
+        .unwrap();
+        let old = Section {
+            area: "sessions",
+            id: "live",
+            title: "Live",
+            description: "",
+            order: 10,
+        };
+        let compare = Section {
+            id: "compare",
+            title: "Compare",
+            order: 20,
+            ..old.clone()
+        };
+        let m = manifest(
+            &record,
+            &Scope::new(&record).unwrap(),
+            &[("ai-agents", old), ("ai-agents", compare)],
+            &[],
+            None,
+        );
+        let ids: Vec<&str> = m["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|a| a["views"].as_array().unwrap())
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"compare") && !ids.contains(&"live"),
+            "{ids:?}"
+        );
+    }
+
+    // Their renderers, files and fixtures are gone; the shell routes their URLs to the timeline.
+    let web = root.join("src/capabilities/src/console/web");
+    let read = |p: &str| std::fs::read_to_string(web.join(p)).unwrap();
+    let views: String = [
+        "views.js",
+        "views/data.js",
+        "views/sessions.js",
+        "views/site.js",
+        "views/timeline.js",
+        "views/settings.js",
+        "views/capabilities.js",
+        "views/access.js",
+        "views/platform.js",
+        "views/options.js",
+    ]
+    .iter()
+    .map(|p| read(p))
+    .collect();
+    for gone in [
+        r#"register("inbox""#,
+        r#"register("jobs""#,
+        r#"register("ingest""#,
+        r#"register("ci""#,
+        r#"register("cost""#,
+        r#"register("sessions", "live""#,
+        r#"register("site", "deployments""#,
+        r#"area: "inbox""#,
+        r#"view: "deployments""#,
+    ] {
+        assert!(!views.contains(gone), "{gone} is back");
+    }
+    for gone in [
+        "fixtures/cost_daily.json",
+        "fixtures/cost_daily.today.json",
+        "fixtures/cost_daily.all.json",
+        "fixtures/ai_agents_status.json",
+        "fixtures/land_list.json",
+        "fixtures/ci_status.json",
+        "fixtures/jobs_get.json",
+    ] {
+        assert!(!web.join(gone).exists(), "{gone} is back");
+    }
+    for gone in [
+        "InboxScreen.swift",
+        "JobsScreen.swift",
+        "CIScreen.swift",
+        "CostScreen.swift",
+    ] {
+        assert!(
+            !root.join("ios/Pigeon/Screens").join(gone).exists(),
+            "{gone} is back"
+        );
+    }
+    // The app's Sessions keeps Compare only; nothing names a deleted screen, and More has no
+    // "Earlier views" left.
+    let ios = |p: &str| std::fs::read_to_string(root.join("ios/Pigeon").join(p)).unwrap();
+    let sessions = ios("Screens/SessionsScreen.swift");
+    assert!(sessions.contains("SessionsCompare(context: context)"));
+    for gone in [
+        "SessionsLive",
+        "ai_agents_status",
+        "land_list",
+        "run-note",
+        "run-extend",
+    ] {
+        assert!(!sessions.contains(gone), "SessionsScreen.swift: {gone}");
+    }
+    assert!(!ios("Navigation/MoreScreen.swift").contains("Earlier views"));
+    assert!(!ios("Screens/SiteScreen.swift").contains("SiteDeploymentsView"));
+    for file in &files {
+        if file.extension().is_some_and(|e| e == "swift") {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            for gone in [
+                "InboxScreen",
+                "JobsScreen",
+                "CIScreen",
+                "CostScreen",
+                "InboxItem",
+                "DiffLine.plan",
+            ] {
+                assert!(!text.contains(gone), "{} names {gone}", file.display());
+            }
+        }
+    }
+    let shell = read("shell.js");
+    for (area, view) in RETIRED {
+        let entry = match view {
+            Some(v) => format!(r#"["{area}", "{v}"]"#),
+            None => format!(r#"["{area}", null]"#),
+        };
+        assert!(shell.contains(&entry), "shell.js RETIRED lacks {entry}");
+    }
+    // The shell no longer reads what only they read. The tools stay on /app/op's list, which
+    // is also what a viewer may read (membership::tool_need) and what the timeline reads as
+    // the person; only the console's own Ingest › Runs read is gone.
+    for gone in [
+        "cost_daily",
+        "ai_agents_status",
+        "land_list",
+        "ci_status",
+        "jobs_get",
+        "app_ingest_runs",
+    ] {
+        assert!(
+            !shell.contains(&format!("\"{gone}\"")),
+            "shell.js reads {gone}"
+        );
+    }
+    assert_eq!(read_keys("app_ingest_runs"), None);
+    for kept in [
+        "app_inbox",
+        "ci_jobs",
+        "ci_status",
+        "jobs_list",
+        "jobs_get",
+        "land_list",
+        "ai_agents_status",
+        "cost_daily",
+        "site_releases",
+        "ai_agents_compare",
+    ] {
+        assert!(read_keys(kept).is_some(), "{kept}");
+    }
+    assert!(read_keys("land_list").unwrap().contains(&"since"));
+    assert!(INSTANCE_OPS.contains(&"jobs_get"));
+
+    // Each of their URLs is exactly one redirect, to the timeline of the space it names: a
+    // console page, not another bookmark.
+    for (path, to) in [
+        ("/app/home/inbox", Some("home")),
+        ("/app/home/inbox/", Some("home")),
+        ("/app/docs/jobs", Some("docs")),
+        ("/app/docs/jobs/runs", Some("docs")),
+        ("/app/docs/ingest", Some("docs")),
+        ("/app/docs/ingest/runs", Some("docs")),
+        ("/app/docs/ci", Some("docs")),
+        ("/app/docs/ci/jobs", Some("docs")),
+        ("/app/home/sessions/live", Some("home")),
+        ("/app/home/cost", Some("home")),
+        ("/app/home/cost/7d", Some("home")),
+        ("/app/home/cost/today", Some("home")),
+        ("/app/home/cost/all", Some("home")),
+        ("/app/docs/site/deployments", Some("docs")),
+        ("/app/pigeon.dev/inbox", Some("pigeon.dev")),
+        (
+            "/app/pigeon-security%2Fplatform/cost",
+            Some("pigeon-security/platform"),
+        ),
+        // An id that cannot be carried into a URL goes to All spaces.
+        ("/app/a%0d%0aX:1/inbox", None),
+    ] {
+        assert_eq!(Get::route(path, None), timeline(to), "{path}");
+        assert_eq!(Get::route(path, Some("tab=cost")), timeline(to), "{path}?…");
+        let location = page::space_url(to);
+        assert_eq!(Get::route(&location, None), Some(Get::App), "{location}");
+    }
+    assert_eq!(page::space_url(Some("pigeon.dev")), "/app/pigeon%2Edev");
+    // What stays: the areas' other views, and their own pages.
+    for path in [
+        "/app/home",
+        "/app/home/sessions",
+        "/app/home/sessions/compare",
+        "/app/docs/site",
+        "/app/docs/site/sites",
+        "/app/docs/site/visitors",
+        "/app/docs/settings/code",
+        "/app/docs/metrics/workers",
+    ] {
+        assert_eq!(Get::route(path, None), Some(Get::App), "{path}");
+    }
 }
 
 /// An instance id with a `/`, such as the home instance `pigeon-security/platform`, stays one
@@ -3497,12 +3758,16 @@ fn console_decommissioned() {
 fn console_urls_encode_an_instance_id_with_a_slash() {
     use pigeon_capabilities::console::page;
     assert_eq!(
-        page::url("pigeon-security/platform", "inbox", None),
-        "/app/pigeon-security%2Fplatform/inbox"
+        page::url("pigeon-security/platform", "overview", None),
+        "/app/pigeon-security%2Fplatform/overview"
     );
     assert_eq!(
-        page::url("sandbox", "site", Some("deployments")),
-        "/app/sandbox/site/deployments"
+        page::url("sandbox", "site", Some("visitors")),
+        "/app/sandbox/site/visitors"
+    );
+    assert_eq!(
+        page::space_url(Some("pigeon-security/platform")),
+        "/app/pigeon-security%2Fplatform"
     );
     assert_eq!(page::segment("a b/c?d"), "a%20b%2Fc%3Fd");
 }

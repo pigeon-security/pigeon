@@ -7,8 +7,8 @@ through `/console/write/<action>/{begin,finish}` with its OAuth bearer (`Console
 approved with the person's passkey in one confirm sheet. The first tab is the timeline
 (docs/plans/console-timeline.md, `Screens/TimelineScreen.swift`, from `timeline_list` and
 `timeline_summary`): Needs you, the cost summary, the group pills and every row, on All spaces by
-default. The other tabs are the areas of the selected space's `console_manifest`, less those the
-timeline replaces (Inbox, Jobs, CI, Sessions, Cost, kept under More › Earlier views for now): up
+default. The other tabs are the areas of the selected space's `console_manifest` (Inbox, Jobs,
+CI, Sessions › Live, Cost and Site › Deployments were retired: the timeline replaced them): up
 to three in the app's own tab bar and the rest in More, with a layout the person edits per space
 (More › Edit). The switcher pinned at the leading edge of the bar opens one sheet for the space
 and the account; Settings (`Screens/SettingsSheet.swift`) is one sheet per space with Access and

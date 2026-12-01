@@ -25,22 +25,15 @@ pub const TOOLS: &[Registration] = &[
     },
 ];
 
-const VIEWS: &[View] = &[
-    View {
-        area: "site",
-        id: "sites",
-        title: "Sites",
-        order: 10,
-        since: None,
-    },
-    View {
-        area: "site",
-        id: "deployments",
-        title: "Deployments",
-        order: 20,
-        since: None,
-    },
-];
+/// Site › Sites. Site › Deployments was retired: the timeline shows each release and rolls
+/// back to it (docs/plans/console-timeline.md, phase 8).
+const VIEWS: &[View] = &[View {
+    area: "site",
+    id: "sites",
+    title: "Sites",
+    order: 10,
+    since: None,
+}];
 
 /// Whether the record names a publishable site.
 pub fn enabled(instance: &Instance) -> serde_json::Result<bool> {

@@ -96,7 +96,7 @@ pub fn asset_at(path: &str) -> Option<(&'static str, &'static str)> {
 
 /// Whether `path` is one of the console's pages, `/app` or below it, rather than an asset or
 /// its op endpoint: no segment holds a dot, but for the instance's when an area follows it, so
-/// the home instance's `/app/pigeon.dev/inbox` is a page (R1) and `/app/shell.css` is not.
+/// the home instance's `/app/pigeon.dev/site` is a page (R1) and `/app/shell.css` is not.
 pub fn is_page(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     if path == BASE {
@@ -117,8 +117,11 @@ pub fn is_page(path: &str) -> bool {
 /// Where an old console bookmark goes, in one hop (C7).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Bookmark {
-    /// The console's root, which opens the home instance's first area.
+    /// The console's root, the All spaces timeline.
     Root,
+    /// A space's timeline, or the All spaces timeline at [`BASE`] when it names none: where a
+    /// view the timeline replaced goes (docs/plans/console-timeline.md, phase 8).
+    Timeline { instance: Option<String> },
     /// An area, and a view of it when the bookmark named one, of `instance`, or of the home
     /// instance when it names none.
     Area {
@@ -128,50 +131,105 @@ pub enum Bookmark {
     },
 }
 
-/// An old bookmark's path and the area and view it now opens. `/` opens the console's root.
-pub const BOOKMARKS: &[(&str, &str, Option<&str>)] = &[
-    ("/approvals", "inbox", None),                       // route: redirect
-    ("/instances", "instances", Some("list")),           // route: redirect
-    ("/architecture", "platform", Some("architecture")), // route: redirect
-    ("/access", "access", None),                         // route: redirect
-    ("/settings", "access", None),                       // route: redirect
-    ("/secrets", "access", Some("secrets")),             // route: redirect
-    ("/tokens", "access", Some("tokens")),               // route: redirect
-    ("/cost", "cost", None),                             // route: redirect
-    ("/gateways", "cost", None),                         // route: redirect
+/// Where an old bookmark now opens: the timeline, or an area and a view of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum To {
+    /// The timeline: the space's, when the link named one, else All spaces.
+    Timeline,
+    Area(&'static str, Option<&'static str>),
+}
+
+/// An old bookmark's path and where it now opens. `/` opens the console's root. The Inbox and
+/// Cost the first three went to were retired: they open the All spaces timeline.
+pub const BOOKMARKS: &[(&str, To)] = &[
+    ("/approvals", To::Timeline),                        // route: redirect
+    ("/instances", To::Area("instances", Some("list"))), // route: redirect
+    ("/architecture", To::Area("platform", Some("architecture"))), // route: redirect
+    ("/access", To::Area("access", None)),               // route: redirect
+    ("/settings", To::Area("access", None)),             // route: redirect
+    ("/secrets", To::Area("access", Some("secrets"))),   // route: redirect
+    ("/tokens", To::Area("access", Some("tokens"))),     // route: redirect
+    ("/cost", To::Timeline),                             // route: redirect
+    ("/gateways", To::Timeline),                         // route: redirect
 ];
 
-/// The first console's `/app?tab=&subtab=` links: [tab, subtab or none, area, view or none].
-/// The first match wins; a tab's row without a subtab matches any subtab not listed.
-pub const OLD_TABS: &[(&str, Option<&str>, &str, Option<&str>)] = &[
-    ("approvals", None, "inbox", None),
-    ("instances", None, "instances", Some("list")),
-    ("architecture", None, "platform", Some("architecture")),
-    ("management", Some("credentials"), "access", Some("secrets")),
-    ("management", Some("people"), "access", Some("people")),
-    ("management", Some("delegation"), "access", Some("people")),
-    ("management", None, "access", Some("secrets")),
-    ("cost", Some("7d"), "cost", Some("7d")),
-    ("cost", Some("today"), "cost", Some("today")),
-    ("cost", Some("all"), "cost", Some("all")),
-    ("cost", None, "cost", None),
-    ("sessions", Some("main"), "sessions", Some("live")),
-    ("sessions", Some("compare"), "sessions", Some("compare")),
-    ("sessions", None, "sessions", None),
-    ("settings", Some("models"), "platform", Some("models")),
+/// The first console's `/app?tab=&subtab=` links: [tab, subtab or none, where it opens]. The
+/// first match wins; a tab's row without a subtab matches any subtab not listed. Approvals,
+/// Cost and Sessions' main tab went to views the timeline replaced, so they open the timeline.
+pub const OLD_TABS: &[(&str, Option<&str>, To)] = &[
+    ("approvals", None, To::Timeline),
+    ("instances", None, To::Area("instances", Some("list"))),
+    (
+        "architecture",
+        None,
+        To::Area("platform", Some("architecture")),
+    ),
+    (
+        "management",
+        Some("credentials"),
+        To::Area("access", Some("secrets")),
+    ),
+    (
+        "management",
+        Some("people"),
+        To::Area("access", Some("people")),
+    ),
+    (
+        "management",
+        Some("delegation"),
+        To::Area("access", Some("people")),
+    ),
+    ("management", None, To::Area("access", Some("secrets"))),
+    ("cost", None, To::Timeline),
+    (
+        "sessions",
+        Some("compare"),
+        To::Area("sessions", Some("compare")),
+    ),
+    ("sessions", None, To::Timeline),
+    (
+        "settings",
+        Some("models"),
+        To::Area("platform", Some("models")),
+    ),
     (
         "settings",
         Some("connections"),
-        "platform",
-        Some("endpoints"),
+        To::Area("platform", Some("endpoints")),
     ),
-    ("settings", Some("people"), "access", Some("people")),
-    ("settings", Some("access"), "access", Some("secrets")),
-    ("settings", Some("capabilities"), "capabilities", None),
-    ("settings", Some("site"), "site", Some("sites")),
-    ("settings", None, "overview", None),
-    ("home", None, "overview", None),
+    (
+        "settings",
+        Some("people"),
+        To::Area("access", Some("people")),
+    ),
+    (
+        "settings",
+        Some("access"),
+        To::Area("access", Some("secrets")),
+    ),
+    (
+        "settings",
+        Some("capabilities"),
+        To::Area("capabilities", None),
+    ),
+    ("settings", Some("site"), To::Area("site", Some("sites"))),
+    ("settings", None, To::Area("overview", None)),
+    ("home", None, To::Area("overview", None)),
 ];
+
+impl To {
+    /// The bookmark this opens, of `instance` when the link named one.
+    fn of(self, instance: Option<String>) -> Bookmark {
+        match self {
+            To::Timeline => Bookmark::Timeline { instance },
+            To::Area(area, view) => Bookmark::Area {
+                instance,
+                area,
+                view,
+            },
+        }
+    }
+}
 
 /// Whether `id` may be carried from an old link into a console URL as an instance id: a
 /// dotted one too, such as the home instance's `pigeon.dev` (R1).
@@ -183,18 +241,19 @@ fn instance_like(id: &str) -> bool {
 }
 
 /// Where the old bookmark at `path` with `query` goes; none for anything else, including the
-/// console's own pages.
+/// console's own pages. A console page of a view the timeline replaced
+/// (`/app/<instance>/inbox`, `…/jobs/runs`, `…/site/deployments`; see
+/// [`crate::console::sections::RETIRED`]) is one too: it goes to that space's timeline.
 pub fn bookmark(path: &str, query: Option<&str>) -> Option<Bookmark> {
     let path = path.trim_end_matches('/');
     if path.is_empty() {
         return Some(Bookmark::Root);
     }
-    if let Some((_, area, view)) = BOOKMARKS.iter().find(|(p, ..)| *p == path) {
-        return Some(Bookmark::Area {
-            instance: None,
-            area,
-            view: *view,
-        });
+    if let Some((_, to)) = BOOKMARKS.iter().find(|(p, ..)| *p == path) {
+        return Some(to.of(None));
+    }
+    if let Some(instance) = retired_page(path) {
+        return Some(Bookmark::Timeline { instance });
     }
     if path != BASE {
         return None;
@@ -210,27 +269,34 @@ pub fn bookmark(path: &str, query: Option<&str>) -> Option<Bookmark> {
     let instance = get("instance")
         .filter(|i| instance_like(i))
         .map(str::to_string);
-    let (area, view) = match get("tab") {
+    let to = match get("tab") {
         Some(tab) => {
             let sub = get("subtab");
             OLD_TABS
                 .iter()
-                .find(|(t, s, ..)| *t == tab && s.is_some() && *s == sub)
-                .or_else(|| OLD_TABS.iter().find(|(t, s, ..)| *t == tab && s.is_none()))
-                .map_or(("overview", None), |(.., a, v)| (*a, *v))
+                .find(|(t, s, _)| *t == tab && s.is_some() && *s == sub)
+                .or_else(|| OLD_TABS.iter().find(|(t, s, _)| *t == tab && s.is_none()))
+                .map_or(To::Area("overview", None), |(.., to)| *to)
         }
-        None if instance.is_some() => ("overview", None),
+        None if instance.is_some() => To::Area("overview", None),
         None => return None,
     };
-    Some(Bookmark::Area {
-        instance,
-        area,
-        view,
-    })
+    Some(to.of(instance))
+}
+
+/// The space a console page at `path` names when the page is a view the timeline replaced
+/// ([`crate::console::sections::retired`]): `Some(Some(id))`; `Some(None)` when its id cannot be
+/// carried into a URL, so it goes to the All spaces timeline. `None` for any other path.
+fn retired_page(path: &str) -> Option<Option<String>> {
+    let (id, rest) = page_instance(path)?;
+    let mut parts = rest.trim_start_matches('/').split('/');
+    let area = parts.next().filter(|a| !a.is_empty())?;
+    let view = parts.next().filter(|v| !v.is_empty());
+    crate::console::sections::retired(area, view).then(|| instance_like(&id).then_some(id))
 }
 
 /// The instance a console page at `path` names, decoded, with the rest of the path after it
-/// (`/inbox`, `/site/visitors`): for answering an old instance id with a redirect to its new one
+/// (`/settings/data`, `/site/visitors`): for answering an old instance id with a redirect to its new one
 /// (R1). `None` when the path names no instance. Pure.
 pub fn page_instance(path: &str) -> Option<(String, &str)> {
     let rest = path.strip_prefix(BASE)?.strip_prefix('/')?;

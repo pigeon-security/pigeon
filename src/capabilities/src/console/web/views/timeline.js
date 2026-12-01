@@ -1,8 +1,10 @@
 /* The timeline (docs/plans/console-timeline.md, phase 2): the console's home at /app (All
  * spaces) and /app/<instance> (one space), drawn through the shell's page("timeline") hook.
  * - Needs you (T4): timeline_list's `pinned` rows. A pending approval shows its change (the
- *   Inbox's own lines, pigeonShell.lib.inboxItems over app_inbox) with Deny and Approve with
- *   passkey; live work is a card that opens in place with its actions.
+ *   lines pigeonShell.lib.inboxItems draws from app_inbox) with Deny and Approve with passkey;
+ *   live work is a card that opens in place with its actions. A landing that waits for the
+ *   person (app_inbox's landings) also offers Approve landing, the land-approve write: the
+ *   Inbox that did so was retired in phase 8.
  * - Summary (T5, T9): the range switch (1 day, 7 days, 31 days, All time; 7 days at first,
  *   remembered in this browser), the cost chart (total, a legend per group, stacked daily bars)
  *   and the activity chart (a row per group from timeline_summary's spans and events, a now
@@ -215,10 +217,10 @@
       drawKeys();
       drawUnavailable();
     }
-    // A pending approval's change, as the Inbox draws it.
+    // A pending approval's change, and whether a pinned landing waits for the person.
     async function loadInbox() {
       const items = shell.lib.inboxItems;
-      if (!items || !st.pinned.some((r) => r.kind === "approval")) return;
+      if (!items || !st.pinned.some((r) => r.kind === "approval" || r.kind === "landing")) return;
       try {
         const data = await ctx.op("app_inbox", scope ? { instance: scope } : {});
         if (ctx.signal.aborted) return;
@@ -229,6 +231,14 @@
 
     // ---- Needs you.
     const approvalId = (r) => r.links?.approval || r.actions?.find((a) => a.action === "approval-approve")?.target || String(r.id).replace(/^approval:/, "");
+    // What app_inbox says waits on the row: an approval's change, or a landing's approval.
+    const itemOf = (r) => (r.kind === "landing" ? st.inbox.get(r.links?.landing || String(r.id).replace(/^landing:/, "")) : st.inbox.get(approvalId(r)));
+    function actionsOf(r) {
+      const item = r.kind === "landing" ? itemOf(r) : null;
+      const own = Array.isArray(r.actions) ? r.actions : [];
+      return item?.action === "land-approve"
+        ? [{ action: "land-approve", target: item.id, change: null, label: "Approve landing" }, ...own] : own;
+    }
     const fallbackLines = (r) => [
       r.subtitle && { op: "add", text: r.subtitle },
       ...(r.facts || []).map(([k, v]) => ({ op: "note", text: `${k}: ${v}` })),
@@ -263,6 +273,7 @@
     const EFFECT = {
       "approval-approve": "Approving runs exactly this once, now, as the caller that asked, if it still holds.",
       "approval-deny": "The caller is told it was denied. Nothing runs.",
+      "land-approve": "The landing goes on: it lands on main if its checks pass.",
       "run-stop": "The run stops at its next turn. What it already did stays.",
       "land-cancel": "The landing stops here. Nothing from it lands on main.",
       "site-rollback": "The site serves this release again, now. The newer release is kept.",
@@ -270,7 +281,7 @@
     };
     function act(r, a, item) {
       const target = typeof a.target === "string" ? a.target : JSON.stringify(a.target ?? null);
-      const approving = a.action === "approval-approve";
+      const approving = a.action === "approval-approve" || a.action === "land-approve";
       const label = a.label || stateWord(a.action);
       confirm({
         title: approving ? `Approve: ${r.title}` : `${label}: ${r.title}`,
@@ -350,8 +361,8 @@
         by ? el("p", { class: "note" }, `Started on your approval${by.at_ms ? ` at ${hm(by.at_ms)} UTC` : ""}: `, el("span", { text: by.title || "" })) : null,
         el("dl", { class: "tl-facts" }, facts.map(([k, v]) =>
           el("div", { class: String(v).length > 40 ? "wide" : null }, el("dt", { text: k }), el("dd", { text: String(v ?? "—") })))),
-        r.actions?.length ? el("div", { class: "det-acts" }, r.actions.map((a) => button(a.label || stateWord(a.action), () => act(r, a, st.inbox.get(approvalId(r))),
-          { variant: DANGER.has(a.action) ? "danger" : ["approval-approve", "data-ingest-plan"].includes(a.action) ? "primary" : null, size: "sm" }))) : null);
+        actionsOf(r).length ? el("div", { class: "det-acts" }, actionsOf(r).map((a) => button(a.label || stateWord(a.action), () => act(r, a, itemOf(r)),
+          { variant: DANGER.has(a.action) ? "danger" : ["approval-approve", "land-approve", "data-ingest-plan"].includes(a.action) ? "primary" : null, size: "sm" }))) : null);
     }
 
     // ---- The spine.

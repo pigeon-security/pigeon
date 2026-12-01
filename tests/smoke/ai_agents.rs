@@ -803,7 +803,8 @@ fn ai_agents_loop_budgets_tools_and_turns() {
     let sections = &manifest.capabilities[0].sections;
     assert!(sections.iter().all(|s| s.tab == "sessions" && s.view));
     let views: Vec<&str> = sections.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(views, ["live", "compare"]);
+    // Sessions › Live was retired by the console timeline (phase 8): Compare only.
+    assert_eq!(views, ["compare"]);
     assert_eq!(manifest.worker, "pigeon-ai-agents");
     // An unanswered question: after 5 minutes the run goes on, and says what it assumed.
     assert_eq!(run::ANSWER_PATIENCE_MS, 5 * 60_000);

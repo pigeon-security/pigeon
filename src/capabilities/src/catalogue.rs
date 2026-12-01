@@ -226,7 +226,7 @@ pub const CATALOGUE: &[Entry] = &[
         about: "Share approved read tools with peer instances",
         ..BASE
     },
-    // Jobs › Runs reads instance-owned job history in core.
+    // The jobs reads: instance-owned job history in core (the timeline's Data group).
     Entry {
         name: JOBS,
         field: Some("jobs"),
