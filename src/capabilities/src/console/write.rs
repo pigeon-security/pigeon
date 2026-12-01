@@ -1443,6 +1443,11 @@ pub async fn check_person(cx: &Context<'_>, w: &Write<'_>) -> Result<()> {
 pub async fn probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     match w.action.handler {
         Handler::Capability(name) => owner(cx, name)?.write_probe(cx, w).await,
+        Handler::Tool("data_ingest_plan")
+            if crate::approvals::refused(&w.person.name, "data_ingest_plan").is_none() =>
+        {
+            ingest_plan_checks(cx, w).await
+        }
         Handler::Tool(tool) => {
             let check = match crate::approvals::refused(&w.person.name, tool) {
                 Some(why) => crate::cards::Check::new(
@@ -1463,6 +1468,20 @@ pub async fn probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
             Ok(json!({ "checks": [check] }))
         }
     }
+}
+
+/// An ingest plan's checks for its card: its bucket connection, and large-file uploads.
+/// Until the probes package's `ingest::plan_checks` is merged, the policy's passing check.
+async fn ingest_plan_checks(_cx: &Context<'_>, _w: &Write<'_>) -> Result<Value> {
+    // merge: call ingest::plan_checks, as
+    // `crate::ingest::probe::answer(crate::ingest::plan_checks(cx.env, w.text(),
+    //  w.change["connection"].as_str()).await?)`, and drop the default below.
+    Ok(json!({ "checks": [crate::cards::Check::new(
+        "policy",
+        "Policy",
+        crate::cards::Status::Ok,
+        "Your policy lets `data_ingest_plan` run; it runs once, as you, when the card is approved.",
+    )] }))
 }
 
 /// Makes an approved write `w`, once: by its capability's `write_make`, or by its tool through

@@ -83,8 +83,8 @@ async fn require(env: &Env, person: &User, space: &str, need: Role) -> Result<Ac
 }
 
 /// `p`'s space resolved for `access` (an unknown one is the home instance's, as a write's
-/// is), checked to be what every write is about, with operator or above there.
-fn placed(access: &Access, p: &mut Payload) -> Result<()> {
+/// is), checked to be what every write is about.
+fn located(access: &Access, p: &mut Payload) -> Result<()> {
     p.space = access
         .concerned(Some(&p.space))
         .ok_or_else(|| bad("There is no home instance yet, so only an admin can propose."))?;
@@ -92,6 +92,12 @@ fn placed(access: &Access, p: &mut Payload) -> Result<()> {
     if !problems.is_empty() {
         return Err(bad(problems.join(" ")));
     }
+    Ok(())
+}
+
+/// [`located`], with operator or above on the space.
+fn placed(access: &Access, p: &mut Payload) -> Result<()> {
+    located(access, p)?;
     access.check(Some(&p.space), Role::Operator).map_err(bad)
 }
 
@@ -105,7 +111,7 @@ async fn create(env: &Env, caller_id: &str, p: &Payload) -> Result<(Record, bool
             "kind": KIND,
             "subject": p.space,
             "digest": digest(p),
-            "summary": { "instance": p.space, "title": p.title, "key": key(&p.space, &p.writes) },
+            "summary": { "instance": p.space, "title": p.title, "request": key(&p.space, &p.writes) },
             "payload": p,
             "caller_id": caller_id,
             "approver_id": Value::Null,
@@ -493,9 +499,11 @@ pub async fn propose_by_agent(cx: &Context<'_>, args: &Value) -> Result<Value> {
         .caller
         .ok_or_else(|| bad("card_propose needs a known caller."))?;
     let mut p = agent_proposal(args, &caller.user.name, caller.run.as_deref()).map_err(bad)?;
-    if let Some(person) = crate::users::person_of(caller) {
-        let access = membership::access(cx.env, &person.id).await?;
-        placed(&access, &mut p)?;
+    // Every card is placed on its space; an agent with no person behind it has no role, and
+    // its tool call has passed the policy, so only one acting for a person is asked theirs.
+    match crate::users::person_of(caller) {
+        Some(person) => placed(&membership::access(cx.env, &person.id).await?, &mut p)?,
+        None => located(&membership::access(cx.env, &caller.user.id).await?, &mut p)?,
     }
     let (r, existing) = create(cx.env, &caller.user.id, &p).await?;
     let state = state_now(cx.env, &r).await?.unwrap_or(State::Draft);

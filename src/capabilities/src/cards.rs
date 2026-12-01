@@ -344,6 +344,10 @@ pub fn digest(p: &Payload) -> String {
     ))
 }
 
+/// The field of a card record's `summary` that holds its [`key`]. Not named `key`: a summary
+/// is redacted, and every field whose name says key, token, secret or value is hidden.
+pub const REQUEST: &str = "request";
+
 /// What makes two cards the same request: their space, and their writes' actions and targets
 /// in order. Change… twice on one value opens the card already open for it.
 pub fn key(space: &str, writes: &[Write]) -> String {
@@ -955,7 +959,8 @@ pub fn open_for<'a>(
         .iter()
         .filter(|r| r.kind.name() == KIND && r.state == Stage::Pending)
         .collect();
-    if let Some(r) = key.and_then(|k| open.iter().find(|r| r.summary["key"].as_str() == Some(k))) {
+    if let Some(r) = key.and_then(|k| open.iter().find(|r| r.summary[REQUEST].as_str() == Some(k)))
+    {
         return Ok(Some(r));
     }
     let mine = open.iter().filter(|r| r.caller_id == caller).count();

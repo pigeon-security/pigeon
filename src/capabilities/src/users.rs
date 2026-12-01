@@ -2781,7 +2781,7 @@ impl Directory {
                 if card {
                     let cards: Vec<approval::Record> =
                         self.approvals_where(crate::cards::OPEN_CARDS_SQL, vec![])?;
-                    let key = a["summary"]["key"].as_str();
+                    let key = a["summary"][crate::cards::REQUEST].as_str();
                     match crate::cards::open_for(&cards, key, caller) {
                         Ok(Some(r)) => {
                             return Ok(
