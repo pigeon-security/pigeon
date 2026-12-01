@@ -395,7 +395,7 @@ pub const ACTIONS: &[Action] = &[
     card(
         CardKind::Link,
         act(
-            "linked-relink",
+            crate::linked::RELINK,
             "Relink a Cloudflare account",
             Cap("linked"),
             false,
@@ -1470,18 +1470,19 @@ pub async fn probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     }
 }
 
-/// An ingest plan's checks for its card: its bucket connection, and large-file uploads.
-/// Until the probes package's `ingest::plan_checks` is merged, the policy's passing check.
-async fn ingest_plan_checks(_cx: &Context<'_>, _w: &Write<'_>) -> Result<Value> {
-    // merge: call ingest::plan_checks, as
-    // `crate::ingest::probe::answer(crate::ingest::plan_checks(cx.env, w.text(),
-    //  w.change["connection"].as_str()).await?)`, and drop the default below.
-    Ok(json!({ "checks": [crate::cards::Check::new(
+/// An ingest plan's checks for its card: the person's policy (asked before this is called), then
+/// its bucket connection and large-file uploads ([`crate::ingest::plan_checks`]).
+async fn ingest_plan_checks(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let mut checks = vec![crate::cards::Check::new(
         "policy",
         "Policy",
         crate::cards::Status::Ok,
         "Your policy lets `data_ingest_plan` run; it runs once, as you, when the card is approved.",
-    )] }))
+    )];
+    checks.extend(
+        crate::ingest::plan_checks(cx.env, w.text(), w.change["connection"].as_str()).await?,
+    );
+    Ok(crate::ingest::probe::answer(checks))
 }
 
 /// Makes an approved write `w`, once: by its capability's `write_make`, or by its tool through

@@ -1,6 +1,6 @@
 # Every console change is an approval card on Home
 
-Status: **building** (2026-12-01), phases 0 to 5 on `claude/approvals-home`, landed as one unit.
+Status: **built** (2026-12-01), phases 0 to 5 on `claude/approvals-home`, landed as one unit.
 Phase 6 (iOS) is out of scope for now: the bearer write routes stay for the current app.
 
 Design: the mock-ups made in a session, "Approvals on Home"
@@ -103,12 +103,36 @@ contract above.
 | Phase | What | Status |
 | --- | --- | --- |
 | 0 | This plan, the contract types, the fixture, the probe default | done |
-| 1 | Cards stored, proposed, checked, approved and made; `app_cards`; pinned in the timeline; `card_propose` | building |
-| 2 | Needs you draws cards; every credential is a card, with provider codes | building |
-| 3 | Relink, record changes (federation, area Enable/Disable, email forwarding) and ingest plans as cards | building |
-| 4 | Access and platform settings as cards; who approves per kind | building |
-| 5 | Settings and Capabilities read-only; web begin/finish of card actions refused | building |
+| 1 | Cards stored, proposed, checked, approved and made; `app_cards`; pinned in the timeline; `card_propose` | built |
+| 2 | Needs you draws cards; every credential is a card, with provider codes | built |
+| 3 | Relink, record changes (federation, area Enable/Disable, email forwarding) and ingest plans as cards | built |
+| 4 | Access and platform settings as cards; who approves per kind | built |
+| 5 | Settings and Capabilities read-only; web begin/finish of card actions refused | built |
 | 6 | iOS: cards in the app; the bearer aliases removed | not started (out of scope) |
+
+## As built
+
+Where the building departed from the contract above, or left something open:
+
+- A card is kept 7 days; cards do not count toward the 5 pending approvals a caller may hold,
+  but at most 50 open cards each. A card already open for the same space and writes is answered
+  to whoever proposes it again. The request key is stored as `summary.request`: a summary field
+  named `key` is redacted by `approval::new`.
+- `approval-approve` refuses a card (only `card-approve` approves one); `approval-deny` denies it.
+- A proposer-chosen `kind` never lowers who approves: the strictest of the writes' kinds holds.
+- The silent Set: every declared credential's `set` already named an action; the hole left was
+  that DigitalOcean's and Data Ingest's `write_check`/`write_make` sent an unknown action to the
+  API-token save. Each capability now refuses writes it does not list (`WRITES`), and
+  `options::every_credential_set_has_a_write_that_handles_it` checks both directions.
+- A relink's pending link is kept per instance, not per card: two relink cards open for one
+  instance see the same pending link. `/linked/begin` checks a card id's shape, not that the card
+  is open.
+- The async route code in `cards/steps.rs` has no Workers or Durable Object harness in the smoke
+  suite; the scenarios cover the pure rules, `pigeon_core::approval`'s steps and the Directory's
+  SQL. A live check on `dawnajones` is the first thing to do after deploy: the B2 key card, the
+  relink card, the plan and the dry-run ingest card, in that order.
+- Fixture mode shows the sample cards under All spaces: their spaces are not in
+  `instances_list.json`.
 
 ## Not changed
 
