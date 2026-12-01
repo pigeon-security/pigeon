@@ -1,9 +1,17 @@
 //! The console timeline (docs/plans/console-timeline.md): `timeline_list` and
 //! `timeline_summary`, their registration, their place on `/app/op` and their fixtures.
 
+use std::collections::BTreeMap;
+
 use pigeon_capabilities::console::ops::{allowed, read_keys};
-use pigeon_capabilities::membership::OWN_TOOLS;
-use pigeon_capabilities::timeline::{self, LIST, SUMMARY};
+use pigeon_capabilities::console::write::{Step, action};
+use pigeon_capabilities::membership::{Access, OWN_TOOLS, Role};
+use pigeon_capabilities::timeline::{
+    self, CostScope, LIST, Query, Row, SUMMARY, add_actions, agent_rows, attach, ci_landing,
+    cost_range, cost_summary, day_ms, day_of, days_between, decided_from_recent, decided_rows,
+    decode_cursor, encode_cursor, ingest_plan_actions, ingest_rows, landing_rows, newest_run, page,
+    pending_rows, range_bounds, release_rows, spaces, split_pinned, summary_groups, tone,
+};
 use serde_json::{Value, json};
 
 /// Both tools are registered with their arguments, read by `/app/op` with exactly those, and ask
@@ -63,5 +71,640 @@ fn timeline_tools_are_registered_and_read_by_the_console() {
     let summary = fixture(SUMMARY);
     for group in timeline::GROUPS {
         assert!(summary["groups"][group]["count"].is_u64(), "{group}");
+    }
+}
+
+// ---- The adapters and folding (T3) ----
+
+const H: i64 = 3_600_000;
+const T0: i64 = 1_796_000_000_000;
+
+/// A made-up person: operator on `home` and `notes`, viewer on `docs`; `secret` exists but is
+/// not theirs.
+fn access() -> Access {
+    Access {
+        person: "u-sample".into(),
+        admin: false,
+        roles: BTreeMap::from([
+            ("home".into(), Role::Operator),
+            ("notes".into(), Role::Operator),
+            ("docs".into(), Role::Viewer),
+        ]),
+        home: Some("home".into()),
+        instances: ["docs", "home", "notes", "secret"]
+            .map(String::from)
+            .to_vec(),
+    }
+}
+
+fn job(
+    id: &str,
+    kind: &str,
+    continues: Option<&str>,
+    state: &str,
+    start: i64,
+    end: Option<i64>,
+) -> Value {
+    json!({
+        "id": id, "kind": kind, "dry_run": false, "continues": continues,
+        "provider": "cloudflare", "machine": "container", "region": null,
+        "subject": "sample-bucket/photos", "state": state, "label": "Done",
+        "provider_state": null, "outcome": null,
+        "progress": { "files_done": 1200, "files_listed": 1500, "bytes_done": 3_100_000_000_u64,
+                      "bytes_listed": 4_000_000_000_u64, "listing_complete": true, "percent": 80 },
+        "estimated_usd": 0.5, "audit_status": null, "started_ms": start, "ended_ms": end,
+        "revision": null,
+    })
+}
+
+#[test]
+fn timeline_folds_a_continuation_chain_into_the_run_it_continues() {
+    let answer = json!({ "instance": "notes", "jobs": [
+        job("run-c", "failed_pickup", Some("run-b"), "done", T0 + 4 * H, Some(T0 + 5 * H)),
+        job("run-x", "copy", None, "running", T0 + 6 * H, None),
+        job("run-b", "continuation", Some("run-a"), "stopped", T0 + 2 * H, Some(T0 + 3 * H)),
+        job("run-a", "copy", None, "failed", T0, Some(T0 + H)),
+        // A continuation of a run that is not listed stands alone.
+        job("run-z", "continuation", Some("run-gone"), "done", T0, Some(T0 + H)),
+        json!({ "id": "chk-1", "kind": "runner_check", "state": "done", "started_ms": T0 }),
+    ]});
+    let rows = ingest_rows("notes", &answer);
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["ingest:run-a", "ingest:run-x", "ingest:run-z"]);
+    let a = &rows[0];
+    assert_eq!(
+        (a.group, a.kind, a.instance.as_str()),
+        ("data", "ingest", "notes")
+    );
+    let kids: Vec<&str> = a.children.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(kids, ["ingest:run-b", "ingest:run-c"], "oldest first");
+    assert_eq!(a.at_ms, T0 + 5 * H, "the newest time in the thread");
+    assert_eq!(a.state, "failed");
+    assert_eq!(a.tone, "bad");
+    assert!(!a.live);
+    assert!(rows[1].live, "a running ingest is live work");
+    assert!(
+        a.facts
+            .iter()
+            .any(|(l, v)| l == "Files" && v == "1,200 of 1,500")
+    );
+    assert!(a.facts.iter().any(|(l, v)| l == "Bytes" && v == "3.1 GB"));
+    assert_eq!(newest_run(a), "run-c");
+
+    // The follow-up plans a finished run's detail offers, in the write's own shape.
+    let detail = json!({ "actions": {
+        "connection": "sample-b2", "size_bytes": 1000, "continue": true, "too_large": 3, "failed": 0,
+    }});
+    let plans = ingest_plan_actions("notes", "run-c", &detail);
+    assert_eq!(plans.len(), 2);
+    let write = action("data-ingest-plan").unwrap();
+    for p in &plans {
+        assert_eq!(p.target, json!("notes"));
+        write.target(&p.target).unwrap();
+        write.change(&p.change, Step::Begin).unwrap();
+    }
+    assert_eq!(plans[1].change["only"], "too_large");
+    assert!(
+        ingest_plan_actions("notes", "run-c", &json!({})).is_empty(),
+        "no connection, no plan"
+    );
+}
+
+#[test]
+fn timeline_folds_ci_jobs_into_their_landing_and_executors_into_their_planner() {
+    // Before slice A's fields: no created_at, no `landing` on CI; the task names it.
+    let landings = json!([
+        { "id": "land-1", "branch": "claude/sample", "commit": "abcdef0123456", "state": "testing",
+          "workers": ["core"], "incident": false, "detail": "Run the sample\nmore",
+          "updated_at": T0 + 2 * H },
+        { "id": "land-2", "branch": "claude/other", "commit": "0123456abcdef", "state": "landed",
+          "detail": "", "updated_at": T0 + 9 * H, "created_at": T0 + 7 * H,
+          "finished_at": T0 + 9 * H, "by": "Sam Sample", "test_job": "ci-3" },
+    ]);
+    let ci = json!({ "jobs": [
+        { "id": "ci-1", "job": "test", "task": "land land-1 claude/sample", "state": "running",
+          "created_at": T0 + H, "started_at": T0 + H, "finished_at": null, "commit": "abcdef0" },
+        { "id": "ci-3", "job": "test", "task": "something else", "landing": "land-2",
+          "state": "succeeded", "created_at": T0 + 7 * H, "started_at": T0 + 7 * H,
+          "finished_at": T0 + 8 * H, "duration_ms": H },
+        { "id": "ci-9", "job": "test", "task": "nightly", "state": "succeeded", "created_at": T0 },
+    ]});
+    assert_eq!(ci_landing(&ci["jobs"][0]).as_deref(), Some("land-1"));
+    assert_eq!(ci_landing(&ci["jobs"][2]), None);
+    let rows = landing_rows("home", &landings, &ci);
+    assert_eq!(rows.len(), 2);
+    let (l1, l2) = (&rows[0], &rows[1]);
+    assert_eq!(
+        l1.started_ms,
+        T0 + H,
+        "no created_at: the first CI job's start"
+    );
+    assert_eq!(l1.children[0].id, "ci_job:ci-1");
+    assert!(l1.live);
+    assert_eq!(l1.tone, "run");
+    assert_eq!(l1.subtitle.as_deref(), Some("Run the sample"));
+    assert_eq!(l2.started_ms, T0 + 7 * H);
+    assert_eq!(l2.ended_ms, Some(T0 + 9 * H));
+    assert_eq!(l2.by.as_deref(), Some("Sam Sample"));
+    assert_eq!(l2.children.len(), 1);
+    assert!(
+        l2.facts
+            .iter()
+            .any(|(l, v)| l == "Tests" && v == "succeeded")
+    );
+    assert_eq!(
+        l2.children[0].facts,
+        [("Took".to_string(), "1 h".to_string())]
+    );
+
+    let status = json!({ "runs": [
+        { "run": "p-1", "role": "planner", "state": "running", "parent_run": null,
+          "name": "Plan the sample", "created_at": T0, "started_at": T0, "ended_at": null,
+          "spent": { "turns": 7, "cost_usd": 0.4, "total_cost": "$1.25" } },
+        { "run": "e-1", "role": "executor", "state": "done", "parent_run": "p-1",
+          "brief": "Do part one", "created_at": T0 + H, "started_at": T0 + H,
+          "ended_at": T0 + 2 * H, "spent": { "cost_usd": 0.5 } },
+        { "run": "e-2", "role": "executor", "state": "running", "parent_run": "e-1",
+          "brief": "Nested", "created_at": T0 + 3 * H, "ended_at": null, "spent": {} },
+        { "run": "s-1", "role": "solo", "state": "failed", "parent_run": "elsewhere",
+          "brief": "Alone", "created_at": T0, "ended_at": T0 + H, "spent": {} },
+    ]});
+    let runs = agent_rows("home", &status);
+    assert_eq!(runs.len(), 2);
+    let p = runs.iter().find(|r| r.id == "agent_run:p-1").unwrap();
+    let kids: Vec<&str> = p.children.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(kids, ["agent_run:e-1", "agent_run:e-2"]);
+    assert_eq!(p.usd, Some(1.25), "a planner's total");
+    assert_eq!(p.at_ms, T0 + 3 * H);
+    assert!(p.live);
+}
+
+#[test]
+fn timeline_attaches_the_approval_that_started_a_run() {
+    let mut rows = ingest_rows(
+        "notes",
+        &json!({ "jobs": [
+            job("run-a", "copy", None, "done", T0, Some(T0 + H)),
+            job("run-b", "continuation", Some("run-a"), "done", T0 + 2 * H, Some(T0 + 3 * H)),
+        ]}),
+    );
+    let decided = vec![
+        json!({ "id": "apr-1", "kind": "tool_call", "subject": "data_ingest_start",
+                "instance": "notes", "state": "used", "tool": "data_ingest_start",
+                "status": "done", "summary": "Start it", "error": null,
+                "decided_ms": T0 + 2 * H, "run": "run-b" }),
+        json!({ "id": "apr-2", "kind": "tool_call", "subject": "secrets_request",
+                "instance": null, "state": "denied", "tool": "secrets_request", "status": null,
+                "summary": null, "error": null, "decided_ms": T0, "run": null }),
+    ];
+    attach(&mut rows, decided_rows(&decided, "home"));
+    assert_eq!(rows.len(), 2);
+    let by = rows[0]
+        .approved_by
+        .as_ref()
+        .expect("attached to the thread");
+    assert_eq!(by.id, "approval:apr-1");
+    assert_eq!(by.tone, "ok");
+    assert_eq!(rows[1].id, "approval:apr-2");
+    assert_eq!(rows[1].instance, "home", "no instance: the home space");
+    assert_eq!(rows[1].title, "Denied secrets_request");
+    assert_eq!(rows[1].tone, "stop");
+
+    // Until `decided_for` is there: `recent`, each used.
+    let recent = decided_from_recent(&json!({ "recent": [
+        { "id": "apr-3", "kind": "tool_call", "subject": "x", "instance": "docs",
+          "tool": "site_deploy", "status": "done", "decided_ms": T0 },
+    ]}));
+    assert_eq!(recent[0]["state"], "used");
+    assert_eq!(recent[0]["decided_ms"], T0);
+
+    let pending = pending_rows(
+        &json!({ "calls": [
+            { "id": "apr-9", "tool": "site_deploy", "args": { "instance": "docs" },
+              "plain": "Deploy docs", "created_ms": T0, "caller": "Robin Example" },
+        ], "drafts": [ { "id": "apr-8", "instance": "notes", "plain": "Save notes", "created_ms": T0 } ],
+           "plans": [], "other": [] }),
+        "home",
+    );
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|r| r.live && r.tone == "warn"));
+    assert_eq!(pending[0].instance, "docs");
+    assert_eq!(pending[0].by.as_deref(), Some("Robin Example"));
+}
+
+#[test]
+fn timeline_maps_states_to_tones() {
+    for (state, want) in [
+        ("done", "ok"),
+        ("landed", "ok"),
+        ("live", "ok"),
+        ("used", "ok"),
+        ("succeeded", "ok"),
+        ("failed", "bad"),
+        ("test_failed", "bad"),
+        ("gone", "bad"),
+        ("over_budget", "bad"),
+        ("pending", "warn"),
+        ("awaiting_approval", "warn"),
+        ("running", "run"),
+        ("testing", "run"),
+        ("cleaning_up", "run"),
+        ("stopped", "stop"),
+        ("cancelled", "stop"),
+        ("denied", "stop"),
+        ("superseded", "stop"),
+        ("something new", "stop"),
+    ] {
+        assert_eq!(tone(state), want, "{state}");
+    }
+}
+
+fn sample_rows() -> Vec<Row> {
+    let mut rows = ingest_rows(
+        "notes",
+        &json!({ "jobs": [ job("run-a", "copy", None, "done", T0, Some(T0 + H)) ]}),
+    );
+    rows.extend(release_rows(
+        "docs",
+        &json!({ "site": "docs", "releases": [
+            { "release": "rel-new", "live": true, "commit": "abc1234",
+              "base_url": "https://docs.example.org/", "published_at": T0 + 10 * H,
+              "published_by": "Sam Sample" },
+            { "release": "release-ooooooooooooooooooooooooooooooooooooooooooo", "live": false, "commit": "def5678", "published_at": T0 + 5 * H },
+            { "release": "rel-unknown", "live": false },
+        ]}),
+    ));
+    rows.extend(landing_rows(
+        "home",
+        &json!([{ "id": "land-1", "branch": "claude/sample", "state": "landed",
+                  "created_at": T0 + 2 * H, "updated_at": T0 + 3 * H,
+                  "finished_at": T0 + 3 * H }]),
+        &json!({ "jobs": [] }),
+    ));
+    rows
+}
+
+#[test]
+fn timeline_filters_by_range_groups_and_text_and_pages_with_a_cursor() {
+    let rows = sample_rows();
+    assert_eq!(rows.len(), 4, "a release without published_at is left out");
+    let rel = rows.iter().find(|r| r.id == "release:rel-new").unwrap();
+    assert_eq!(rel.subtitle.as_deref(), Some("docs.example.org"));
+    assert_eq!(rel.by.as_deref(), Some("Sam Sample"));
+
+    let q = |v: Value| Query::parse(&v).unwrap();
+    let all = q(json!({ "from_ms": T0, "to_ms": T0 + 20 * H }));
+    assert_eq!(all.limit, 50);
+    let (got, cursor) = page(rows.clone(), &all);
+    let ids: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "release:rel-new",
+            "release:release-ooooooooooooooooooooooooooooooooooooooooooo",
+            "landing:land-1",
+            "ingest:run-a"
+        ],
+        "newest first"
+    );
+    assert!(cursor.is_none());
+
+    // Range: overlap, not containment.
+    let (got, _) = page(
+        rows.clone(),
+        &q(json!({ "from_ms": T0 + H / 2, "to_ms": T0 + 2 * H })),
+    );
+    let ids: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["landing:land-1", "ingest:run-a"]);
+
+    let (got, _) = page(
+        rows.clone(),
+        &q(json!({ "from_ms": T0, "to_ms": T0 + 20 * H, "groups": ["sites"] })),
+    );
+    assert!(got.iter().all(|r| r.group == "sites") && got.len() == 2);
+    let (got, _) = page(
+        rows.clone(),
+        &q(json!({ "from_ms": T0, "to_ms": T0 + 20 * H, "q": "  DEF5678 " })),
+    );
+    assert_eq!(got.len(), 1, "case-insensitive, over the facts");
+    assert_eq!(
+        got[0].id,
+        "release:release-ooooooooooooooooooooooooooooooooooooooooooo"
+    );
+
+    // Paging: two at a time, the cursor carrying on exactly where the page ended.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..3 {
+        let mut a = json!({ "from_ms": T0, "to_ms": T0 + 20 * H, "limit": 2 });
+        if let Some(c) = &cursor {
+            a["cursor"] = json!(c);
+        }
+        let (got, next) = page(rows.clone(), &q(a));
+        seen.extend(got.into_iter().map(|r| r.id));
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "release:rel-new",
+            "release:release-ooooooooooooooooooooooooooooooooooooooooooo",
+            "landing:land-1",
+            "ingest:run-a"
+        ]
+    );
+    let c = encode_cursor(T0 + 3 * H, "landing:land-1");
+    assert_eq!(
+        decode_cursor(&c),
+        Some((T0 + 3 * H, "landing:land-1".to_string()))
+    );
+    assert_eq!(decode_cursor("not a cursor!"), None);
+
+    for bad in [
+        json!({ "to_ms": 1 }),
+        json!({ "from_ms": 2, "to_ms": 1 }),
+        json!({ "from_ms": 1, "to_ms": 2, "groups": ["nope"] }),
+        json!({ "from_ms": 1, "to_ms": 2, "limit": 0 }),
+        json!({ "from_ms": 1, "to_ms": 2, "limit": 101 }),
+        json!({ "from_ms": 1, "to_ms": 2, "cursor": "%%" }),
+    ] {
+        assert!(Query::parse(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn timeline_covers_only_the_persons_spaces_and_offers_only_what_they_may_do() {
+    let a = access();
+    assert_eq!(spaces(&a, None).unwrap(), ["docs", "home", "notes"]);
+    assert_eq!(spaces(&a, Some("docs")).unwrap(), ["docs"]);
+    assert!(spaces(&a, Some("secret")).is_err(), "not a member");
+    assert!(spaces(&a, Some("nowhere")).is_err());
+    let admin = Access {
+        admin: true,
+        ..access()
+    };
+    assert_eq!(spaces(&admin, None).unwrap().len(), 4);
+
+    let mut rows = sample_rows();
+    rows.extend(landing_rows(
+        "home",
+        &json!([{ "id": "land-2", "branch": "claude/x", "state": "awaiting_approval",
+                  "updated_at": T0 }]),
+        &json!({}),
+    ));
+    rows.extend(pending_rows(
+        &json!({ "calls": [
+            { "id": "apr-d", "tool": "site_deploy", "args": { "instance": "docs" }, "created_ms": T0 },
+            { "id": "apr-n", "tool": "site_deploy", "args": { "instance": "notes" }, "created_ms": T0 },
+        ]}),
+        "home",
+    ));
+    for r in &mut rows {
+        add_actions(r, &a, Some("home"));
+    }
+    let acts = |id: &str| -> Vec<&str> {
+        rows.iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .actions
+            .iter()
+            .map(|x| x.action)
+            .collect()
+    };
+    assert!(
+        acts("release:release-ooooooooooooooooooooooooooooooooooooooooooo").is_empty(),
+        "a viewer of docs may not roll it back"
+    );
+    assert!(
+        acts("approval:apr-d").is_empty(),
+        "nor decide its approvals"
+    );
+    assert_eq!(
+        acts("approval:apr-n"),
+        ["approval-approve", "approval-deny"]
+    );
+    assert_eq!(acts("landing:land-2"), ["land-cancel"]);
+    assert!(
+        acts("landing:land-1").is_empty(),
+        "landed: nothing to cancel"
+    );
+    let cancel = &rows
+        .iter()
+        .find(|r| r.id == "landing:land-2")
+        .unwrap()
+        .actions[0];
+    let write = action("land-cancel").unwrap();
+    write.target(&cancel.target).unwrap();
+    write.change(&cancel.change, Step::Begin).unwrap();
+
+    let docs_operator = Access {
+        roles: BTreeMap::from([("docs".into(), Role::Operator)]),
+        ..access()
+    };
+    let mut rel = release_rows(
+        "docs",
+        &json!({ "releases": [{ "release": "release-ooooooooooooooooooooooooooooooooooooooooooo", "live": false, "published_at": T0 }] }),
+    );
+    add_actions(&mut rel[0], &docs_operator, Some("home"));
+    let rollback = &rel[0].actions[0];
+    assert_eq!(rollback.action, "site-rollback");
+    let write = action("site-rollback").unwrap();
+    write.target(&rollback.target).unwrap();
+    write.change(&rollback.change, Step::Begin).unwrap();
+
+    let (pinned, rest) = split_pinned(rows);
+    assert!(pinned.iter().any(|r| r.id == "landing:land-2"));
+    assert!(pinned.iter().any(|r| r.id == "approval:apr-n"));
+    assert!(rest.iter().all(|r| !r.live));
+}
+
+#[test]
+fn timeline_summary_groups_activity_and_cost() {
+    assert_eq!(day_of(0), "1970-01-01");
+    assert_eq!(day_of(day_ms("2026-12-01").unwrap() + H), "2026-12-01");
+    assert_eq!(
+        day_ms("2024-02-29").map(day_of).as_deref(),
+        Some("2024-02-29")
+    );
+    let now = day_ms("2026-12-01").unwrap() + 12 * H;
+    let (from, to) = range_bounds("7d", now).unwrap();
+    assert_eq!(to - from, 7 * 24 * H);
+    assert_eq!(days_between(from, to).len(), 8);
+    assert_eq!(range_bounds("all", now), Some((0, now)));
+    assert!(range_bounds("2d", now).is_none());
+    assert_eq!(cost_range("31d"), ("31d", "all"));
+
+    let rows = sample_rows();
+    let groups = summary_groups(&rows);
+    assert_eq!(groups["sites"]["count"], 2);
+    assert_eq!(groups["sites"]["events"].as_array().unwrap().len(), 2);
+    assert_eq!(groups["data"]["spans"][0]["id"], "ingest:run-a");
+    assert_eq!(groups["platform"]["spans"][0]["end_ms"], T0 + 3 * H);
+    assert_eq!(groups["appr"]["count"], 0);
+
+    let d0 = day_of(T0);
+    let days = vec![d0.clone()];
+    // With cost_daily's groups: each taken as it is, trimmed to the range.
+    let with_groups = json!({
+        "anthropic": { "total": 1.0 }, "unavailable": [], "stored_from": "2026-11-01",
+        "groups": {
+            "sites": { "total": 0.2, "by_day": { d0.clone(): 0.2 } },
+            "data": { "total": 9.0, "by_day": { d0.clone(): 9.0 } },
+            "platform": { "total": 5.5, "by_day": { d0.clone(): 1.5, "1999-01-01": 4.0 } },
+        },
+    });
+    let full = CostScope {
+        platform: true,
+        data_from_cost: true,
+    };
+    let c = cost_summary(Some(&with_groups), &days, &rows, full);
+    assert_eq!(c["by_group"]["platform"]["total"], 1.5);
+    assert_eq!(c["by_group"]["data"]["total"], 9.0);
+    assert_eq!(c["by_group"]["sites"]["total"], 0.2);
+    assert_eq!(c["total"], 10.7);
+    assert_eq!(c["model_cost"], "included");
+    assert_eq!(c["stored_from"], "2026-11-01");
+    assert_eq!(c["per_space"], false);
+    // One space's data: the runs' own estimates.
+    let one = CostScope {
+        platform: true,
+        data_from_cost: false,
+    };
+    let c = cost_summary(Some(&with_groups), &days, &rows, one);
+    assert_eq!(c["by_group"]["data"]["total"], 0.5);
+
+    // Without groups: Platform from the Cloudflare lines, model cost out when Anthropic is.
+    let old = json!({
+        "anthropic": null,
+        "unavailable": [{ "source": "Anthropic", "why": "no key" }],
+        "cloudflare": { "lines": [
+            { "name": "CI Containers", "by_day": { d0.clone(): 0.25 } },
+            { "name": "Workers", "by_day": { d0.clone(): 0.5 } },
+        ]},
+        "ai_gateway": { "by_model": [ { "name": "Opus", "by_day": { d0.clone(): 3.0 } } ] },
+    });
+    let c = cost_summary(Some(&old), &days, &rows, full);
+    assert_eq!(c["by_group"]["platform"]["total"], 0.75);
+    assert_eq!(c["by_group"]["data"]["total"], 0.5);
+    assert_eq!(c["model_cost"], "excluded");
+
+    // A person who may not see the home space: only their runs' cost.
+    let none = CostScope {
+        platform: false,
+        data_from_cost: false,
+    };
+    let c = cost_summary(Some(&old), &days, &rows, none);
+    assert_eq!(c["by_group"]["platform"]["total"], 0.0);
+    assert_eq!(c["total"], 0.5);
+    assert_eq!(c["per_space"], true);
+}
+
+/// The contract's keys of a Row.
+const ROW_KEYS: [&str; 18] = [
+    "id",
+    "group",
+    "kind",
+    "instance",
+    "title",
+    "subtitle",
+    "state",
+    "tone",
+    "started_ms",
+    "ended_ms",
+    "at_ms",
+    "usd",
+    "by",
+    "facts",
+    "children",
+    "approved_by",
+    "actions",
+    "links",
+];
+
+fn check_row(r: &Value) {
+    for k in ROW_KEYS {
+        assert!(r.get(k).is_some(), "{}: {k}", r["id"]);
+    }
+    let kind = r["kind"].as_str().unwrap();
+    assert!(timeline::GROUPS.contains(&r["group"].as_str().unwrap()));
+    assert!(r["id"].as_str().unwrap().starts_with(&format!("{kind}:")));
+    assert_eq!(r["tone"], tone(r["state"].as_str().unwrap()), "{}", r["id"]);
+    for f in r["facts"].as_array().unwrap() {
+        assert_eq!(f.as_array().unwrap().len(), 2);
+    }
+    for a in r["actions"].as_array().unwrap() {
+        let w = action(a["action"].as_str().unwrap()).expect("a real write");
+        w.target(&a["target"]).unwrap();
+        w.change(&a["change"], Step::Begin).unwrap();
+        assert!(a["label"].is_string());
+    }
+    for c in r["children"].as_array().unwrap() {
+        check_row(c);
+    }
+    if !r["approved_by"].is_null() {
+        check_row(&r["approved_by"]);
+    }
+}
+
+/// The recorded answers are in the contract's shape, with tones from their states and actions
+/// each a real write with a target and change that write accepts; the adapters' rows have
+/// exactly the contract's keys.
+#[test]
+fn timeline_fixtures_follow_the_contract() {
+    let fixture = |name: &str| -> Value {
+        let path = format!(
+            "{}/src/console/web/fixtures/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+    };
+    let list = fixture(LIST);
+    for r in list["pinned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(list["rows"].as_array().unwrap())
+    {
+        check_row(r);
+    }
+
+    let row = serde_json::to_value(&sample_rows()[0]).unwrap();
+    let mut keys: Vec<&str> = row
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut want = ROW_KEYS.to_vec();
+    want.sort_unstable();
+    assert_eq!(keys, want);
+
+    let summary = fixture(SUMMARY);
+    for k in [
+        "range",
+        "from_ms",
+        "to_ms",
+        "days",
+        "groups",
+        "cost",
+        "unavailable",
+    ] {
+        assert!(summary.get(k).is_some(), "timeline_summary: {k}");
+    }
+    for k in [
+        "total",
+        "stored_from",
+        "by_group",
+        "model_cost",
+        "per_space",
+    ] {
+        assert!(summary["cost"].get(k).is_some(), "cost: {k}");
+    }
+    for g in timeline::COST_GROUPS {
+        assert!(summary["cost"]["by_group"][g]["by_day"].is_object(), "{g}");
     }
 }

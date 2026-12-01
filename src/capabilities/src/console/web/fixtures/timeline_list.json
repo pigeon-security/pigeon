@@ -151,7 +151,7 @@
           "instance": "home",
           "title": "test",
           "subtitle": "ci/runner/test.sh",
-          "state": "passed",
+          "state": "succeeded",
           "tone": "ok",
           "started_ms": 1796115600000,
           "ended_ms": 1796116140000,
@@ -180,7 +180,7 @@
       }
     },
     {
-      "id": "release:release-aaaa",
+      "id": "release:release-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "group": "sites",
       "kind": "release",
       "instance": "docs",
@@ -203,7 +203,7 @@
       "approved_by": null,
       "actions": [],
       "links": {
-        "release": "release-aaaa"
+        "release": "release-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       }
     },
     {
@@ -213,7 +213,7 @@
       "instance": "home",
       "title": "Plan the example migration",
       "subtitle": null,
-      "state": "finished",
+      "state": "done",
       "tone": "ok",
       "started_ms": 1796097600000,
       "ended_ms": 1796104800000,
@@ -244,7 +244,7 @@
       "instance": "notes",
       "title": "Ingest archive-2026",
       "subtitle": "archive-2026 → notes data store",
-      "state": "succeeded",
+      "state": "done",
       "tone": "ok",
       "started_ms": 1796032800000,
       "ended_ms": 1796040000000,
@@ -273,7 +273,7 @@
           "instance": "notes",
           "title": "Ingest continuation",
           "subtitle": "Picked up where run-a1b stopped",
-          "state": "succeeded",
+          "state": "done",
           "tone": "ok",
           "started_ms": 1796054400000,
           "ended_ms": 1796061600000,
@@ -334,9 +334,11 @@
           "action": "data-ingest-plan",
           "target": "notes",
           "change": {
-            "run": "run-a1b"
+            "continue": "run-b2c",
+            "connection": "archive-b2",
+            "only": "too_large"
           },
-          "label": "Plan what follows"
+          "label": "Plan a large-file pick-up"
         }
       ],
       "links": {
@@ -350,7 +352,7 @@
       "instance": "home",
       "title": "Land claude/other-branch",
       "subtitle": "Add the sample panel",
-      "state": "failed",
+      "state": "test_failed",
       "tone": "bad",
       "started_ms": 1796018400000,
       "ended_ms": 1796022000000,
@@ -398,7 +400,7 @@
       }
     },
     {
-      "id": "release:release-bbbb",
+      "id": "release:release-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "group": "sites",
       "kind": "release",
       "instance": "docs",
@@ -424,17 +426,17 @@
           "action": "site-rollback",
           "target": "docs",
           "change": {
-            "release": "release-bbbb"
+            "release": "release-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           },
           "label": "Roll back to this release"
         }
       ],
       "links": {
-        "release": "release-bbbb"
+        "release": "release-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       }
     },
     {
-      "id": "release:release-cccc",
+      "id": "release:release-ccccccccccccccccccccccccccccccccccccccccccc",
       "group": "sites",
       "kind": "release",
       "instance": "blog",
@@ -452,7 +454,7 @@
       "approved_by": null,
       "actions": [],
       "links": {
-        "release": "release-cccc"
+        "release": "release-ccccccccccccccccccccccccccccccccccccccccccc"
       }
     }
   ],
