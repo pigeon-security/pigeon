@@ -2051,7 +2051,24 @@ impl Capability for Ingest {
                     }
                 }
                 multipart::CHECK => multipart::check(cx.env, arg(args, "instance")?).await,
-                "data_ingest_plan" => self.plan(cx, args).await,
+                "data_ingest_plan" => {
+                    let mut answer = self.plan(cx, args).await?;
+                    if let Ok(Some(record)) = instances::one(cx.env, arg(args, "instance")?).await
+                        && crate::data_store::enabled(&record)
+                        && let Ok(sizes) = crate::data_store::database_sizes(cx.env, &record).await
+                    {
+                        let limit = pigeon_ingest::datastore::DATABASE_WATERMARK_BYTES;
+                        if let Some(bytes) = sizes["main"]["bytes"].as_u64()
+                            && bytes >= limit
+                        {
+                            answer["data_database_warning"] = json!(format!(
+                                "The main Data database is {bytes} bytes, at or above the {limit}-byte warning threshold."
+                            ));
+                        }
+                        answer["database_sizes"] = sizes;
+                    }
+                    Ok(answer)
+                }
                 "data_ingest_start" => self.start(cx, args).await,
                 "data_ingest_status" => self.status(cx, args).await,
                 "data_ingest_report" => self.report(cx, args).await,
