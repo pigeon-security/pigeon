@@ -928,6 +928,34 @@ impl Instances {
             group
                 .verify_observed(&instance, &kept, &seen, &domain_ids)
                 .map_err(tenancy::bad)?;
+            // A tenant's ingest Container application: an existing one under its name is its
+            // own only with the claim (docs/plans/shared-tenant-backblaze.md). Read only with
+            // the Containers scope; without it the data plan keeps the Worker as it is.
+            if tenancy::container_app(&instance).is_some() && !group.is_incumbent(id) {
+                let granted = crate::linked::link(env, id).await?.and_then(|l| l.scope);
+                if crate::linked::capability_refusal(
+                    id,
+                    data_ingest_runtime::SCOPE,
+                    granted.as_deref(),
+                )
+                .is_none()
+                {
+                    let token = account
+                        .bearer
+                        .as_deref()
+                        .ok_or_else(|| bad("the instance's account is not a linked one"))?;
+                    let data = crate::data_store::store_name(&instance);
+                    let apps = data_ingest_runtime::named(token, &account.id, &data).await?;
+                    let namespace = if apps.is_empty() {
+                        None
+                    } else {
+                        data_ingest_runtime::worker_namespace(token, &account.id, &data).await?
+                    };
+                    group
+                        .verify_container_apps(&instance, &kept, &apps, namespace.as_deref())
+                        .map_err(tenancy::bad)?;
+                }
+            }
         }
         let caps = observe_capabilities(env, &account, &instance).await?;
         let data = self

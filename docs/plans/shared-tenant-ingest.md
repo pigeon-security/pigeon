@@ -64,14 +64,18 @@ reserved.
    own compute namespace), and the staged source slots its record derives; every store named must
    be the recorded one. `backup`, `mail_import`, `mail_import_audit` and a Backblaze
    `ingest_runtime` (Containers) stay refused. A `scaleway_compute` registry is allowed on the
-   same terms since [shared-tenant-scaleway.md](shared-tenant-scaleway.md).
+   same terms since [shared-tenant-scaleway.md](shared-tenant-scaleway.md), and a Backblaze
+   `ingest_runtime` on its own Container application since
+   [shared-tenant-backblaze.md](shared-tenant-backblaze.md).
 7. **Record rules.** `tenancy::profile_problem` now admits, beside `data` and `mcp-federation`:
    `jobs` (its default audit bucket only), `cloud` and `digitalocean` (inline),
    `data-ingest` with `digitalocean` connections only and `source_generations` naming them, and
    `data.multipart_mint`. Still refused: email, zones, backup, mail import, external read, a
    hand-made publisher, Backblaze, the single-source Scaleway field, a Container runtime, the
    `secrets` capability and anything placed `own_worker` other than Data. Named Scaleway
-   connections are admitted since [shared-tenant-scaleway.md](shared-tenant-scaleway.md). The
+   connections are admitted since [shared-tenant-scaleway.md](shared-tenant-scaleway.md), named
+   Backblaze ones with a pinned runner since
+   [shared-tenant-backblaze.md](shared-tenant-backblaze.md). The
    console offers the same options; a record outside these rules fails validation when
    proposed.
 8. **Incumbent interplay.** `permit_incumbent_step` is unchanged. The incumbent's footprint holds
@@ -113,6 +117,7 @@ No D1 migration and no Data Worker change: the Worker already binds slots by nam
 - A store that predates every tenant apply is used without its id being recorded.
 - A tenant that changes its DigitalOcean team keeps earlier compute pins its new claims do not
   cover; its plan is refused until the earlier registry is cleared.
-- Backblaze ingest, Scaleway on a Cloudflare Container, backup, email and the general Secrets
-  capability for tenants. Scaleway on a Scaleway Instance is
-  [shared-tenant-scaleway.md](shared-tenant-scaleway.md).
+- Scaleway on a Cloudflare Container, backup, email and the general Secrets capability for
+  tenants. Scaleway on a Scaleway Instance is
+  [shared-tenant-scaleway.md](shared-tenant-scaleway.md); Backblaze in a Container on the
+  tenant's own Data Worker is [shared-tenant-backblaze.md](shared-tenant-backblaze.md).

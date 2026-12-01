@@ -49,7 +49,7 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
     {
         return Some(
             "A shared account tenant permits Sites, a Data store in its own Worker, MCP \
-             Federation, Jobs and DigitalOcean or Scaleway ingest only.",
+             Federation, Jobs and DigitalOcean, Scaleway or Backblaze ingest only.",
         );
     }
     if let Some(reason) = data_problem(record) {
@@ -97,9 +97,11 @@ pub const SHARED: &str = "*account";
 pub const STORE: &str = "secrets-store";
 
 /// What a shared account tenant's Data store may be (docs/plans/shared-data-tenants.md,
-/// docs/plans/shared-tenant-ingest.md): the store in its own Worker, `{instance}-data`, with its
-/// bucket and D1, and a minted multipart publisher. Nothing that needs a zone, a Container, a
-/// backup key or a hand-made publisher credential.
+/// docs/plans/shared-tenant-ingest.md, docs/plans/shared-tenant-backblaze.md): the store in its
+/// own Worker, `{instance}-data`, with its bucket and D1, a minted multipart publisher and, for
+/// Backblaze connections, one ingest Container whose runner is pinned by digest in this
+/// account's registry. Nothing that needs a zone, a backup key or a hand-made publisher
+/// credential.
 fn data_problem(record: &Instance) -> Option<&'static str> {
     let settings = crate::data_store::settings(record)?;
     if crate::data_store::placement(record) != crate::catalogue::Placement::OwnWorker {
@@ -113,21 +115,30 @@ fn data_problem(record: &Instance) -> Option<&'static str> {
         || !settings.connections.is_empty()
         || !settings.source_generations.is_empty()
         || settings.audit_bucket.is_some()
-        || super::data_ingest_runtime::configured(record).is_some()
     {
         return Some(
             "A shared account tenant's Data store has no backup, hand-made multipart \
-             publisher, email or Container ingest runtime.",
+             publisher or email.",
+        );
+    }
+    // The runner image: one, pinned to a digest in this account's registry at a full revision
+    // (`data_ingest_runtime::record_problem`), never another registry's or a tag.
+    if super::data_ingest_runtime::record_problem(record).is_some() {
+        return Some(
+            "A shared account tenant's ingest Container runs one runner image, pinned to a \
+             digest in this account's registry and a full Git revision.",
         );
     }
     None
 }
 
 /// Jobs, the Cloud Gateway, DigitalOcean and Data ingest for a shared account tenant
-/// (docs/plans/shared-tenant-ingest.md, docs/plans/shared-tenant-scaleway.md): each inline, Jobs
-/// with its own default audit bucket, and ingest only through named DigitalOcean Spaces or
-/// Scaleway Object Storage connections into its own Data store: never the single-source
-/// `scaleway` or `backblaze` fields, nor a Container runtime (`data_problem`).
+/// (docs/plans/shared-tenant-ingest.md, docs/plans/shared-tenant-scaleway.md,
+/// docs/plans/shared-tenant-backblaze.md): each inline, Jobs with its own default audit bucket,
+/// and ingest only through named DigitalOcean Spaces, Scaleway Object Storage or Backblaze B2
+/// connections into its own Data store: never the single-source `scaleway` or `backblaze`
+/// fields. Each Backblaze connection pins its runner (`runtime`): a tenant runs it only in its
+/// own Data Worker's Container.
 fn ingest_problem(record: &Instance) -> Option<&'static str> {
     use crate::catalogue::Placement;
     let apart = [
@@ -158,12 +169,10 @@ fn ingest_problem(record: &Instance) -> Option<&'static str> {
     if !crate::data_store::enabled(record)
         || ingest.backblaze.is_some()
         || ingest.scaleway.is_some()
-        || ingest.connections.values().any(|binding| {
-            !matches!(
-                binding,
-                crate::ingest::connections::Binding::DigitalOcean(_)
-                    | crate::ingest::connections::Binding::Scaleway(_)
-            )
+        || ingest.connections.values().any(|binding| match binding {
+            crate::ingest::connections::Binding::DigitalOcean(_)
+            | crate::ingest::connections::Binding::Scaleway(_) => false,
+            crate::ingest::connections::Binding::Backblaze(source) => source.runtime.is_none(),
         })
         || ingest
             .source_generations
@@ -172,8 +181,9 @@ fn ingest_problem(record: &Instance) -> Option<&'static str> {
         || crate::ingest::connections::owned_bindings(record).is_err()
     {
         return Some(
-            "A shared account tenant ingests only from DigitalOcean Spaces or Scaleway Object \
-             Storage connections into its own Data store.",
+            "A shared account tenant ingests only from DigitalOcean Spaces, Scaleway Object \
+             Storage or Backblaze B2 connections (each Backblaze one with its runner pinned) \
+             into its own Data store.",
         );
     }
     None
@@ -275,6 +285,18 @@ pub fn secret_resources(record: &Instance) -> Vec<Resource> {
     out
 }
 
+/// The Container application a tenant runs its Backblaze ingest in: the one attached to its own
+/// Data Worker (`data_ingest_runtime::application_name("{instance}-data")`), when its record
+/// pins a runner (docs/plans/shared-tenant-backblaze.md). Application names are unique in an
+/// account, so it is claimed like a Worker.
+pub fn container_app(record: &Instance) -> Option<String> {
+    (record.shared_sites
+        && crate::data_store::enabled(record)
+        && !crate::data_store::inline(record)
+        && super::data_ingest_runtime::configured(record).is_some())
+    .then(|| super::data_ingest_runtime::application_name(&crate::data_store::store_name(record)))
+}
+
 /// Whether a tenant's record needs the account's Secrets Store.
 pub fn needs_store(record: &Instance) -> bool {
     !secret_resources(record).is_empty()
@@ -297,6 +319,10 @@ pub enum Kind {
     SecretPrefix,
     /// An account API token, by its Cloudflare id, recorded when a tenant's apply mints it.
     Token,
+    /// A Cloudflare Container application, by its account-unique name: the ingest Container
+    /// attached to a tenant's own Data Worker (docs/plans/shared-tenant-backblaze.md). Registry
+    /// images are never claimed: a tenant only references a digest.
+    ContainerApp,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -418,6 +444,9 @@ pub fn resources(record: &Instance) -> Vec<Resource> {
         && let Some(audit) = crate::jobs_audit::configured_bucket(record)
     {
         resources.insert(Resource::new(Kind::Bucket, audit));
+    }
+    if let Some(app) = container_app(record) {
+        resources.insert(Resource::new(Kind::ContainerApp, &app));
     }
     resources.extend(secret_resources(record));
     resources.into_iter().collect()
@@ -672,20 +701,28 @@ impl Group {
     }
 
     /// The namespaces the incumbent's existing footprint implies without listing them: its
-    /// minted publisher's slots. A tenant's names never overlap them.
+    /// minted publisher's slots and its applied ingest Container application. A tenant's names
+    /// never overlap them.
     fn implied(&self) -> Vec<Claim> {
-        self.incumbent
-            .iter()
-            .filter(|incumbent| incumbent.publisher_mint)
-            .map(|incumbent| Claim {
-                resource: Resource::new(
-                    Kind::SecretPrefix,
-                    &super::data_publisher::slot_prefix(&incumbent.instance),
-                ),
-                owner: incumbent.instance.clone(),
-                provider_id: None,
-            })
-            .collect()
+        let Some(incumbent) = &self.incumbent else {
+            return Vec::new();
+        };
+        let claim = |kind, id: &str| Claim {
+            resource: Resource::new(kind, id),
+            owner: incumbent.instance.clone(),
+            provider_id: None,
+        };
+        let mut out = Vec::new();
+        if incumbent.publisher_mint {
+            out.push(claim(
+                Kind::SecretPrefix,
+                &super::data_publisher::slot_prefix(&incumbent.instance),
+            ));
+        }
+        if let Some(runtime) = &incumbent.runtime {
+            out.push(claim(Kind::ContainerApp, &runtime.application));
+        }
+        out
     }
 
     /// A claim, held by another instance (the incumbent's implied ones included), that
@@ -826,6 +863,18 @@ impl Group {
                     .is_some_and(|c| !store_ok(&c.store)) =>
             {
                 return refused("The Data Worker binds a different Secrets Store.");
+            }
+            // Its ingest Container: exactly the runner its approved record pins, in its own
+            // application, which no other instance holds (docs/plans/shared-tenant-backblaze.md).
+            Step::UploadDataWorker { ingest_runtime, .. }
+                if ingest_runtime.as_ref() != super::data_ingest_runtime::configured(record)
+                    || (ingest_runtime.is_some()
+                        && container_app(record).is_none_or(|app| {
+                            self.conflict(&record.id, &Resource::new(Kind::ContainerApp, &app))
+                                .is_some()
+                        })) =>
+            {
+                return refused("The Data Worker's ingest Container is not this tenant's own.");
             }
             _ => {}
         }
@@ -1069,6 +1118,45 @@ impl Group {
         Ok(())
     }
 
+    /// The account's Container applications named as `record`'s own ingest application
+    /// ([`container_app`]), each with the Durable Object namespace it serves, against the
+    /// inventory: one is the tenant's only when it holds the claim, pigeon uploaded its Data
+    /// Worker, and it serves that Worker's own namespace (`namespace`, when the Worker has one).
+    /// Any other is a conflict, never adopted (docs/plans/shared-tenant-backblaze.md).
+    pub fn verify_container_apps(
+        &self,
+        record: &Instance,
+        ledger: &Ledger,
+        apps: &[(String, Option<String>)],
+        namespace: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        if self.is_incumbent(&record.id) {
+            // The incumbent's applied Container is pinned by its conversion (`Incumbent.runtime`).
+            return Ok(());
+        }
+        let Some(app) = container_app(record) else {
+            return Ok(());
+        };
+        let data = crate::data_store::store_name(record);
+        let owns = |kind, id: &str| {
+            self.owner(&Resource::new(kind, id))
+                .is_some_and(|claim| claim.owner == record.id)
+        };
+        for (name, served) in apps.iter().filter(|(name, _)| *name == app) {
+            if !owns(Kind::ContainerApp, name)
+                || !owns(Kind::Worker, &data)
+                || !ledger.workers.iter().any(|(worker, _)| *worker == data)
+                || namespace.is_none()
+                || served.as_deref() != namespace
+            {
+                return Err(format!(
+                    "The existing Container application {name} has no reviewed shared-account ownership."
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish(&mut self, token: &str) -> bool {
         if !self
             .active
@@ -1125,7 +1213,7 @@ fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
 /// reserves. Steps on account-wide state (the Secrets Store, minted tokens) are decided against
 /// the inventory too, by `Group::prepare`.
 pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String> {
-    let has = |kind, id| proof.resources.contains(&Resource::new(kind, id));
+    let has = |kind, id: &str| proof.resources.contains(&Resource::new(kind, id));
     let data = pigeon_ingest::datastore::store_name(&proof.instance, false);
     let catalog = pigeon_ingest::datastore::catalog_name(&data);
     let publisher_prefix = super::data_publisher::slot_prefix(&proof.instance);
@@ -1198,7 +1286,16 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                 && backup.is_none()
                 && !*mail_import
                 && mail_import_audit.is_none()
-                && ingest_runtime.is_none()
+                // An ingest Container only on its own Data Worker, in the application its proof
+                // reserves, from a digest in this account's registry at a full revision.
+                && ingest_runtime.as_ref().is_none_or(|runtime| {
+                    *name == data
+                        && runtime.valid_for(&proof.account_id)
+                        && has(
+                            Kind::ContainerApp,
+                            &super::data_ingest_runtime::application_name(name),
+                        )
+                })
                 // A publisher only for its own bucket, in its own slot namespace.
                 && publisher.as_ref().is_none_or(|p| {
                     p.account == proof.account_id

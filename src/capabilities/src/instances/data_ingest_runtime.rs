@@ -267,6 +267,46 @@ pub async fn observe_owned(
     })
 }
 
+/// The Durable Object namespace of `worker`'s ingest class, if it has one: per Worker script, so
+/// only the Worker's owner reaches it.
+pub async fn worker_namespace(token: &str, account: &str, worker: &str) -> Result<Option<String>> {
+    namespace(token, account, worker).await
+}
+
+/// The account's Container applications named `application_name(worker)`, each with the
+/// Durable Object namespace it serves: what a shared account tenant's plan checks before it may
+/// create or update its own (docs/plans/shared-tenant-backblaze.md). Names are unique in an
+/// account, so there is at most one.
+pub async fn named(
+    token: &str,
+    account: &str,
+    worker: &str,
+) -> Result<Vec<(String, Option<String>)>> {
+    let listed = call(
+        token,
+        Method::Get,
+        &format!("/accounts/{account}/containers/applications"),
+        None,
+    )
+    .await?;
+    let rows = listed
+        .as_array()
+        .ok_or_else(|| bad("Cloudflare returned no Container application list"))?;
+    let wanted = application_name(worker);
+    Ok(rows
+        .iter()
+        .filter(|row| row["name"] == wanted.as_str())
+        .map(|row| {
+            (
+                wanted.clone(),
+                row["durable_objects"]["namespace_id"]
+                    .as_str()
+                    .map(str::to_string),
+            )
+        })
+        .collect())
+}
+
 pub async fn installed(token: &str, account: &str, worker: &str) -> Result<bool> {
     let Some(namespace) = namespace(token, account, worker).await? else {
         return Ok(false);

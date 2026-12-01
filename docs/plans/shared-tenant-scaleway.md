@@ -78,4 +78,7 @@ any `ingest_runtime`, backup, email and mail import.
 
 - A tenant that drops or changes a connection's project keeps earlier compute pins its claims no
   longer cover; its Data Worker plan is refused until the earlier registry is cleared.
-- The Cloudflare Container host, Backblaze, backup, email and the Secrets capability.
+- The Cloudflare Container host, backup, email and the Secrets capability. Backblaze in a
+  Container on the tenant's own Data Worker is
+  [shared-tenant-backblaze.md](shared-tenant-backblaze.md); its Container does not open
+  `host: "cloudflare"` to a Scaleway connection.

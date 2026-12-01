@@ -1275,6 +1275,8 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
             "own audit bucket",
         ),
         ("/cloud/gateway/placement", json!("own_worker"), "inline"),
+        // A Backblaze connection without its runner pinned
+        // (docs/plans/shared-tenant-backblaze.md).
         (
             "/data/ingest/connections/b2",
             json!({"provider": "backblaze", "name": "b2", "region": "us-west-004",
@@ -1297,7 +1299,7 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
         (
             "/data/email_import",
             json!({}),
-            "Jobs and DigitalOcean or Scaleway ingest only",
+            "Jobs and DigitalOcean, Scaleway or Backblaze ingest only",
         ),
         (
             "/data/multipart_publisher",
@@ -1307,7 +1309,7 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
         (
             "/capabilities/secrets",
             json!({}),
-            "Jobs and DigitalOcean or Scaleway ingest only",
+            "Jobs and DigitalOcean, Scaleway or Backblaze ingest only",
         ),
     ] {
         let (parent, key) = path.rsplit_once('/').unwrap();
@@ -1640,7 +1642,8 @@ fn shared_tenant_scaleway_keeps_to_the_instance_host() {
             .contains("Scaleway Instance only")
     );
 
-    // A Container runtime on any connection is refused for a tenant.
+    // A Backblaze connection's Container (docs/plans/shared-tenant-backblaze.md) is admitted,
+    // but it does not open the Container host to the Scaleway connection.
     let mut runtime = serde_json::to_value(&dawn).unwrap();
     runtime["data"]["ingest"]["connections"]["b2"] = json!({
         "provider": "backblaze", "name": "b2", "region": "ca-east-006", "bucket": "b2-source",
@@ -1648,7 +1651,26 @@ fn shared_tenant_scaleway_keeps_to_the_instance_host() {
             "registry.cloudflare.com/{account}/pigeon-ingest-runner@sha256:{}", "b".repeat(64)),
             "revision": "c".repeat(40)}});
     let runtime: Instance = serde_json::from_value(runtime).unwrap();
-    assert!(profile_problem(&runtime).is_some());
+    assert_eq!(profile_problem(&runtime), None);
+    assert!(record_host(&runtime, scaleway, &json!({"host": "cloudflare"})).is_err());
+    let scaleway_binding = pigeon_capabilities::ingest::connections::binding(&runtime, "archive");
+    assert!(
+        pigeon_capabilities::ingest::backblaze::tenant_custody(
+            &runtime,
+            Some(scaleway_binding.unwrap()),
+            true
+        )
+        .is_err()
+    );
+    // A runner in another account's registry is refused.
+    let mut foreign = serde_json::to_value(&runtime).unwrap();
+    foreign["data"]["ingest"]["connections"]["b2"]["runtime"]["image"] = json!(format!(
+        "registry.cloudflare.com/{}/pigeon-ingest-runner@sha256:{}",
+        "9".repeat(32),
+        "b".repeat(64)
+    ));
+    let foreign: Instance = serde_json::from_value(foreign).unwrap();
+    assert!(profile_problem(&foreign).is_some());
 
     // Dedicated: unchanged, both hosts, no claims, not a tenant.
     let mut dedicated = serde_json::to_value(&dawn).unwrap();
@@ -1660,5 +1682,418 @@ fn shared_tenant_scaleway_keeps_to_the_instance_host() {
         record_host(&dedicated, scaleway, &json!({"host": "cloudflare"})),
         Ok(RunHost::Container)
     );
+    assert!(Group::new(account).prepare(&dedicated, &[]).is_err());
+}
+
+/// A shared account tenant with a Backblaze B2 connection run in a Cloudflare Container on its
+/// own Data Worker (docs/plans/shared-tenant-backblaze.md): the read key staged in the owning
+/// account, a minted publisher, its own Jobs audit bucket, and the runner pinned by digest in
+/// this account's registry (`runner` is the digest's repeated hex character).
+fn b2_tenant(id: &str, account: &str, runner: &str) -> Instance {
+    serde_json::from_value(json!({
+        "id": id,
+        "title": id,
+        "account": {"kind": "linked", "account_id": account},
+        "shared_sites": true,
+        "data": {
+            "placement": "own_worker",
+            "multipart_mint": true,
+            "ingest": {
+                "connections": {"custodial": {
+                    "provider": "backblaze", "name": "custodial", "region": "ca-east-006",
+                    "bucket": "custodial-1bnc2a-duck-jellyfish",
+                    "runtime": b2_runtime(account, runner)}},
+                "source_generations": {"custodial": "g".repeat(43)},
+            },
+        },
+        "jobs": {"audit_bucket": format!("{id}-jobs-audit")},
+        "version": 1
+    }))
+    .unwrap()
+}
+
+fn b2_runtime(account: &str, runner: &str) -> serde_json::Value {
+    json!({"image": format!(
+        "registry.cloudflare.com/{account}/pigeon-ingest-runner@sha256:{}", runner.repeat(64)),
+        "revision": "c".repeat(40)})
+}
+
+/// A tenant's Data Worker upload attaching its ingest Container, with its publisher.
+fn b2_upload(id: &str, account: &str, store: &str, runner: &str) -> serde_json::Value {
+    use pigeon_capabilities::instances::data_publisher;
+    let data = format!("{id}-data");
+    json!({"step": "upload_data_worker", "name": data, "artifact": "a",
+        "bucket": data, "database": data, "catalog": format!("{data}-catalog"), "module": "m",
+        "replaces": true, "ingest_runtime": b2_runtime(account, runner),
+        "publisher": {"account": account, "bucket": data, "store": store,
+            "slot": data_publisher::slot_for(id, &"c".repeat(64)),
+            "generation": "1", "fingerprint": "c".repeat(64)}})
+}
+
+/// A shared account tenant may run Backblaze B2 ingest in a Cloudflare Container attached to its
+/// own `{instance}-data` Worker, as an independent connection
+/// (docs/plans/shared-tenant-backblaze.md): it claims its Container application beside its Data
+/// names and its staged source slot; its plan attaches only that application, from a digest in
+/// this account's registry; no sibling or incumbent reaches its application or slot, and it
+/// reaches none of theirs, in a plan or outside one.
+#[test]
+fn shared_tenant_backblaze_runs_only_its_own_container() {
+    use pigeon_capabilities::ingest::connections;
+    use pigeon_capabilities::instances::{
+        data_ingest_runtime::{self, Ownership},
+        data_plan, data_publisher,
+        tenancy::{Kind, Resource, STORE, container_app, profile_problem, resources},
+    };
+
+    let account = "4".repeat(32);
+    let store = "5".repeat(32);
+    let dawn = b2_tenant("dawn", &account, "b");
+    // The same bucket and runner digest: still a separate connection and Container.
+    let june = b2_tenant("june", &account, "b");
+    assert_eq!(profile_problem(&dawn), None);
+    assert_eq!(profile_problem(&june), None);
+    let rules = pigeon_capabilities::instances::record::Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    assert_eq!(
+        pigeon_capabilities::instances::record::validate(
+            &dawn,
+            std::slice::from_ref(&june),
+            &rules
+        ),
+        Vec::<String>::new()
+    );
+
+    // Exact claims: the Data names, the audit bucket, the Container application, the store,
+    // the staged source slot and the publisher namespace. The image is never claimed.
+    let source = connections::owned_bindings(&dawn).unwrap().remove(0).slot;
+    assert!(source.starts_with("INGEST_SRC_"));
+    assert_eq!(container_app(&dawn).as_deref(), Some("dawn-data-ingest"));
+    assert_eq!(
+        data_ingest_runtime::application_name("dawn-data"),
+        "dawn-data-ingest"
+    );
+    let mut expected = vec![
+        (Kind::Worker, "dawn-data".to_string()),
+        (Kind::Bucket, "dawn-data".into()),
+        (Kind::Bucket, "dawn-jobs-audit".into()),
+        (Kind::Database, "dawn-data".into()),
+        (Kind::Database, "dawn-data-catalog".into()),
+        (Kind::SecretsStore, STORE.into()),
+        (Kind::Secret, source.clone()),
+        (Kind::SecretPrefix, data_publisher::slot_prefix("dawn")),
+        (Kind::ContainerApp, "dawn-data-ingest".into()),
+    ];
+    expected.sort();
+    let claimed: Vec<(Kind, String)> = resources(&dawn)
+        .into_iter()
+        .map(|r| (r.kind, r.id))
+        .collect();
+    assert_eq!(claimed, expected);
+
+    // Record rules: each Backblaze connection pins the one runner, in this account's registry
+    // at a digest and a full revision; never the single-source field, inline Data or a backup.
+    let variant = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = serde_json::to_value(&dawn).unwrap();
+        edit(&mut value);
+        serde_json::from_value::<Instance>(value).unwrap()
+    };
+    let conn = "/data/ingest/connections/custodial";
+    for (why, refused) in [
+        (
+            "no runner",
+            variant(&|v| {
+                v.pointer_mut(conn)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("runtime");
+            }),
+        ),
+        (
+            "a tag",
+            variant(&|v| {
+                v.pointer_mut(conn).unwrap()["runtime"]["image"] = json!(format!(
+                    "registry.cloudflare.com/{account}/pigeon-ingest-runner:latest"
+                ))
+            }),
+        ),
+        (
+            "another account's registry",
+            variant(&|v| {
+                v.pointer_mut(conn).unwrap()["runtime"] = b2_runtime(&"9".repeat(32), "b")
+            }),
+        ),
+        (
+            "a short revision",
+            variant(&|v| v.pointer_mut(conn).unwrap()["runtime"]["revision"] = json!("cccccccc")),
+        ),
+        (
+            "two runners",
+            variant(&|v| {
+                v["data"]["ingest"]["connections"]["second"] = json!({
+                    "provider": "backblaze", "name": "second", "region": "ca-east-006",
+                    "bucket": "second-bucket", "runtime": b2_runtime(&account, "d")})
+            }),
+        ),
+        (
+            "the single-source field",
+            variant(&|v| {
+                v["data"]["ingest"]["backblaze"] = json!({"name": "legacy",
+                    "region": "ca-east-006", "bucket": "legacy-bucket",
+                    "runtime": b2_runtime(&account, "b")})
+            }),
+        ),
+        (
+            "an inline store",
+            variant(&|v| v["data"]["placement"] = json!("inline")),
+        ),
+    ] {
+        assert!(profile_problem(&refused).is_some(), "{why}");
+    }
+
+    // The incumbent's applied Container is reserved to it, though its footprint lists none.
+    let (noisy, mut group) = ingest_incumbent(&account);
+    group.incumbent.as_mut().unwrap().runtime = Some(Ownership {
+        worker: "noisy-data".into(),
+        namespace: "8".repeat(32),
+        application: "noisy-data-ingest".into(),
+        runtime: serde_json::from_value(b2_runtime(&account, "b")).unwrap(),
+    });
+    group.admit("dawn", group.revision).unwrap();
+    group.admit("june", group.revision).unwrap();
+    let app = |id: &str| Resource {
+        kind: Kind::ContainerApp,
+        id: id.into(),
+    };
+    assert!(
+        group
+            .conflict("dawn", &app("noisy-data-ingest"))
+            .is_some_and(|c| c.owner == "noisy")
+    );
+
+    // The whole plan the planner makes for it passes: the store, bucket, D1s, migrations and
+    // the Data Worker binding its staged source slot and attaching its Container.
+    let seen = data_plan::SeenData {
+        artifact: Some("artifact".into()),
+        source_slots: vec![source.clone()],
+        ..data_plan::SeenData::default()
+    };
+    let parts = data_plan::data_parts(&dawn, &seen, &Ledger::default(), None);
+    let mut planned = vec![data_step(
+        json!({"step": "create_secrets_store", "name": "pigeon"}),
+    )];
+    planned.extend(parts.store.iter().cloned());
+    planned.extend(parts.rest.iter().cloned());
+    assert!(!planned.iter().any(Step::stops), "{planned:?}");
+    assert!(planned.iter().any(|step| matches!(
+        step,
+        Step::UploadDataWorker { name, ingest_runtime: Some(runtime), .. }
+        if name == "dawn-data" && Some(runtime) == data_ingest_runtime::configured(&dawn)
+    )));
+    let proof = group.prepare(&dawn, &planned).unwrap();
+    assert_eq!(proof.resources, resources(&dawn));
+
+    // Before the claim, an application under its name is a conflict, never adopted.
+    let ledger = Ledger {
+        workers: vec![("dawn-data".into(), "m".into())],
+        ..Ledger::default()
+    };
+    let namespace = "6".repeat(32);
+    let existing = vec![("dawn-data-ingest".to_string(), Some(namespace.clone()))];
+    assert!(
+        group
+            .verify_container_apps(&dawn, &ledger, &[], None)
+            .is_ok()
+    );
+    assert!(
+        group
+            .verify_container_apps(&dawn, &ledger, &existing, Some(&namespace))
+            .is_err()
+    );
+
+    // Reserved by its approved apply: its application is its own.
+    let upload = b2_upload("dawn", &account, &store, "b");
+    let proof = group.prepare(&dawn, &[data_step(upload.clone())]).unwrap();
+    group.reserve(&dawn, &proof, "dawn-apply").unwrap();
+    assert!(group.record_store("dawn", "dawn-apply", &store));
+    assert!(group.finish("dawn-apply"));
+    assert_eq!(group.owner(&app("dawn-data-ingest")).unwrap().owner, "dawn");
+    let june_upload = b2_upload("june", &account, &store, "b");
+    let june_proof = group.prepare(&june, &[data_step(june_upload)]).unwrap();
+    group.reserve(&june, &june_proof, "june-apply").unwrap();
+    assert!(group.finish("june-apply"));
+    assert_eq!(group.owner(&app("june-data-ingest")).unwrap().owner, "june");
+
+    // Its own application, serving its own Worker's namespace, after pigeon uploaded it.
+    assert!(
+        group
+            .verify_container_apps(&dawn, &ledger, &existing, Some(&namespace))
+            .is_ok()
+    );
+    for (ledger, apps, served) in [
+        // Serving another namespace, or its Worker has none.
+        (
+            ledger.clone(),
+            vec![("dawn-data-ingest".to_string(), Some("7".repeat(32)))],
+            Some(namespace.as_str()),
+        ),
+        (ledger.clone(), existing.clone(), None),
+        // A Worker pigeon did not upload.
+        (
+            Ledger::default(),
+            existing.clone(),
+            Some(namespace.as_str()),
+        ),
+    ] {
+        assert!(
+            group
+                .verify_container_apps(&dawn, &ledger, &apps, served)
+                .is_err()
+        );
+    }
+    // A sibling's application is its own, never dawn's, and the other way round.
+    let june_ledger = Ledger {
+        workers: vec![("june-data".into(), "m".into())],
+        ..Ledger::default()
+    };
+    let june_apps = vec![("june-data-ingest".to_string(), Some(namespace.clone()))];
+    assert!(
+        group
+            .verify_container_apps(&june, &june_ledger, &june_apps, Some(&namespace))
+            .is_ok()
+    );
+    assert!(
+        group
+            .verify_container_apps(&june, &ledger, &june_apps, Some(&namespace))
+            .is_err()
+    );
+    assert!(group.conflict("june", &app("dawn-data-ingest")).is_some());
+    assert!(group.conflict("dawn", &app("june-data-ingest")).is_some());
+
+    // Crafted uploads: a foreign registry, a tag, a short revision, a runner other than its
+    // record's, another Worker's Container, another Secrets Store.
+    for (path, field) in [
+        ("/ingest_runtime", b2_runtime(&"9".repeat(32), "b")),
+        (
+            "/ingest_runtime/image",
+            json!(format!(
+                "registry.cloudflare.com/{account}/pigeon-ingest-runner:latest"
+            )),
+        ),
+        ("/ingest_runtime/revision", json!("cccccccc")),
+        ("/ingest_runtime", b2_runtime(&account, "d")),
+        ("/name", json!("june-data")),
+        ("/name", json!("noisy-data")),
+        ("/publisher/store", json!("6".repeat(32))),
+    ] {
+        let crafted = with_field(upload.clone(), path, field);
+        assert!(group.prepare(&dawn, &[crafted]).is_err(), "{path}");
+    }
+    assert!(
+        group
+            .prepare(
+                &dawn,
+                &[data_step(b2_upload("june", &account, &store, "b"))]
+            )
+            .is_err()
+    );
+    // A tenant without a Backblaze connection attaches no Container at all.
+    let dig = ingest_tenant("dig", &account, "team-shared_1");
+    group.admit("dig", group.revision).unwrap();
+    assert_eq!(container_app(&dig), None);
+    let mut dig_upload = b2_upload("dig", &account, &store, "b");
+    dig_upload.as_object_mut().unwrap().remove("publisher");
+    assert!(group.prepare(&dig, &[data_step(dig_upload)]).is_err());
+
+    // Outside a plan: only its own staged source slot.
+    let june_source = connections::owned_bindings(&june).unwrap().remove(0).slot;
+    assert_ne!(source, june_source);
+    assert!(group.permits_secret(&dawn, &source));
+    assert!(!group.permits_secret(&dawn, &june_source));
+    assert!(!group.permits_secret(&june, &source));
+    assert!(!group.permits_secret(&noisy, &source));
+
+    // The incumbent's maintenance is as before; it never attaches a tenant's Container.
+    assert!(
+        group
+            .prepare(
+                &noisy,
+                &[data_step(
+                    json!({"step": "migrate", "database": "noisy-data",
+                    "migrations": ["maintenance"]})
+                )]
+            )
+            .is_ok()
+    );
+    let mut noisy_upload = b2_upload("noisy", &account, &store, "b");
+    noisy_upload.as_object_mut().unwrap().remove("publisher");
+    noisy_upload.as_object_mut().unwrap().remove("catalog");
+    assert!(group.prepare(&noisy, &[data_step(noisy_upload)]).is_err());
+    assert!(
+        group
+            .verify_container_apps(&noisy, &Ledger::default(), &existing, None)
+            .is_ok()
+    );
+}
+
+/// A tenant's Backblaze run keeps its key in its own account
+/// (docs/plans/shared-tenant-backblaze.md): only a named Backblaze connection staged with "Use
+/// owning account" may run on its Container; a dedicated instance's Backblaze is unchanged.
+#[test]
+fn shared_tenant_backblaze_run_needs_its_owned_key() {
+    use pigeon_capabilities::ingest::{backblaze::tenant_custody, connections};
+    use pigeon_capabilities::instances::{
+        data_ingest_runtime,
+        tenancy::{Group, container_app, profile_problem, resources},
+    };
+
+    let account = "4".repeat(32);
+    let dawn = b2_tenant("dawn", &account, "b");
+    let binding = connections::binding(&dawn, "custodial").unwrap();
+    assert!(
+        connections::owned_reference(&dawn, "custodial")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(tenant_custody(&dawn, Some(binding), true), Ok(()));
+    // The platform-sealed key carried in the start request, or the single-source field.
+    assert!(
+        tenant_custody(&dawn, Some(binding), false)
+            .unwrap_err()
+            .contains("owning account")
+    );
+    assert!(tenant_custody(&dawn, None, false).is_err());
+    // Before "Use owning account" the record is admissible, but has no staged slot to run.
+    let mut staged = serde_json::to_value(&dawn).unwrap();
+    staged["data"]["ingest"]
+        .as_object_mut()
+        .unwrap()
+        .remove("source_generations");
+    let staged: Instance = serde_json::from_value(staged).unwrap();
+    assert_eq!(profile_problem(&staged), None);
+    assert!(
+        connections::owned_reference(&staged, "custodial")
+            .unwrap()
+            .is_none()
+    );
+
+    // Dedicated: unchanged. No claims, no inventory, both custody paths, the same runtime rule.
+    let mut dedicated = serde_json::to_value(&dawn).unwrap();
+    dedicated["shared_sites"] = json!(false);
+    let dedicated: Instance = serde_json::from_value(dedicated).unwrap();
+    assert_eq!(profile_problem(&dedicated), None);
+    assert!(resources(&dedicated).is_empty());
+    assert_eq!(container_app(&dedicated), None);
+    assert_eq!(data_ingest_runtime::record_problem(&dedicated), None);
+    let dedicated_binding = connections::binding(&dedicated, "custodial").unwrap();
+    assert_eq!(
+        tenant_custody(&dedicated, Some(dedicated_binding), false),
+        Ok(())
+    );
+    assert_eq!(tenant_custody(&dedicated, None, false), Ok(()));
     assert!(Group::new(account).prepare(&dedicated, &[]).is_err());
 }

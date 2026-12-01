@@ -66,6 +66,35 @@ fn connection(record: &Instance) -> Result<&Source> {
     Ok(binding)
 }
 
+/// What a shared account tenant may run on its Cloudflare Container
+/// (docs/plans/shared-tenant-backblaze.md): only a named Backblaze connection whose read key is
+/// held in the owning account (`owned`: its own `INGEST_SRC_` slot, bound only into its own Data
+/// Worker, the run writing through its managed destination). Never the single-source field, a
+/// platform-sealed key carried in the start request, nor a Scaleway source on the Container
+/// (`scaleway_source::record_host`). A dedicated instance is unchanged.
+pub fn tenant_custody(
+    record: &Instance,
+    connection: Option<&connections::Binding>,
+    owned: bool,
+) -> std::result::Result<(), &'static str> {
+    if !record.shared_sites {
+        return Ok(());
+    }
+    match connection {
+        Some(connections::Binding::Backblaze(_)) if owned => Ok(()),
+        Some(connections::Binding::Backblaze(_)) => Err(
+            "A shared account tenant's Backblaze key is held in its own account: use the owning \
+             account for this connection and set its key there first.",
+        ),
+        Some(connections::Binding::Scaleway(_)) => Err(
+            "A shared account tenant runs Scaleway ingest on a Scaleway Instance only (host \"scaleway\").",
+        ),
+        _ => Err(
+            "A shared account tenant runs a Cloudflare Container only for a named Backblaze connection.",
+        ),
+    }
+}
+
 fn separate_backup(record: &Instance, binding: &Source) -> Result<()> {
     if data_store::settings(record)
         .and_then(|settings| settings.backup.as_ref())
@@ -495,7 +524,14 @@ pub(crate) async fn plan(
     };
     let mut scaleway = None;
     let (approved, pin, creds, listing) = if let Some(name) = args["connection"].as_str() {
-        match connections::binding(record, name)? {
+        let binding = connections::binding(record, name)?;
+        tenant_custody(
+            record,
+            Some(binding),
+            connections::owned_reference(record, name)?.is_some(),
+        )
+        .map_err(bad)?;
+        match binding {
             connections::Binding::Backblaze(binding) => {
                 let approved = binding.bind(prefix).map_err(bad)?;
                 separate_backup(record, binding)?;
@@ -515,8 +551,9 @@ pub(crate) async fn plan(
                     (approved, Some((pin, false)), pair, listing)
                 }
             }
+            // `record_host`: never for a shared account tenant (`tenant_custody` refused it).
             connections::Binding::Scaleway(config)
-                if scaleway_source::host_arg(Some("scaleway"), args)
+                if scaleway_source::record_host(record, Some("scaleway"), args)
                     == Ok(scaleway_source::RunHost::Container) =>
             {
                 // The Container never holds the Scaleway key: the owning Data Worker reads
@@ -540,6 +577,7 @@ pub(crate) async fn plan(
             }
         }
     } else {
+        tenant_custody(record, None, false).map_err(bad)?;
         let approved = connection(record)?.bind(prefix).map_err(bad)?;
         let pair = source_keys(record, env).await?;
         let listing = sample(&approved, &pair).await?;
@@ -1023,6 +1061,17 @@ pub(crate) async fn start(
     else {
         return Err(bad("the approved Backblaze run has no source bucket"));
     };
+    let approved_binding = prior
+        .connection
+        .as_ref()
+        .map(|pin| connections::binding(&record, &pin.name))
+        .transpose()?;
+    tenant_custody(
+        &record,
+        approved_binding,
+        prior.owned_source && prior.destination.is_some(),
+    )
+    .map_err(bad)?;
     let mut scaleway = false;
     let (source, source_keys, scoped) = match (&prior.connection, &prior.destination) {
         (Some(pin), Some(reviewed)) => {
