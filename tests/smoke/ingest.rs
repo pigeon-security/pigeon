@@ -7003,6 +7003,35 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
         "changed"
     );
 
+    // A sighting published after the catalog review still blocks the main D1 fence.
+    use pigeon_ingest::archive_delete::{Evidence, Store, begin};
+    let evidence: Evidence = serde_json::from_value(e["evidence"].clone()).unwrap();
+    let late = archive_case_line(
+        "new.zip",
+        &[],
+        None,
+        &z,
+        Verdict::Duplicate,
+        Reason::InR2,
+        true,
+        None,
+    );
+    store.index(&job("late", false, 1), 0, std::slice::from_ref(&late));
+    block(store.batch(begin("late", "re", &evidence, &item.evidence_digest, 22))).unwrap();
+    assert!(stored(&z) && indexed(&z) == 1);
+    assert_eq!(
+        store.count("SELECT count(*) FROM archive_deletions WHERE approval = 'late'"),
+        0
+    );
+    assert_eq!(
+        store.count("SELECT count(*) FROM archive_delete_audit WHERE approval = 'late'"),
+        0
+    );
+    store
+        .db
+        .execute("DELETE FROM index_sightings WHERE id = ?", [late.id])
+        .unwrap();
+
     // Interrupted at the object's delete: the index row is gone and fenced, the object stays.
     store.failing_deletes.set(1);
     assert!(block(apply(&store, &facts, &plan("ap1", &item), 30)).is_err());
