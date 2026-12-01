@@ -275,7 +275,11 @@
       confirm({
         title: approving ? `Approve: ${r.title}` : `${label}: ${r.title}`,
         target: [[KIND[r.kind] || "What", r.title], ["Space", code(r.instance)], ["Id", code(target)]],
-        diff: approving ? (item?.diff?.length ? item.diff : fallbackLines(r)) : null,
+        // The change the row's action carries, line by line (a rollback's release, an ingest
+        // plan's continue, connection and sizes).
+        diff: approving ? (item?.diff?.length ? item.diff : fallbackLines(r))
+          : a.change && typeof a.change === "object" && Object.keys(a.change).length
+            ? Object.entries(a.change).map(([k, v]) => ({ op: "add", text: `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}` })) : null,
         effect: (approving && item?.effect) || EFFECT[a.action] || null,
         action: a.action, id: a.target, change: a.change ?? null,
         danger: DANGER.has(a.action),
@@ -345,7 +349,7 @@
         kids.length ? el("div", { class: "section" }, el("div", { class: "label", text: label }), el("div", { class: "thread" }, kids.map(srow))) : null,
         by ? el("p", { class: "note" }, `Started on your approval${by.at_ms ? ` at ${hm(by.at_ms)} UTC` : ""}: `, el("span", { text: by.title || "" })) : null,
         el("dl", { class: "tl-facts" }, facts.map(([k, v]) =>
-          el("div", { class: String(v).length > 60 ? "wide" : null }, el("dt", { text: k }), el("dd", { text: String(v ?? "—") })))),
+          el("div", { class: String(v).length > 40 ? "wide" : null }, el("dt", { text: k }), el("dd", { text: String(v ?? "—") })))),
         r.actions?.length ? el("div", { class: "det-acts" }, r.actions.map((a) => button(a.label || stateWord(a.action), () => act(r, a, st.inbox.get(approvalId(r))),
           { variant: DANGER.has(a.action) ? "danger" : ["approval-approve", "data-ingest-plan"].includes(a.action) ? "primary" : null, size: "sm" }))) : null);
     }
