@@ -37,6 +37,10 @@ pub use app::{SystemClock, report_startup_failure, run_job};
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::LocalSource;
 #[cfg(not(target_arch = "wasm32"))]
+pub use managed_dest::ManagedDest;
+#[cfg(not(target_arch = "wasm32"))]
+pub use managed_source::ManagedSource;
+#[cfg(not(target_arch = "wasm32"))]
 pub use r2::R2Dest;
 #[cfg(not(target_arch = "wasm32"))]
 pub use s3_source::S3Source;

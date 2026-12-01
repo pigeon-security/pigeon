@@ -167,6 +167,8 @@ impl SigningQueue {
                 state
                     .upcoming
                     .range::<str, _>((Excluded(key), Unbounded))
+                    // A key the Data Worker refuses would sink the whole batch.
+                    .filter(|next| wire::read_key_refusal(next).is_none())
                     .take_while(|next| {
                         bytes += next.len();
                         request_bytes += key_json_bytes(next);
@@ -180,7 +182,8 @@ impl SigningQueue {
             state.upcoming.remove(key);
             state.in_flight.insert(key.clone());
         }
-        let batching = state.batches && wire::valid_batch(&keys);
+        let batching =
+            state.batches && wire::valid_batch(&keys) && wire::read_key_refusal(key).is_none();
         state.active += 1;
         drop(state);
         // Gives the slot and the keys back if signing panics, so the threads waiting on them

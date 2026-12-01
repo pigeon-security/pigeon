@@ -17,7 +17,7 @@ use pigeon_ingest::{
     timing::{ManagedSourceTimings, Stage, Stages},
 };
 
-use crate::source_retry::{self as retry, Failure, Retrier, Verdict};
+use crate::source_retry::{self as retry, Failure, Retrier};
 use crate::source_signing::{PARALLEL, Signed, SigningQueue};
 
 pub struct ManagedSource {
@@ -66,9 +66,26 @@ impl ManagedSource {
         })
     }
 
-    /// One signed operation; the HTTP status when the Data Worker refused it.
-    fn call(&self, operation: &wire::Read) -> Result<Vec<u8>, Option<u16>> {
-        let body = serde_json::to_vec(operation).map_err(|_| None)?;
+    /// The source with `retry` in place of the default (tests use a fake clock).
+    pub fn with_retry(mut self, retry: Retrier) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Tests only: the Data Worker at `origin` and the provider at `endpoint`, plain HTTP on
+    /// the loopback, in place of the checked `https://` ones [`ManagedSource::new`] took.
+    #[doc(hidden)]
+    pub fn on_loopback_for_tests(mut self, origin: &str, endpoint: &str) -> Self {
+        if origin.starts_with("http://127.0.0.1:") && endpoint.starts_with("http://127.0.0.1:") {
+            self.signer = format!("{origin}{}", wire::RUN_PATH);
+            endpoint.clone_into(&mut self.provider);
+        }
+        self
+    }
+
+    /// One signed operation; how the Data Worker refused it, when it did.
+    fn call(&self, operation: &wire::Read) -> Result<Vec<u8>, Refused> {
+        let body = serde_json::to_vec(operation).map_err(|_| Refused::Unread)?;
         let response = self
             .control
             .post(&self.signer)
@@ -76,52 +93,101 @@ impl ManagedSource {
             .set("authorization", &format!("Bearer {}", self.grant))
             .send_bytes(&body)
             .map_err(|e| match e {
-                ureq::Error::Status(code, _) => Some(code),
-                ureq::Error::Transport(_) => None,
+                ureq::Error::Status(code, reply) => {
+                    let mut body = Vec::new();
+                    let _ = reply.into_reader().take(4096).read_to_end(&mut body);
+                    Refused::Status(code, body)
+                }
+                ureq::Error::Transport(t) => Refused::Transport(t.kind()),
             })?;
         if response.status() != 200 {
-            return Err(Some(response.status()));
+            return Err(Refused::Status(response.status(), Vec::new()));
         }
         let mut body = Vec::new();
         response
             .into_reader()
             .take(wire::RESPONSE_MAX as u64 + 1)
             .read_to_end(&mut body)
-            .map_err(|_| None)?;
+            .map_err(|_| Refused::Unread)?;
         if body.len() > wire::RESPONSE_MAX {
-            return Err(None);
+            return Err(Refused::Unread);
         }
         Ok(body)
     }
 
-    fn read(&self, operation: wire::Read) -> Result<Vec<u8>, Error> {
-        self.call(&operation).map_err(|status| match status {
-            Some(_) => Error::Source("the owning Data Worker refused a source read".into()),
-            None => Error::Source("cannot read the Data Worker's source response".into()),
-        })
+    /// `operation`, tried again per the retrier when the Data Worker answered a throttling or
+    /// transient status (429, 5xx) or the request failed in transit.
+    fn read(&self, operation: &wire::Read) -> Result<Vec<u8>, Error> {
+        self.retry
+            .run(None, || self.call(operation).map_err(Refused::failure))
     }
 
     fn sign(&self, keys: &[String], batch: bool) -> Result<Signed, Error> {
         let invalid = |_| Error::Source("invalid Data Worker source download".into());
         if batch {
+            // A failed batch is not tried again here: its first key is then signed alone, with
+            // retries, and the rest go in later batches.
             match self.call(&wire::Read::GetMany {
                 keys: keys.to_vec(),
             }) {
                 Ok(body) => serde_json::from_slice::<wire::Downloads>(&body)
                     .map(|downloads| Signed::Urls(downloads.urls))
                     .map_err(invalid),
-                Err(Some(400)) => Ok(Signed::Unsupported),
+                Err(Refused::Status(400, _)) => Ok(Signed::Unsupported),
                 Err(_) => Err(Error::Source(
                     "cannot sign a batch of source downloads".into(),
                 )),
             }
         } else {
-            let body = self.read(wire::Read::Get {
+            // A key the Data Worker would refuse is not sent: the same reason, said here.
+            if let Some(code) = wire::read_key_refusal(&keys[0]) {
+                return Err(Error::Source(format!(
+                    "the owning Data Worker cannot sign this source key ({code})"
+                )));
+            }
+            let body = self.read(&wire::Read::Get {
                 key: keys[0].clone(),
             })?;
             serde_json::from_slice::<wire::Download>(&body)
                 .map(|download| Signed::Urls(vec![download.url]))
                 .map_err(invalid)
+        }
+    }
+}
+
+/// How a Data Worker request failed.
+enum Refused {
+    /// It answered this status, with the start of its body.
+    Status(u16, Vec<u8>),
+    /// The request failed in transit.
+    Transport(ureq::ErrorKind),
+    /// Its answer could not be read (or was too large).
+    Unread,
+}
+
+impl Refused {
+    /// The error and verdict: 429 and 5xx are tried again, other statuses fail at once. The
+    /// text keeps the status and the Data Worker's reason code, never an object key.
+    fn failure(self) -> Failure {
+        match self {
+            Refused::Status(code, body) => Failure {
+                error: Error::Source(format!(
+                    "the owning Data Worker refused a source read ({})",
+                    pigeon_ingest::managed_destination::refusal(code, &body)
+                )),
+                verdict: retry::worker_verdict(code),
+                retry_after_ms: None,
+            },
+            Refused::Transport(kind) => Failure {
+                error: Error::Source(format!(
+                    "cannot reach the owning Data Worker for a source read: {kind}"
+                )),
+                verdict: retry::transport_verdict(kind),
+                retry_after_ms: None,
+            },
+            Refused::Unread => Failure::fatal(Error::Source(
+                "cannot read the Data Worker's source response".into(),
+            )),
         }
     }
 }
@@ -157,16 +223,7 @@ impl Source for ManagedSource {
         };
         // A listing the Data Worker (or the provider behind it) answered with a throttling or
         // transient status is tried again; its other failures read as before.
-        let body = self.retry.run(None, || {
-            self.call(&operation).map_err(|status| Failure {
-                error: match status {
-                    Some(_) => Error::Source("the owning Data Worker refused a source read".into()),
-                    None => Error::Source("cannot read the Data Worker's source response".into()),
-                },
-                verdict: status.map_or(Verdict::Fatal, |code| retry::status_verdict(code, "")),
-                retry_after_ms: None,
-            })
-        })?;
+        let body = self.read(&operation)?;
         let listing: Listing = serde_json::from_slice(&body)
             .map_err(|_| Error::Source("invalid Data Worker source listing".into()))?;
         self.signing

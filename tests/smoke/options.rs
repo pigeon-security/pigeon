@@ -1973,3 +1973,104 @@ fn an_unanswered_connections_probe_says_couldnt_check() {
         }
     }
 }
+
+/// The names in shell.js's static `const <list> = Object.freeze([...])`.
+fn shell_list(list: &str) -> Vec<String> {
+    let shell = include_str!("../../src/capabilities/src/console/web/shell.js");
+    let at = shell
+        .find(&format!("const {list} = Object.freeze(["))
+        .unwrap_or_else(|| panic!("{list} not in shell.js"));
+    let rest = &shell[at..];
+    let body = &rest[rest.find('[').unwrap()..rest.find("]);").unwrap()];
+    body.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every write (`set.action`, `save.action`) and read (`verify.op`) inside a drawer answer.
+fn named_in(v: &Value, writes: &mut Vec<String>, reads: &mut Vec<String>) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o {
+                match k.as_str() {
+                    "set" | "save" => {
+                        if let Some(a) = x["action"].as_str() {
+                            writes.push(a.to_string());
+                        }
+                    }
+                    "verify" => {
+                        if let Some(op) = x["op"].as_str() {
+                            reads.push(op.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                named_in(x, writes, reads);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| named_in(x, writes, reads)),
+        _ => {}
+    }
+}
+
+/// Every write a drawer offers (each credential's Set, a compute key's store-and-register while
+/// its slot is empty, each Save) and every read (Verify) is one the console allows: in the
+/// answer's own `writes`/`reads` or the shell's static lists. A write in neither was a Set the
+/// console dropped without a word (a DigitalOcean or Scaleway compute key not stored yet).
+#[test]
+fn every_drawer_action_is_declared_or_static() {
+    let static_writes = shell_list("WRITES");
+    let static_reads = shell_list("READS");
+    // The recorded record, and one where both compute keys' slots are empty.
+    let r = recorded();
+    let mut empty = facts(&r);
+    if let Some(rows) = empty.probes.get_mut("data_ingest_connections") {
+        for row in rows["connections"].as_array_mut().unwrap() {
+            if row["compute"].is_object() {
+                row["compute"]["fingerprint"] = Value::Null;
+            }
+        }
+    }
+    let h = home();
+    let mut stores = Vec::new();
+    for f in [facts(&r), empty, home_facts(&h)] {
+        for name in names() {
+            let Ok(d) = drawer(&f, name) else {
+                continue;
+            };
+            let d = serde_json::to_value(d).unwrap();
+            let (mut writes, mut reads) = (Vec::new(), Vec::new());
+            named_in(&d, &mut writes, &mut reads);
+            let declared = |list: &str, n: &String| {
+                d[list]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x.as_str() == Some(n.as_str()))
+            };
+            for w in &writes {
+                assert!(
+                    declared("writes", w) || static_writes.contains(w),
+                    "{name}: the write {w} is offered but not declared"
+                );
+                assert!(action(w).is_some(), "{name}: {w} is not a write action");
+            }
+            for op in &reads {
+                assert!(
+                    declared("reads", op) || static_reads.contains(op),
+                    "{name}: the read {op} is offered but not declared"
+                );
+            }
+            stores.extend(writes.into_iter().filter(|w| w.ends_with("-compute-store")));
+        }
+    }
+    // Both compute stores were offered (and so checked above).
+    for store in [
+        "data-ingest-digitalocean-compute-store",
+        "data-ingest-scaleway-compute-store",
+    ] {
+        assert!(stores.iter().any(|w| w == store), "{store} never offered");
+    }
+}

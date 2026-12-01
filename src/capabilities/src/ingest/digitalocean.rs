@@ -1700,7 +1700,35 @@ pub fn refusal_with(what: &str, status: u16, reason: &str) -> String {
     refused_to(&format!("create {what}"), status, reason)
 }
 
+/// Whether DigitalOcean's reason for a 403 is about the token's authorization (its scopes or
+/// permissions), not the account (an outstanding balance, a lock, a verification).
+fn scope_reason(reason: &str) -> bool {
+    let said = reason.to_ascii_lowercase();
+    ["scope", "permission", "not authorized", "unauthorized"]
+        .iter()
+        .any(|word| said.contains(word))
+}
+
+/// Whether DigitalOcean's reason is about the account's billing.
+fn billing_reason(reason: &str) -> bool {
+    let said = reason.to_ascii_lowercase();
+    ["balance", "billing", "payment", "past due", "unpaid"]
+        .iter()
+        .any(|word| said.contains(word))
+}
+
 fn refused_to(action: &str, status: u16, reason: &str) -> String {
+    // A 403 with DigitalOcean's own reason is that reason, unless it is about the token's
+    // scopes: an account refused for its balance has nothing to do with the token.
+    if status == 403 && !reason.is_empty() && !scope_reason(reason) {
+        let next = if billing_reason(reason) {
+            " Settle the DigitalOcean account's balance, then plan again."
+        } else {
+            ""
+        };
+        let said = reason.trim_end_matches('.');
+        return format!("DigitalOcean refused to {action} (HTTP 403): {said}.{next}");
+    }
     let cause = match status {
         401 => "the compute token is not accepted",
         403 => "the compute token lacks a create scope (block_storage, droplet or tag)",

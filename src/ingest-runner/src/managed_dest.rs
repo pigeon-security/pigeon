@@ -17,18 +17,27 @@ use pigeon_ingest::{
     unchanged::{self, Known},
 };
 
-/// Waits before a payload write is sent again after the Data Worker answered 5xx or the request
-/// failed in transit: about half a minute in all, so a burst of D1 or Worker errors under load
-/// does not fail the file (docs/plans/ingest-retry.md; 306 files of a willowgraysen run failed
-/// with HTTP 500 in two bursts).
-const PUT_PAUSES_MS: [u64; 5] = [500, 1_500, 4_000, 8_000, 15_000];
+use crate::source_retry::{self as retry, Failure, Retrier, Verdict};
 
-/// Whether a reply or failure is worth sending the same payload write again for.
-fn transient(result: &Result<ureq::Response, ureq::Error>) -> bool {
-    matches!(
-        result,
-        Err(ureq::Error::Status(500 | 502 | 503 | 504, _)) | Err(ureq::Error::Transport(_))
-    )
+/// A write the Data Worker answered with a busy or transient status (a 503 `run write budget is
+/// busy` or Cloudflare's 1102, another 5xx), or that failed in transit, is sent again per the
+/// runner's [`Retrier`] (backoff with jitter, six tries, about a minute at most), so a burst of
+/// D1 or Worker errors under load does not fail the file (docs/plans/ingest-retry.md; 306 files
+/// of a willowgraysen run failed with HTTP 500 in two bursts, 22 of a dawnajones run with a 503
+/// `run write budget is busy` inside a `put-many` reply). Every write is create-only or idempotent, so sending one twice is safe. A 429 is the run's
+/// budget spent ([`Error::Exhausted`]), never tried again; nor is any other 4xx.
+fn retryable(code: u16) -> Option<Verdict> {
+    Some(retry::worker_verdict(code)).filter(|v| code != 429 && *v != Verdict::Fatal)
+}
+
+/// How one try of a `put-many` ended, short of items to send again.
+enum Batch {
+    /// Every item has its answer.
+    Done,
+    /// The request's own answer, neither 200 nor busy: it stands for every item left.
+    Answer(Box<Result<ureq::Response, ureq::Error>>),
+    /// The request failed for good: so does every item left.
+    Failed(Error),
 }
 
 pub struct ManagedDest {
@@ -41,6 +50,8 @@ pub struct ManagedDest {
     /// slice 2c), while the Data Worker knows it.
     batcher: Batcher,
     batching: AtomicBool,
+    /// Busy and transient answers are tried again (see [`retryable`]).
+    retry: Retrier,
 }
 
 /// `put-many` requests in flight at once: with hundreds of worker threads writing small
@@ -65,6 +76,56 @@ impl ManagedDest {
             parts: Default::default(),
             batcher: Batcher::new(PUT_MANY_SENDERS, wire::PUT_MANY, wire::PUT_MANY_BYTES),
             batching: AtomicBool::new(true),
+            retry: Retrier::default().named("destination"),
+        })
+    }
+
+    /// The destination with `retry` in place of the default (tests use a fake clock).
+    pub fn with_retry(mut self, retry: Retrier) -> Self {
+        self.retry = retry.named("destination");
+        self
+    }
+
+    /// Tests only: the Data Worker at `origin`, plain HTTP on the loopback, in place of the
+    /// checked `https://` one [`ManagedDest::new`] took.
+    #[doc(hidden)]
+    pub fn on_loopback_for_tests(mut self, origin: &str) -> Self {
+        if origin.starts_with("http://127.0.0.1:") {
+            self.target = format!("{origin}{}", wire::PATH);
+        }
+        self
+    }
+
+    /// `attempt`'s answer, sent again while it is busy or transient ([`retryable`]); any other
+    /// answer is handed back as it came. Fails with the last refusal once the tries are spent.
+    fn send(
+        &self,
+        request: impl Fn() -> ureq::Request,
+        body: &[u8],
+    ) -> Result<Result<ureq::Response, ureq::Error>, Error> {
+        self.retry.run(None, || match request().send_bytes(body) {
+            Err(ureq::Error::Status(code, reply)) if retryable(code).is_some() => {
+                let verdict = retryable(code).unwrap_or(Verdict::Transient);
+                let retry_after_ms = retry::retry_after_ms(reply.header("retry-after"));
+                Err(Failure {
+                    error: Error::Dest(format!(
+                        "managed destination refused {}",
+                        Self::refused(code, reply)
+                    )),
+                    verdict,
+                    retry_after_ms,
+                })
+            }
+            Err(ureq::Error::Transport(t))
+                if retry::transport_verdict(t.kind()) != Verdict::Fatal =>
+            {
+                Err(Failure {
+                    error: Error::Dest(format!("managed destination request failed: {}", t.kind())),
+                    verdict: Verdict::Transient,
+                    retry_after_ms: None,
+                })
+            }
+            other => Ok(other),
         })
     }
 
@@ -130,72 +191,77 @@ impl ManagedDest {
             PREFIX_HEADER, STARTING_PAUSES_MS, initiation_pending,
         };
         // A 409 is the Worker asking for the same request again soon. A 5xx or a failure in
-        // transit is a burst of D1, R2 or Worker errors, waited out as a single write does
-        // ([`PUT_PAUSES_MS`], about half a minute). Every multipart request is idempotent.
+        // transit is a burst of D1, R2 or Worker errors, tried again per the retrier
+        // ([`retryable`]). Every multipart request is idempotent: a part sent twice is stored
+        // once, and a completion sent again after it published answers `published`.
         let mut conflicts = 0;
-        let mut pauses = PUT_PAUSES_MS.iter();
         let mut starting = STARTING_PAUSES_MS.iter();
-        loop {
-            let mut request = self.request(op, key).set(wire::SHA256, sha);
-            if let Some((name, value)) = field {
-                request = request.set(name, value);
-            }
-            if let Some(prefix) = prefix {
-                request = request.set(PREFIX_HEADER, prefix);
-            }
-            let failure = match request.send_bytes(bytes) {
-                Ok(response) if response.status() == 200 => {
-                    let malformed = || Error::Dest("invalid managed multipart receipt".into());
-                    let receipt: serde_json::Value =
-                        serde_json::from_slice(&Self::read(response, 1024)?)
-                            .map_err(|_| malformed())?;
-                    if !receipt["state"].is_string() {
-                        return Err(malformed());
-                    }
-                    return Ok(receipt);
+        let malformed = || Error::Dest("invalid managed multipart receipt".into());
+        let refused = |failure: String| Error::Dest(format!("managed {op} {failure}"));
+        self.retry.run(None, || {
+            loop {
+                let mut request = self.request(op, key).set(wire::SHA256, sha);
+                if let Some((name, value)) = field {
+                    request = request.set(name, value);
                 }
-                Ok(response) => format!("answered HTTP {}", response.status()),
-                Err(ureq::Error::Status(409, reply)) => {
-                    let mut body = Vec::new();
-                    let _ = reply.into_reader().take(4096).read_to_end(&mut body);
-                    // Another initiation of the same slot (often this start's own earlier try,
-                    // timed out) holds it: the Worker reclaims it after its lease, so wait that
-                    // out ([`STARTING_PAUSES_MS`]) rather than fail the file.
-                    if op == "multipart-start" && initiation_pending(409, &body) {
-                        if let Some(pause) = starting.next() {
-                            std::thread::sleep(Duration::from_millis(*pause));
+                if let Some(prefix) = prefix {
+                    request = request.set(PREFIX_HEADER, prefix);
+                }
+                return match request.send_bytes(bytes) {
+                    Ok(response) if response.status() == 200 => {
+                        let body = Self::read(response, 1024).map_err(Failure::fatal)?;
+                        let receipt: serde_json::Value = serde_json::from_slice(&body)
+                            .map_err(|_| Failure::fatal(malformed()))?;
+                        if !receipt["state"].is_string() {
+                            return Err(Failure::fatal(malformed()));
+                        }
+                        Ok(receipt)
+                    }
+                    Ok(response) => Err(Failure::fatal(refused(format!(
+                        "answered HTTP {}",
+                        response.status()
+                    )))),
+                    Err(ureq::Error::Status(409, reply)) => {
+                        let mut body = Vec::new();
+                        let _ = reply.into_reader().take(4096).read_to_end(&mut body);
+                        // Another initiation of the same slot (often this start's own earlier
+                        // try, timed out) holds it: the Worker reclaims it after its lease, so
+                        // wait that out ([`STARTING_PAUSES_MS`]) rather than fail the file.
+                        if op == "multipart-start" && initiation_pending(409, &body) {
+                            if let Some(pause) = starting.next() {
+                                std::thread::sleep(Duration::from_millis(*pause));
+                                continue;
+                            }
+                        } else if conflicts < 2 {
+                            std::thread::sleep(Duration::from_millis(250 << conflicts));
+                            conflicts += 1;
                             continue;
                         }
-                    } else if conflicts < 2 {
-                        std::thread::sleep(Duration::from_millis(250 << conflicts));
-                        conflicts += 1;
-                        continue;
+                        Err(Failure::fatal(refused(format!(
+                            "refused {}",
+                            wire::refusal(409, &body)
+                        ))))
                     }
-                    format!("refused {}", wire::refusal(409, &body))
-                }
-                Err(ureq::Error::Status(status @ 500..=504, reply)) => {
-                    let why = Self::refused(status, reply);
-                    match pauses.next() {
-                        Some(pause) => {
-                            std::thread::sleep(Duration::from_millis(*pause));
-                            continue;
-                        }
-                        None => format!("refused {why}"),
+                    Err(ureq::Error::Status(status, reply)) => {
+                        let retry_after_ms = retry::retry_after_ms(reply.header("retry-after"));
+                        let error = refused(format!("refused {}", Self::refused(status, reply)));
+                        Err(match retryable(status) {
+                            Some(verdict) => Failure {
+                                error,
+                                verdict,
+                                retry_after_ms,
+                            },
+                            None => Failure::fatal(error),
+                        })
                     }
-                }
-                Err(ureq::Error::Status(status, reply)) => {
-                    format!("refused {}", Self::refused(status, reply))
-                }
-                Err(ureq::Error::Transport(t)) => match pauses.next() {
-                    Some(pause) => {
-                        std::thread::sleep(Duration::from_millis(*pause));
-                        continue;
-                    }
-                    None => format!("request failed: {}", t.kind()),
-                },
-            };
-            return Err(Error::Dest(format!("managed {op} {failure}")));
-        }
+                    Err(ureq::Error::Transport(t)) => Err(Failure {
+                        error: refused(format!("request failed: {}", t.kind())),
+                        verdict: retry::transport_verdict(t.kind()),
+                        retry_after_ms: None,
+                    }),
+                };
+            }
+        })
     }
 
     fn put_multipart(
@@ -259,65 +325,118 @@ impl ManagedDest {
                 "managed payload exceeds its expected length".into(),
             ));
         }
-        self.stage_request("multipart-complete", key, sha, None, &[])?;
-        Ok(())
+        self.complete(key, sha)
     }
 
-    /// One `put-many` request for `items`, tried again as a single write is after a 5xx or a
-    /// failure in transit (each write is create-only, so sending one twice is safe). Answers
-    /// each item's result; [`Error::NotBuilt`] for all of them when this Data Worker does not
-    /// know `put-many` (an older one), after which every write goes alone.
-    fn send_many(&self, items: &[Small]) -> Vec<Result<(), Error>> {
-        let all = |e: Error| vec![Err(e); items.len()];
-        let framed: Vec<(wire::PutItem, &[u8])> = items
-            .iter()
-            .map(|s| {
-                (
-                    wire::PutItem {
-                        key: s.key.clone(),
-                        sha256: s.sha256.clone(),
-                        blake3: s.blake3.clone(),
-                        size: s.bytes.len() as u64,
-                    },
-                    s.bytes.as_slice(),
-                )
-            })
-            .collect();
-        let body = wire::encode_put_many(&framed);
-        let mut pauses = PUT_PAUSES_MS.iter();
-        let result = loop {
-            let result = self.request("put-many", "").send_bytes(&body);
-            match pauses.next() {
-                Some(pause) if transient(&result) => {
-                    std::thread::sleep(Duration::from_millis(*pause))
-                }
-                _ => break result,
-            }
-        };
-        match result {
-            Ok(reply) if reply.status() == 200 => {
-                let answer = Self::read(reply, wire::PUT_MANY_REPLY)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<wire::PutManyReply>(&b).ok());
-                match answer {
-                    Some(answer) if answer.results.len() == items.len() => answer
-                        .results
-                        .iter()
-                        .map(wire::PutResult::outcome)
-                        .collect(),
-                    _ => all(Error::Dest("invalid managed payload batch reply".into())),
-                }
-            }
-            // An older Data Worker refuses the operation it does not know.
-            Err(ureq::Error::Status(400 | 403 | 404 | 413, _)) => {
-                self.batching.store(false, Ordering::SeqCst);
-                all(Error::NotBuilt("put-many"))
-            }
-            other => match Self::check(other) {
-                Err(e) => all(e),
-                Ok(_) => all(Error::Dest("managed payload batch is unavailable".into())),
+    /// `multipart-complete` of the blob `key`. A 412 says the key already holds an object (a
+    /// completion tried again after its first try published through another path, or another
+    /// run's write of the same blob): when it holds these bytes' SHA-256 the blob is stored,
+    /// [`Error::Exists`] as a create-only write answers; otherwise the 412 stands.
+    fn complete(&self, key: &str, sha: &str) -> Result<(), Error> {
+        match self.stage_request("multipart-complete", key, sha, None, &[]) {
+            Ok(_) => Ok(()),
+            Err(Error::Dest(text)) if text.contains("refused HTTP 412") => match self.head(key)? {
+                Some(found) if found.sha256.as_deref() == Some(sha) => Err(Error::Exists),
+                _ => Err(Error::Dest(text)),
             },
+            Err(e) => Err(e),
         }
+    }
+
+    /// One `put-many` request for `items`. The request is tried again per the retrier after a
+    /// busy or transient answer or a failure in transit, and so is each item the Data Worker
+    /// answered busy or transient on its own (a 503 `run write budget is busy`): those go again
+    /// together, the others keep their answers (each write is create-only, so sending one twice
+    /// is safe). Answers each item's result; [`Error::NotBuilt`] for all of them when this Data
+    /// Worker does not know `put-many` (an older one), after which every write goes alone.
+    fn send_many(&self, items: &[Small]) -> Vec<Result<(), Error>> {
+        let mut results: Vec<Option<Result<(), Error>>> = vec![None; items.len()];
+        let mut pending: Vec<usize> = (0..items.len()).collect();
+        let sent = self.retry.run(None, || {
+            let framed: Vec<(wire::PutItem, &[u8])> = pending
+                .iter()
+                .map(|&i| {
+                    let s = &items[i];
+                    (
+                        wire::PutItem {
+                            key: s.key.clone(),
+                            sha256: s.sha256.clone(),
+                            blake3: s.blake3.clone(),
+                            size: s.bytes.len() as u64,
+                        },
+                        s.bytes.as_slice(),
+                    )
+                })
+                .collect();
+            let body = wire::encode_put_many(&framed);
+            let reply = match self.send(|| self.request("put-many", ""), &body) {
+                Ok(reply) => reply,
+                // The request's own retries are spent: so are the items'.
+                Err(e) => return Ok(Batch::Failed(e)),
+            };
+            let answer = match reply {
+                Ok(reply) if reply.status() == 200 => Self::read(reply, wire::PUT_MANY_REPLY)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<wire::PutManyReply>(&b).ok())
+                    .filter(|answer| answer.results.len() == pending.len()),
+                other => return Ok(Batch::Answer(Box::new(other))),
+            };
+            let Some(answer) = answer else {
+                return Ok(Batch::Failed(Error::Dest(
+                    "invalid managed payload batch reply".into(),
+                )));
+            };
+            let mut again = Vec::new();
+            let mut last = None;
+            let mut verdict = Verdict::Transient;
+            for (&i, result) in pending.iter().zip(&answer.results) {
+                match retryable(result.status) {
+                    Some(v) => {
+                        again.push(i);
+                        last = Some(result.outcome());
+                        if v == Verdict::Throttled {
+                            verdict = v;
+                        }
+                    }
+                    None => results[i] = Some(result.outcome()),
+                }
+            }
+            pending = again;
+            match last {
+                Some(Err(error)) => Err(Failure {
+                    error,
+                    verdict,
+                    retry_after_ms: None,
+                }),
+                _ => Ok(Batch::Done),
+            }
+        });
+        // What became of the items still pending: the batch request's own answer, or the last
+        // busy answer once their retries were spent.
+        let rest: Result<(), Error> = match sent {
+            Ok(Batch::Done) => Ok(()),
+            Ok(Batch::Failed(e)) | Err(e) => Err(e),
+            Ok(Batch::Answer(answer))
+                if matches!(*answer, Err(ureq::Error::Status(400 | 403 | 404 | 413, _))) =>
+            {
+                // An older Data Worker refuses the operation it does not know.
+                self.batching.store(false, Ordering::SeqCst);
+                Err(Error::NotBuilt("put-many"))
+            }
+            Ok(Batch::Answer(other)) => match Self::check(*other) {
+                Err(e) => Err(e),
+                Ok(_) => Err(Error::Dest("managed payload batch is unavailable".into())),
+            },
+        };
+        for i in pending {
+            results[i] = Some(rest.clone());
+        }
+        results
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or_else(|| Err(Error::Dest("managed payload batch lost an item".into())))
+            })
+            .collect()
     }
 
     fn read(reply: ureq::Response, limit: u64) -> Result<Vec<u8>, Error> {
@@ -381,20 +500,14 @@ impl Dest for ManagedDest {
                 done => return done,
             }
         }
-        let mut pauses = PUT_PAUSES_MS.iter();
-        let result = loop {
-            let result = self
-                .request("put-blob", key)
-                .set(wire::SHA256, &metrics.sha256)
-                .set(wire::BLAKE3, &metrics.blake3)
-                .send_bytes(&bytes);
-            match pauses.next() {
-                Some(pause) if transient(&result) => {
-                    std::thread::sleep(Duration::from_millis(*pause))
-                }
-                _ => break result,
-            }
-        };
+        let result = self.send(
+            || {
+                self.request("put-blob", key)
+                    .set(wire::SHA256, &metrics.sha256)
+                    .set(wire::BLAKE3, &metrics.blake3)
+            },
+            &bytes,
+        )?;
         let reply = Self::check(result)?
             .ok_or_else(|| Error::Dest("managed payload route is unavailable".into()))?;
         // The write is create-only: `created: false` is the same blob already stored.
@@ -478,11 +591,15 @@ impl Dest for ManagedDest {
         self.parts.max()
     }
 
+    fn destination_retries(&self) -> pigeon_ingest::timing::SourceRetries {
+        self.retry.stats()
+    }
+
     fn put_object(&self, key: &str, body: &[u8], _content_type: &str) -> Result<(), Error> {
         if body.len() as u64 > wire::MAX_CONTROL {
             return Err(Error::Dest("control object exceeds managed limit".into()));
         }
-        Self::check(self.request("put-object", key).send_bytes(body))?
+        Self::check(self.send(|| self.request("put-object", key), body)?)?
             .ok_or_else(|| Error::Dest("managed control route is unavailable".into()))?;
         Ok(())
     }

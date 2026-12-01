@@ -4777,11 +4777,12 @@ mod spool;
 mod reopen;
 
 /// A managed source key may carry C1 controls (Windows-1252 text read as Latin-1: U+0092 for a
-/// curly apostrophe), which the signed path percent-encodes; ASCII controls and dot segments are
-/// still refused.
+/// curly apostrophe) and ASCII controls (macOS's `Icon\r`), which the signed path percent-encodes;
+/// a NUL, a dot segment and an over-long key are refused, each with its reason. A grant's prefix
+/// still allows no ASCII control.
 #[test]
-fn managed_source_keys_allow_c1_but_not_ascii_controls() {
-    use pigeon_ingest::source_credentials::valid_read_path;
+fn managed_source_keys_allow_controls_but_not_dot_segments() {
+    use pigeon_ingest::source_credentials::{read_key_refusal, valid_read_path};
     let c1 = "jpg/Avis_de_livraison_pour_l\u{92}article_1.jpg";
     assert!(valid_read_path(c1));
     assert!(valid_read_path("a/\u{80}\u{9f}.txt"));
@@ -4789,15 +4790,28 @@ fn managed_source_keys_allow_c1_but_not_ascii_controls() {
         pigeon_core::s3::object_path("b", c1),
         "/b/jpg/Avis_de_livraison_pour_l%C2%92article_1.jpg"
     );
-    for refused in [
+    assert_eq!(
+        pigeon_core::s3::object_path("b", "Photos/Icon\r"),
+        "/b/Photos/Icon%0D"
+    );
+    for key in [
+        c1,
         "a/line\nbreak",
-        "a/carriage\rreturn",
-        "a/nul\0",
+        "Photos/Icon\r",
         "a/del\u{7f}",
         "a/tab\t",
-        "a/../b",
-        "./b",
     ] {
+        assert_eq!(read_key_refusal(key), None, "{key:?}");
+    }
+    for (key, code) in [
+        ("a/nul\0", "nul_character"),
+        ("a/../b", "dot_segment"),
+        ("./b", "dot_segment"),
+    ] {
+        assert_eq!(read_key_refusal(key), Some(code), "{key:?}");
+    }
+    assert_eq!(read_key_refusal(&"k".repeat(1025)), Some("key_too_long"));
+    for refused in ["a/line\nbreak", "a/carriage\rreturn", "a/nul\0", "a/../b"] {
         assert!(!valid_read_path(refused), "{refused:?}");
     }
     assert!(!valid_read_path(&"k".repeat(1025)));
