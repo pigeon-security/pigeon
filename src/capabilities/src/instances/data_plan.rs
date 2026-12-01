@@ -41,6 +41,12 @@ pub struct SeenData {
     pub tables: Vec<String>,
     /// The migrations recorded in its `migrations` table.
     pub applied: Vec<String>,
+    pub database_bytes: Option<u64>,
+    pub catalog: Option<String>,
+    pub catalog_bytes: Option<u64>,
+    pub catalog_applied: Vec<String>,
+    /// The provider ID in the Worker's current CATALOG binding.
+    pub bound_catalog: Option<String>,
     pub worker_exists: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ingest_container: bool,
@@ -451,30 +457,48 @@ pub fn data_parts(
     if let Some(why) = datastore::migration_refusal(&seen.tables) {
         steps.push(Step::Blocked { why });
     }
-    let pending: Vec<String> = datastore::pending_migrations(&seen.applied)
-        .iter()
-        .filter(|m| {
-            !crate::data_store::inline(instance)
-                || !matches!(
-                    m.id,
-                    pigeon_ingest::browse::MIGRATION
-                        | pigeon_ingest::browse_run::MIGRATION
-                        | pigeon_ingest::archive_delete::MIGRATION
-                )
-        })
-        .map(|m| m.id.to_string())
-        .collect();
-    steps.push(if pending.is_empty() {
-        Step::Ok {
-            what: "migrations".into(),
-            name: name.clone(),
-        }
-    } else {
-        Step::Migrate {
-            database: name.clone(),
-            migrations: pending,
-        }
-    });
+    // Legacy 0010 already created all authoritative archive deletion tables. Avoid
+    // allocating even a migration marker in an existing full primary database.
+    let needs_archive_state = !inline
+        && !seen
+            .applied
+            .iter()
+            .any(|id| id == pigeon_ingest::archive_delete::MIGRATION);
+    steps.push(migration_step(
+        &name,
+        &seen.applied,
+        datastore::main_migrations(needs_archive_state),
+    ));
+    let catalog = (!inline).then(|| datastore::catalog_name(&name));
+    if let Some(catalog) = &catalog {
+        steps.push(
+            match (seen.catalog.is_some(), ledger.databases.contains(catalog)) {
+                (false, _) => Step::CreateDatabase {
+                    name: catalog.clone(),
+                },
+                (true, true) => Step::Ok {
+                    what: "D1 catalog database".into(),
+                    name: catalog.clone(),
+                },
+                (true, false) => Step::Conflict {
+                    what: "D1 catalog database".into(),
+                    name: catalog.clone(),
+                    why: "a D1 database with this name exists, and pigeon did not create it".into(),
+                },
+            },
+        );
+        steps.push(migration_step(
+            catalog,
+            &seen.catalog_applied,
+            datastore::CATALOG_MIGRATIONS.iter(),
+        ));
+    }
+    steps.extend(capacity(
+        &name,
+        &seen.database_bytes,
+        catalog.as_deref(),
+        &seen.catalog_bytes,
+    ));
     let backup = settings.backup.as_ref().map(|b| b.bucket.clone());
     let backup_config = backup_generation(instance);
     if backup.is_some() {
@@ -558,6 +582,9 @@ pub fn data_parts(
                 mail_import,
                 mail_import_audit.as_deref(),
             );
+            let module = pigeon_core::oauth::hash(
+                &json!({ "data_worker": module, "catalog": catalog }).to_string(),
+            );
             let module = if let Some(publisher) = publisher {
                 pigeon_core::oauth::hash(
                     &json!({ "data_worker": module, "multipart_publisher": publisher }).to_string(),
@@ -612,6 +639,7 @@ pub fn data_parts(
                 artifact: artifact.clone(),
                 bucket: name.clone(),
                 database: name.clone(),
+                catalog: catalog.clone(),
                 backup: backup.clone(),
                 mail_import,
                 mail_import_audit: mail_import_audit.clone(),
@@ -637,7 +665,10 @@ pub fn data_parts(
             steps.push(match (seen.worker_exists, uploaded) {
                 (false, _) => upload(false),
                 (true, Some(d))
-                    if d == module && (ingest_runtime.is_none() || seen.ingest_container) =>
+                    if d == module
+                        && seen.catalog.is_some()
+                        && seen.catalog == seen.bound_catalog
+                        && (ingest_runtime.is_none() || seen.ingest_container) =>
                 {
                     Step::Ok {
                         what: "data Worker".into(),
@@ -801,6 +832,103 @@ pub fn data_parts(
     parts
 }
 
+fn migration_step(
+    name: &str,
+    applied: &[String],
+    migrations: impl Iterator<Item = &'static datastore::Migration>,
+) -> Step {
+    let pending: Vec<String> = migrations
+        .filter(|migration| !applied.iter().any(|id| id == migration.id))
+        .map(|migration| migration.id.to_string())
+        .collect();
+    if pending.is_empty() {
+        Step::Ok {
+            what: "migrations".into(),
+            name: name.to_string(),
+        }
+    } else {
+        Step::Migrate {
+            database: name.to_string(),
+            migrations: pending,
+        }
+    }
+}
+
+fn capacity(
+    name: &str,
+    main: &Option<u64>,
+    catalog: Option<&str>,
+    catalog_bytes: &Option<u64>,
+) -> Vec<Step> {
+    main.iter()
+        .map(|bytes| (name, *bytes))
+        .chain(catalog.zip(*catalog_bytes))
+        .map(|(name, bytes)| Step::DataCapacity {
+            database: name.to_string(),
+            bytes,
+            warn: bytes >= 9_000_000_000,
+        })
+        .collect()
+}
+
+/// The separate, explicitly requested post-cutover cleanup plan.
+pub fn catalog_cleanup(instance: &Instance, seen: &SeenData, ledger: &Ledger) -> Vec<Step> {
+    let name = crate::data_store::store_name(instance);
+    let catalog = datastore::catalog_name(&name);
+    let mut steps = capacity(
+        &name,
+        &seen.database_bytes,
+        Some(&catalog),
+        &seen.catalog_bytes,
+    );
+    let blocked = || Step::Blocked {
+        why: "Complete and verify the standalone Data catalog cutover before requesting cleanup."
+            .into(),
+    };
+    let (Some(database_id), Some(catalog_id)) = (&seen.database, &seen.catalog) else {
+        steps.push(blocked());
+        return steps;
+    };
+    if crate::data_store::inline(instance)
+        || !ledger.databases.contains(&name)
+        || !ledger.databases.contains(&catalog)
+        || !ledger.workers.iter().any(|(worker, _)| worker == &name)
+        || seen.bound_catalog.as_ref() != Some(catalog_id)
+        || !seen.applied.iter().any(|id| {
+            matches!(
+                id.as_str(),
+                pigeon_ingest::archive_delete::STATE_MIGRATION
+                    | pigeon_ingest::archive_delete::MIGRATION
+            )
+        })
+        || datastore::CATALOG_MIGRATIONS
+            .iter()
+            .any(|migration| !seen.catalog_applied.iter().any(|id| id == migration.id))
+    {
+        steps.push(blocked());
+        return steps;
+    }
+    let tables: Vec<_> = datastore::LEGACY_CATALOG_TABLES
+        .iter()
+        .filter(|name| seen.tables.iter().any(|table| table == **name))
+        .map(|name| name.to_string())
+        .collect();
+    steps.push(if tables.is_empty() {
+        Step::Ok {
+            what: "legacy catalog cleanup".into(),
+            name,
+        }
+    } else {
+        Step::DropLegacyCatalog {
+            database: name,
+            database_id: database_id.clone(),
+            catalog_id: catalog_id.clone(),
+            tables,
+        }
+    });
+    steps
+}
+
 /// Where the data Worker's builds are kept, in the platform's own account: one folder per
 /// digest, and `data-worker/current.json` naming the newest.
 pub const ARTIFACTS: &str = "pigeon-data-artifacts/data-worker/";
@@ -873,6 +1001,7 @@ pub struct WorkerBindings<'a> {
     pub instance: &'a str,
     pub bucket: &'a str,
     pub database_id: &'a str,
+    pub catalog_id: Option<&'a str>,
     pub data_key: &'a str,
     pub mail_import: bool,
     /// The backup bucket, its endpoint and region, with the Secrets Store holding its key.
@@ -887,6 +1016,9 @@ pub fn worker_metadata(main: &str, b: &WorkerBindings<'_>) -> serde_json::Value 
         json!({ "type": "plain_text", "name": "INSTANCE", "text": b.instance }),
         json!({ "type": "secret_text", "name": "DATA_KEY", "text": b.data_key }),
     ];
+    if let Some(id) = b.catalog_id {
+        bindings.push(json!({ "type": "d1", "name": "CATALOG", "id": id }));
+    }
     if b.mail_import {
         bindings.push(json!({
             "type": "plain_text", "name": "MAIL_IMPORT_INSTANCE", "text": b.instance,

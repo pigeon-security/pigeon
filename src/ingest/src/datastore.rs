@@ -278,6 +278,64 @@ CREATE INDEX IF NOT EXISTS deliveries_outcome ON email_deliveries (outcome, at)"
     },
 ];
 
+/// The authoritative schema applied to standalone Data's primary database.
+pub fn main_migrations(standalone: bool) -> impl Iterator<Item = &'static Migration> {
+    MIGRATIONS
+        .iter()
+        .filter(|migration| {
+            !matches!(
+                migration.id,
+                crate::browse::MIGRATION
+                    | crate::browse_run::MIGRATION
+                    | crate::archive_delete::MIGRATION
+            )
+        })
+        .chain(standalone.then_some(&ARCHIVE_STATE_MIGRATION))
+}
+
+const ARCHIVE_STATE_MIGRATION: Migration = Migration {
+    id: crate::archive_delete::STATE_MIGRATION,
+    sql: crate::archive_delete::STATE_SCHEMA,
+};
+
+/// The standalone Data catalog's independently recorded migrations.
+pub const CATALOG_MIGRATIONS: &[Migration] = &[
+    Migration {
+        id: crate::browse::MIGRATION,
+        sql: crate::browse::SCHEMA,
+    },
+    Migration {
+        id: crate::browse_run::MIGRATION,
+        sql: crate::browse_run::SCHEMA,
+    },
+    Migration {
+        id: crate::archive_delete::EVIDENCE_MIGRATION,
+        sql: crate::archive_delete::EVIDENCE_SCHEMA,
+    },
+];
+
+pub fn catalog_name(store: &str) -> String {
+    format!("{store}-catalog")
+}
+
+/// The derived tables that can be reclaimed from a pre-split primary database.
+/// This list also bounds the exact SQL the approved cleanup may run.
+pub const LEGACY_CATALOG_TABLES: &[&str] = &[
+    "browse_parts",
+    "browse_entries",
+    "browse_nodes",
+    "browse_sizes",
+    "browse_unique",
+    "browse_totals",
+    "browse_facets",
+    "browse_coverage",
+    "browse_run_parts",
+    "browse_run_entries",
+    "archive_delete_parts",
+    "archive_delete_archives",
+    "archive_delete_members",
+];
+
 /// The migration that makes ingest.md 13.4's dedupe index in the lite store, its tables prefixed
 /// `index_` (docs/plans/ingest-index-dry-run.md). The data Worker indexes manifest parts, and
 /// `head-many` answers from `index_blobs` first, only once it is applied.

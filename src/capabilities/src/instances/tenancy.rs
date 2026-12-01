@@ -374,6 +374,10 @@ pub fn resources(record: &Instance) -> Vec<Resource> {
         resources.insert(Resource::new(Kind::Worker, &data));
         resources.insert(Resource::new(Kind::Bucket, &data));
         resources.insert(Resource::new(Kind::Database, &data));
+        resources.insert(Resource::new(
+            Kind::Database,
+            &pigeon_ingest::datastore::catalog_name(&data),
+        ));
     }
     if record.shared_sites
         && let Some(audit) = crate::jobs_audit::configured_bucket(record)
@@ -1075,6 +1079,7 @@ fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
 pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String> {
     let has = |kind, id| proof.resources.contains(&Resource::new(kind, id));
     let data = pigeon_ingest::datastore::store_name(&proof.instance, false);
+    let catalog = pigeon_ingest::datastore::catalog_name(&data);
     let publisher_prefix = super::data_publisher::slot_prefix(&proof.instance);
     let publisher_slot = |slot: &str| {
         has(Kind::SecretPrefix, &publisher_prefix)
@@ -1112,10 +1117,21 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
         Step::CreateDatabase { name } | Step::Migrate { database: name, .. } => {
             has(Kind::Database, name)
         }
+        Step::DropLegacyCatalog {
+            database, tables, ..
+        } => {
+            database == &data
+                && has(Kind::Database, database)
+                && has(Kind::Database, &catalog)
+                && tables.iter().all(|table| {
+                    pigeon_ingest::datastore::LEGACY_CATALOG_TABLES.contains(&table.as_str())
+                })
+        }
         Step::UploadDataWorker {
             name,
             bucket,
             database,
+            catalog: catalog_binding,
             backup,
             mail_import,
             mail_import_audit,
@@ -1128,7 +1144,9 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
             has(Kind::Worker, name)
                 && *bucket == data
                 && has(Kind::Bucket, bucket)
+                && database == &data
                 && has(Kind::Database, database)
+                && catalog_binding.as_ref().is_none_or(|bound| bound == &catalog && has(Kind::Database, bound))
                 && backup.is_none()
                 && !*mail_import
                 && mail_import_audit.is_none()
@@ -1192,7 +1210,9 @@ fn permit_incumbent_step(
     let owns = |kind: Kind, id: &str| proof.resources.contains(&Resource::new(kind, id));
     let data_bucket = crate::data_store::store_name(record);
     let data = |name: &str| name == data_bucket && owns(Kind::Bucket, name);
+    let data_catalog = pigeon_ingest::datastore::catalog_name(&data_bucket);
     let db = |name: &str| name == data_bucket && owns(Kind::Database, name);
+    let catalog = |name: &str| name == data_catalog && owns(Kind::Database, name);
     let allowed = match step {
         Step::UploadWorker {
             name,
@@ -1219,6 +1239,7 @@ fn permit_incumbent_step(
             replaces,
             bucket,
             database,
+            catalog: catalog_binding,
             ingest_runtime,
             publisher,
             ..
@@ -1228,6 +1249,7 @@ fn permit_incumbent_step(
                 && owns(Kind::Worker, name)
                 && data(bucket)
                 && db(database)
+                && catalog_binding.as_deref().is_none_or(catalog)
                 && owner.runtime.is_none()
                 && ingest_runtime.is_none()
                 && publisher.as_ref().is_none_or(|publisher| {
@@ -1235,7 +1257,17 @@ fn permit_incumbent_step(
                 })
         }
         Step::EnableWorkersDev { name } => owns(Kind::Worker, name),
-        Step::Migrate { database, .. } | Step::WriteEmailConfig { database, .. } => db(database),
+        Step::Migrate { database, .. } => db(database) || catalog(database),
+        Step::WriteEmailConfig { database, .. } => db(database),
+        Step::DropLegacyCatalog {
+            database, tables, ..
+        } => {
+            db(database)
+                && catalog(&data_catalog)
+                && tables.iter().all(|table| {
+                    pigeon_ingest::datastore::LEGACY_CATALOG_TABLES.contains(&table.as_str())
+                })
+        }
         Step::SetMultipartLifecycle { bucket } => data(bucket),
         Step::ConfigureBackupConsumer {
             queue,

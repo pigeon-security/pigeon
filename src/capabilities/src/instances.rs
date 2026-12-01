@@ -858,6 +858,7 @@ impl Instances {
         cx: &Context<'_>,
         id: &str,
         browse_backfill: bool,
+        catalog_cleanup: bool,
     ) -> Result<(
         Instance,
         pigeon_core::Account,
@@ -929,25 +930,33 @@ impl Instances {
                 .map_err(tenancy::bad)?;
         }
         let caps = observe_capabilities(env, &account, &instance).await?;
-        let data = self.linked_data(cx, &account, &instance, &kept).await?;
+        let data = self
+            .linked_data(cx, &account, &instance, &kept, catalog_cleanup)
+            .await?;
         // A capability's own Worker first (M5), so the instance Worker can bind it; the data
         // store's bucket, D1 and own Worker before the instance Worker, which may run it inline,
         // and its mail after (docs/plans/linked-data.md, decision 7).
-        let mut steps = plan::capability_workers(&instance, &caps, &kept);
-        steps.extend(data.store);
-        steps.extend(plan::plan_with(
-            &instance,
-            &seen,
-            &kept,
-            owned.as_ref(),
-            data.inline.as_ref(),
-        ));
-        steps.extend(data.rest);
-        steps.extend(plan::capability_steps(&instance, &caps));
+        let mut steps = if catalog_cleanup {
+            data.store
+        } else {
+            let mut steps = plan::capability_workers(&instance, &caps, &kept);
+            steps.extend(data.store);
+            steps.extend(plan::plan_with(
+                &instance,
+                &seen,
+                &kept,
+                owned.as_ref(),
+                data.inline.as_ref(),
+            ));
+            steps.extend(data.rest);
+            steps.extend(plan::capability_steps(&instance, &caps));
+            steps
+        };
         // A shared account tenant's ingest, compute and publisher slots need the account's one
         // Secrets Store: the first reviewed apply that needs it creates it
         // (docs/plans/shared-tenant-ingest.md).
-        if instance.shared_sites
+        if !catalog_cleanup
+            && instance.shared_sites
             && tenancy::needs_store(&instance)
             && !steps
                 .iter()
@@ -999,7 +1008,13 @@ impl Instances {
         account: &pigeon_core::Account,
         instance: &Instance,
         kept: &plan::Ledger,
+        catalog_cleanup: bool,
     ) -> Result<data_plan::DataParts> {
+        if catalog_cleanup
+            && (!crate::data_store::enabled(instance) || crate::data_store::inline(instance))
+        {
+            return Err(bad("Catalog cleanup needs a standalone Data Worker."));
+        }
         if !crate::data_store::enabled(instance) {
             return Ok(data_plan::DataParts::default());
         }
@@ -1074,6 +1089,16 @@ impl Instances {
                         &e.to_string(),
                     ))
                 })?;
+        if catalog_cleanup {
+            let store = data_plan::catalog_cleanup(instance, &seen, kept);
+            if store.iter().any(plan::Step::changes) {
+                data_apply::verify_catalog_runtime(cx.env, instance).await?;
+            }
+            return Ok(data_plan::DataParts {
+                store,
+                ..Default::default()
+            });
+        }
         if data_mint::wanted(instance) && seen.bucket_exists && !crate::data_store::inline(instance)
         {
             let bucket = crate::data_store::store_name(instance);
@@ -1325,14 +1350,22 @@ impl Instances {
             .map(Value::as_bool)
             .unwrap_or(Some(false))
             .ok_or_else(|| bad("Data browse backfill must be true or false."))?;
-        if browse_backfill {
+        let catalog_cleanup = args
+            .get("data_catalog_cleanup")
+            .map(Value::as_bool)
+            .unwrap_or(Some(false))
+            .ok_or_else(|| bad("Data catalog cleanup must be true or false."))?;
+        if browse_backfill && catalog_cleanup {
+            return Err(bad("Request catalog cleanup and replay in separate plans."));
+        }
+        if browse_backfill || catalog_cleanup {
             crate::data_browse::require_backfill_owner(cx.env, person, id).await?;
         }
         let (instance, account_id, steps, digest) = match one(cx.env, id).await? {
             Some(home) if home.account == record::AccountRef::Home => {
-                if browse_backfill {
+                if browse_backfill || catalog_cleanup {
                     return Err(bad(
-                        "Catalog backfill currently uses a linked Data Worker's ingest runtime.",
+                        "Catalog replay and cleanup currently use a linked standalone Data Worker.",
                     ));
                 }
                 let h = &home;
@@ -1350,8 +1383,9 @@ impl Instances {
                 (home, cx.account.id.clone(), steps, digest)
             }
             _ => {
-                let (instance, account, steps, digest, _) =
-                    self.planned(cx, id, browse_backfill).await?;
+                let (instance, account, steps, digest, _) = self
+                    .planned(cx, id, browse_backfill, catalog_cleanup)
+                    .await?;
                 (instance, account.id, steps, digest)
             }
         };
@@ -1397,7 +1431,7 @@ impl Instances {
                 "summary": { "instance": id, "account_id": account_id,
                              "version": instance.version, "plan": lines,
                              "steps": kinds, "unchanged": unchanged },
-                "payload": { "steps": steps, "data_browse_backfill": browse_backfill },
+                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
             }),
@@ -1437,9 +1471,10 @@ impl Instances {
             .ok_or_else(|| bad(&format!("there is no plan approval {approval_id}")))?
             .to_string();
         let browse_backfill = got["payload"]["data_browse_backfill"] == true;
-        if browse_backfill {
+        let catalog_cleanup = got["payload"]["data_catalog_cleanup"] == true;
+        if browse_backfill || catalog_cleanup {
             let person = crate::users::person_of(caller)
-                .ok_or_else(|| bad("Catalog backfill needs an instance owner."))?;
+                .ok_or_else(|| bad("Catalog replay and cleanup need an instance owner."))?;
             crate::data_browse::require_backfill_owner(cx.env, person, &id).await?;
         }
         if let Some(home) = one(cx.env, &id)
@@ -1474,8 +1509,9 @@ impl Instances {
                 })
                 .await;
         }
-        let (instance, account, steps, digest, proof) =
-            self.planned(cx, &id, browse_backfill).await?;
+        let (instance, account, steps, digest, proof) = self
+            .planned(cx, &id, browse_backfill, catalog_cleanup)
+            .await?;
         if let Some(why) = data_plan::data_refusal(&instance, &steps, None) {
             return Err(bad(&format!(
                 "the plan does not run: {why}. Nothing was changed."
@@ -1532,6 +1568,18 @@ impl Instances {
         shared_token: Option<&str>,
     ) -> Result<Value> {
         use pigeon_core::{r2, workers};
+        if steps.iter().any(|step| {
+            matches!(
+                step,
+                plan::Step::DropLegacyCatalog { .. }
+                    | plan::Step::UploadDataWorker {
+                        catalog: Some(_),
+                        ..
+                    }
+            )
+        }) {
+            crate::jobs::require_ingest_quiescent(cx.env, instance, account).await?;
+        }
         let mut l = ledger(cx.env, id).await?;
         let mut done = Vec::new();
         // The data store's build, when a step uploads it (docs/plans/linked-data.md).
@@ -1877,6 +1925,7 @@ fn data_step(step: &plan::Step) -> bool {
         step,
         S::CreateDatabase { .. }
             | S::Migrate { .. }
+            | S::DropLegacyCatalog { .. }
             | S::UploadDataWorker { .. }
             | S::WriteEmailConfig { .. }
             | S::CreateQueue { .. }
@@ -2032,7 +2081,11 @@ impl Capability for Instances {
                               counts the steps already in place.",
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "data_browse_backfill": {"type":"boolean","description":"With the instance owner's approval, replay retained ingest manifests into the catalog in bounded slices."}, "instance": { "type": "string" } },
+                    "properties": {
+                        "data_browse_backfill": {"type":"boolean","description":"With the instance owner's approval, replay retained ingest manifests into the catalog in bounded slices."},
+                        "data_catalog_cleanup": {"type":"boolean","description":"After catalog cutover, separately review dropping the old derived tables from the main database."},
+                        "instance": { "type": "string" }
+                    },
                     "required": ["instance"]
                 }),
             },

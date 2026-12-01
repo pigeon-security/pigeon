@@ -823,6 +823,7 @@ fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
             (Kind::Worker, "dawn-data"),
             (Kind::Bucket, "dawn-data"),
             (Kind::Database, "dawn-data"),
+            (Kind::Database, "dawn-data-catalog"),
         ]
     );
 
@@ -856,21 +857,31 @@ fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
     let mut inventory = Group::new(account.clone());
     inventory.admit("dawn", inventory.revision).unwrap();
     let upload = json!({"step": "upload_data_worker", "name": "dawn-data",
-        "artifact": "a", "bucket": "dawn-data", "database": "dawn-data",
+        "artifact": "a", "bucket": "dawn-data", "database": "dawn-data", "catalog": "dawn-data-catalog",
         "module": "m", "replaces": false});
     let steps = vec![
         data_step(json!({"step": "create_bucket", "name": "dawn-data", "jurisdiction": null})),
         data_step(json!({"step": "create_database", "name": "dawn-data"})),
         data_step(json!({"step": "migrate", "database": "dawn-data", "migrations": ["0001"]})),
+        data_step(json!({"step": "create_database", "name": "dawn-data-catalog"})),
+        data_step(
+            json!({"step": "migrate", "database": "dawn-data-catalog", "migrations": ["0008"]}),
+        ),
         data_step(upload.clone()),
         data_step(json!({"step": "enable_workers_dev", "name": "dawn-data"})),
     ];
     let proof = inventory.prepare(&dawn, &steps).unwrap();
-    assert_eq!(proof.resources.len(), 3);
+    assert_eq!(proof.resources.len(), 4);
 
     // Writes outside the claims, or binding anything account-wide, are refused.
     for step in [
         json!({"step": "create_database", "name": "noisy-data"}),
+        json!({"step": "migrate", "database": "other-data-catalog", "migrations": ["0008"]}),
+        {
+            let mut u = upload.clone();
+            u["catalog"] = json!("other-data-catalog");
+            u
+        },
         json!({"step": "upload_data_worker", "name": "dawn-data", "artifact": "a",
                "bucket": "noisy-data", "database": "dawn-data", "module": "m", "replaces": false}),
         {

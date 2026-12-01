@@ -784,31 +784,16 @@ fn bucket_of(rec: &RunRecord) -> Option<Bucket> {
     })
 }
 
-/// The instance's ingest runs that reach `since` ([`reaches`]) with their facts; the run
-/// documents read for `wanted` (all the newest [`ENRICHED`] when `None`) and their shards.
-///
-/// The run records, the DigitalOcean runs and the linked account are read together; each
-/// record's managed facts, then the run documents, a few at a time
-/// ([`pigeon_core::fanout::READS`]): one Directory or R2 round trip each, which one after
-/// another took longer than the console waits for an instance with tens of runs.
-async fn ingest_runs(
-    cap: &Ingest,
+async fn registered_ingest(
     env: &Env,
-    record: &Instance,
-    wanted: Option<&str>,
+    instance: &str,
     since: Option<i64>,
-) -> Result<(Vec<(RunRecord, IngestFacts)>, Option<pigeon_core::Account>)> {
+) -> Result<Vec<(RunRecord, IngestFacts)>> {
     use pigeon_core::fanout::{READS, bounded};
-    if !record.capabilities.contains_key(ingest::NAME) {
-        return Ok((Vec::new(), None));
-    }
-    let id = record.id.as_str();
-    let (records, droplets, account) = futures_util::future::join3(
-        ingest::runs(env, id),
-        ingest::digitalocean::facts(env, id),
-        cap.linked_account(env, record),
-    )
-    .await;
+    let id = instance;
+    let (records, droplets) =
+        futures_util::future::join(ingest::runs(env, id), ingest::digitalocean::facts(env, id))
+            .await;
     let records: Vec<RunRecord> = records?
         .into_iter()
         .filter(|r| reaches(r.started_ms, since))
@@ -833,7 +818,72 @@ async fn ingest_runs(
             .into_iter()
             .filter(|(r, _)| reaches(r.started_ms, since)),
     );
-    let mut runs = dedupe(runs);
+    Ok(dedupe(runs))
+}
+
+/// Checks for active ingest immediately before maintenance writes. This reads
+/// producer records and status documents without reconciling or deleting compute.
+pub(crate) async fn require_ingest_quiescent(
+    env: &Env,
+    instance: &Instance,
+    account: &pigeon_core::Account,
+) -> Result<()> {
+    use pigeon_core::fanout::{READS, bounded};
+    let runs = registered_ingest(env, &instance.id, None).await?;
+    let now = worker::Date::now().as_millis() as i64;
+    let active = bounded(runs, READS, |(rec, mut facts)| async move {
+        if facts.terminal.is_none()
+            && !rec.vm_deleted
+            && let Some(bucket) = bucket_of(&rec)
+            && let Some(bytes) = r2::get(account, &bucket, &manifest::status_key(&rec.run)).await?
+        {
+            let status: Status = serde_json::from_slice(&bytes)?;
+            if status.run != rec.run {
+                return Err(Error::RustError(format!(
+                    "ingest status does not match run {}",
+                    rec.run
+                )));
+            }
+            facts.status = Some(status);
+        }
+        let state = from_ingest(&rec, &facts, now).state;
+        Ok::<_, Error>(state.active().then_some(rec.run))
+    })
+    .await;
+    for run in active {
+        if let Some(run) = run? {
+            return Err(Error::RustError(format!(
+                "Data catalog maintenance needs idle ingest. Run {run} is still active."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The instance's ingest runs that reach `since` ([`reaches`]) with their facts; the run
+/// documents read for `wanted` (all the newest [`ENRICHED`] when `None`) and their shards.
+///
+/// The run records, the DigitalOcean runs and the linked account are read together; each
+/// record's managed facts, then the run documents, a few at a time
+/// ([`pigeon_core::fanout::READS`]): one Directory or R2 round trip each, which one after
+/// another took longer than the console waits for an instance with tens of runs.
+async fn ingest_runs(
+    cap: &Ingest,
+    env: &Env,
+    record: &Instance,
+    wanted: Option<&str>,
+    since: Option<i64>,
+) -> Result<(Vec<(RunRecord, IngestFacts)>, Option<pigeon_core::Account>)> {
+    use pigeon_core::fanout::{READS, bounded};
+    if !record.capabilities.contains_key(ingest::NAME) {
+        return Ok((Vec::new(), None));
+    }
+    let (runs, account) = futures_util::future::join(
+        registered_ingest(env, &record.id, since),
+        cap.linked_account(env, record),
+    )
+    .await;
+    let mut runs = runs?;
     let account = account.ok();
     let Some(link) = account.as_ref() else {
         return Ok((runs, None));

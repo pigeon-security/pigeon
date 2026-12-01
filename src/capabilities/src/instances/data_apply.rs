@@ -181,41 +181,10 @@ pub async fn observe(
     seen.bucket_exists = get(token, &format!("/accounts/{a}/r2/buckets/{name}"))
         .await?
         .is_some();
-    let dbs = call(
-        token,
-        Method::Get,
-        &format!("/accounts/{a}/d1/database?name={name}"),
-        None,
-    )
-    .await?;
-    seen.database = dbs
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|d| d["name"].as_str() == Some(name.as_str()))
-        .and_then(|d| d["uuid"].as_str())
-        .map(str::to_string);
+    seen.database = find_database(token, a, &name).await?;
     if let Some(db) = &seen.database {
-        let tables = Statement {
-            sql: "SELECT name FROM sqlite_master WHERE type = 'table'".into(),
-            params: Vec::new(),
-        };
-        seen.tables = d1(token, a, db, &tables)
-            .await?
-            .iter()
-            .filter_map(|r| r["name"].as_str().map(str::to_string))
-            .collect();
-        if seen.tables.iter().any(|t| t == "migrations") {
-            let applied = Statement {
-                sql: "SELECT id FROM migrations".into(),
-                params: Vec::new(),
-            };
-            seen.applied = d1(token, a, db, &applied)
-                .await?
-                .iter()
-                .filter_map(|r| r["id"].as_str().map(str::to_string))
-                .collect();
-        }
+        seen.database_bytes = database_bytes(token, a, db).await;
+        (seen.tables, seen.applied) = database_inventory(token, a, db).await?;
         if seen.tables.iter().any(|t| t == "config") {
             seen.config_digest = d1(token, a, db, &datastore::config_query())
                 .await?
@@ -224,12 +193,20 @@ pub async fn observe(
                 .map(str::to_string);
         }
     }
-    seen.worker_exists = get(
-        token,
-        &format!("/accounts/{a}/workers/scripts/{name}/settings"),
-    )
-    .await?
-    .is_some();
+    if !crate::data_store::inline(instance) {
+        let catalog = datastore::catalog_name(&name);
+        seen.catalog = find_database(token, a, &catalog).await?;
+        if let Some(db) = &seen.catalog {
+            seen.catalog_bytes = database_bytes(token, a, db).await;
+            (_, seen.catalog_applied) = database_inventory(token, a, db).await?;
+        }
+    }
+    let settings = data_worker_settings(token, a, &name).await?;
+    seen.worker_exists = settings.is_some();
+    seen.bound_catalog = settings
+        .as_ref()
+        .and_then(catalog_binding)
+        .map(str::to_string);
     if seen.worker_exists && data_ingest_runtime::configured(instance).is_some() {
         seen.ingest_container = data_ingest_runtime::installed(token, a, &name).await?;
     }
@@ -471,7 +448,10 @@ pub async fn run(
 ) -> Result<Vec<String>> {
     let (t, acc) = (a.token, a.account_id);
     let name = crate::data_store::store_name(instance);
-    let mut database: Option<String> = None;
+    let catalog = datastore::catalog_name(&name);
+    let standalone = !crate::data_store::inline(instance);
+    let mut database = None;
+    let mut catalog_database = None;
     let mut done = Vec::new();
     for step in steps.iter().filter(|s| s.changes()) {
         let line = match step {
@@ -485,27 +465,58 @@ pub async fn run(
                 .await?;
                 format!("created bucket {name}")
             }
-            Step::CreateDatabase { name } => {
+            Step::CreateDatabase {
+                name: database_name,
+            } => {
+                let found = if database_name == &name {
+                    &mut database
+                } else if standalone && database_name == &catalog {
+                    &mut catalog_database
+                } else {
+                    return Err(bad("the approved database is outside this Data store"));
+                };
                 let made = call(
                     t,
                     Method::Post,
                     &format!("/accounts/{acc}/d1/database"),
-                    Some(&json!({ "name": name })),
+                    Some(&json!({ "name": database_name })),
                 )
                 .await?;
-                database = made["uuid"].as_str().map(str::to_string);
-                format!("created D1 database {name}")
+                *found = made["uuid"].as_str().map(str::to_string);
+                format!("created D1 database {database_name}")
             }
-            Step::Migrate { migrations, .. } => {
-                let db = database_id(t, acc, &name, &mut database).await?;
+            Step::Migrate {
+                database: database_name,
+                migrations,
+            } => {
+                let (found, available): (_, Vec<_>) = if database_name == &name {
+                    (
+                        &mut database,
+                        datastore::main_migrations(standalone).collect(),
+                    )
+                } else if standalone && database_name == &catalog {
+                    (
+                        &mut catalog_database,
+                        datastore::CATALOG_MIGRATIONS.iter().collect(),
+                    )
+                } else {
+                    return Err(bad("the approved migration is outside this Data store"));
+                };
+                if migrations
+                    .iter()
+                    .any(|id| !available.iter().any(|m| m.id == id))
+                {
+                    return Err(bad("the approved migration is for another database"));
+                }
+                let db = database_id(t, acc, database_name, found).await?;
                 let create = Statement {
                     sql: datastore::MIGRATIONS_TABLE.into(),
                     params: Vec::new(),
                 };
                 d1(t, acc, &db, &create).await?;
                 let at = now();
-                for m in datastore::MIGRATIONS
-                    .iter()
+                for m in available
+                    .into_iter()
                     .filter(|m| migrations.iter().any(|id| id == m.id))
                 {
                     for (position, s) in datastore::migration_statements(m, &at)
@@ -523,9 +534,56 @@ pub async fn run(
                 }
                 format!("applied migrations {}", migrations.join(", "))
             }
+            Step::DropLegacyCatalog {
+                database: database_name,
+                database_id: db,
+                catalog_id,
+                tables,
+            } => {
+                if !standalone
+                    || database_name != &name
+                    || tables.is_empty()
+                    || tables
+                        .iter()
+                        .any(|table| !datastore::LEGACY_CATALOG_TABLES.contains(&table.as_str()))
+                    || !ledger.databases.contains(&name)
+                    || !ledger.databases.contains(&catalog)
+                    || find_database(t, acc, &name).await?.as_ref() != Some(db)
+                    || find_database(t, acc, &catalog).await?.as_ref() != Some(catalog_id)
+                    || data_worker_settings(t, acc, &name)
+                        .await?
+                        .as_ref()
+                        .and_then(catalog_binding)
+                        != Some(catalog_id.as_str())
+                {
+                    return Err(bad(
+                        "the approved catalog cleanup is outside the current cutover",
+                    ));
+                }
+                verify_catalog_runtime(a.env, instance).await?;
+                for table in tables {
+                    d1(
+                        t,
+                        acc,
+                        db,
+                        &Statement {
+                            sql: format!("DROP TABLE IF EXISTS {table}"),
+                            params: Vec::new(),
+                        },
+                    )
+                    .await
+                    .map_err(|error| bad(format!("dropping derived table {table}: {error}")))?;
+                }
+                format!(
+                    "dropped {} derived tables, rebuildable from retained manifests",
+                    tables.len()
+                )
+            }
             Step::UploadDataWorker {
                 name,
                 artifact,
+                database: database_name,
+                catalog: catalog_name,
                 backup,
                 mail_import,
                 mail_import_audit,
@@ -547,7 +605,18 @@ pub async fn run(
                     .built
                     .filter(|b| &b.digest == artifact)
                     .ok_or_else(|| bad("the approved build is no longer the newest: plan again"))?;
-                let db = database_id(t, acc, name, &mut database).await?;
+                if name != database_name || catalog_name.as_deref() != Some(catalog.as_str()) {
+                    return Err(bad(
+                        "the approved Data Worker database bindings changed: plan again",
+                    ));
+                }
+                let db = database_id(t, acc, database_name, &mut database).await?;
+                let catalog_id = database_id(t, acc, &catalog, &mut catalog_database).await?;
+                if db == catalog_id {
+                    return Err(bad(
+                        "the Data Worker needs separate main and catalog databases",
+                    ));
+                }
                 if ingest_runtime.as_ref() != data_ingest_runtime::configured(instance) {
                     return Err(bad(
                         "the approved Backblaze container changed, so the Data Worker needs a new plan",
@@ -582,6 +651,7 @@ pub async fn run(
                     built,
                     &db,
                     UploadOptions {
+                        catalog_id: &catalog_id,
                         backup: backup.is_some(),
                         ingest_runtime: ingest_runtime.as_ref(),
                         publisher: publisher.as_ref(),
@@ -855,6 +925,14 @@ pub(crate) async fn database_id(
     if let Some(id) = made {
         return Ok(id.clone());
     }
+    let id = find_database(t, acc, name)
+        .await?
+        .ok_or_else(|| bad(format!("D1 database {name} is not there")))?;
+    *made = Some(id.clone());
+    Ok(id)
+}
+
+async fn find_database(t: &str, acc: &str, name: &str) -> Result<Option<String>> {
     let dbs = call(
         t,
         Method::Get,
@@ -862,16 +940,81 @@ pub(crate) async fn database_id(
         None,
     )
     .await?;
-    let id = dbs
+    Ok(dbs
         .as_array()
         .into_iter()
         .flatten()
         .find(|d| d["name"].as_str() == Some(name))
         .and_then(|d| d["uuid"].as_str())
-        .ok_or_else(|| bad(format!("D1 database {name} is not there")))?
-        .to_string();
-    *made = Some(id.clone());
-    Ok(id)
+        .map(str::to_string))
+}
+
+async fn database_bytes(t: &str, acc: &str, id: &str) -> Option<u64> {
+    get(t, &format!("/accounts/{acc}/d1/database/{id}"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|db| db["file_size"].as_u64())
+}
+
+async fn database_inventory(t: &str, acc: &str, id: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let tables = d1(
+        t,
+        acc,
+        id,
+        &Statement {
+            sql: "SELECT name FROM sqlite_master WHERE type = 'table'".into(),
+            params: Vec::new(),
+        },
+    )
+    .await?
+    .iter()
+    .filter_map(|r| r["name"].as_str().map(str::to_string))
+    .collect::<Vec<_>>();
+    let applied = if tables.iter().any(|t| t == "migrations") {
+        d1(
+            t,
+            acc,
+            id,
+            &Statement {
+                sql: "SELECT id FROM migrations".into(),
+                params: Vec::new(),
+            },
+        )
+        .await?
+        .iter()
+        .filter_map(|r| r["id"].as_str().map(str::to_string))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((tables, applied))
+}
+
+async fn data_worker_settings(t: &str, acc: &str, name: &str) -> Result<Option<Value>> {
+    get(
+        t,
+        &format!("/accounts/{acc}/workers/scripts/{name}/settings"),
+    )
+    .await
+}
+
+fn catalog_binding(settings: &Value) -> Option<&str> {
+    let binding = settings["bindings"]
+        .as_array()?
+        .iter()
+        .find(|b| b["name"] == "CATALOG" && b["type"] == "d1")?;
+    binding["id"].as_str()
+}
+
+pub(crate) async fn verify_catalog_runtime(env: &Env, instance: &Instance) -> Result<()> {
+    let sizes = crate::data_store::database_sizes(env, instance).await?;
+    if sizes["catalog"]["bytes"].as_u64().is_none() {
+        return Err(bad(
+            "the deployed Data Worker did not confirm its catalog database; verify cutover before cleanup",
+        ));
+    }
+    Ok(())
 }
 
 /// The modules of `built`, read from the platform's own account and checked against its
@@ -1019,6 +1162,7 @@ pub async fn upload_inline(i: &Inline<'_>) -> Result<()> {
             instance: &i.instance.id,
             bucket: &i.data.bucket,
             database_id: &db,
+            catalog_id: None,
             data_key: &key,
             backup: backup
                 .zip(secrets_store.as_deref())
@@ -1073,6 +1217,7 @@ const INLINE_MAIN: &str = "worker.js";
 const INLINE_SITE: &str = "site.js";
 
 struct UploadOptions<'a> {
+    catalog_id: &'a str,
     backup: bool,
     ingest_runtime: Option<&'a pigeon_ingest::container_job::Runtime>,
     publisher: Option<&'a super::data_publisher::Publisher>,
@@ -1093,6 +1238,7 @@ async fn upload(
     options: UploadOptions<'_>,
 ) -> Result<()> {
     let UploadOptions {
+        catalog_id,
         backup,
         ingest_runtime,
         publisher,
@@ -1123,6 +1269,7 @@ async fn upload(
         instance: &instance.id,
         bucket: name,
         database_id,
+        catalog_id: Some(catalog_id),
         data_key: &key,
         mail_import: crate::data_store::mail_import_enabled(instance),
         backup: settings

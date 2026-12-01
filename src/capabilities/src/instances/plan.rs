@@ -248,6 +248,19 @@ pub enum Step {
         database: String,
         migrations: Vec<String>,
     },
+    /// Reclaim an exact reviewed set of legacy derived tables after catalog cutover.
+    DropLegacyCatalog {
+        database: String,
+        database_id: String,
+        catalog_id: String,
+        tables: Vec<String>,
+    },
+    /// Live capacity display. Its measurements can change while an approval waits.
+    DataCapacity {
+        database: String,
+        bytes: u64,
+        warn: bool,
+    },
     /// Upload the data Worker from its build artifact (`artifact`, its digest) with its
     /// bindings, then turn on its workers.dev address; `module` is the digest of both, which
     /// the ledger keeps.
@@ -256,6 +269,8 @@ pub enum Step {
         artifact: String,
         bucket: String,
         database: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -419,6 +434,7 @@ impl Step {
                 | Step::CreateSecretsStore { .. }
                 | Step::CreateDatabase { .. }
                 | Step::Migrate { .. }
+                | Step::DropLegacyCatalog { .. }
                 | Step::UploadDataWorker { .. }
                 | Step::WriteEmailConfig { .. }
                 | Step::CreateQueue { .. }
@@ -460,7 +476,7 @@ impl Step {
         match self {
             s if s.stops() => "stop",
             Step::Ok { .. } => "unchanged",
-            Step::Pending { .. } | Step::Keep { .. } => "notice",
+            Step::Pending { .. } | Step::Keep { .. } | Step::DataCapacity { .. } => "notice",
             _ => "change",
         }
     }
@@ -1357,7 +1373,7 @@ pub fn digest(instance: &Instance, account_id: &str, steps: &[Step]) -> String {
             "instance": instance.id,
             "version": instance.version,
             "account_id": account_id,
-            "steps": steps,
+            "steps": steps.iter().filter(|s| !matches!(s, Step::DataCapacity { .. })).collect::<Vec<_>>(),
         })
         .to_string(),
     )
@@ -1576,11 +1592,20 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 "apply migrations {} to D1 database {database}",
                 migrations.join(", ")
             )),
+            Step::DropLegacyCatalog { database, tables, .. } => json!(format!(
+                "drop {} derived tables from D1 {database}, rebuildable from retained manifests: {}",
+                tables.len(), tables.join(", ")
+            )),
+            Step::DataCapacity { database, bytes, warn } => json!(format!(
+                "D1 {database} uses {bytes} bytes{}",
+                if *warn { " and is above the 9 GB capacity watermark" } else { "" }
+            )),
             Step::UploadDataWorker {
                 name,
                 artifact,
                 bucket,
                 database,
+                catalog,
                 backup,
                 ingest_runtime,
                 mail_import,
@@ -1589,8 +1614,9 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 replaces,
                 ..
             } => json!(format!(
-                "{} data Worker {name} from build {artifact}, reading bucket {bucket} as DATA and                  D1 {database} as DB{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests",
+                "{} data Worker {name} from build {artifact}, reading bucket {bucket} as DATA and                  D1 {database} as DB{}{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests",
                 if *replaces { "update" } else { "upload" },
+                catalog.as_deref().map(|d| format!(" and D1 {d} as CATALOG")).unwrap_or_default(),
                 backup
                     .as_deref()
                     .map(|b| format!(", copying new objects to B2 bucket {b}"))

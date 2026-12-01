@@ -4612,6 +4612,106 @@ mod email {
         }
     }
 
+    #[test]
+    fn catalog_split_reclaims_only_derived_tables_after_verified_cutover() {
+        use pigeon_capabilities::instances::{
+            data_plan::{SeenData, catalog_cleanup, data_steps},
+            plan::{Ledger, Step, describe, digest},
+        };
+        use pigeon_ingest::datastore;
+
+        let instance = pigeon_record(json!({}));
+        let primary = "pigeon-data";
+        let catalog = "pigeon-data-catalog";
+        let legacy = SeenData {
+            bucket_exists: true,
+            database: Some("main-id".into()),
+            database_bytes: Some(10_000_000_000),
+            tables: datastore::LEGACY_CATALOG_TABLES
+                .iter()
+                .map(|table| table.to_string())
+                .chain(
+                    [
+                        "index_blobs",
+                        "archive_deletions",
+                        "archive_delete_jobs",
+                        "archive_delete_audit",
+                        "items",
+                    ]
+                    .into_iter()
+                    .map(str::to_string),
+                )
+                .collect(),
+            applied: datastore::MIGRATIONS
+                .iter()
+                .map(|m| m.id.to_string())
+                .collect(),
+            worker_exists: true,
+            artifact: Some("new-artifact".into()),
+            ..Default::default()
+        };
+        let mut ledger = Ledger {
+            buckets: vec![primary.into()],
+            databases: vec![primary.into()],
+            workers: vec![(primary.into(), "old-module".into())],
+            ..Default::default()
+        };
+        let steps = data_steps(&instance, &legacy, &ledger, None);
+        assert!(steps.iter().any(|step| matches!(step,
+            Step::Migrate { database, .. } if database == catalog)));
+        assert!(!steps.iter().any(|step| matches!(step,
+            Step::Migrate { database, .. } if database == primary)));
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, Step::DropLegacyCatalog { .. }))
+        );
+        assert!(
+            catalog_cleanup(&instance, &legacy, &ledger)
+                .iter()
+                .any(Step::stops)
+        );
+
+        ledger.databases.push(catalog.into());
+        let mut cutover = SeenData {
+            catalog: Some("catalog-id".into()),
+            catalog_applied: datastore::CATALOG_MIGRATIONS
+                .iter()
+                .map(|m| m.id.to_string())
+                .collect(),
+            ..legacy
+        };
+        assert!(
+            catalog_cleanup(&instance, &cutover, &ledger)
+                .iter()
+                .any(Step::stops)
+        );
+        cutover.bound_catalog = cutover.catalog.clone();
+        let cleanup = catalog_cleanup(&instance, &cutover, &ledger);
+        let [
+            Step::DataCapacity { warn: true, .. },
+            Step::DropLegacyCatalog {
+                database, tables, ..
+            },
+        ] = cleanup.as_slice()
+        else {
+            panic!("{cleanup:?}");
+        };
+        assert_eq!(database, primary);
+        assert_eq!(tables, datastore::LEGACY_CATALOG_TABLES);
+        assert!(
+            describe(&cleanup)
+                .iter()
+                .any(|line| line.as_str().unwrap().contains("drop 13 derived tables"))
+        );
+        cutover.database_bytes = Some(9_999_900_000);
+        let same = catalog_cleanup(&instance, &cutover, &ledger);
+        assert_eq!(
+            digest(&instance, "account", &cleanup),
+            digest(&instance, "account", &same)
+        );
+    }
+
     /// The data store's and email's plan steps: the dry run reads the zone first. With no MX the
     /// plan makes everything and routes the catch-all; a live foreign MX stops it; old Fastmail and
     /// Proton records are listed one by one as stale, to replace, and nothing not shown is touched;
@@ -4659,6 +4759,8 @@ mod email {
                 "bucket",
                 "database",
                 "migrate",
+                "database",
+                "migrate",
                 "worker",
                 "pending",
                 "config",
@@ -4669,15 +4771,17 @@ mod email {
             ]
         );
         assert!(steps.iter().all(|s| !s.stops()));
-        assert!(matches!(&steps[3], Step::UploadDataWorker { name, .. } if name == "pigeon-data"));
         assert!(
-            matches!(&steps[7], Step::SetCatchAll { worker, zone, .. } if worker == "pigeon-data" && zone == "pigeon.dev")
+            matches!(&steps[5], Step::UploadDataWorker { name, catalog: Some(catalog), .. } if name == "pigeon-data" && catalog == "pigeon-data-catalog")
+        );
+        assert!(
+            matches!(&steps[9], Step::SetCatchAll { worker, zone, .. } if worker == "pigeon-data" && zone == "pigeon.dev")
         );
         assert!(data_refusal(&r, &steps, Some(&owned)).is_none());
         let lines = describe(&steps);
-        assert!(lines[4].as_str().unwrap().contains("B2 backup"));
+        assert!(lines[6].as_str().unwrap().contains("B2 backup"));
         assert!(
-            lines[9]
+            lines[11]
                 .as_str()
                 .unwrap()
                 .starts_with("pending: forward destination person@example.com")
@@ -4796,9 +4900,9 @@ mod email {
         for s in &first {
             record(&mut ledger, s);
         }
-        assert_eq!(ledger.databases, ["pigeon-data"]);
+        assert_eq!(ledger.databases, ["pigeon-data", "pigeon-data-catalog"]);
         assert_eq!(ledger.email_zones, ["pigeon.dev"]);
-        let module = match &first[3] {
+        let module = match &first[5] {
             Step::UploadDataWorker { module, .. } => module.clone(),
             _ => unreachable!(),
         };
@@ -4806,14 +4910,19 @@ mod email {
         let done = SeenData {
             bucket_exists: true,
             database: Some("db1".into()),
+            catalog: Some("catalog-id".into()),
+            bound_catalog: Some("catalog-id".into()),
+            catalog_applied: datastore::CATALOG_MIGRATIONS
+                .iter()
+                .map(|m| m.id.to_string())
+                .collect(),
             tables: vec![
                 "items".into(),
                 "sightings".into(),
                 "emails".into(),
                 "migrations".into(),
             ],
-            applied: datastore::MIGRATIONS
-                .iter()
+            applied: datastore::main_migrations(true)
                 .map(|m| m.id.to_string())
                 .collect(),
             worker_exists: true,
@@ -4963,6 +5072,7 @@ mod email {
                 instance: "pigeon.dev",
                 bucket: "pigeon-data",
                 database_id: "db1",
+                catalog_id: Some("catalog-id"),
                 data_key: "k",
                 mail_import: true,
                 backup: Some((&b, "store1", "DATA_B2_PIGEON_DATA")),
@@ -4981,14 +5091,16 @@ mod email {
                 "DB",
                 "INSTANCE",
                 "DATA_KEY",
+                "CATALOG",
                 "MAIL_IMPORT_INSTANCE",
                 "MAIL_IMPORT_KEY",
                 "BACKUP",
                 "B2_KEYS"
             ]
         );
-        assert_eq!(meta["bindings"][4]["text"], "pigeon.dev");
-        assert_eq!(meta["bindings"][5]["type"], "inherit");
+        assert_eq!(meta["bindings"][4]["id"], "catalog-id");
+        assert_eq!(meta["bindings"][5]["text"], "pigeon.dev");
+        assert_eq!(meta["bindings"][6]["type"], "inherit");
         let parts = vec![
             (
                 "shim.mjs".to_string(),

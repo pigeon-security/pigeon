@@ -1878,6 +1878,8 @@ fn linked_data_ingest_plan_retries_attachment_without_losing_worker_ownership() 
         .unwrap();
     record(&mut ledger, upload);
     seen.worker_exists = true;
+    seen.catalog = Some("catalog-id".into());
+    seen.bound_catalog = seen.catalog.clone();
     let upload_needed = |seen: &SeenData| {
         data_steps(&instance, seen, &ledger, None)
             .iter()
@@ -1983,6 +1985,8 @@ fn data_multipart_publisher_is_opt_in_and_pinned_to_worker_upload() {
     )).unwrap();
     record(&mut ledger, upload);
     seen.worker_exists = true;
+    seen.catalog = Some("catalog-id".into());
+    seen.bound_catalog = seen.catalog.clone();
     assert!(
         !data_steps(&instance, &seen, &ledger, None)
             .iter()
