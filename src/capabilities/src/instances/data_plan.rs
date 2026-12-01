@@ -866,7 +866,7 @@ fn capacity(
         .map(|(name, bytes)| Step::DataCapacity {
             database: name.to_string(),
             bytes,
-            warn: bytes >= 9_000_000_000,
+            warn: bytes >= datastore::DATABASE_WATERMARK_BYTES,
         })
         .collect()
 }

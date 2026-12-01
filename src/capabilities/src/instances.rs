@@ -1517,6 +1517,16 @@ impl Instances {
                 "the plan does not run: {why}. Nothing was changed."
             )));
         }
+        let catalog_maintenance = steps.iter().any(|step| {
+            matches!(
+                step,
+                plan::Step::DropLegacyCatalog { .. }
+                    | plan::Step::UploadDataWorker {
+                        catalog: Some(_),
+                        ..
+                    }
+            )
+        });
         let Some(proof) = proof else {
             return tenancy::conversion::dedicated_write(
                 cx.env,
@@ -1524,13 +1534,15 @@ impl Instances {
                 &account.id,
                 Some(instance.version),
                 async {
+                    if catalog_maintenance {
+                        crate::jobs::require_ingest_quiescent(cx.env, &instance, &account).await?;
+                    }
                     take(cx, approval_id, &digest, &caller.user.id).await?;
                     self.run(cx, &id, &instance, &account, &steps, None).await
                 },
             )
             .await;
         };
-        take(cx, approval_id, &digest, &caller.user.id).await?;
         let token = pigeon_core::webauthn::random()?;
         tenancy::success(
             directory(
@@ -1540,9 +1552,15 @@ impl Instances {
             )
             .await?,
         )?;
-        let outcome = self
-            .run(cx, &id, &instance, &account, &steps, Some(&token))
-            .await;
+        let outcome = async {
+            if catalog_maintenance {
+                crate::jobs::require_ingest_quiescent(cx.env, &instance, &account).await?;
+            }
+            take(cx, approval_id, &digest, &caller.user.id).await?;
+            self.run(cx, &id, &instance, &account, &steps, Some(&token))
+                .await
+        }
+        .await;
         let released = directory(
             cx.env,
             "cf.tenancy.finish",
@@ -1568,18 +1586,6 @@ impl Instances {
         shared_token: Option<&str>,
     ) -> Result<Value> {
         use pigeon_core::{r2, workers};
-        if steps.iter().any(|step| {
-            matches!(
-                step,
-                plan::Step::DropLegacyCatalog { .. }
-                    | plan::Step::UploadDataWorker {
-                        catalog: Some(_),
-                        ..
-                    }
-            )
-        }) {
-            crate::jobs::require_ingest_quiescent(cx.env, instance, account).await?;
-        }
         let mut l = ledger(cx.env, id).await?;
         let mut done = Vec::new();
         // The data store's build, when a step uploads it (docs/plans/linked-data.md).
