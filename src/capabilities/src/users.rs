@@ -1781,6 +1781,17 @@ impl Directory {
                 {
                     return Ok(json!(false));
                 }
+                // In a shared account, only a slot of this instance's own namespace.
+                let group = self.linked_group(account, t)?;
+                let slot = pin.binding(instance).unwrap_or_default();
+                if (record.shared_sites || group.is_some())
+                    && !group.is_some_and(|group| {
+                        group.permits_secret(&record, &slot)
+                            && group.store_id().is_none_or(|id| id == store)
+                    })
+                {
+                    return Ok(json!(false));
+                }
                 let key = compute::registry_key(instance);
                 let mut registry = self
                     .setting_value(&key, t)?
@@ -1956,7 +1967,36 @@ impl Directory {
                 json!(true)
             }
             "cf.tenancy.reserve_stage" => self.reserve_sites_stage(a, t)?,
-            "cf.tenancy.reserve" | "cf.tenancy.finish" | "cf.tenancy.domain" => {
+            "cf.tenancy.jobs_audit" => {
+                use crate::instances::{self, tenancy};
+                let key = tenancy::key(s("account"));
+                let Some(raw) = self.setting_value(&key, t)? else {
+                    return Ok(json!(false));
+                };
+                let mut group: tenancy::Group = serde_json::from_str(&raw)?;
+                let Some(raw) = self.setting_value(&instances::key(s("instance")), t)? else {
+                    return Ok(json!(false));
+                };
+                let record: instances::record::Instance = serde_json::from_str(&raw)?;
+                if a["version"].as_u64() != Some(record.version)
+                    || tenancy::linked_id(&record) != Some(group.account_id.as_str())
+                {
+                    return Ok(json!(
+                        "The approved instance changed. Review Jobs setup again."
+                    ));
+                }
+                if let Err(reason) = group.claim_jobs_audit(&record, s("bucket")) {
+                    return Ok(json!(reason));
+                }
+                self.setting_keep(
+                    &key,
+                    &tenancy::value(&group)?,
+                    t.saturating_add(instances::KEPT_MS),
+                )?;
+                json!(true)
+            }
+            "cf.tenancy.reserve" | "cf.tenancy.finish" | "cf.tenancy.domain"
+            | "cf.tenancy.store" | "cf.tenancy.token" => {
                 use crate::instances::{self, tenancy};
                 let proof: Option<tenancy::Proof> = if op == "cf.tenancy.reserve" {
                     Some(serde_json::from_value(a["proof"].clone())?)
@@ -1997,6 +2037,14 @@ impl Directory {
                         s("hostname"),
                         s("provider_id"),
                     ) {
+                        return Ok(json!(false));
+                    }
+                } else if op == "cf.tenancy.store" {
+                    if !group.record_store(s("instance"), s("token"), s("store")) {
+                        return Ok(json!(false));
+                    }
+                } else if op == "cf.tenancy.token" {
+                    if !group.record_token(s("instance"), s("token"), s("id")) {
                         return Ok(json!(false));
                     }
                 } else if !group.finish(s("token")) {
@@ -2054,11 +2102,10 @@ impl Directory {
                                 "The shared Sites account is in use or requires explicit tenancy.",
                             ));
                         }
-                        if tenancy::resources(&next).iter().any(|resource| {
-                            group
-                                .owner(resource)
-                                .is_some_and(|claim| claim.owner != next.id)
-                        }) {
+                        if tenancy::resources(&next)
+                            .iter()
+                            .any(|resource| group.conflict(&next.id, resource).is_some())
+                        {
                             return Err(bad(
                                 "A shared Sites resource belongs to a sibling instance.",
                             ));
@@ -2092,7 +2139,25 @@ impl Directory {
                     } else {
                         false
                     };
-                    if record.shared_sites || incumbent {
+                    // A tenant saves Jobs only once its own audit bucket is reserved to it
+                    // (`cf.tenancy.jobs_audit`); the incumbent's footprint stays as approved.
+                    let next: instances::record::Instance = serde_json::from_str(s("record"))?;
+                    let reserved = record.shared_sites
+                        && next.shared_sites
+                        && next.account == record.account
+                        && instances::tenancy::profile_problem(&next).is_none()
+                        && match (
+                            instances::tenancy::linked_id(record),
+                            crate::jobs_audit::configured_bucket(&next),
+                        ) {
+                            (Some(account), Some(bucket)) => {
+                                self.linked_group(account, t)?.is_some_and(|group| {
+                                    group.jobs_audit_claim(record, bucket) == Ok(true)
+                                })
+                            }
+                            _ => false,
+                        };
+                    if incumbent || (record.shared_sites && !reserved) {
                         return Err(bad(
                             "New Jobs configuration is outside the approved shared account footprint.",
                         ));

@@ -457,7 +457,9 @@ pub fn data_parts(
             !crate::data_store::inline(instance)
                 || !matches!(
                     m.id,
-                    pigeon_ingest::browse::MIGRATION | pigeon_ingest::browse_run::MIGRATION
+                    pigeon_ingest::browse::MIGRATION
+                        | pigeon_ingest::browse_run::MIGRATION
+                        | pigeon_ingest::archive_delete::MIGRATION
                 )
         })
         .map(|m| m.id.to_string())
@@ -673,6 +675,11 @@ pub fn data_parts(
                     Some(store) => Step::MintPublisherToken {
                         bucket: name.clone(),
                         store: store.clone(),
+                    },
+                    // A shared account tenant's plan creates the account's one store
+                    // (docs/plans/shared-tenant-ingest.md); the next plan mints into it.
+                    None if instance.shared_sites => Step::CreateSecretsStore {
+                        name: crate::secrets::LINKED_STORE.into(),
                     },
                     None => Step::Blocked {
                         why: "Set up the linked instance's Secrets Store for the minted \

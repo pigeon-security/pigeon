@@ -14,11 +14,14 @@ anything is planned.
 
 `tenancy::profile_problem` accepts a `shared_sites` record when:
 
-- its capabilities are only `data` and `mcp-federation`;
+- its capabilities are only `data` and `mcp-federation` (and, since
+  [shared-tenant-ingest.md](shared-tenant-ingest.md), `jobs`, `cloud`, `digitalocean` and
+  `data-ingest`);
 - it names a Worker and at least one site, or neither (then no redirects either);
-- its Data store, if any, runs in its own Worker (`{instance}-data`), with no backup, multipart
-  publisher or mint, external read, email domain or addresses, ingest connections, ingest
-  Container runtime or Jobs audit bucket.
+- its Data store, if any, runs in its own Worker (`{instance}-data`), with no backup, hand-made
+  multipart publisher, external read, email domain or addresses, or ingest Container runtime
+  (the minted publisher, DigitalOcean ingest and Jobs are
+  [shared-tenant-ingest.md](shared-tenant-ingest.md)).
 
 `tenancy::resources` reserves the store's Worker, R2 bucket and D1 database, all named
 `{instance}-data`, beside any Sites resources. `tenancy::permit_step` lets a tenant's plan
@@ -31,13 +34,13 @@ pigeon did not create as a conflict, and the account reservation refuses a name 
 
 ## Not yet
 
-These need the account's single Secrets Store, a zone, a Container application or an
-account-wide token, so they wait for their own step:
+Jobs, DigitalOcean ingest and the minted multipart publisher are built in
+[shared-tenant-ingest.md](shared-tenant-ingest.md). Still refused for a tenant:
 
-- **Ingest.** DigitalOcean and Backblaze connections and their credential slots, the Backblaze
-  Container runtime and the multipart publisher all live in the account's Secrets Store or
-  registry. A tenant needs slots namespaced to it and a rule that its plan touches only its own.
-- **Backup** (queues and a B2 key slot), **email** (a zone's Email Routing) and **Jobs**.
+- **Backblaze and Scaleway ingest**: the Backblaze Container runtime (a Container application)
+  and the Scaleway compute registry.
+- **Backup** (queues and a B2 key slot), **email** (a zone's Email Routing), historical mail
+  import, external read, a hand-made multipart publisher and the general Secrets capability.
 
 ## Steps for a tenant
 

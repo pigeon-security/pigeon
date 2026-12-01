@@ -834,7 +834,7 @@ fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
     for (data, why) in [
         (json!({"placement": "inline"}), "own Worker"),
         (
-            json!({"placement": "own_worker", "multipart_mint": true}),
+            json!({"placement": "own_worker", "multipart_publisher": "a".repeat(64)}),
             "no backup",
         ),
         (
@@ -913,5 +913,465 @@ fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
         resources(&other)
             .iter()
             .all(|r| !resources(&dawn).contains(r))
+    );
+}
+
+/// A shared account tenant with Jobs and DigitalOcean ingest (docs/plans/shared-tenant-ingest.md):
+/// the Data store in its own Worker, a minted multipart publisher, one Spaces connection staged
+/// in the account's Secrets Store, and DigitalOcean compute, all in `team`.
+fn ingest_tenant(id: &str, account: &str, team: &str) -> Instance {
+    serde_json::from_value(json!({
+        "id": id,
+        "title": id,
+        "account": {"kind": "linked", "account_id": account},
+        "shared_sites": true,
+        "data": {
+            "placement": "own_worker",
+            "multipart_mint": true,
+            "ingest": {
+                "connections": {"spaces": {
+                    "provider": "digitalocean", "region": "tor1", "bucket": "source-bucket",
+                    "prefix": "canary/"}},
+                "source_generations": {"spaces": "g".repeat(43)},
+            },
+        },
+        "cloud": {
+            "gateway": {"placement": "inline"},
+            "digitalocean": {"team_id": team, "droplet_health": true,
+                "spaces": {"region": "tor1", "bucket": "source-bucket"}},
+        },
+        "jobs": {"audit_bucket": format!("{id}-jobs-audit")},
+        "instance": {"mcp-federation": {"federation": [{
+            "peer": "pigeon.dev", "person": "p-7f3a2c", "all_apps": true,
+            "tools": ["digitalocean_droplet_status", "digitalocean_droplet_jobs",
+                      "digitalocean_droplet_job"]}]}},
+        "version": 1
+    }))
+    .unwrap()
+}
+
+fn compute_slot(instance: &str, team: &str, generation: &str) -> String {
+    pigeon_cloud::digitalocean_compute::Pin {
+        team: team.into(),
+        generation: generation.into(),
+    }
+    .binding(instance)
+    .unwrap()
+}
+
+/// The incumbent of the converted account, with its own minted publisher and Jobs bucket.
+fn ingest_incumbent(account: &str) -> (Instance, pigeon_capabilities::instances::tenancy::Group) {
+    use pigeon_capabilities::instances::{data_mint::Minted, data_publisher, tenancy::Group};
+    let mut value = serde_json::to_value(tenant(
+        "noisy",
+        account,
+        "noisy",
+        "noisy-site",
+        "noisy.shared.example",
+    ))
+    .unwrap();
+    value["data"] = json!({"placement": "own_worker", "multipart_mint": true});
+    value["jobs"] = json!({"audit_bucket": "noisy-jobs-audit"});
+    let incumbent: Instance = serde_json::from_value(value).unwrap();
+    let fingerprint = "b".repeat(64);
+    let owned = Ledger {
+        workers: vec![
+            ("noisy".into(), "site".into()),
+            ("noisy-data".into(), "data".into()),
+        ],
+        buckets: vec!["noisy-site".into(), "noisy-data".into()],
+        databases: vec!["noisy-data".into()],
+        domains: vec!["noisy.shared.example".into()],
+        multipart: Some(Minted {
+            token: "9".repeat(32),
+            name: "noisy-token".into(),
+            bucket: "noisy-data".into(),
+            slot: data_publisher::slot_for("noisy", &fingerprint),
+            fingerprint,
+            minted_ms: 1,
+            expires_ms: 2,
+        }),
+        ..Ledger::default()
+    };
+    let group = Group::with_incumbent(&incumbent, &owned, None).unwrap();
+    (incumbent, group)
+}
+
+/// What a tenant's ingest plan writes: the account's store, its Data Worker binding its own
+/// publisher slot and compute generation, the lifecycle rule, a stale slot and the next mint.
+fn ingest_steps(id: &str, account: &str, team: &str, store: &str) -> Vec<Step> {
+    use pigeon_capabilities::instances::data_publisher;
+    let data = format!("{id}-data");
+    let current = data_publisher::slot_for(id, &"c".repeat(64));
+    let stale = data_publisher::slot_for(id, &"d".repeat(64));
+    vec![
+        data_step(json!({"step": "create_secrets_store", "name": "pigeon"})),
+        data_step(
+            json!({"step": "upload_data_worker", "name": data, "artifact": "a",
+            "bucket": data, "database": data, "module": "m", "replaces": true,
+            "publisher": {"account": account, "bucket": data, "store": store, "slot": current,
+                "generation": "1", "fingerprint": "c".repeat(64)},
+            "digitalocean_compute": {"account": account, "store": store, "pins": [
+                {"pin": {"team": team, "generation": "e".repeat(24)}, "fingerprint": "f"}]}}),
+        ),
+        data_step(json!({"step": "set_multipart_lifecycle", "bucket": data})),
+        data_step(
+            json!({"step": "remove_publisher_slot", "store": store, "id": "4".repeat(32),
+            "slot": stale}),
+        ),
+        data_step(json!({"step": "mint_publisher_token", "bucket": data, "store": store})),
+    ]
+}
+
+/// `value` with the field at JSON pointer `path` set (added when absent).
+fn with_field(mut value: serde_json::Value, path: &str, field: serde_json::Value) -> Step {
+    let (parent, key) = path.rsplit_once('/').unwrap();
+    value.pointer_mut(parent).unwrap()[key] = field;
+    data_step(value)
+}
+
+/// A shared account tenant may run Jobs and DigitalOcean ingest as an independent connection
+/// (docs/plans/shared-tenant-ingest.md): its own audit bucket, its own Secrets Store slot
+/// namespaces, its own minted token, even in the same DigitalOcean team as a sibling. The
+/// account's one Secrets Store is shared, created once and never another's to delete.
+#[test]
+fn shared_tenant_ingest_claims_only_its_own_slots_token_and_buckets() {
+    use pigeon_capabilities::ingest::connections;
+    use pigeon_capabilities::instances::{
+        data_publisher,
+        tenancy::{Kind, Resource, SHARED, STORE, overlaps, profile_problem, resources},
+    };
+
+    let account = "4".repeat(32);
+    let team = "team-shared_1";
+    let store = "5".repeat(32);
+    let dawn = ingest_tenant("dawn", &account, team);
+    // The same DigitalOcean team, but a separate connection.
+    let june = ingest_tenant("june", &account, team);
+    assert_eq!(profile_problem(&dawn), None);
+    assert_eq!(profile_problem(&june), None);
+    // The whole record validates as a proposal would, beside its sibling.
+    let rules = pigeon_capabilities::instances::record::Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    assert_eq!(
+        pigeon_capabilities::instances::record::validate(
+            &dawn,
+            std::slice::from_ref(&june),
+            &rules
+        ),
+        Vec::<String>::new()
+    );
+
+    let source = connections::owned_bindings(&dawn).unwrap().remove(0).slot;
+    let publisher = data_publisher::slot_prefix("dawn");
+    let full = compute_slot("dawn", team, &"0".repeat(24));
+    let compute = &full[..full.len() - 24];
+    let claimed: Vec<(Kind, String)> = resources(&dawn)
+        .into_iter()
+        .map(|r| (r.kind, r.id))
+        .collect();
+    let mut expected = vec![
+        (Kind::Worker, "dawn-data".to_string()),
+        (Kind::Bucket, "dawn-data".into()),
+        (Kind::Bucket, "dawn-jobs-audit".into()),
+        (Kind::Database, "dawn-data".into()),
+        (Kind::SecretsStore, STORE.into()),
+        (Kind::Secret, source.clone()),
+        (Kind::SecretPrefix, publisher.clone()),
+        (Kind::SecretPrefix, compute.into()),
+    ];
+    expected.sort();
+    assert_eq!(claimed, expected);
+    assert!(source.starts_with("INGEST_SRC_"));
+    assert!(compute.starts_with("DO_COMPUTE_"));
+    // A sibling in the same team derives different names; only the store is common.
+    let common: Vec<Resource> = resources(&june)
+        .into_iter()
+        .filter(|r| resources(&dawn).iter().any(|mine| overlaps(mine, r)))
+        .collect();
+    assert_eq!(common.len(), 1);
+    assert_eq!(common[0].kind, Kind::SecretsStore);
+
+    let (noisy, mut group) = ingest_incumbent(&account);
+    group.admit("dawn", group.revision).unwrap();
+    group.admit("june", group.revision).unwrap();
+
+    // The whole ingest plan passes, bound to its own names.
+    let steps = ingest_steps("dawn", &account, team, &store);
+    let proof = group.prepare(&dawn, &steps).unwrap();
+    assert_eq!(proof.resources, resources(&dawn));
+    group.reserve(&dawn, &proof, "dawn-apply").unwrap();
+    // The store is the account's, recorded once; the minted token is dawn's.
+    let store_claim = Resource {
+        kind: Kind::SecretsStore,
+        id: STORE.into(),
+    };
+    assert_eq!(group.owner(&store_claim).unwrap().owner, SHARED);
+    assert!(!group.record_store("june", "dawn-apply", &store));
+    assert!(group.record_store("dawn", "dawn-apply", &store));
+    assert!(!group.record_store("dawn", "dawn-apply", &"6".repeat(32)));
+    let minted = "7".repeat(32);
+    assert!(group.record_token("dawn", "dawn-apply", &minted));
+    assert!(group.finish("dawn-apply"));
+    assert_eq!(group.store_id(), Some(store.as_str()));
+    assert!(
+        resources(&dawn)
+            .iter()
+            .filter(|r| r.kind != Kind::SecretsStore)
+            .all(|r| group.owner(r).is_some_and(|c| c.owner == "dawn"))
+    );
+
+    // June reserves its own namespaces beside dawn's; the store is not created again.
+    let june_steps: Vec<Step> = ingest_steps("june", &account, team, &store)
+        .into_iter()
+        .skip(1)
+        .collect();
+    let june_proof = group.prepare(&june, &june_steps).unwrap();
+    assert!(
+        group
+            .prepare(&june, &ingest_steps("june", &account, team, &store))
+            .unwrap_err()
+            .contains("already exists")
+    );
+    group.reserve(&june, &june_proof, "june-apply").unwrap();
+    assert!(!group.record_token("june", "june-apply", &minted));
+    assert!(group.record_token("june", "june-apply", &"8".repeat(32)));
+    assert!(group.finish("june-apply"));
+    assert_eq!(group.owner(&store_claim).unwrap().owner, SHARED);
+
+    let revoke = |token: &str, bucket: &str| {
+        data_step(json!({"step": "revoke_publisher_token", "token": token, "bucket": bucket}))
+    };
+    assert!(
+        group
+            .prepare(&dawn, &[revoke(&minted, "dawn-data")])
+            .is_ok()
+    );
+
+    // Each cross-instance write is refused: the sibling's or incumbent's slots, token and
+    // buckets, another store, another account, and anything account-wide beyond the claims.
+    let june_slot = data_publisher::slot_for("june", &"c".repeat(64));
+    let noisy_slot = data_publisher::slot_for("noisy", &"c".repeat(64));
+    let upload = serde_json::to_value(&steps[1]).unwrap();
+    for (path, field) in [
+        ("/publisher/slot", json!(june_slot)),
+        ("/publisher/slot", json!(noisy_slot)),
+        ("/publisher/bucket", json!("june-data")),
+        ("/publisher/store", json!("6".repeat(32))),
+        ("/publisher/account", json!("b".repeat(32))),
+        ("/digitalocean_compute/account", json!("b".repeat(32))),
+        ("/digitalocean_compute/store", json!("6".repeat(32))),
+        ("/bucket", json!("june-data")),
+        ("/backup", json!("dawn-backup")),
+        ("/mail_import_audit", json!("dawn-jobs-audit")),
+    ] {
+        let crafted = with_field(upload.clone(), path, field);
+        assert!(group.prepare(&dawn, &[crafted]).is_err(), "{path}");
+    }
+    for step in [
+        revoke(&"8".repeat(32), "dawn-data"),
+        revoke(&"9".repeat(32), "dawn-data"),
+        revoke(&"3".repeat(32), "dawn-data"),
+        revoke(&minted, "june-data"),
+        data_step(json!({"step": "remove_publisher_slot", "store": store,
+            "id": "4".repeat(32), "slot": june_slot})),
+        data_step(json!({"step": "remove_publisher_slot", "store": store,
+            "id": "4".repeat(32), "slot": noisy_slot})),
+        data_step(json!({"step": "mint_publisher_token", "bucket": "june-data", "store": store})),
+        data_step(
+            json!({"step": "mint_publisher_token", "bucket": "dawn-data",
+            "store": "6".repeat(32)}),
+        ),
+        data_step(json!({"step": "set_multipart_lifecycle", "bucket": "noisy-data"})),
+        data_step(json!({"step": "set_multipart_lifecycle", "bucket": "dawn-jobs-audit"})),
+        data_step(
+            json!({"step": "create_bucket", "name": "june-jobs-audit", "jurisdiction": null}),
+        ),
+        data_step(
+            json!({"step": "create_bucket", "name": "noisy-jobs-audit", "jurisdiction": null}),
+        ),
+        data_step(json!({"step": "create_secrets_store", "name": "pigeon"})),
+        data_step(json!({"step": "create_queue", "name": "dawn-data-backup"})),
+    ] {
+        assert!(
+            group.prepare(&dawn, std::slice::from_ref(&step)).is_err(),
+            "{step:?}"
+        );
+    }
+    assert!(
+        group
+            .prepare(&june, &[revoke(&minted, "june-data")])
+            .is_err()
+    );
+
+    // Writes outside a plan (a compute key, a staged source key) reach only its own slots.
+    let generation = "a".repeat(24);
+    assert!(group.permits_secret(&dawn, &compute_slot("dawn", team, &generation)));
+    assert!(group.permits_secret(&dawn, &source));
+    assert!(!group.permits_secret(&dawn, &compute_slot("june", team, &generation)));
+    assert!(!group.permits_secret(&june, &source));
+    assert!(!group.permits_secret(&dawn, &noisy_slot));
+    assert!(!group.permits_secret(&dawn, "UNRELATED_SECRET"));
+    // The incumbent keeps its own namespace and never reaches a tenant's; its maintenance
+    // steps are as before.
+    assert!(group.permits_secret(&noisy, &noisy_slot));
+    assert!(!group.permits_secret(&noisy, &compute_slot("dawn", team, &generation)));
+    let remove = |slot: &str| {
+        data_step(json!({"step": "remove_publisher_slot", "store": store,
+            "id": "4".repeat(32), "slot": slot}))
+    };
+    assert!(group.prepare(&noisy, &[remove(&noisy_slot)]).is_ok());
+    let dawn_slot = data_publisher::slot_for("dawn", &"d".repeat(64));
+    assert!(group.prepare(&noisy, &[remove(&dawn_slot)]).is_err());
+    assert!(
+        group
+            .prepare(&noisy, &[revoke(&minted, "noisy-data")])
+            .is_err()
+    );
+}
+
+/// What a tenant may enable is still narrow (docs/plans/shared-tenant-ingest.md): Jobs only
+/// with its own audit bucket, reserved before it is made and never adopted; ingest only from
+/// DigitalOcean Spaces; no Secrets capability, Backblaze, Scaleway, backup or email. A tenant
+/// plan creates the account's store where a dedicated one waits for it, and a dedicated record
+/// with the same profile claims nothing.
+#[test]
+fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
+    use pigeon_capabilities::instances::{
+        data_plan,
+        tenancy::{Group, profile_problem, resources},
+    };
+
+    let account = "4".repeat(32);
+    let team = "team-shared_1";
+    let dawn = ingest_tenant("dawn", &account, team);
+    let mut base = serde_json::to_value(&dawn).unwrap();
+    for (path, value, why) in [
+        (
+            "/jobs/audit_bucket",
+            json!("june-jobs-audit"),
+            "own audit bucket",
+        ),
+        (
+            "/jobs/audit_bucket",
+            json!("noisy-jobs-audit"),
+            "own audit bucket",
+        ),
+        ("/cloud/gateway/placement", json!("own_worker"), "inline"),
+        (
+            "/data/ingest/connections/b2",
+            json!({"provider": "backblaze", "name": "b2", "region": "us-west-004",
+                "bucket": "source-bucket"}),
+            "only from DigitalOcean",
+        ),
+        (
+            "/data/ingest/connections/scw",
+            json!({"provider": "scaleway", "project": "12345678-1234-1234-1234-123456789abc",
+                "region": "fr-par", "bucket": "source-bucket"}),
+            "only from DigitalOcean",
+        ),
+        (
+            "/data/ingest/source_generations/other",
+            json!("h".repeat(43)),
+            "only from DigitalOcean",
+        ),
+        (
+            "/data/email_import",
+            json!({}),
+            "Jobs and DigitalOcean ingest only",
+        ),
+        (
+            "/data/multipart_publisher",
+            json!("a".repeat(64)),
+            "no backup",
+        ),
+        (
+            "/capabilities/secrets",
+            json!({}),
+            "Jobs and DigitalOcean ingest only",
+        ),
+    ] {
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        let mut value_record = base.clone();
+        let target = match value_record.pointer_mut(parent) {
+            Some(target) => target,
+            None => {
+                let (grand, middle) = parent.rsplit_once('/').unwrap();
+                value_record.pointer_mut(grand).unwrap()[middle] = json!({});
+                value_record.pointer_mut(parent).unwrap()
+            }
+        };
+        target[key] = value;
+        let record: Instance = serde_json::from_value(value_record).unwrap();
+        let refused = profile_problem(&record).unwrap_or_default();
+        assert!(refused.contains(why), "{path}: {refused}");
+    }
+
+    // Jobs: its own default bucket, reserved before setup creates it; reused only once it is
+    // its own; never a sibling's or the incumbent's.
+    let (_, mut group) = ingest_incumbent(&account);
+    let mut prior = base.clone();
+    prior.as_object_mut().unwrap().remove("jobs");
+    let prior: Instance = serde_json::from_value(prior).unwrap();
+    assert!(group.jobs_audit_claim(&prior, "dawn-jobs-audit").is_err());
+    group.admit("dawn", group.revision).unwrap();
+    assert_eq!(group.jobs_audit_claim(&prior, "dawn-jobs-audit"), Ok(false));
+    assert!(group.jobs_audit_claim(&prior, "noisy-jobs-audit").is_err());
+    assert!(group.jobs_audit_claim(&prior, "dawn-data").is_err());
+    group.claim_jobs_audit(&prior, "dawn-jobs-audit").unwrap();
+    assert_eq!(group.jobs_audit_claim(&prior, "dawn-jobs-audit"), Ok(true));
+    let june = ingest_tenant("june", &account, team);
+    group.admit("june", group.revision).unwrap();
+    assert!(group.jobs_audit_claim(&june, "dawn-jobs-audit").is_err());
+    // Its plan's reservation then holds the bucket it already claimed.
+    let proof = group.prepare(&dawn, &[]).unwrap();
+    group.reserve(&dawn, &proof, "apply").unwrap();
+    assert!(group.finish("apply"));
+
+    // A tenant's plan creates the account's one store where a dedicated plan waits for it.
+    let seen = data_plan::SeenData {
+        bucket_exists: true,
+        database: Some("db".into()),
+        worker_exists: false,
+        artifact: Some("artifact".into()),
+        mint_due: true,
+        mint_store: None,
+        ..data_plan::SeenData::default()
+    };
+    let without_sources = {
+        let mut value = serde_json::to_value(&dawn).unwrap();
+        value["data"]["ingest"]["source_generations"] = json!({});
+        serde_json::from_value::<Instance>(value).unwrap()
+    };
+    let kept = Ledger {
+        buckets: vec!["dawn-data".into()],
+        databases: vec!["dawn-data".into()],
+        ..Ledger::default()
+    };
+    let parts = data_plan::data_parts(&without_sources, &seen, &kept, None);
+    assert!(parts.store.iter().any(|step| matches!(step,
+        Step::CreateSecretsStore { name } if name == "pigeon")));
+    assert!(!parts.store.iter().any(Step::stops), "{:?}", parts.store);
+    base["shared_sites"] = json!(false);
+    base["data"]["ingest"]["source_generations"] = json!({});
+    let dedicated: Instance = serde_json::from_value(base).unwrap();
+    let parts = data_plan::data_parts(&dedicated, &seen, &kept, None);
+    assert!(
+        parts
+            .store
+            .iter()
+            .any(|step| matches!(step, Step::Blocked { .. }))
+    );
+    // A dedicated record claims nothing in an account inventory and is not a tenant.
+    assert_eq!(profile_problem(&dedicated), None);
+    assert!(resources(&dedicated).is_empty());
+    assert!(
+        Group::new(account.clone())
+            .prepare(&dedicated, &[])
+            .is_err()
     );
 }

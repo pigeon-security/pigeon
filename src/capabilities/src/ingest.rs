@@ -25,7 +25,7 @@ pub mod throughput;
 
 pub const NAME: &str = "data-ingest";
 pub use declaration::OPTIONS;
-const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
+const DATA_TOOLS: [crate::instances::tools::Registration; 10] = [
     crate::instances::tools::Registration {
         name: connections::LIST,
         description: None,
@@ -62,6 +62,7 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
             "archive_inflated_gib",
             "archive_member_gib",
             "archive_depth",
+            "reopen_kept_archives",
         ],
     },
     crate::instances::tools::Registration {
@@ -89,11 +90,13 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
         description: Some("Stop a run owned by this instance."),
         arguments: &["run"],
     },
+    crate::data_archive_delete::REGISTRATIONS[0],
+    crate::data_archive_delete::REGISTRATIONS[1],
 ];
 
 /// The ingest tools and Jobs' reads, for an instance whose `jobs` capability is off: Jobs ›
 /// Runs is then this capability's (docs/plans/jobs-unified.md).
-const DATA_AND_JOBS: [crate::instances::tools::Registration; 10] = [
+const DATA_AND_JOBS: [crate::instances::tools::Registration; 12] = [
     DATA_TOOLS[0],
     DATA_TOOLS[1],
     DATA_TOOLS[2],
@@ -102,6 +105,8 @@ const DATA_AND_JOBS: [crate::instances::tools::Registration; 10] = [
     DATA_TOOLS[5],
     DATA_TOOLS[6],
     DATA_TOOLS[7],
+    DATA_TOOLS[8],
+    DATA_TOOLS[9],
     crate::jobs::TOOLS[0],
     crate::jobs::TOOLS[1],
 ];
@@ -657,6 +662,7 @@ impl Ingest {
                 "archive_inflated_gib",
                 "archive_member_gib",
                 "archive_depth",
+                "reopen_kept_archives",
             ]
             .iter()
             .any(|key| args.get(key).is_some())
@@ -1854,7 +1860,7 @@ impl Capability for Ingest {
         let instance =
             json!({ "type": "string", "description": "The instance, such as `willowgraysen`." });
         let run = json!({ "type": "string", "description": "A run id from data_ingest_plan or data_ingest_status." });
-        vec![
+        let mut tools = vec![
             tool(
                 connections::LIST,
                 "List this instance's approved bucket connections and credential state.",
@@ -1896,9 +1902,10 @@ impl Capability for Ingest {
                     "size": { "type": "string", "enum": ["s-4vcpu-8gb", "s-2vcpu-8gb-160gb-intel", "s-4vcpu-8gb-240gb-intel", "s-4vcpu-16gb-320gb-intel", "s-8vcpu-16gb-480gb-intel", "s-8vcpu-32gb-640gb-intel"], "description": "DigitalOcean only: the Droplet size (default s-4vcpu-8gb). Any other is checked against DigitalOcean's size list (its CPUs, memory, disk, region and hourly price, shown in the approval) through the Data Worker. A continuation may name a new size." },
                     "scratch": { "type": "string", "enum": ["volume", "local"], "description": "DigitalOcean only: where scratch lives. \"local\" is a directory on the Droplet's own disk and creates no volume; it must fit beside 40 GiB kept for the system and the runner's build. Default: local for a size other than the default when scratch_gib fits, else a volume." },
                     "max_minutes": { "type": "integer", "description": "DigitalOcean only: override the computed deadline (1.5 times the slow estimate plus 10 minutes), 10 to 1440 minutes." },
-                    "archive_inflated_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP tree, bounded by scratch space." },
+                    "archive_inflated_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP tree, bounded by scratch space; a ZIP may always inflate to 4 times its own size." },
                     "archive_member_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP member." },
                     "archive_depth": { "type": "integer", "description": "DigitalOcean only: how deep nested ZIPs are opened, 1 to 20 (default 3, or the continued run's); deeper ones are kept whole." },
+                    "reopen_kept_archives": { "type": "boolean", "description": "DigitalOcean only: read and open again each ZIP an earlier run stored whole without opening it completely (not opened, too large for scratch, bomb suspect, too many entries) instead of skipping it as unchanged. With keep_archives false one now opened completely is recorded not_kept with an `extracted` proof. Default false, or the continued run's." },
                 }),
                 &["instance"],
             ),
@@ -1956,7 +1963,9 @@ impl Capability for Ingest {
                 json!({ "instance": instance, "id": { "type": "string", "description": "The job's id from jobs_list." } }),
                 &["instance", "id"],
             ),
-        ]
+        ];
+        tools.extend(crate::data_archive_delete::tools());
+        tools
     }
 
     fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
@@ -2040,6 +2049,12 @@ impl Capability for Ingest {
                 "data_ingest_status" => self.status(cx, args).await,
                 "data_ingest_report" => self.report(cx, args).await,
                 "data_ingest_stop" => self.stop(cx, args).await,
+                pigeon_ingest::archive_delete::PLAN_TOOL => {
+                    crate::data_archive_delete::plan(cx, args).await
+                }
+                pigeon_ingest::archive_delete::APPLY_TOOL => {
+                    crate::data_archive_delete::apply(cx, args).await
+                }
                 crate::jobs::LIST => crate::jobs::list(self, cx.env, args).await,
                 crate::jobs::GET => crate::jobs::get(self, cx.env, args).await,
                 other => Err(unknown(other)),

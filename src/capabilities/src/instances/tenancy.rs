@@ -45,14 +45,17 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
         || record
             .capabilities
             .keys()
-            .any(|name| name != crate::data_store::NAME && name != crate::federation::NAME)
+            .any(|name| !TENANT_CAPABILITIES.contains(&name.as_str()))
     {
         return Some(
-            "A shared account tenant permits Sites, a Data store in its own Worker and MCP \
-             Federation only.",
+            "A shared account tenant permits Sites, a Data store in its own Worker, MCP \
+             Federation, Jobs and DigitalOcean ingest only.",
         );
     }
     if let Some(reason) = data_problem(record) {
+        return Some(reason);
+    }
+    if let Some(reason) = ingest_problem(record) {
         return Some(reason);
     }
     match (record.worker.is_some(), record.sites.is_empty()) {
@@ -76,9 +79,27 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
     None
 }
 
-/// What a shared account tenant's Data store may be (docs/plans/shared-data-tenants.md): the
-/// store in its own Worker, `{instance}-data`, with its bucket and D1, and nothing that needs
-/// the account's Secrets Store, a zone, a Container or an account-wide token yet.
+/// The catalogue capabilities a shared account tenant may enable
+/// (docs/plans/shared-data-tenants.md, docs/plans/shared-tenant-ingest.md).
+pub const TENANT_CAPABILITIES: [&str; 6] = [
+    crate::data_store::NAME,
+    crate::federation::NAME,
+    crate::catalogue::JOBS,
+    crate::cloud_scope::NAME,
+    crate::digitalocean::NAME,
+    crate::ingest::NAME,
+];
+
+/// The owner of the one claim no single instance owns: the account's Secrets Store. Never an
+/// instance id (ids are lowercase labels).
+pub const SHARED: &str = "*account";
+/// The id of the account's Secrets Store claim. An account holds one store.
+pub const STORE: &str = "secrets-store";
+
+/// What a shared account tenant's Data store may be (docs/plans/shared-data-tenants.md,
+/// docs/plans/shared-tenant-ingest.md): the store in its own Worker, `{instance}-data`, with its
+/// bucket and D1, and a minted multipart publisher. Nothing that needs a zone, a Container, a
+/// backup key or a hand-made publisher credential.
 fn data_problem(record: &Instance) -> Option<&'static str> {
     let settings = crate::data_store::settings(record)?;
     if crate::data_store::placement(record) != crate::catalogue::Placement::OwnWorker {
@@ -86,22 +107,142 @@ fn data_problem(record: &Instance) -> Option<&'static str> {
     }
     if settings.backup.is_some()
         || settings.multipart_publisher.is_some()
-        || settings.multipart_mint
         || settings.read.is_some()
         || settings.domain.is_some()
         || !settings.addresses.is_empty()
         || !settings.connections.is_empty()
         || !settings.source_generations.is_empty()
         || settings.audit_bucket.is_some()
-        || crate::jobs_audit::configured_bucket(record).is_some()
         || super::data_ingest_runtime::configured(record).is_some()
     {
         return Some(
-            "A shared account tenant's Data store has no backup, multipart publisher, email, \
-             ingest connections or Jobs yet.",
+            "A shared account tenant's Data store has no backup, hand-made multipart \
+             publisher, email or Container ingest runtime.",
         );
     }
     None
+}
+
+/// Jobs, the Cloud Gateway, DigitalOcean and Data ingest for a shared account tenant
+/// (docs/plans/shared-tenant-ingest.md): each inline, Jobs with its own default audit bucket,
+/// and ingest only from DigitalOcean Spaces into its own Data store.
+fn ingest_problem(record: &Instance) -> Option<&'static str> {
+    use crate::catalogue::Placement;
+    let apart = [
+        crate::catalogue::JOBS,
+        crate::cloud_scope::NAME,
+        crate::digitalocean::NAME,
+        crate::ingest::NAME,
+    ];
+    if apart.iter().any(|name| {
+        record
+            .capabilities
+            .get(*name)
+            .is_some_and(|s| s.placement.is_some_and(|p| p != Placement::Inline))
+    }) {
+        return Some(
+            "A shared account tenant runs Jobs, Cloud, DigitalOcean and Data ingest inline.",
+        );
+    }
+    if record.capabilities.contains_key(crate::catalogue::JOBS)
+        && crate::jobs_audit::configured_bucket(record)
+            != Some(crate::jobs_audit::default_bucket(&record.id).as_str())
+    {
+        return Some(
+            "A shared account tenant's Jobs needs its own audit bucket, named for the instance.",
+        );
+    }
+    let ingest = record.capabilities.get(crate::ingest::NAME)?;
+    if !crate::data_store::enabled(record)
+        || ingest.backblaze.is_some()
+        || ingest.scaleway.is_some()
+        || ingest.connections.values().any(|binding| {
+            !matches!(
+                binding,
+                crate::ingest::connections::Binding::DigitalOcean(_)
+            )
+        })
+        || ingest
+            .source_generations
+            .keys()
+            .any(|name| !ingest.connections.contains_key(name))
+        || crate::ingest::connections::owned_bindings(record).is_err()
+    {
+        return Some(
+            "A shared account tenant ingests only from DigitalOcean Spaces into its own Data \
+             store.",
+        );
+    }
+    None
+}
+
+/// Whether two claimed names overlap: equal, or, for Secrets Store slots, one namespace
+/// holding the other's name.
+pub fn overlaps(a: &Resource, b: &Resource) -> bool {
+    let secret = |kind| matches!(kind, Kind::Secret | Kind::SecretPrefix);
+    if !secret(a.kind) || !secret(b.kind) {
+        return a == b;
+    }
+    match (a.kind == Kind::SecretPrefix, b.kind == Kind::SecretPrefix) {
+        (true, true) => a.id.starts_with(&b.id) || b.id.starts_with(&a.id),
+        (true, false) => b.id.starts_with(&a.id),
+        (false, true) => a.id.starts_with(&b.id),
+        (false, false) => a.id == b.id,
+    }
+}
+
+/// Whether claim `resource` covers Secrets Store slot `slot`.
+pub fn covers(resource: &Resource, slot: &str) -> bool {
+    match resource.kind {
+        Kind::Secret => resource.id == slot,
+        Kind::SecretPrefix => slot.len() > resource.id.len() && slot.starts_with(&resource.id),
+        _ => false,
+    }
+}
+
+/// The namespace of `instance`'s DigitalOcean compute slots for `team`
+/// (`DO_COMPUTE_<scope>_`, the scope keyed to the instance and the team), if the team is valid.
+pub fn compute_prefix(instance: &str, team: &str) -> Option<String> {
+    let probe = pigeon_cloud::digitalocean_compute::Pin {
+        team: team.into(),
+        generation: "0".repeat(24),
+    };
+    let slot = probe.binding(instance)?;
+    Some(slot[..slot.len() - 24].to_string())
+}
+
+/// The Secrets Store names a tenant's record needs: its minted publisher's slot namespace, its
+/// DigitalOcean compute slot namespace, each staged Spaces source slot, and, with any of them,
+/// the account's one store (owned by the account, [`SHARED`]). Each slot name is derived from
+/// the instance id, so no two instances' names can be the same.
+pub fn secret_resources(record: &Instance) -> Vec<Resource> {
+    let mut out = Vec::new();
+    if !record.shared_sites || !crate::data_store::enabled(record) {
+        return out;
+    }
+    if super::data_mint::mints(record) {
+        out.push(Resource::new(
+            Kind::SecretPrefix,
+            &super::data_publisher::slot_prefix(&record.id),
+        ));
+    }
+    if let Some(prefix) =
+        crate::digitalocean::team(record).and_then(|team| compute_prefix(&record.id, team))
+    {
+        out.push(Resource::new(Kind::SecretPrefix, &prefix));
+    }
+    for source in crate::ingest::connections::owned_bindings(record).unwrap_or_default() {
+        out.push(Resource::new(Kind::Secret, &source.slot));
+    }
+    if !out.is_empty() {
+        out.push(Resource::new(Kind::SecretsStore, STORE));
+    }
+    out
+}
+
+/// Whether a tenant's record needs the account's Secrets Store.
+pub fn needs_store(record: &Instance) -> bool {
+    !secret_resources(record).is_empty()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -112,6 +253,15 @@ pub enum Kind {
     Domain,
     Database,
     Queue,
+    /// The account's one Secrets Store, owned by the account ([`SHARED`]): created once, by the
+    /// first reviewed apply that needs it, and never deleted by a tenant.
+    SecretsStore,
+    /// One Secrets Store slot, by its exact name.
+    Secret,
+    /// Every Secrets Store slot whose name starts with this, derived from the instance's id.
+    SecretPrefix,
+    /// An account API token, by its Cloudflare id, recorded when a tenant's apply mints it.
+    Token,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -225,6 +375,12 @@ pub fn resources(record: &Instance) -> Vec<Resource> {
         resources.insert(Resource::new(Kind::Bucket, &data));
         resources.insert(Resource::new(Kind::Database, &data));
     }
+    if record.shared_sites
+        && let Some(audit) = crate::jobs_audit::configured_bucket(record)
+    {
+        resources.insert(Resource::new(Kind::Bucket, audit));
+    }
+    resources.extend(secret_resources(record));
     resources.into_iter().collect()
 }
 
@@ -476,6 +632,170 @@ impl Group {
         self.claims.iter().find(|claim| &claim.resource == resource)
     }
 
+    /// The namespaces the incumbent's existing footprint implies without listing them: its
+    /// minted publisher's slots. A tenant's names never overlap them.
+    fn implied(&self) -> Vec<Claim> {
+        self.incumbent
+            .iter()
+            .filter(|incumbent| incumbent.publisher_mint)
+            .map(|incumbent| Claim {
+                resource: Resource::new(
+                    Kind::SecretPrefix,
+                    &super::data_publisher::slot_prefix(&incumbent.instance),
+                ),
+                owner: incumbent.instance.clone(),
+                provider_id: None,
+            })
+            .collect()
+    }
+
+    /// A claim, held by another instance (the incumbent's implied ones included), that
+    /// overlaps `resource`. The account's Secrets Store is shared, never a conflict.
+    pub fn conflict(&self, instance: &str, resource: &Resource) -> Option<Claim> {
+        self.claims
+            .iter()
+            .cloned()
+            .chain(self.implied())
+            .find(|claim| {
+                claim.owner != instance
+                    && !(claim.owner == SHARED && claim.resource.kind == Kind::SecretsStore)
+                    && overlaps(&claim.resource, resource)
+            })
+    }
+
+    /// Whether `record` may write, bind or remove Secrets Store slot `slot` in this account: a
+    /// slot its approved record derives for it, admitted to this account, that no other
+    /// instance's claim covers. The incumbent keeps any slot no other instance claims.
+    pub fn permits_secret(&self, record: &Instance, slot: &str) -> bool {
+        let wanted = Resource::new(Kind::Secret, slot);
+        if linked_id(record) != Some(self.account_id.as_str())
+            || self.conflict(&record.id, &wanted).is_some()
+        {
+            return false;
+        }
+        if self.is_incumbent(&record.id) {
+            return !record.shared_sites;
+        }
+        record.shared_sites
+            && self.members.contains(&record.id)
+            && profile_problem(record).is_none()
+            && resources(record)
+                .iter()
+                .any(|resource| covers(resource, slot))
+    }
+
+    /// The recorded id of the account's Secrets Store, once a tenant's apply created it.
+    pub fn store_id(&self) -> Option<&str> {
+        self.owner(&Resource::new(Kind::SecretsStore, STORE))
+            .and_then(|claim| claim.provider_id.as_deref())
+    }
+
+    fn active_for(&self, instance: &str, token: &str) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.instance == instance && active.token == token)
+    }
+
+    /// Records the id of the Secrets Store the active apply of `instance` just created.
+    pub fn record_store(&mut self, instance: &str, token: &str, store: &str) -> bool {
+        if !cloudflare_id(store) || !self.active_for(instance, token) {
+            return false;
+        }
+        let Some(claim) = self.claims.iter_mut().find(|claim| {
+            claim.resource == Resource::new(Kind::SecretsStore, STORE) && claim.owner == SHARED
+        }) else {
+            return false;
+        };
+        match &claim.provider_id {
+            Some(id) => id == store,
+            None => {
+                claim.provider_id = Some(store.into());
+                true
+            }
+        }
+    }
+
+    /// Records account API token `id`, just minted by the active apply of `instance`, as its.
+    pub fn record_token(&mut self, instance: &str, token: &str, id: &str) -> bool {
+        if !cloudflare_id(id) || !self.active_for(instance, token) {
+            return false;
+        }
+        let resource = Resource::new(Kind::Token, id);
+        match self.owner(&resource) {
+            Some(claim) => claim.owner == instance,
+            None => {
+                self.claims.push(Claim {
+                    resource,
+                    owner: instance.into(),
+                    provider_id: None,
+                });
+                true
+            }
+        }
+    }
+
+    /// A tenant's step against the account's state: the store is created once, a token is
+    /// revoked only by the instance that minted it, and every store a step names is the
+    /// recorded one. The rest is [`permit_step`].
+    fn permit_tenant_step(
+        &self,
+        record: &Instance,
+        proof: &Proof,
+        step: &Step,
+    ) -> std::result::Result<(), String> {
+        let refused = |why: &str| Err(why.to_string());
+        let store_ok = |store: &str| self.store_id().is_none_or(|id| id == store);
+        match step {
+            Step::CreateSecretsStore { name } => {
+                if self.store_id().is_some() {
+                    return refused("The account's Secrets Store already exists.");
+                }
+                if name != crate::secrets::LINKED_STORE
+                    || !proof
+                        .resources
+                        .contains(&Resource::new(Kind::SecretsStore, STORE))
+                {
+                    return refused("The plan includes a write outside the reviewed Sites claims.");
+                }
+                return Ok(());
+            }
+            Step::RevokePublisherToken { token, bucket } => {
+                let owned = self
+                    .owner(&Resource::new(Kind::Token, token))
+                    .is_some_and(|claim| claim.owner == record.id);
+                if !owned || *bucket != crate::data_store::store_name(record) {
+                    return refused("Only the instance that minted a token may revoke it.");
+                }
+                return Ok(());
+            }
+            Step::MintPublisherToken { store, .. } | Step::RemovePublisherSlot { store, .. }
+                if !store_ok(store) =>
+            {
+                return refused("The step names a different Secrets Store.");
+            }
+            Step::UploadDataWorker {
+                publisher,
+                digitalocean_compute,
+                ..
+            } if publisher.as_ref().is_some_and(|p| !store_ok(&p.store))
+                || digitalocean_compute
+                    .as_ref()
+                    .is_some_and(|c| !store_ok(&c.store)) =>
+            {
+                return refused("The Data Worker binds a different Secrets Store.");
+            }
+            _ => {}
+        }
+        permit_step(proof, step)?;
+        // Every slot a tenant's step names must be its own, never another's.
+        for slot in step_slots(record, step) {
+            if !self.permits_secret(record, &slot) {
+                return refused("The plan names a Secrets Store slot another instance holds.");
+            }
+        }
+        Ok(())
+    }
+
     fn proof(&self, record: &Instance) -> std::result::Result<Proof, String> {
         if let Some(incumbent) = self
             .incumbent
@@ -518,10 +838,7 @@ impl Group {
         }
         let resources = resources(record);
         for resource in &resources {
-            if let Some(owner) = self
-                .owner(resource)
-                .filter(|claim| claim.owner != record.id)
-            {
+            if let Some(owner) = self.conflict(&record.id, resource) {
                 return Err(format!(
                     "{} is reserved by instance {}.",
                     resource.id, owner.owner
@@ -545,6 +862,14 @@ impl Group {
                 .as_ref()
                 .filter(|owner| owner.instance == record.id)
             {
+                // Its own steps as before; a token a tenant minted is never the incumbent's.
+                if let Step::RevokePublisherToken { token, .. } = step
+                    && self
+                        .owner(&Resource::new(Kind::Token, token))
+                        .is_some_and(|claim| claim.owner != record.id)
+                {
+                    return Err("This token belongs to another instance.".into());
+                }
                 permit_incumbent_step(record, incumbent, &proof, step)?;
             } else {
                 if let Step::AttachDomain { zone_id, .. } = step
@@ -555,7 +880,7 @@ impl Group {
                 {
                     return Err("This Cloudflare zone is reserved to the incumbent.".into());
                 }
-                permit_step(&proof, step)?;
+                self.permit_tenant_step(record, &proof, step)?;
             }
         }
         Ok(proof)
@@ -573,9 +898,14 @@ impl Group {
         self.advance()?;
         for resource in &reviewed.resources {
             if self.owner(resource).is_none() {
+                let owner = if resource.kind == Kind::SecretsStore {
+                    SHARED.into()
+                } else {
+                    record.id.clone()
+                };
                 self.claims.push(Claim {
                     resource: resource.clone(),
-                    owner: record.id.clone(),
+                    owner,
                     provider_id: None,
                 });
             }
@@ -709,8 +1039,49 @@ impl Group {
     }
 }
 
+/// The Secrets Store slots a tenant's step names or binds, each checked against the inventory.
+fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
+    match step {
+        Step::RemovePublisherSlot { slot, .. } => vec![slot.clone()],
+        Step::UploadDataWorker {
+            publisher,
+            digitalocean_compute,
+            ..
+        } => {
+            let mut slots: Vec<String> = publisher.iter().map(|p| p.slot.clone()).collect();
+            if let Some(compute) = digitalocean_compute {
+                slots.extend(
+                    compute
+                        .pins
+                        .iter()
+                        .filter_map(|entry| entry.pin.binding(&record.id)),
+                );
+            }
+            slots.extend(
+                crate::ingest::connections::owned_bindings(record)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|source| source.slot),
+            );
+            slots
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What a shared account tenant's reviewed plan may do: each write bound to a name its proof
+/// reserves. Steps on account-wide state (the Secrets Store, minted tokens) are decided against
+/// the inventory too, by `Group::prepare`.
 pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String> {
     let has = |kind, id| proof.resources.contains(&Resource::new(kind, id));
+    let data = pigeon_ingest::datastore::store_name(&proof.instance, false);
+    let publisher_prefix = super::data_publisher::slot_prefix(&proof.instance);
+    let publisher_slot = |slot: &str| {
+        has(Kind::SecretPrefix, &publisher_prefix)
+            && slot
+                .strip_prefix(&publisher_prefix)
+                .is_some_and(|suffix| lowercase_hex(suffix, 24))
+    };
     let allowed = match step {
         Step::CreateBucket { name, .. } => has(Kind::Bucket, name),
         Step::UploadWorker {
@@ -747,6 +1118,7 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
             database,
             backup,
             mail_import,
+            mail_import_audit,
             ingest_runtime,
             publisher,
             scaleway_compute,
@@ -754,15 +1126,45 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
             ..
         } => {
             has(Kind::Worker, name)
+                && *bucket == data
                 && has(Kind::Bucket, bucket)
                 && has(Kind::Database, database)
                 && backup.is_none()
                 && !*mail_import
+                && mail_import_audit.is_none()
                 && ingest_runtime.is_none()
-                && publisher.is_none()
                 && scaleway_compute.is_none()
-                && digitalocean_compute.is_none()
+                // A publisher only for its own bucket, in its own slot namespace.
+                && publisher.as_ref().is_none_or(|p| {
+                    p.account == proof.account_id
+                        && p.bucket == *bucket
+                        && cloudflare_id(&p.store)
+                        && publisher_slot(&p.slot)
+                })
+                // Compute slots only in its own namespaces, in this account.
+                && digitalocean_compute.as_ref().is_none_or(|c| {
+                    c.account == proof.account_id
+                        && cloudflare_id(&c.store)
+                        && c.pins.iter().all(|entry| {
+                            entry.pin.binding(&proof.instance).is_some_and(|slot| {
+                                proof.resources.iter().any(|r| covers(r, &slot))
+                            })
+                        })
+                })
         }
+        // The minted multipart publisher: only for its own Data bucket, its credential only in
+        // its own slot namespace; the lifecycle rule only on that bucket.
+        Step::SetMultipartLifecycle { bucket } => *bucket == data && has(Kind::Bucket, bucket),
+        Step::MintPublisherToken { bucket, store } => {
+            *bucket == data
+                && has(Kind::Bucket, bucket)
+                && has(Kind::SecretPrefix, &publisher_prefix)
+                && cloudflare_id(store)
+        }
+        Step::RemovePublisherSlot { store, id, slot } => {
+            cloudflare_id(store) && cloudflare_id(id) && publisher_slot(slot)
+        }
+        // Account-wide state: decided against the inventory (`Group::permit_tenant_step`).
         _ => false,
     };
     allowed
@@ -913,6 +1315,73 @@ pub async fn require_bucket(env: &Env, record: &Instance, bucket: &str) -> Resul
     approved
         .then_some(())
         .ok_or_else(|| bad("This site does not own the bucket in the shared account inventory."))
+}
+
+/// A Secrets Store slot write outside a plan (a DigitalOcean compute key, a staged Spaces source
+/// key) must be `record`'s own in a shared account ([`Group::permits_secret`]).
+pub async fn require_secret(env: &Env, record: &Instance, slot: &str) -> Result<()> {
+    let Some(account) = linked_id(record) else {
+        return Ok(());
+    };
+    match group(env, account).await? {
+        None if !record.shared_sites => Ok(()),
+        Some(group) if group.permits_secret(record, slot) => Ok(()),
+        _ => Err(bad(
+            "This Secrets Store slot is not this instance's in the shared account inventory.",
+        )),
+    }
+}
+
+impl Group {
+    /// Whether a tenant may set up its Jobs audit bucket `bucket`: its record's own default name,
+    /// not another instance's. `Ok(true)` when it already holds the claim, which alone lets an
+    /// existing bucket be reused: an existing bucket is never adopted.
+    pub fn jobs_audit_claim(
+        &self,
+        record: &Instance,
+        bucket: &str,
+    ) -> std::result::Result<bool, String> {
+        let resource = Resource::new(Kind::Bucket, bucket);
+        if !record.shared_sites
+            || linked_id(record) != Some(self.account_id.as_str())
+            || !self.members.contains(&record.id)
+        {
+            return Err("Jobs in a shared account is for an admitted tenant only.".into());
+        }
+        if bucket != crate::jobs_audit::default_bucket(&record.id)
+            || bucket == crate::data_store::store_name(record)
+            || record.sites.iter().any(|site| site.bucket == bucket)
+        {
+            return Err("A tenant's Jobs audit bucket is its own, named for the instance.".into());
+        }
+        if let Some(other) = self.conflict(&record.id, &resource) {
+            return Err(format!("{bucket} is reserved by instance {}.", other.owner));
+        }
+        Ok(self
+            .owner(&resource)
+            .is_some_and(|claim| claim.owner == record.id))
+    }
+
+    /// Reserves `record`'s Jobs audit bucket, before the setup creates it.
+    pub fn claim_jobs_audit(
+        &mut self,
+        record: &Instance,
+        bucket: &str,
+    ) -> std::result::Result<(), String> {
+        if self.active.is_some() {
+            return Err("A shared account apply is active. Try again when it finishes.".into());
+        }
+        if self.jobs_audit_claim(record, bucket)? {
+            return Ok(());
+        }
+        self.advance()?;
+        self.claims.push(Claim {
+            resource: Resource::new(Kind::Bucket, bucket),
+            owner: record.id.clone(),
+            provider_id: None,
+        });
+        Ok(())
+    }
 }
 
 pub(crate) fn value(group: &Group) -> Result<String> {

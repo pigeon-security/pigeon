@@ -11,6 +11,7 @@
 //! `INGEST_JOB` (the Durable Object, ingest only). It consumes `{instance}-ingest-manifests` and
 //! `{instance}-data-backup`.
 
+mod archive_delete;
 mod browse;
 mod browse_backfill;
 mod browse_file;
@@ -93,6 +94,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
     match (req.method(), path.as_str()) {
         (Method::Post, pigeon_ingest::browse_call::PATH) => browse::fetch(&env, &mut req).await,
+        (Method::Post, pigeon_ingest::archive_delete::PATH) => {
+            archive_delete::fetch(&env, &mut req).await
+        }
         (Method::Post, pigeon_ingest::browse_run::BACKFILL_PATH) => {
             browse::start_backfill(&env, &mut req).await
         }
@@ -260,7 +264,14 @@ pub(crate) async fn index_part(env: &Env, key: &str, text: &str, dry_run: bool) 
     }
     let db = env.d1("DB")?;
     let mut prepared: Vec<D1PreparedStatement> = Vec::new();
-    for s in index::apply_part(key, &lines, dry_run, now_ms()) {
+    let mut statements = index::apply_part(key, &lines, dry_run, now_ms());
+    // Archive deletions (docs/plans/data-delete-archives.md): a blob being deleted, or deleted
+    // after this part's line of it was decided, is never indexed again by it.
+    let deletions = archive_delete::ready(env).await;
+    if deletions && !dry_run {
+        statements.push(pigeon_ingest::archive_delete::fence());
+    }
+    for s in statements {
         let params: Vec<JsValue> = s.params.iter().map(js).collect();
         prepared.push(db.prepare(&s.sql).bind(&params)?);
     }
@@ -273,6 +284,9 @@ pub(crate) async fn index_part(env: &Env, key: &str, text: &str, dry_run: bool) 
     // immutable manifest remains authoritative for replay and for per-run history.
     browse_projection::live_part(env, key, &lines, dry_run, bad).await?;
     browse_run::live_part(env, key, text, dry_run).await?;
+    if deletions && !dry_run {
+        archive_delete::live_part(env, key, &lines, bad).await?;
+    }
     Ok(())
 }
 

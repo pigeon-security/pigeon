@@ -4306,7 +4306,8 @@ mod email {
                 "0006_immutable_multipart",
                 "0007_ingest_index",
                 "0008_data_browse",
-                "0009_data_browse_history"
+                "0009_data_browse_history",
+                "0010_archive_delete"
             ]
         );
     }

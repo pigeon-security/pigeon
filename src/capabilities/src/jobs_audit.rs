@@ -146,6 +146,18 @@ pub(crate) async fn setup_plan(env: &Env, host: &str, record: &Instance) -> Resu
     let exists = r2::bucket_exists(&account, &bucket)
         .await
         .map_err(|_| setup_error("Could not check the Jobs audit bucket. Check that the Cloudflare link grants R2 access."))?;
+    // In a shared account a tenant creates its own audit bucket, or reuses only the one it
+    // already reserved: an existing bucket is never adopted (docs/plans/shared-tenant-ingest.md).
+    if let Some(group) = instances::tenancy::group(env, &account.id).await? {
+        let owned = group
+            .jobs_audit_claim(record, &bucket.name)
+            .map_err(|why| setup_error(&why))?;
+        if exists && !owned {
+            return Err(setup_error(
+                "A bucket with this name already exists in the shared account, and this instance does not own it.",
+            ));
+        }
+    }
     if exists {
         require_private(&account, &bucket).await?;
     }
@@ -178,6 +190,19 @@ pub(crate) async fn setup_apply(
     action: &str,
 ) -> Result<()> {
     let (account, bucket) = open_target(env, host, record).await?;
+    if instances::tenancy::account_is_shared(env, &account.id).await? {
+        // Reserve the name to this tenant before it is made, so no sibling can claim it.
+        let reserved = crate::users::directory(
+            env,
+            "cf.tenancy.jobs_audit",
+            json!({
+                "account": account.id, "instance": record.id, "version": record.version,
+                "bucket": bucket.name,
+            }),
+        )
+        .await?;
+        instances::tenancy::success(reserved)?;
+    }
     if action == "create" {
         let made = r2::ensure_bucket(&account, &bucket)
             .await

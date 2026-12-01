@@ -8,6 +8,7 @@
 
 pub mod admission;
 pub mod archive;
+pub mod archive_delete;
 pub mod audit;
 pub mod backblaze;
 pub mod backup_digest;

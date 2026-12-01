@@ -32,6 +32,7 @@ pub mod membership;
 pub mod mirror;
 /// Signed notifications, in pigeon-core so the capability Workers share them.
 pub use pigeon_core::notify;
+pub mod data_archive_delete;
 pub mod data_browse;
 pub mod data_read;
 pub mod oauth;

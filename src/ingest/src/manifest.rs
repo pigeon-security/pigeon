@@ -144,6 +144,13 @@ pub struct JobSpec {
     /// None for older jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_links: Option<crate::transform_links::TransformLinks>,
+    /// Read and open again a listed zip that an earlier run stored whole without opening it
+    /// completely (its stored sighting flagged `not_opened`, `over_spool`, `over_scratch`,
+    /// `bomb_suspect` or `too_many_entries`), instead of recording it `unchanged`; with
+    /// `keep_archives` false one now opened completely is recorded `not_kept`, with
+    /// [`ManifestLine::extracted`] (docs/plans/ingest.md 13.2). False for older jobs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopen_kept_archives: bool,
 }
 
 /// One shard of a sharded run: the keys whose [`crate::shard::shard_of`] is `index` of `count`.
@@ -298,6 +305,30 @@ pub struct ManifestLine {
     /// first. Absent when it has none, and in older runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transform: Vec<crate::transform_links::Link>,
+    /// On a zip's line recorded `not_kept` with reason `extracted`, and only there: the proof
+    /// that it was opened completely (docs/plans/ingest.md 13.2). Absent otherwise, and in older
+    /// runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted: Option<Extracted>,
+}
+
+/// The proof on a `not_kept` zip's line that it was opened completely: no flag stopped its walk
+/// (`unreadable`, `bomb_suspect`, `too_many_entries`, `duplicate_names`, `over_scratch`) and
+/// every direct member's line (those whose `member.parent_sha256` is its SHA-256 and whose
+/// `member.chain` is one longer than its own, after it in the same object's lines) ended held:
+/// `upload`, `would_upload`, `duplicate`, `unchanged` or `not_kept`; none `failed`, `skipped` or
+/// `conflict`, and an archive kept whole counts as held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extracted {
+    /// The number of its direct members' lines, every one of them held.
+    pub members: u64,
+    /// Their sizes, added up.
+    pub member_bytes: u64,
+    /// It was stored whole by an earlier run and opened again by this one
+    /// (`reopen_kept_archives`): R2 still holds its blob, at `blobs/` of its SHA-256, which
+    /// nothing in this run needs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
 }
 
 /// Counters of a run, in the status, checkpoint and report.

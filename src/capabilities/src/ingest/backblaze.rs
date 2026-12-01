@@ -855,6 +855,7 @@ pub(crate) async fn plan(
         skip_over: live.and_then(|allowed| allowed.skip_over),
         shard: kept_shard,
         transform_links: None,
+        reopen_kept_archives: false,
     };
     Ingest::check_current(env, record).await?;
     let payload = payload(&job, &resolved.execution);

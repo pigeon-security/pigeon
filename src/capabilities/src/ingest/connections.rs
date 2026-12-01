@@ -815,6 +815,7 @@ async fn store_owned(
     source: &Bound,
     pair: &str,
 ) -> Result<Value> {
+    crate::instances::tenancy::require_secret(cx.env, record, &source.slot).await?;
     let host = cx.env.var("PLATFORM_HOST")?.to_string();
     let mut account =
         crate::linked::account_for_capability(cx.env, &host, &record.id, "secrets").await?;

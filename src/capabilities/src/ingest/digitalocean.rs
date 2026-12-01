@@ -646,6 +646,7 @@ pub(super) async fn plan(
     )?;
     let (keep_archives, archive_depth) =
         archive_options(args, continued.as_ref().map(|(prior, _)| prior))?;
+    let reopen_kept_archives = reopen_option(args, continued.as_ref().map(|(prior, _)| prior))?;
     let limits = Limits {
         max_depth: u32::from(archive_depth),
         max_total_bytes: u64::from(inflated_gib) << 30,
@@ -923,6 +924,7 @@ pub(super) async fn plan(
             .as_ref()
             .is_some_and(|(prior, _)| prior.revalidate),
         transform_links,
+        reopen_kept_archives,
     };
     if continued
         .as_ref()
@@ -990,7 +992,7 @@ pub(super) async fn plan(
             format!("Read Spaces {} in {} under prefix {}.",binding.bucket,binding.region,prefix),
             format!("Run one {size_line} Droplet on {} with {scratch_line} for at most {} minutes before cleanup.",provider::IMAGE,max_minutes),
             format!("Build commit {} and write run records to {}.",approval.job.commit,approval.job.dest.bucket),
-            format!("Limit ZIP inflation to {inflated_gib} GiB per archive tree and {member_gib} GiB per member, opening ZIPs nested up to {archive_depth} levels deep."),
+            format!("Limit ZIP inflation to {inflated_gib} GiB or {} times the ZIP's own size per archive tree, whichever is more, and {member_gib} GiB per member, opening ZIPs nested up to {archive_depth} levels deep.", pigeon_ingest::archive::EXPANSION_FACTOR),
             archives_line(keep_archives),
             if dry_run {"Dry run. Read and report without writing payloads."} else if keep_archives {"Copy exact unique payloads, archive containers, and extracted members."} else {"Copy exact unique payloads and extracted members."},
             cleanup_line,
@@ -1017,6 +1019,9 @@ pub(super) async fn plan(
         }
         if let Some(option) = &approval.job.transform_links {
             plan.push(json!(pigeon_ingest::transform_links::plan_line(option)));
+        }
+        if approval.job.reopen_kept_archives {
+            plan.push(json!(REOPEN_LINE));
         }
     }
     if let Some(reviewed) = &approval.destination {
@@ -1075,6 +1080,22 @@ pub fn archive_options(args: &Value, prior: Option<&JobSpec>) -> Result<(bool, u
     )?;
     Ok((keep_archives, archive_depth))
 }
+
+/// A plan's `reopen_kept_archives` (docs/plans/ingest.md 13.2): true reads and opens again each
+/// ZIP an earlier run stored whole without opening it completely (flagged `not_opened`,
+/// `over_spool`, `over_scratch`, `bomb_suspect` or `too_many_entries`), instead of skipping it
+/// as unchanged. Default false; a continuation of `prior` keeps its setting unless given.
+pub fn reopen_option(args: &Value, prior: Option<&JobSpec>) -> Result<bool> {
+    match args.get("reopen_kept_archives") {
+        None | Some(Value::Null) => Ok(prior.is_some_and(|p| p.reopen_kept_archives)),
+        Some(reopen) => reopen
+            .as_bool()
+            .ok_or_else(|| bad("reopen_kept_archives must be true or false")),
+    }
+}
+
+/// The plan line of a run with `reopen_kept_archives`.
+pub const REOPEN_LINE: &str = "Read and open again each ZIP an earlier run stored whole without opening it completely (not opened, too large for scratch, a suspected bomb or too many entries), rather than skipping it as unchanged; with keep_archives false one now opened completely is recorded not kept, its blob left in R2. Needs a Data Worker that reports those flags (apply the instance plan first); an older one reopens nothing.";
 
 /// The plan line for `keep_archives` (docs/plans/ingest.md 13.2).
 pub fn archives_line(keep_archives: bool) -> &'static str {
