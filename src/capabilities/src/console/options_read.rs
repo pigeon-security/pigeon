@@ -2083,6 +2083,9 @@ pub fn drawer(f: &Facts, name: &str) -> Result<Drawer, String> {
             reads.push(c.status.tool.clone());
             reads.extend(c.verify.clone());
             writes.push(c.set.clone());
+            // A compute key whose slot is still empty is set through its store write instead:
+            // declared too, or the console drops the click.
+            writes.extend(store_action(&c.set).map(str::to_string));
         }
         reads.extend(d.answer_reads());
         for check in d.checks.iter().filter(|c| c.shown(f, name)) {

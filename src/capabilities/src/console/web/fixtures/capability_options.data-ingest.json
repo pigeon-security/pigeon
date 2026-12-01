@@ -624,6 +624,8 @@
     "instance-put",
     "data-ingest-connection-key-set",
     "data-ingest-scaleway-compute-register",
-    "data-ingest-digitalocean-compute-register"
+    "data-ingest-scaleway-compute-store",
+    "data-ingest-digitalocean-compute-register",
+    "data-ingest-digitalocean-compute-store"
   ]
 }

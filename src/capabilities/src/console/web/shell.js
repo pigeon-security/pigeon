@@ -330,7 +330,8 @@
   // answers { id, change, begin } for this write (`begin`: the change sent to begin, such as a
   // secret's digest, when it differs), or throws an Error whose message the dialog shows.
   function confirm({ title, target = [], diff, effect, form, prepare, action, id, change, danger = false, confirmLabel, onDone }) {
-    if (!writes(action)) throw new Error(`Unknown write: ${action}`);
+    // A write this console does not declare says so, never a click that silently does nothing.
+    if (!writes(action)) { toast(`This console cannot make the write ${action}. Reload and try again.`, "bad"); return null; }
     const summary = el("div", { class: "section", hidden: true });
     const body = [
       target.length ? el("div", { class: "changes" }, facts(target)) : null,
