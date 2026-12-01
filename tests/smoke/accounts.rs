@@ -2761,3 +2761,126 @@ fn data_browse_requires_explicit_instance_delegation_and_pins_signed_scope() {
             .all(|tool| tool.input_schema["required"][0] == "instance")
     );
 }
+
+/// Relink through a card (docs/plans/console-approvals-home.md): the pending link's checks name
+/// what Cloudflare answered — the account (`account_mismatch · got …`), the scopes the instance's
+/// capabilities need, and how long the answer is held — and the callback's page links back to
+/// the card. Never a token in a check. Pure.
+#[test]
+fn linked_relink_checks_the_pending_link() {
+    use pigeon_capabilities::cards::Status;
+    use pigeon_capabilities::instances::record::Instance;
+    use pigeon_capabilities::linked::{
+        Link, PENDING_TTL_MS, Pending, RELINK, WRITES, card_page, card_url, needed_scopes,
+        pending_key, relink_checks,
+    };
+
+    let record: Instance = serde_json::from_value(json!({
+        "id": "blog", "title": "Blog",
+        "account": {"kind": "linked", "account_id": "acct-shared"},
+        "capabilities": {"data": {}},
+    }))
+    .unwrap();
+    assert!(WRITES.contains(&RELINK));
+    assert_eq!(pending_key("blog"), "linked:pending:blog");
+    assert_eq!(card_url("blog", "c1"), "/app/blog#card-c1");
+    let scopes: Vec<&str> = needed_scopes(&record).iter().map(|c| c.scope).collect();
+    assert_eq!(scopes, ["d1.write"]);
+
+    // Nothing pending: one check, waiting for the person at Cloudflare.
+    let waiting = relink_checks(&record, None, 0);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (waiting[0].id.as_str(), waiting[0].status),
+        ("pending", Status::Pending)
+    );
+    assert!(waiting[0].text.starts_with("Waiting for Cloudflare"));
+
+    let now = 1_795_800_000_000_i64;
+    let held = |account: &str, scope: Option<&str>, answered_ms: i64| Pending {
+        card: "c1".into(),
+        previous: None,
+        answered_ms,
+        link: Link {
+            instance: "blog".into(),
+            account_id: account.into(),
+            account_name: "Example".into(),
+            linked_by: "Ada".into(),
+            linked_by_id: Some("p1".into()),
+            linked_ms: answered_ms,
+            expires_at_ms: 0.0,
+            scope: scope.map(str::to_string),
+            sealed: "sealed-tokens-never-shown".into(),
+            refreshed_ms: None,
+            failed: None,
+        },
+    };
+    let by_id = |checks: &[pigeon_capabilities::cards::Check], id: &str| {
+        checks.iter().find(|c| c.id == id).cloned().unwrap()
+    };
+
+    let good = relink_checks(
+        &record,
+        Some(&held(
+            "acct-shared",
+            Some("account.read d1.write"),
+            now - 60_000,
+        )),
+        now,
+    );
+    let ids: Vec<&str> = good.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["pending", "account", "scope", "expiry"]);
+    assert!(good.iter().all(|c| c.status == Status::Ok), "{good:?}");
+    assert!(by_id(&good, "scope").text.contains("D1 Write"));
+    assert!(by_id(&good, "expiry").text.contains("29 more minutes"));
+    assert!(
+        !serde_json::to_string(&good)
+            .unwrap()
+            .contains("sealed-tokens")
+    );
+
+    // Another account: a failing check with Cloudflare's account in its code.
+    let other = relink_checks(
+        &record,
+        Some(&held("acct-other", Some("d1.write"), now)),
+        now,
+    );
+    let account = by_id(&other, "account");
+    assert_eq!(account.status, Status::Fail);
+    assert_eq!(
+        account.code.as_deref(),
+        Some("account_mismatch \u{b7} got acct-other")
+    );
+    assert!(account.text.contains("acct-shared"));
+
+    // A declined scope: named, with the scope ids in the code.
+    let narrow = relink_checks(
+        &record,
+        Some(&held("acct-shared", Some("account.read"), now)),
+        now,
+    );
+    let scope = by_id(&narrow, "scope");
+    assert_eq!(scope.status, Status::Fail);
+    assert!(scope.text.contains("D1 Write"), "{}", scope.text);
+    assert_eq!(scope.code.as_deref(), Some("missing: d1.write"));
+
+    // Cloudflare unsaid: a warning, not a failure.
+    let unsaid = relink_checks(&record, Some(&held("acct-shared", None, now)), now);
+    assert_eq!(by_id(&unsaid, "scope").status, Status::Warn);
+
+    // Held past its 30 minutes: fail, and ask again.
+    let late = relink_checks(
+        &record,
+        Some(&held("acct-shared", Some("d1.write"), now - PENDING_TTL_MS)),
+        now,
+    );
+    assert_eq!(by_id(&late, "expiry").status, Status::Fail);
+
+    // The callback's page: escaped, with a link back to the card.
+    let page = card_page(
+        "Cloudflare answered for <Example>.",
+        &card_url("blog", "c1"),
+    );
+    assert!(page.contains("&lt;Example&gt;"));
+    assert!(page.contains("href=\"/app/blog#card-c1\""));
+}
