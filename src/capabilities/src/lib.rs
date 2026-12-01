@@ -7,6 +7,7 @@ pub mod apple;
 pub mod approvals;
 pub mod approver;
 pub mod architecture;
+pub mod cards;
 pub mod catalogue;
 pub mod changelog;
 pub mod ci;
@@ -197,6 +198,21 @@ pub trait Capability {
         _write: &'a console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async { Ok(Value::Null) })
+    }
+
+    /// Checks a console write for an approval card (docs/plans/console-approvals-home.md, "The
+    /// contract"): the same write as [`Capability::write_check`], but with a secret's value in
+    /// the change, so a provider can be asked now. Answers `{"checks": [Check, …]}`, each check
+    /// `{id, label, status: ok|warn|fail, text, code?}`: `text` a plain sentence, `code` the
+    /// provider's own answer (status, error code, resource) kept verbatim. Never answers a
+    /// secret's value. The default runs `write_check`: an error or `{errors}` is one failed
+    /// check with its words; anything else is one passing check.
+    fn write_probe<'a>(
+        &'a self,
+        cx: &'a Context<'a>,
+        write: &'a console::write::Write<'a>,
+    ) -> Call<'a> {
+        Box::pin(async move { Ok(cards::probe_default(self.write_check(cx, write).await)) })
     }
 
     /// Makes a console write it makes, approved by the person's passkey for exactly this target

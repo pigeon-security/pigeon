@@ -101,6 +101,9 @@ mod ai_agents;
 /// The Apple platform: App Store Connect, signing, releases, APNs and design tokens.
 #[path = "smoke/apple.rs"]
 mod apple;
+/// Approval cards: proposed, checked, approved once with a passkey (console-approvals-home.md).
+#[path = "smoke/cards.rs"]
+mod cards;
 /// CI routing, connectors and the Buildkite pipelines and setup.
 #[path = "smoke/ci.rs"]
 mod ci;

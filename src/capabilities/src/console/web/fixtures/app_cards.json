@@ -1,0 +1,363 @@
+[
+ {
+  "id": "crd_b2key00000000000001",
+  "space": "dawnajones",
+  "kind": "credential",
+  "label": "Credential",
+  "title": "B2 read key for “custodial”",
+  "why": "The Backblaze connection custodial has no key, so ingest can't read custodial-1bnc2a-duck-jellyfish. The key stays in dawnajones's own Cloudflare account; this card also sets “use owning account”.",
+  "asked": {
+   "by": "dawnajones B2 setup",
+   "via": "agent",
+   "from": "session"
+  },
+  "state": "failed",
+  "who": "owner",
+  "may_approve": false,
+  "writes": [
+   {
+    "action": "instance-put",
+    "title": "Change an instance record",
+    "target": "dawnajones",
+    "change": {
+     "digest": "r7Qx-instance-record-digest"
+    }
+   },
+   {
+    "action": "data-ingest-connection-key-set",
+    "title": "Set a bucket connection credential",
+    "target": {
+     "instance": "dawnajones",
+     "connection": "custodial",
+     "version": 7,
+     "generation": 2
+    },
+    "change": {
+     "digest": "mA2b-sha256-of-the-key"
+    }
+   }
+  ],
+  "inputs": [
+   {
+    "write": 1,
+    "kind": "secret",
+    "path": "value",
+    "label": "Application key",
+    "hint": "KEY_ID:APPLICATION_KEY, limited to the bucket, list and read only.",
+    "pattern": "^[0-9a-f]{25}:[A-Za-z0-9+/]{31}$",
+    "required": true,
+    "value": null
+   },
+   {
+    "write": 0,
+    "kind": "toggle",
+    "path": "source_generations.custodial",
+    "label": "Keep it in dawnajones's Cloudflare account (owning account)",
+    "hint": "Required for a shared-account tenant.",
+    "required": true,
+    "value": true
+   }
+  ],
+  "checks": [
+   {
+    "id": "format",
+    "label": "Format",
+    "status": "ok",
+    "text": "KEY_ID:APPLICATION_KEY."
+   },
+   {
+    "id": "authorize",
+    "label": "b2_authorize_account",
+    "status": "ok",
+    "text": "200 · region ca-east-006 · listBuckets, listFiles, readFiles."
+   },
+   {
+    "id": "read-prefix",
+    "label": "Read the approved bucket prefix",
+    "status": "fail",
+    "text": "Backblaze refused b2_list_file_names on custodial-1bnc2a-duck-jellyfish. This key only covers the bucket custodial-archive.",
+    "code": "401 unauthorized · “not entitled” · key bucket: custodial-archive"
+   },
+   {
+    "id": "owning",
+    "label": "Owning account",
+    "status": "ok",
+    "text": "The slot is in dawnajones's Secrets Store; the link has Secrets Store Write."
+   }
+  ],
+  "steps": [
+   "Set source_generations.custodial to the owning account",
+   "Store the key in INGEST_SRC_DAWNAJONES_CUSTODIAL (dawnajones Secrets Store)",
+   "Register generation 3, then read the prefix once more"
+  ],
+  "waits": [],
+  "outcome": null,
+  "created_ms": 1796100000000,
+  "expires_ms": 1796704800000
+ },
+ {
+  "id": "crd_relink000000000000002",
+  "space": "dawnajones",
+  "kind": "link",
+  "label": "Cloudflare link",
+  "title": "Relink Cloudflare with Workers Containers Write",
+  "why": "The plan creates the Container application dawnajones-data-ingest, and the current link lacks Workers Containers Write.",
+  "asked": {
+   "by": "instance_plan",
+   "via": "run"
+  },
+  "state": "draft",
+  "who": "owner",
+  "may_approve": false,
+  "writes": [
+   {
+    "action": "linked-relink",
+    "title": "Relink a Cloudflare account",
+    "target": "dawnajones",
+    "change": null
+   }
+  ],
+  "inputs": [],
+  "checks": null,
+  "steps": [
+   "Replace dawnajones's link token with the new one",
+   "Revoke the old token at Cloudflare",
+   "Plan again"
+  ],
+  "waits": [],
+  "outcome": null,
+  "created_ms": 1796100180000,
+  "expires_ms": 1796704980000
+ },
+ {
+  "id": "crd_dokey00000000000003",
+  "space": "dawnajones",
+  "kind": "credential",
+  "label": "Credential",
+  "title": "DigitalOcean compute key",
+  "why": "Runs too large for a Container start a Droplet. This key was never stored.",
+  "asked": {
+   "by": "Dawna Jones",
+   "via": "settings",
+   "from": "Settings › Data › DigitalOcean"
+  },
+  "state": "ready",
+  "who": "owner",
+  "may_approve": true,
+  "writes": [
+   {
+    "action": "data-ingest-digitalocean-compute-store",
+    "title": "Store and register a DigitalOcean compute credential",
+    "target": {
+     "instance": "dawnajones",
+     "name": "compute",
+     "version": 7,
+     "generation": null
+    },
+    "change": {
+     "digest": "q9Zt-sha256-of-the-token"
+    }
+   }
+  ],
+  "inputs": [
+   {
+    "write": 0,
+    "kind": "secret",
+    "path": "value",
+    "label": "Token",
+    "hint": "Typed again at approval: pigeon never stores it before then.",
+    "pattern": "^dop_v1_[0-9a-f]{64}$",
+    "required": true,
+    "value": null
+   }
+  ],
+  "checks": [
+   {
+    "id": "format",
+    "label": "Format",
+    "status": "ok",
+    "text": "dop_v1_ and 64 hex characters."
+   },
+   {
+    "id": "account",
+    "label": "GET /v2/account",
+    "status": "ok",
+    "text": "200 · team “dawna-data”, active, droplet limit 25."
+   },
+   {
+    "id": "scopes",
+    "label": "Scopes",
+    "status": "ok",
+    "text": "droplet:create, droplet:delete, droplet:read, ssh_key:read."
+   }
+  ],
+  "steps": [
+   "Store the token as INGEST_DO_COMPUTE (dawnajones Secrets Store)",
+   "Register it as the active compute key, generation 1"
+  ],
+  "waits": [],
+  "outcome": null,
+  "created_ms": 1796098740000,
+  "expires_ms": 1796703540000
+ },
+ {
+  "id": "crd_fed00000000000000004",
+  "space": "pigeon.dev",
+  "kind": "record",
+  "label": "Record change",
+  "title": "Federation: pigeon.dev may call dawnajones",
+  "why": "Lets the home space's agents read dawnajones's Data and follow its ingest runs.",
+  "asked": {
+   "by": "Dawna Jones",
+   "via": "settings",
+   "from": "Settings › Platform"
+  },
+  "state": "draft",
+  "who": "owner",
+  "may_approve": false,
+  "writes": [
+   {
+    "action": "instance-put",
+    "title": "Change an instance record",
+    "target": "pigeon.dev",
+    "change": null
+   }
+  ],
+  "inputs": [
+   {
+    "write": 0,
+    "kind": "multi",
+    "path": "federation.peers.dawnajones.tools",
+    "label": "Tools pigeon.dev may call",
+    "hint": "Pick at least one.",
+    "required": true,
+    "value": [
+     "data_read_list_objects",
+     "data_read_get_object",
+     "data_ingest_status"
+    ],
+    "choices": [
+     "data_read_list_objects",
+     "data_read_get_object",
+     "data_ingest_status",
+     "jobs_list",
+     "data_ingest_plan"
+    ]
+   }
+  ],
+  "checks": null,
+  "steps": [
+   "Save the pigeon.dev record",
+   "Plan pigeon.dev (arrives as its own approval)"
+  ],
+  "waits": [],
+  "outcome": null,
+  "created_ms": 1796099580000,
+  "expires_ms": 1796704380000
+ },
+ {
+  "id": "crd_ingest0000000000000005",
+  "space": "dawnajones",
+  "kind": "ingest",
+  "label": "Ingest run",
+  "title": "custodial · 2019/01/ · dry run",
+  "why": "A first dry run over one prefix before the 739 GB run.",
+  "asked": {
+   "by": "dawnajones B2 setup",
+   "via": "agent",
+   "from": "session"
+  },
+  "state": "waiting",
+  "who": "operator",
+  "may_approve": false,
+  "writes": [
+   {
+    "action": "data-ingest-plan",
+    "title": "Plan what follows an ingest run",
+    "target": "dawnajones",
+    "change": {
+     "connection": "custodial",
+     "prefix": "2019/01/",
+     "dry_run": true
+    }
+   }
+  ],
+  "inputs": [],
+  "checks": [
+   {
+    "id": "multipart",
+    "label": "Multipart",
+    "status": "ok",
+    "text": "Largest object is 4.2 GB, under the 5 GB part ceiling."
+   },
+   {
+    "id": "verify",
+    "label": "Connection verify",
+    "status": "pending",
+    "text": "Waits for the B2 read key card."
+   }
+  ],
+  "steps": [
+   "Plan the run",
+   "Start it; it appears on the timeline under Data"
+  ],
+  "waits": [
+   {
+    "id": "crd_b2key00000000000001",
+    "title": "B2 read key for “custodial”",
+    "state": "failed"
+   }
+  ],
+  "outcome": null,
+  "created_ms": 1796100240000,
+  "expires_ms": 1796705040000
+ },
+ {
+  "id": "crd_token000000000000006",
+  "space": "pigeon.dev",
+  "kind": "access",
+  "label": "Access",
+  "title": "Proxy token “laptop”",
+  "why": "A git and /cf/ credential for the laptop, 30 days.",
+  "asked": {
+   "by": "Dawna Jones",
+   "via": "settings",
+   "from": "Settings › Access"
+  },
+  "state": "done",
+  "who": "owner",
+  "may_approve": false,
+  "writes": [
+   {
+    "action": "token-issue",
+    "title": "Issue a proxy credential",
+    "target": "laptop",
+    "change": {
+     "days": 30
+    }
+   }
+  ],
+  "inputs": [],
+  "checks": [
+   {
+    "id": "label",
+    "label": "Label",
+    "status": "ok",
+    "text": "No other credential is called laptop."
+   }
+  ],
+  "steps": [
+   "Issue the credential",
+   "Show it once"
+  ],
+  "waits": [],
+  "outcome": {
+   "status": "done",
+   "summary": "Issued pgn_px_…a41c; shown once.",
+   "error": null,
+   "finished_ms": 1796097000000
+  },
+  "created_ms": 1796096400000,
+  "expires_ms": 1796701200000
+ }
+]
