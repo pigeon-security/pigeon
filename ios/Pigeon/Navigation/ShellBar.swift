@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// The bar at the bottom of the app: the switcher, pinned at the leading edge, then the pinned
-/// areas and More. Drawn by the app in place of the system tab bar, which has no room for the
-/// switcher and cannot be customized on iPhone.
+/// The bar at the bottom of the app: the switcher, pinned at the leading edge, then the timeline
+/// (the home tab, with the count of what waits), the pinned areas and More. Drawn by the app in
+/// place of the system tab bar, which has no room for the switcher and cannot be customized on
+/// iPhone.
 struct ShellBar: View {
     /// The areas in the bar, in order.
     let pinned: [Area]
@@ -18,10 +19,11 @@ struct ShellBar: View {
         HStack(spacing: 8) {
             SwitcherButton()
             HStack(spacing: 2) {
+                item(id: ShellState.timelineTab, title: "Timeline", badge: store.inboxCount)
                 ForEach(pinned) { area in
-                    item(id: area.id, title: area.title, badge: area.id == "inbox" ? store.inboxCount : 0)
+                    item(id: area.id, title: area.title, badge: 0)
                 }
-                item(id: ShellState.moreTab, title: "More", badge: moreBadge)
+                item(id: ShellState.moreTab, title: "More", badge: 0)
             }
             .padding(4)
             .frame(height: Self.height)
@@ -34,9 +36,12 @@ struct ShellBar: View {
         .ignoresSafeArea(.keyboard)
     }
 
-    /// The Inbox badge moves to More while Inbox is not pinned.
-    private var moreBadge: Int {
-        pinned.contains(where: { $0.id == "inbox" }) ? 0 : store.inboxCount
+    private func symbol(_ id: String) -> String {
+        switch id {
+        case ShellState.moreTab: return "ellipsis"
+        case ShellState.timelineTab: return TimelineNavigation.symbol
+        default: return AreaSymbol.name(for: id)
+        }
     }
 
     private func item(id: String, title: String, badge: Int) -> some View {
@@ -49,7 +54,7 @@ struct ShellBar: View {
             }
         } label: {
             VStack(spacing: 2) {
-                Image(systemName: id == ShellState.moreTab ? "ellipsis" : AreaSymbol.name(for: id))
+                Image(systemName: symbol(id))
                     .font(.system(size: 18, weight: .medium))
                     .frame(height: 24)
                     .overlay(alignment: .topTrailing) {
@@ -82,9 +87,9 @@ struct ShellBar: View {
     }
 }
 
-/// The switcher: the selected instance's letter with the signed-in person's initials on its
-/// corner. Opens the instance and account sheet. `compact` is the toolbar size, shown while the
-/// instances load.
+/// The switcher: the shown space's letter (an asterisk for All spaces, on the timeline) with the
+/// signed-in person's initials on its corner. Opens the space and account sheet. `compact` is the
+/// toolbar size, shown while the spaces load.
 struct SwitcherButton: View {
     var compact = false
     @Environment(ShellState.self) private var shell
@@ -105,12 +110,34 @@ struct SwitcherButton: View {
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Switch instance or account")
-        .accessibilityValue(store.selected?.title ?? "No instance")
+        .accessibilityLabel("Switch space or account")
+        .accessibilityValue(allSpaces ? "All spaces" : (shown?.title ?? "No space"))
+    }
+
+    /// Whether the timeline is open on All spaces.
+    private var allSpaces: Bool {
+        shell.selection == ShellState.timelineTab && shell.timelineSpace == nil
+    }
+
+    /// The space shown: the timeline's on the timeline, else the selected one.
+    private var shown: InstanceSummary? {
+        if shell.selection == ShellState.timelineTab, let id = shell.timelineSpace {
+            return store.instances.first { $0.id == id } ?? store.selected
+        }
+        return store.selected
+    }
+
+    @ViewBuilder
+    private func letter(size: CGFloat) -> some View {
+        if allSpaces {
+            AllSpacesMark(size: size)
+        } else {
+            InstanceInitial(text: shown?.initial ?? "?", size: size)
+        }
     }
 
     private func mark(size: CGFloat) -> some View {
-        InstanceInitial(text: store.selected?.initial ?? "?", size: size)
+        letter(size: size)
             .overlay(alignment: .bottomTrailing) {
                 Text(initials.isEmpty ? "?" : initials)
                     .font(.system(size: size * 0.24, weight: .bold))

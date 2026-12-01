@@ -37,6 +37,25 @@ struct MoreScreen: View {
                 } footer: {
                     Text("Tap Edit to choose which areas sit in the tab bar, and their order.")
                 }
+                let replaced = manifest.areas.filter { TimelineNavigation.replaced.contains($0.id) }
+                if !replaced.isEmpty {
+                    Section {
+                        ForEach(replaced) { area in
+                            NavigationLink(value: MoreRoute.area(area.id)) {
+                                Label {
+                                    Text(area.title).font(Theme.Fonts.body).foregroundStyle(Theme.ink)
+                                } icon: {
+                                    Image(systemName: AreaSymbol.name(for: area.id))
+                                        .foregroundStyle(Theme.muted)
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("Earlier views")
+                    } footer: {
+                        Text("The timeline shows these now. They stay here for a while.")
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("More")
@@ -54,7 +73,7 @@ struct MoreScreen: View {
                     } else {
                         ContentUnavailableView(
                             "Not on \(manifest.instance.title)", systemImage: "square.dashed",
-                            description: Text("This instance has no area called \(id).")
+                            description: Text("This space has no area called \(id).")
                         )
                     }
                 case .editTabs:

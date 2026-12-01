@@ -2,21 +2,40 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// Which tab is selected, what More has pushed, and whether the instance and account sheet is
-/// open.
+/// The areas the timeline replaces as navigation (docs/plans/console-timeline.md): they leave the
+/// tab bar and the tab editor, and stay reachable from More until a later change deletes them.
+enum TimelineNavigation {
+    static let replaced: Set<String> = ["inbox", "jobs", "ci", "sessions", "cost"]
+
+    /// The areas that can sit in the tab bar or More's own list: the manifest's, less `replaced`.
+    static func navigable(_ areas: [Area]) -> [Area] {
+        areas.filter { !replaced.contains($0.id) }
+    }
+
+    /// The SF Symbol of the timeline's tab.
+    static let symbol = "clock.arrow.circlepath"
+}
+
+/// Which tab is selected, what More has pushed, which space the timeline shows, and which
+/// sheet is open (the space and account sheet, or the settings sheet).
 @MainActor
 @Observable
 final class ShellState {
     enum Sheet: String, Identifiable {
         case switcher
+        case settings
         var id: String { rawValue }
     }
 
     /// The selection value of the More tab (area ids never contain a colon).
     static let moreTab = "more:tab"
+    /// The selection value of the timeline, the app's home (first) tab.
+    static let timelineTab = "home:timeline"
 
-    /// The selected tab: a pinned area's id, or `moreTab`.
-    var selection = "inbox"
+    /// The selected tab: `timelineTab`, a pinned area's id, or `moreTab`.
+    var selection = ShellState.timelineTab
+    /// The space the timeline shows; nil for All spaces, where the switcher opens (T8).
+    var timelineSpace: String?
     var sheet: Sheet?
     /// What the More tab has pushed (`MoreRoute`s, then whatever those screens push).
     var morePath = NavigationPath()
@@ -25,9 +44,10 @@ final class ShellState {
     var barHidden = false
 }
 
-/// The signed-in app: the selected instance's `console_manifest` areas split by that instance's
-/// `TabLayout` into the bar (up to three) and More, under the app's own bar (`ShellBar`), whose
-/// leading switcher opens the instance and account sheet. The system tab bar is hidden: it has
+/// The signed-in app: the timeline first (the home tab, All spaces by default), then the selected
+/// space's `console_manifest` areas split by that space's `TabLayout` into the bar (up to three)
+/// and More, under the app's own bar (`ShellBar`), whose leading switcher opens the space and
+/// account sheet. Settings opens one sheet per space (`SettingsSheet`). The system tab bar is hidden: it has
 /// no room for the switcher and cannot be customized on iPhone.
 struct AppShell: View {
     let session: Session
@@ -43,17 +63,24 @@ struct AppShell: View {
 
     /// The selected instance's tab layout, matched to its manifest.
     private var layout: TabLayout? {
-        store.manifest.map { layouts.layout(for: $0.instance.id, areas: $0.areas) }
+        store.manifest.map {
+            layouts.layout(for: $0.instance.id, areas: TimelineNavigation.navigable($0.areas))
+        }
     }
 
     var body: some View {
         content
             .toasts(toasts)
-            .sheet(item: $shell.sheet) { _ in
-                ShellSheet(
-                    onSelect: { id in Task { await switchTo(id) } },
-                    onCustomize: { openMore(.editTabs) }
-                )
+            .sheet(item: $shell.sheet) { sheet in
+                switch sheet {
+                case .switcher:
+                    ShellSheet(
+                        onSelect: { id in Task { await switchTo(id) } },
+                        onCustomize: { openMore(.editTabs) }
+                    )
+                case .settings:
+                    SettingsSheet()
+                }
             }
             .environment(session)
             .environment(api)
@@ -71,24 +98,23 @@ struct AppShell: View {
             }
             .onChange(of: store.areas) { _, _ in keepSelectionValid() }
             .onChange(of: layout) { _, _ in keepSelectionValid() }
-            // A tapped notification opens the Inbox, also when it launched the app (A6).
+            // A tapped notification opens the timeline's Needs you, also when it launched the app
+            // (A6).
             .onChange(of: NotificationRoute.shared.serial) { _, _ in
                 Task { await followNotification() }
             }
             .onChange(of: store.phase) { _, _ in Task { await followNotification() } }
     }
 
-    /// Opens the Inbox for a tapped notification, on the home instance, whose Inbox lists every
-    /// request. The Inbox takes `NotificationRoute.shared.pendingApprovalID` from there.
+    /// Opens the timeline on All spaces for a tapped notification: its Needs you lists every
+    /// request. The timeline takes `NotificationRoute.shared.pendingApprovalID` from there.
     private func followNotification() async {
         let route = NotificationRoute.shared
         guard route.serial != routeSeen, store.manifest != nil else { return }
         routeSeen = route.serial
         shell.sheet = nil
-        if store.selected?.isHome != true, let home = store.instances.first(where: { $0.isHome }) {
-            await store.select(home.id, api)
-        }
-        openArea("inbox")
+        shell.timelineSpace = nil
+        shell.selection = ShellState.timelineTab
     }
 
     @ViewBuilder
@@ -96,6 +122,12 @@ struct AppShell: View {
         if let manifest = store.manifest, let layout {
             let pinned = layout.pinned.compactMap(manifest.area)
             TabView(selection: $shell.selection) {
+                Tab("Timeline", systemImage: TimelineNavigation.symbol, value: ShellState.timelineTab) {
+                    NavigationStack {
+                        TimelineScreen()
+                    }
+                    .modifier(ShellTabChrome())
+                }
                 ForEach(pinned) { area in
                     Tab(area.title, systemImage: AreaSymbol.name(for: area.id), value: area.id) {
                         NavigationStack {
@@ -120,11 +152,11 @@ struct AppShell: View {
                 Group {
                     switch store.phase {
                     case .failed(let message):
-                        ErrorState(title: "Couldn't load your instances", message: message) {
+                        ErrorState(title: "Couldn't load your spaces", message: message) {
                             await store.load(api)
                         }
                     default:
-                        ProgressView("Loading your instances…")
+                        ProgressView("Loading your spaces…")
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,8 +169,13 @@ struct AppShell: View {
     }
 
     /// Opens area `id` of the selected instance: its tab when it is in the bar, else pushed on
-    /// More. Does nothing when the instance has no such area.
+    /// More. Does nothing when the instance has no such area. The Inbox, which the timeline's
+    /// Needs you replaces, opens the timeline.
     private func openArea(_ id: String) {
+        if id == ShellState.timelineTab || id == "inbox" {
+            shell.selection = ShellState.timelineTab
+            return
+        }
         guard let manifest = store.manifest, manifest.area(id) != nil, let layout else { return }
         if layout.pinned.contains(id) {
             shell.selection = id
@@ -158,7 +195,8 @@ struct AppShell: View {
     private func keepSelectionValid() {
         guard let manifest = store.manifest, let layout else { return }
         let id = shell.selection
-        guard id != ShellState.moreTab, !layout.pinned.contains(id) else { return }
+        guard id != ShellState.moreTab, id != ShellState.timelineTab, !layout.pinned.contains(id)
+        else { return }
         if manifest.area(id) != nil {
             openArea(id)
         } else {
@@ -167,17 +205,17 @@ struct AppShell: View {
     }
 
     /// Selects instance `id`, keeping the open area when it has one (in the bar or in More).
-    /// When it has no such area, Overview opens with a toast (M5).
+    /// When it has no such area, Overview opens with a toast (M5). The timeline stays open.
     private func switchTo(_ id: String) async {
         let current = shell.selection
         let currentTitle = store.manifest?.area(current)?.title ?? current
         guard let m = await store.select(id, api) else {
-            toasts.show("Couldn't open that instance. Try again.", tone: .bad)
+            toasts.show("Couldn't open that space. Try again.", tone: .bad)
             return
         }
         shell.morePath = NavigationPath()
-        if current == ShellState.moreTab {
-            shell.selection = ShellState.moreTab
+        if current == ShellState.moreTab || current == ShellState.timelineTab {
+            shell.selection = current
             return
         }
         if m.area(current) != nil {
@@ -215,7 +253,20 @@ struct InstanceInitial: View {
     }
 }
 
-// MARK: - Instance and account
+/// The mark for All spaces: an asterisk on an accent-soft circle.
+struct AllSpacesMark: View {
+    var size: CGFloat = 32
+
+    var body: some View {
+        Image(systemName: "asterisk")
+            .font(.system(size: size * 0.4, weight: .semibold))
+            .foregroundStyle(Theme.accent)
+            .frame(width: size, height: size)
+            .background(Theme.accentSoft, in: Circle())
+    }
+}
+
+// MARK: - Space and account
 
 /// The one sheet the switcher opens: who is signed in, every instance (how many requests wait
 /// on each, the current one ticked), settings (notifications, the tab bar, theme, passkeys, the
@@ -226,6 +277,7 @@ struct ShellSheet: View {
     @Environment(Session.self) private var session
     @Environment(ConsoleAPI.self) private var api
     @Environment(ManifestStore.self) private var store
+    @Environment(ShellState.self) private var shell
     @Environment(\.openArea) private var openArea
     @Environment(\.dismiss) private var dismiss
     @AppStorage("theme") private var theme = AppearanceChoice.system.rawValue
@@ -260,10 +312,19 @@ struct ShellSheet: View {
                     }
                 }
                 if !store.instances.isEmpty {
-                    Section("Instances") {
+                    Section("Spaces") {
+                        Button {
+                            dismiss()
+                            shell.timelineSpace = nil
+                            shell.selection = ShellState.timelineTab
+                        } label: {
+                            allSpacesRow
+                        }
+                        .buttonStyle(.plain)
                         ForEach(store.instances) { instance in
                             Button {
                                 dismiss()
+                                shell.timelineSpace = instance.id
                                 if instance.id != store.selected?.id { onSelect(instance.id) }
                             } label: {
                                 row(instance)
@@ -275,14 +336,27 @@ struct ShellSheet: View {
                                 dismiss()
                                 openArea("instances")
                             } label: {
-                                ListRow(title: "All instances") { chevron }
+                                ListRow(title: "Manage spaces") { chevron }
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 }
-                Section("Settings") {
+                if let instance = store.manifest?.instance {
+                    Section {
+                        Button {
+                            shell.sheet = .settings
+                        } label: {
+                            ListRow(title: "Settings", subtitle: "Access and capabilities of \(instance.title)") {
+                                chevron
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Section("App") {
                     Button {
                         if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
                             UIApplication.shared.open(url)
@@ -329,7 +403,7 @@ struct ShellSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Instance & account")
+            .navigationTitle("Space & account")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -351,6 +425,34 @@ struct ShellSheet: View {
         .presentationDragIndicator(.visible)
     }
 
+    /// Whether space `id` is the one shown: the timeline's space on the timeline (none for All
+    /// spaces), else the selected space.
+    private func isCurrent(_ id: String?) -> Bool {
+        if shell.selection == ShellState.timelineTab { return shell.timelineSpace == id }
+        return id != nil && id == store.selected?.id
+    }
+
+    /// The first row of Spaces: the timeline across every space.
+    private var allSpacesRow: some View {
+        HStack(spacing: 10) {
+            AllSpacesMark(size: 30)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("All spaces").font(Theme.Fonts.body).foregroundStyle(Theme.ink)
+                Text("One timeline across every space")
+                    .font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+            }
+            Spacer(minLength: 8)
+            if isCurrent(nil) {
+                Image(systemName: "checkmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityLabel("Current")
+            }
+        }
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+    }
+
     private var chevron: some View {
         Image(systemName: "chevron.right")
             .font(.footnote.weight(.semibold))
@@ -370,7 +472,7 @@ struct ShellSheet: View {
             if let waiting = store.manifests[instance.id]?.inbox?.count, waiting > 0 {
                 StatusPill("\(waiting) waiting", tone: .warn)
             }
-            if instance.id == store.selected?.id {
+            if isCurrent(instance.id) {
                 Image(systemName: "checkmark")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.accent)

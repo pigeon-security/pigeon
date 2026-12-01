@@ -73,6 +73,26 @@ struct ConsoleManifest: Decodable, Equatable {
     let instance: Instance
     let areas: [Area]
     let inbox: Inbox?
+    /// The settings sheet's capability areas (docs/plans/console-timeline.md, T11); empty from
+    /// a platform that does not list them yet. An area it cannot read is left out, never the
+    /// whole manifest.
+    let capabilityAreas: [CapabilityArea]
+
+    private enum CodingKeys: String, CodingKey {
+        case instance, areas, inbox
+        case capabilityAreas = "capability_areas"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instance = try c.decode(Instance.self, forKey: .instance)
+        areas = try c.decode([Area].self, forKey: .areas)
+        inbox = try c.decodeIfPresent(Inbox.self, forKey: .inbox)
+        capabilityAreas = c.lossyList(CapabilityArea.self, forKey: .capabilityAreas)
+    }
+
+    /// The capability area with `id`, if the manifest lists it.
+    func capabilityArea(_ id: String) -> CapabilityArea? { capabilityAreas.first { $0.id == id } }
 
     /// The area with `id`, if the manifest lists it.
     func area(_ id: String) -> Area? { areas.first { $0.id == id } }
@@ -148,7 +168,7 @@ final class ManifestStore {
             let rows = data.array ?? data["instances"].items
             instances = rows.compactMap { InstanceSummary($0) }
             guard let id = selected?.id else {
-                phase = .failed("No instances are listed for you.")
+                phase = .failed("No spaces are listed for you.")
                 return
             }
             try await loadManifest(id, api)

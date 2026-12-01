@@ -4,14 +4,20 @@ A SwiftUI app for platform.pigeon.dev, being rebuilt from the approved iPhone mo
 (docs/plans/ios-app-redesign.md). It signs in the way any MCP client does (OAuth with PKCE, the
 passkey step on the platform's own page). It reads through the console's `/app/op` and writes
 through `/console/write/<action>/{begin,finish}` with its OAuth bearer (`ConsoleAPI`), each write
-approved with the person's passkey in one confirm sheet. The tabs are the areas of the selected
-instance's `console_manifest`: up to three in the app's own tab bar and the rest in More, with a
-layout the person edits per instance (More › Edit). The switcher pinned at the leading edge of the
-bar is the only instance picker and opens one sheet for the instance and the account. Capabilities is drawn from `capabilities_options`, and each capability's Manage
-screen from `capability_options` (`Screens/Options/`), with no capability names in the drawing
-code. Areas not yet ported
-show a placeholder that links to the same page on the web console. Colours are the console's tokens
-(`Assets.xcassets/Theme`, from `shell.css`, through `Theme`).
+approved with the person's passkey in one confirm sheet. The first tab is the timeline
+(docs/plans/console-timeline.md, `Screens/TimelineScreen.swift`, from `timeline_list` and
+`timeline_summary`): Needs you, the cost summary, the group pills and every row, on All spaces by
+default. The other tabs are the areas of the selected space's `console_manifest`, less those the
+timeline replaces (Inbox, Jobs, CI, Sessions, Cost, kept under More › Earlier views for now): up
+to three in the app's own tab bar and the rest in More, with a layout the person edits per space
+(More › Edit). The switcher pinned at the leading edge of the bar opens one sheet for the space
+and the account; Settings (`Screens/SettingsSheet.swift`) is one sheet per space with Access and
+the capability areas of `console_manifest`'s `capability_areas`. "Space" is the display word for
+an instance; code names keep "instance". Capabilities is drawn from `capabilities_options`, and
+each capability's Manage screen from `capability_options` (`Screens/Options/`), with no capability
+names in the drawing code. Areas not yet ported show a placeholder that links to the same page on
+the web console. Colours are the console's tokens (`Assets.xcassets/Theme`, from `shell.css`,
+through `Theme`).
 
 ## Not built on Linux
 
@@ -25,7 +31,9 @@ screens use `Theme` instead; `Tokens.swift` goes with its check at the redesign'
 `PigeonTests` covers the tab layout (`TabLayout`, `TabLayoutStore`) and the capability options: the
 answers of `capability_options` and `capabilities_options` decoded from the console's recorded
 fixtures (read from `src/capabilities/src/console/web/fixtures/`, so they cannot drift), and the
-record edits the Manage screen makes (`OptionsEdit`). `ci/check.sh` compiles them and runs them
+record edits the Manage screen makes (`OptionsEdit`), and the timeline's reads (`TimelineTests`:
+`timeline_list`, `timeline_summary`, `capability_areas` and `app_area_plan`, from the same
+fixtures and from small made-up answers). `ci/check.sh` compiles them and runs them
 when the agent has an iPhone simulator. Run it with Product › Test in
 Xcode, or `xcodebuild test -project Pigeon.xcodeproj -scheme Pigeon -destination 'platform=iOS
 Simulator,name=iPhone 17'` after `xcodegen generate`.
