@@ -38,16 +38,30 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
     if linked_id(record).is_none() {
         return Some("Shared Sites needs an exact linked Cloudflare account ID.");
     }
-    if !record.capabilities.is_empty()
-        || record.ci.is_some()
+    if record.ci.is_some()
         || record.observability.is_some()
         || record.source.is_some()
         || record.platform.is_some()
+        || record
+            .capabilities
+            .keys()
+            .any(|name| name != crate::data_store::NAME && name != crate::federation::NAME)
     {
-        return Some("Shared account v1 permits Sites and its redirects and passkeys only.");
+        return Some(
+            "A shared account tenant permits Sites, a Data store in its own Worker and MCP \
+             Federation only.",
+        );
     }
-    if record.worker.is_none() || record.sites.is_empty() {
-        return Some("A Shared Sites tenant must name its Worker and sites.");
+    if let Some(reason) = data_problem(record) {
+        return Some(reason);
+    }
+    match (record.worker.is_some(), record.sites.is_empty()) {
+        (true, true) => return Some("A Shared Sites tenant must name its Worker and sites."),
+        (false, false) => return Some("A Shared Sites tenant must name its Worker and sites."),
+        (false, true) if !record.redirects.is_empty() => {
+            return Some("Redirects are served by the tenant's own Worker: name one and a site.");
+        }
+        _ => {}
     }
     if record
         .sites
@@ -57,6 +71,34 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
     {
         return Some(
             "Shared Sites supports custom domains, path mounts, and private-account Worker previews.",
+        );
+    }
+    None
+}
+
+/// What a shared account tenant's Data store may be (docs/plans/shared-data-tenants.md): the
+/// store in its own Worker, `{instance}-data`, with its bucket and D1, and nothing that needs
+/// the account's Secrets Store, a zone, a Container or an account-wide token yet.
+fn data_problem(record: &Instance) -> Option<&'static str> {
+    let settings = crate::data_store::settings(record)?;
+    if crate::data_store::placement(record) != crate::catalogue::Placement::OwnWorker {
+        return Some("A shared account tenant runs its Data store in its own Worker.");
+    }
+    if settings.backup.is_some()
+        || settings.multipart_publisher.is_some()
+        || settings.multipart_mint
+        || settings.read.is_some()
+        || settings.domain.is_some()
+        || !settings.addresses.is_empty()
+        || !settings.connections.is_empty()
+        || !settings.source_generations.is_empty()
+        || settings.audit_bucket.is_some()
+        || crate::jobs_audit::configured_bucket(record).is_some()
+        || super::data_ingest_runtime::configured(record).is_some()
+    {
+        return Some(
+            "A shared account tenant's Data store has no backup, multipart publisher, email, \
+             ingest connections or Jobs yet.",
         );
     }
     None
@@ -176,6 +218,12 @@ pub fn resources(record: &Instance) -> Vec<Resource> {
     }
     for redirect in &record.redirects {
         resources.insert(Resource::new(Kind::Domain, &redirect.host));
+    }
+    if record.shared_sites && crate::data_store::enabled(record) {
+        let data = crate::data_store::store_name(record);
+        resources.insert(Resource::new(Kind::Worker, &data));
+        resources.insert(Resource::new(Kind::Bucket, &data));
+        resources.insert(Resource::new(Kind::Database, &data));
     }
     resources.into_iter().collect()
 }
@@ -687,6 +735,33 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
         } => has(Kind::Domain, hostname) && has(Kind::Worker, worker),
         Step::RegisterSiteMount { mount } => {
             has(Kind::Bucket, &mount.bucket) && has(Kind::Domain, &mount.hostname)
+        }
+        // A tenant's own Data store: its D1, its migrations and its own Worker, bound only to
+        // its reserved bucket and database, with nothing account-wide.
+        Step::CreateDatabase { name } | Step::Migrate { database: name, .. } => {
+            has(Kind::Database, name)
+        }
+        Step::UploadDataWorker {
+            name,
+            bucket,
+            database,
+            backup,
+            mail_import,
+            ingest_runtime,
+            publisher,
+            scaleway_compute,
+            digitalocean_compute,
+            ..
+        } => {
+            has(Kind::Worker, name)
+                && has(Kind::Bucket, bucket)
+                && has(Kind::Database, database)
+                && backup.is_none()
+                && !*mail_import
+                && ingest_runtime.is_none()
+                && publisher.is_none()
+                && scaleway_compute.is_none()
+                && digitalocean_compute.is_none()
         }
         _ => false,
     };

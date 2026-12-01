@@ -780,3 +780,138 @@ fn shared_sites_conversion_passkey_binds_account_ledger_link_and_provider_eviden
     malformed["provider_credentials"] = json!("unexpected");
     assert!(action.target(&malformed).is_err());
 }
+
+fn data_tenant(account: &str, data: serde_json::Value) -> Instance {
+    let mut value = json!({
+        "id": "dawn",
+        "title": "dawn",
+        "account": {"kind": "linked", "account_id": account},
+        "shared_sites": true,
+        "data": data,
+        "instance": {"mcp-federation": {"federation": [{
+            "peer": "pigeon.dev", "person": "p-7f3a2c", "all_apps": true,
+            "tools": ["digitalocean_droplet_status"]}]}},
+        "version": 1
+    });
+    if value["data"].is_null() {
+        value.as_object_mut().unwrap().remove("data");
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+fn data_step(json: serde_json::Value) -> Step {
+    serde_json::from_value(json).unwrap()
+}
+
+/// A shared account tenant may be Data only (docs/plans/shared-data-tenants.md): its store in
+/// its own Worker with its bucket and D1, plus MCP Federation, no site and no instance Worker.
+/// Its reservation covers exactly those three names, and only their writes pass, bound to them,
+/// with nothing account-wide (backup, ingest runtime, publisher, compute registries). Inline
+/// stores, email, backups and other capabilities stay outside a tenant's footprint.
+#[test]
+fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
+    use pigeon_capabilities::instances::tenancy::{Group, Kind, profile_problem, resources};
+
+    let account = "a".repeat(32);
+    let dawn = data_tenant(&account, json!({"placement": "own_worker"}));
+    assert_eq!(profile_problem(&dawn), None);
+    let reserved = resources(&dawn);
+    let claimed: Vec<(Kind, &str)> = reserved.iter().map(|r| (r.kind, r.id.as_str())).collect();
+    assert_eq!(
+        claimed,
+        vec![
+            (Kind::Worker, "dawn-data"),
+            (Kind::Bucket, "dawn-data"),
+            (Kind::Database, "dawn-data"),
+        ]
+    );
+
+    // A bare tenant, with nothing yet, is admissible too.
+    let bare = data_tenant(&account, json!(null));
+    assert_eq!(profile_problem(&bare), None);
+    assert!(resources(&bare).is_empty());
+
+    for (data, why) in [
+        (json!({"placement": "inline"}), "own Worker"),
+        (
+            json!({"placement": "own_worker", "multipart_mint": true}),
+            "no backup",
+        ),
+        (
+            json!({"placement": "own_worker", "addresses": [{"local": "x"}]}),
+            "no backup",
+        ),
+    ] {
+        let refused = profile_problem(&data_tenant(&account, data)).unwrap();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let mut named = dawn.clone();
+    named.worker = Some("dawn".into());
+    assert!(
+        profile_problem(&named)
+            .unwrap()
+            .contains("Worker and sites")
+    );
+
+    let mut inventory = Group::new(account.clone());
+    inventory.admit("dawn", inventory.revision).unwrap();
+    let upload = json!({"step": "upload_data_worker", "name": "dawn-data",
+        "artifact": "a", "bucket": "dawn-data", "database": "dawn-data",
+        "module": "m", "replaces": false});
+    let steps = vec![
+        data_step(json!({"step": "create_bucket", "name": "dawn-data", "jurisdiction": null})),
+        data_step(json!({"step": "create_database", "name": "dawn-data"})),
+        data_step(json!({"step": "migrate", "database": "dawn-data", "migrations": ["0001"]})),
+        data_step(upload.clone()),
+        data_step(json!({"step": "enable_workers_dev", "name": "dawn-data"})),
+    ];
+    let proof = inventory.prepare(&dawn, &steps).unwrap();
+    assert_eq!(proof.resources.len(), 3);
+
+    // Writes outside the claims, or binding anything account-wide, are refused.
+    for step in [
+        json!({"step": "create_database", "name": "noisy-data"}),
+        json!({"step": "upload_data_worker", "name": "dawn-data", "artifact": "a",
+               "bucket": "noisy-data", "database": "dawn-data", "module": "m", "replaces": false}),
+        {
+            let mut u = upload.clone();
+            u["backup"] = json!("dawn-backup");
+            u
+        },
+        {
+            let mut u = upload.clone();
+            u["mail_import"] = json!(true);
+            u
+        },
+        json!({"step": "create_queue", "name": "dawn-data-backup"}),
+        json!({"step": "create_secrets_store", "name": "default_secrets_store"}),
+    ] {
+        assert!(
+            inventory
+                .prepare(&dawn, &[data_step(step.clone())])
+                .is_err(),
+            "{step}"
+        );
+    }
+
+    // A sibling already holding a name keeps it.
+    let mut taken = Group::new(account.clone());
+    taken.admit("dawn", taken.revision).unwrap();
+    let other = data_tenant(&account, json!({"placement": "own_worker"}));
+    let mut other: serde_json::Value = serde_json::to_value(other).unwrap();
+    other["id"] = json!("other");
+    let other: Instance = serde_json::from_value(other).unwrap();
+    taken.admit("other", taken.revision).unwrap();
+    let reviewed = taken.prepare(&other, &[]).unwrap();
+    taken.reserve(&other, &reviewed, "token").unwrap();
+    assert!(
+        resources(&other)
+            .iter()
+            .all(|r| taken.owner(r).is_some_and(|c| c.owner == "other"))
+    );
+    assert!(
+        resources(&other)
+            .iter()
+            .all(|r| !resources(&dawn).contains(r))
+    );
+}
