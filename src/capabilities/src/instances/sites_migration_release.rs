@@ -468,7 +468,7 @@ pub async fn drill<S: Store>(
         .ok_or_else(|| bad("a staged publish and rollback drill needs a second release"))?;
     let initial_root = checked_root(staged, owner, &reviewed.live_release).await?;
     let publication = async {
-        site_publish::activate(staged, alternate).await?;
+        site_publish::activate(staged, alternate, None).await?;
         checked_root(staged, owner, alternate).await
     }
     .await;

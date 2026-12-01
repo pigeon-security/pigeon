@@ -131,6 +131,48 @@ pub fn release_key(id: &str) -> String {
     format!("release-meta/{id}.json")
 }
 
+/// The sidecar [`activate`] writes beside a release: when it was last made live and by whom.
+/// Kept out of the provenance, which [`release_id`] hashes, so release ids never depend on it.
+pub fn live_key(id: &str) -> String {
+    format!("release-live/{id}.json")
+}
+
+/// Who made a release live, and when: what [`activate`] records in its [`live_key`] sidecar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published<'a> {
+    /// Milliseconds since the epoch.
+    pub at_ms: i64,
+    /// The person (or agent) who published, as [`by_of`] names them.
+    pub by: Option<&'a str>,
+}
+
+/// The sidecar body for `published`.
+pub fn live_body(published: &Published<'_>) -> Vec<u8> {
+    json!({ "at_ms": published.at_ms, "by": published.by })
+        .to_string()
+        .into_bytes()
+}
+
+/// A sidecar body read back as `(published_at, published_by)`; nulls for anything unreadable.
+pub fn read_live(body: Option<&[u8]>) -> (Value, Value) {
+    let v: Value = body
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or(Value::Null);
+    let at = v["at_ms"].as_i64().map_or(Value::Null, Value::from);
+    let by = v["by"].as_str().map_or(Value::Null, Value::from);
+    (at, by)
+}
+
+/// The name a serialized caller (`users::Caller`: `{user, acting_for}`) publishes as: the
+/// user's name, or "<user> for <person>" when it acts for one, as landings name theirs.
+pub fn by_of(caller: &Value) -> Option<String> {
+    let user = caller["user"]["name"].as_str().filter(|n| !n.is_empty())?;
+    Some(match caller["acting_for"]["name"].as_str() {
+        Some(person) if !person.is_empty() => format!("{user} for {person}"),
+        _ => user.to_string(),
+    })
+}
+
 pub fn is_release_id(id: &str) -> bool {
     id.strip_prefix("release-").is_some_and(|digest| {
         digest.len() == 43
@@ -250,11 +292,23 @@ pub async fn stage<S: Store>(
     })
 }
 
-/// Makes `release` live: the one write that moves `live`.
-pub async fn activate<S: Store>(store: &S, release: &str) -> Result<()> {
+/// Makes `release` live: the one write that moves `live`. With `published`, then records when
+/// and by whom in the release's [`live_key`] sidecar (a rollback records it again); that write is
+/// best effort, since `live` has already moved. A rehearsal passes `None` and records nothing.
+pub async fn activate<S: Store>(
+    store: &S,
+    release: &str,
+    published: Option<&Published<'_>>,
+) -> Result<()> {
     store
         .put(r2::LIVE, "text/plain", release.as_bytes().to_vec())
-        .await
+        .await?;
+    if let Some(published) = published {
+        let _ = store
+            .put(&live_key(release), "application/json", live_body(published))
+            .await;
+    }
+    Ok(())
 }
 
 /// The publishing target a release must belong to: what its provenance names.
@@ -295,9 +349,13 @@ pub async fn staged<S: Store>(store: &S, release: &str, owner: &Owner<'_>) -> Re
 /// The most releases [`releases`] answers.
 pub const MAX_RELEASES: usize = 50;
 
+/// The most [`live_key`] sidecars [`releases`] reads to order releases by publish time.
+pub const MAX_SIDECAR_READS: usize = 100;
+
 /// The immutable releases in `store` and the one `live` points at: each release's provenance
-/// (commit, template, base URL), live first, then by id, at most `limit` (1 to
-/// [`MAX_RELEASES`]). Reads only.
+/// (commit, template, base URL) and, where its sidecar says, when it was published and by whom
+/// (`published_at`, `published_by`, else null): live first, then newest published first, then
+/// by id, at most `limit` (1 to [`MAX_RELEASES`]). Reads only.
 pub async fn releases<S: Store>(
     store: &S,
     instance: &str,
@@ -320,7 +378,30 @@ pub async fn releases<S: Store>(
         })
         .collect();
     let total = ids.len();
-    ids.sort_by_key(|id| (Some(id) != live.as_ref(), id.clone()));
+    let mut sidecars: Vec<String> = store
+        .list("release-live/")
+        .await?
+        .iter()
+        .filter_map(|k| {
+            k.strip_prefix("release-live/")?
+                .strip_suffix(".json")
+                .filter(|id| is_release_id(id))
+                .map(str::to_string)
+        })
+        .collect();
+    // Ids are content hashes, so the newest sidecars are not known before reading; read at most
+    // a bounded number of them.
+    sidecars.sort();
+    sidecars.truncate(MAX_SIDECAR_READS);
+    let mut published: std::collections::BTreeMap<String, (Value, Value)> = Default::default();
+    for id in sidecars {
+        let body = store.get(&live_key(&id)).await.ok().flatten();
+        published.insert(id, read_live(body.as_deref()));
+    }
+    ids.sort_by_key(|id| {
+        let at = published.get(id).and_then(|(at, _)| at.as_i64());
+        (Some(id) != live.as_ref(), std::cmp::Reverse(at), id.clone())
+    });
     ids.truncate(limit.clamp(1, MAX_RELEASES));
     let mut out = Vec::new();
     for id in ids {
@@ -328,6 +409,8 @@ pub async fn releases<S: Store>(
             Some(b) => serde_json::from_slice(&b).unwrap_or(Value::Null),
             None => Value::Null,
         };
+        let (published_at, published_by) =
+            published.remove(&id).unwrap_or((Value::Null, Value::Null));
         out.push(json!({
             "release": id,
             "live": Some(&id) == live.as_ref(),
@@ -335,6 +418,8 @@ pub async fn releases<S: Store>(
             "template": provenance["template"],
             "template_version": provenance["template_version"],
             "base_url": provenance["base_url"],
+            "published_at": published_at,
+            "published_by": published_by,
         }));
     }
     Ok(json!({ "instance": instance, "site": site, "live": live, "total": total, "releases": out }))

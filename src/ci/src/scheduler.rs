@@ -162,8 +162,20 @@ impl Row {
             "finished_at": self.finished_at, "deadline_at": self.deadline_at,
             "exit_code": self.exit_code, "duration_ms": self.duration_ms(),
             "image": self.image, "retry_on": self.retry_on,
+            "landing": self.task.as_deref().and_then(landing_of),
         })
     }
+}
+
+/// The landing a job's task names: the Lander submits its test jobs as `land <id> test` and its
+/// deploy jobs as `land <id> deploy <worker>…`. `None` for any other task.
+pub fn landing_of(task: &str) -> Option<String> {
+    let mut words = task.split_whitespace();
+    if words.next()? != "land" {
+        return None;
+    }
+    let id = words.next()?;
+    matches!(words.next()?, "test" | "deploy").then(|| id.to_string())
 }
 
 /// What dispatching an attempt came to.

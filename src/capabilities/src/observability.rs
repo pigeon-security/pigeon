@@ -747,10 +747,12 @@ impl Capability for Observability {
             Tool {
                 name: "cost_daily",
                 description: "Read-only. Daily cost buckets in US dollars: Cloudflare lines and AI \
-                              gateway cost by gateway, model and role; promotional grants and net cost. `range` is today, 7d or all.",
+                              gateway cost by gateway, model and role; promotional grants and net cost; \
+                              `groups`, the cost split into sites, data (run estimates) and \
+                              platform. `range` is today, 7d, 31d or all.",
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "range": { "type": "string", "enum": ["today", "7d", "all"], "description": "7d by default." } }
+                    "properties": { "range": { "type": "string", "enum": ["today", "7d", "31d", "all"], "description": "7d by default." } }
                 }),
             },
         ]

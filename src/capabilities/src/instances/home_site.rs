@@ -276,7 +276,8 @@ impl<M: Minter> Token<'_, M> {
 
 /// Stages `files` as the release `provenance` describes and makes it live, in the store `open`
 /// makes with the home token; `still_current` is asked, after staging and before `live` moves,
-/// whether the approved record is still the one the deploy read.
+/// whether the approved record is still the one the deploy read. Records no publisher; see
+/// [`release_as`].
 pub async fn release<M, S, O, C, CF>(
     token: &Token<'_, M>,
     open: O,
@@ -291,24 +292,62 @@ where
     C: FnOnce() -> CF,
     CF: std::future::Future<Output = Result<()>>,
 {
+    release_as(token, open, provenance, files, still_current, None).await
+}
+
+/// [`release`], recording `published` (when and by whom) beside the release it makes live.
+pub async fn release_as<M, S, O, C, CF>(
+    token: &Token<'_, M>,
+    open: O,
+    provenance: &Value,
+    files: Vec<(String, Vec<u8>, String)>,
+    still_current: C,
+    published: Option<&site_publish::Published<'_>>,
+) -> Result<Staged>
+where
+    M: Minter,
+    S: Store,
+    O: FnOnce(Account) -> S,
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = Result<()>>,
+{
     token
         .with(open, |store| async move {
             let staged = site_publish::stage(&store, provenance, files, &mut |_| {}).await?;
             still_current().await?;
-            site_publish::activate(&store, &staged.release).await?;
+            site_publish::activate(&store, &staged.release, published).await?;
             Ok(staged)
         })
         .await
 }
 
 /// Makes staged release `release` of `owner` live again, in the store `open` makes with the
-/// home token: its provenance, once checked.
+/// home token: its provenance, once checked. Records no publisher; see [`rollback_as`].
 pub async fn rollback<M, S, O, C, CF>(
     token: &Token<'_, M>,
     open: O,
     release: &str,
     owner: &Owner<'_>,
     still_current: C,
+) -> Result<Value>
+where
+    M: Minter,
+    S: Store,
+    O: FnOnce(Account) -> S,
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = Result<()>>,
+{
+    rollback_as(token, open, release, owner, still_current, None).await
+}
+
+/// [`rollback`], recording `published` (when and by whom) beside the release it makes live.
+pub async fn rollback_as<M, S, O, C, CF>(
+    token: &Token<'_, M>,
+    open: O,
+    release: &str,
+    owner: &Owner<'_>,
+    still_current: C,
+    published: Option<&site_publish::Published<'_>>,
 ) -> Result<Value>
 where
     M: Minter,
@@ -339,7 +378,7 @@ where
                 Ok(p) => p,
             };
             still_current().await?;
-            site_publish::activate(&store, release).await?;
+            site_publish::activate(&store, release, published).await?;
             Ok(provenance)
         })
         .await
@@ -441,6 +480,13 @@ pub async fn call(
     };
     let bucket = t.bucket.clone();
     let open = move |account| HomeBucket { account, bucket };
+    let by = serde_json::to_value(cx.caller)
+        .ok()
+        .and_then(|c| site_publish::by_of(&c));
+    let published = site_publish::Published {
+        at_ms: worker::js_sys::Date::now() as i64,
+        by: by.as_deref(),
+    };
     match tool {
         "site_releases" => {
             let limit = args["limit"].as_u64().unwrap_or(20) as usize;
@@ -453,7 +499,15 @@ pub async fn call(
                 base_url: &t.base_url,
                 site: &t.site,
             };
-            let provenance = rollback(&token, open, release, &owner, still_current).await?;
+            let provenance = rollback_as(
+                &token,
+                open,
+                release,
+                &owner,
+                still_current,
+                Some(&published),
+            )
+            .await?;
             Ok(
                 json!({"instance": id, "release": release, "commit": provenance["commit"], "deployed": true}),
             )
@@ -500,7 +554,15 @@ pub async fn call(
                 }
             };
             let provenance = provenance(id, &t, &commit, &built);
-            let staged = release(&token, open, &provenance, built.files, still_current).await?;
+            let staged = release_as(
+                &token,
+                open,
+                &provenance,
+                built.files,
+                still_current,
+                Some(&published),
+            )
+            .await?;
             Ok(json!({
                 "instance": id,
                 "commit": commit,

@@ -37,8 +37,32 @@ pub fn compact(row: &Value, incident: bool) -> Value {
         "workers": row["workers"],
         "incident": incident,
         "detail": one_line(row["detail"].as_str().unwrap_or_default(), 160),
+        "by": row["by"],
+        "test_job": row["test_job"],
+        "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "finished_at": row["finished_at"],
     })
+}
+
+/// The query `land_list` runs: newest first, narrowed to `states` when given (fixed words, so
+/// written into the query) and to rows updated at or after a `since` bound (milliseconds) when
+/// `since` is true. Its parameters are the `since` bound, when there is one, then the limit.
+pub fn list_sql(states: Option<&[State]>, since: bool) -> String {
+    let mut wheres = Vec::new();
+    if let Some(states) = states {
+        let names: Vec<String> = states.iter().map(|s| format!("'{}'", s.name())).collect();
+        wheres.push(format!("state IN ({})", names.join(", ")));
+    }
+    if since {
+        wheres.push("updated_at >= ?".to_string());
+    }
+    let filter = if wheres.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", wheres.join(" AND "))
+    };
+    format!("SELECT * FROM landings{filter} ORDER BY created_at DESC LIMIT ?")
 }
 
 /// A full `land_status` answer as the compact one: the compact row, its last step only, its

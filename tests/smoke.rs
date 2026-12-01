@@ -140,6 +140,9 @@ mod options;
 /// Policy decisions, the git proxy's push rules and tool-call approvals.
 #[path = "smoke/policy.rs"]
 mod policy;
+/// The console timeline's producers: landing, CI job, release and approval fields, cost history.
+#[path = "smoke/producers.rs"]
+mod producers;
 /// The proxy Worker: contracts, dispatch, deploy allowlist, mirror, webhooks, OIDC and tokens.
 #[path = "smoke/proxy.rs"]
 mod proxy;
