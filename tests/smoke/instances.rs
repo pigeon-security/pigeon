@@ -7133,3 +7133,90 @@ fn instance_plan_approvals_show_what_changes() {
     let inbox_screen = include_str!("../../ios/Pigeon/Screens/InboxScreen.swift");
     assert!(inbox_screen.contains(r#"DiffLine.plan(p["summary"])"#));
 }
+
+/// A custom domain already served by the instance's own Worker, one pigeon uploaded, but missing
+/// from the ledger (attached before the ledger kept domains, or by hand) is adopted: the plan
+/// records it without attaching it, so the shared Sites conversion finds it in the ledger. A
+/// Worker pigeon never uploaded, a domain already recorded, and a Shared Sites tenant are left
+/// alone.
+#[test]
+fn plan_adopts_a_domain_served_by_pigeons_own_worker() {
+    let record: Instance = serde_json::from_value(json!({
+        "id":"example", "title":"Example", "version": 3,
+        "account":{"kind":"linked","account_id":"a".repeat(32)},
+        "zones":["example.com"], "worker":"example",
+        "sites":[{"name":"blog","bucket":"example-site",
+                  "targets":[{"kind":"domain","hostname":"example.com"}]}]
+    }))
+    .unwrap();
+    let seen = Observed {
+        account_id: "a".repeat(32),
+        domains: vec![SeenDomain {
+            hostname: "example.com".into(),
+            zone_id: Some("zone".into()),
+            service: Some("example".into()),
+        }],
+        bucket_exists: true,
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
+        worker_exists: true,
+        workers_dev: None,
+        account_subdomain: None,
+        subdomains: Vec::new(),
+    };
+    let domain_steps = |steps: &[Step]| -> Vec<Step> {
+        steps
+            .iter()
+            .filter(|s| match s {
+                Step::AdoptDomain { .. } | Step::AttachDomain { .. } => true,
+                Step::Ok { what, .. } => what == "custom domain",
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    };
+
+    let mut ledger = Ledger {
+        buckets: vec!["example-site".into()],
+        workers: vec![("example".into(), "older".into())],
+        ..Ledger::default()
+    };
+    let steps = plan::plan(&record, &seen, &ledger, None);
+    assert!(steps.iter().all(|step| !step.stops()));
+    let adopt = domain_steps(&steps);
+    assert_eq!(
+        adopt,
+        vec![Step::AdoptDomain {
+            hostname: "example.com".into(),
+            worker: "example".into()
+        }]
+    );
+    assert!(adopt[0].changes());
+    assert!(
+        plan::describe(&adopt)[0]
+            .as_str()
+            .unwrap()
+            .contains("nothing in the account changes")
+    );
+    plan::record(&mut ledger, &adopt[0]);
+    assert_eq!(ledger.domains, vec!["example.com".to_string()]);
+    let again = domain_steps(&plan::plan(&record, &seen, &ledger, None));
+    assert!(matches!(&again[..], [Step::Ok { name, .. }] if name == "example.com"));
+
+    // A Worker pigeon never uploaded: its domain is not pigeon's to claim.
+    let foreign = domain_steps(&plan::plan(&record, &seen, &Ledger::default(), None));
+    assert!(matches!(&foreign[..], [Step::Ok { name, .. }] if name == "example.com"));
+
+    // A Shared Sites tenant claims domains only through admission.
+    let mut shared = record.clone();
+    shared.shared_sites = true;
+    let ledger = Ledger {
+        workers: vec![("example".into(), "older".into())],
+        ..Ledger::default()
+    };
+    assert!(
+        !plan::plan(&shared, &seen, &ledger, None)
+            .iter()
+            .any(|s| matches!(s, Step::AdoptDomain { .. }))
+    );
+}

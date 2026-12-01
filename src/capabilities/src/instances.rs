@@ -1784,6 +1784,22 @@ impl Instances {
                     }
                     format!("{hostname} is served by Worker {worker}")
                 }
+                plan::Step::AdoptDomain { hostname, worker } => {
+                    // Only recorded, never attached: re-read that the Worker still serves it.
+                    let served = workers::custom_domains(account, hostname)
+                        .await?
+                        .iter()
+                        .any(|d| {
+                            d["hostname"].as_str() == Some(hostname.as_str())
+                                && d["service"].as_str() == Some(worker.as_str())
+                        });
+                    if !served {
+                        return Err(bad(&format!(
+                            "{hostname} is no longer served by Worker {worker}; plan again"
+                        )));
+                    }
+                    format!("{hostname} is recorded as served by Worker {worker}")
+                }
                 plan::Step::AttachSubdomain {
                     hostname,
                     zone_id,

@@ -191,6 +191,13 @@ pub enum Step {
         zone_id: String,
         worker: String,
     },
+    /// Record in the ledger a custom domain the account already serves from the instance's own
+    /// Worker, one pigeon uploaded, so later ownership checks (shared Sites conversion) see it.
+    /// Attached before the ledger kept domains, or by hand: the apply only re-reads it.
+    AdoptDomain {
+        hostname: String,
+        worker: String,
+    },
     /// Serve a platform subdomain, in the platform's own account, from the sites Worker, which
     /// passes it through to the instance Worker's workers.dev address.
     AttachSubdomain {
@@ -430,6 +437,7 @@ impl Step {
                 | Step::UploadCapabilityWorker { .. }
                 | Step::EnableWorkersDev { .. }
                 | Step::AttachDomain { .. }
+                | Step::AdoptDomain { .. }
                 | Step::AttachSubdomain { .. }
         )
     }
@@ -678,6 +686,45 @@ pub fn plan_with(
 /// The plan's steps before the home instance's guard. `owned` is given for the home instance
 /// alone: its custom domains are decided by [`home_domain`] first.
 fn wanted(
+    instance: &Instance,
+    seen: &Observed,
+    ledger: &Ledger,
+    owned: Option<&PlatformOwned>,
+    data: Option<&InlineData>,
+) -> Vec<Step> {
+    let steps = wanted_steps(instance, seen, ledger, owned, data);
+    match instance.worker.as_deref() {
+        Some(worker) if owned.is_none() && !instance.shared_sites => {
+            adopt_served_domains(steps, ledger, worker)
+        }
+        _ => steps,
+    }
+}
+
+/// Turn each custom domain already served by `worker` but missing from the ledger into an
+/// [`Step::AdoptDomain`], when pigeon uploaded that Worker (it is in the ledger). A Worker
+/// pigeon never uploaded leaves its domains alone: they are not pigeon's to claim.
+fn adopt_served_domains(steps: Vec<Step>, ledger: &Ledger, worker: &str) -> Vec<Step> {
+    if !ledger.workers.iter().any(|(name, _)| name == worker) {
+        return steps;
+    }
+    steps
+        .into_iter()
+        .map(|step| match step {
+            Step::Ok { what, name }
+                if what == "custom domain" && !ledger.domains.contains(&name) =>
+            {
+                Step::AdoptDomain {
+                    hostname: name,
+                    worker: worker.into(),
+                }
+            }
+            step => step,
+        })
+        .collect()
+}
+
+fn wanted_steps(
     instance: &Instance,
     seen: &Observed,
     ledger: &Ledger,
@@ -1345,7 +1392,9 @@ pub fn record(ledger: &mut Ledger, step: &Step) {
             ledger.workers.retain(|(n, _)| n != name);
             ledger.workers.push((name.clone(), module.clone()));
         }
-        Step::AttachDomain { hostname, .. } if !ledger.domains.contains(hostname) => {
+        Step::AttachDomain { hostname, .. } | Step::AdoptDomain { hostname, .. }
+            if !ledger.domains.contains(hostname) =>
+        {
             ledger.domains.push(hostname.clone());
         }
         Step::AttachSubdomain { hostname, .. } if !ledger.subdomains.contains(hostname) => {
@@ -1493,6 +1542,10 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
             } => json!(format!(
                 "serve {hostname} from Worker {worker} as a Workers Custom Domain; Cloudflare \
                  creates its DNS record and certificate"
+            )),
+            Step::AdoptDomain { hostname, worker } => json!(format!(
+                "record {hostname}, already served by Worker {worker}, as pigeon's custom domain; \
+                 nothing in the account changes"
             )),
             Step::AttachSubdomain {
                 hostname,
