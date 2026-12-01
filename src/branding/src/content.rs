@@ -1,7 +1,10 @@
 //! The content: `content/index.toml`, the page as structured blocks: the hero (wordmark,
-//! headline, typed words, intro, status and contact), the feature tiles and the numbered steps,
-//! each with a small picture of a `kind` from a fixed set and that kind's few fields. Unknown
-//! keys and kinds are refused, with their line, and so is anything the page cannot draw.
+//! headline, typed words, intro, status and contact); since 1.1.0, quotes a reader may recognise
+//! (`familiar`), outcomes beside an example timeline (`outcomes`), a list to read before
+//! starting (`before`), a story with a photo from `static/` (`story`) and a closing invitation
+//! (`closing`); and the feature tiles and numbered steps, each with a small picture of a `kind`
+//! from a fixed set and that kind's few fields (a step's picture is optional). Unknown keys and
+//! kinds are refused, with their line, and so is anything the page cannot draw.
 
 use serde::Deserialize;
 use toml::Spanned;
@@ -10,18 +13,185 @@ use super::{Problem, line_of, toml_problem};
 
 pub(crate) const INDEX: &str = "content/index.toml";
 
-/// The page.
+/// The page. Its blocks render in a fixed order: the hero, `familiar`, `outcomes`, `before`,
+/// `steps`, `features`, then `story` beside `closing`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Index {
     /// The block at the top.
     pub hero: Hero,
+    /// Quotes a reader may recognise, and a note under them.
+    #[serde(default)]
+    pub familiar: Option<Spanned<Familiar>>,
+    /// What the reader gets: numbered outcomes beside an example timeline.
+    #[serde(default)]
+    pub outcomes: Option<Spanned<Outcomes>>,
+    /// A short list to read before starting: safety and limits.
+    #[serde(default)]
+    pub before: Option<Spanned<Before>>,
     /// The feature tiles, if any.
     #[serde(default)]
     pub features: Option<Features>,
     /// The numbered steps, if any.
     #[serde(default)]
     pub steps: Option<Steps>,
+    /// A first-person story with an optional photo, beside `closing`.
+    #[serde(default)]
+    pub story: Option<Spanned<Story>>,
+    /// A closing invitation with an email button.
+    #[serde(default)]
+    pub closing: Option<Spanned<Closing>>,
+}
+
+/// Quotes a reader may recognise: a label, a heading, the quotes, and a note under them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Familiar {
+    /// The small label above the heading.
+    pub label: String,
+    /// The heading.
+    pub title: String,
+    /// One to nine quotes, without their quotation marks.
+    pub quotes: Vec<String>,
+    /// The note's first words, in bold.
+    #[serde(default)]
+    pub note_lead: Option<String>,
+    /// The rest of the note.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// What the reader gets: numbered outcomes, and an example timeline beside them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcomes {
+    /// The small label above the heading.
+    pub label: String,
+    /// The heading.
+    pub title: String,
+    /// One to six outcomes, numbered in order.
+    pub items: Vec<Outcome>,
+    /// The example timeline, if any.
+    #[serde(default)]
+    pub timeline: Option<Timeline>,
+}
+
+/// One outcome.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcome {
+    /// In bold.
+    pub title: String,
+    /// Under it.
+    pub text: String,
+}
+
+/// An example timeline: a title, a tag, and dated events.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeline {
+    /// Such as `Your timeline`.
+    pub title: String,
+    /// At the right of the title, such as `example`.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// One to ten events, in order.
+    pub events: Vec<Event>,
+}
+
+/// One event on a timeline.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    /// Such as `May 2023`.
+    pub date: String,
+    /// What happened.
+    pub text: String,
+    /// Where it was found, such as `bank email`.
+    pub source: String,
+    /// Why it stands out. An event with a flag gets the accent dot.
+    #[serde(default)]
+    pub flag: Option<String>,
+}
+
+/// A short list to read before starting: a title and points.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Before {
+    /// Such as `Before you start`.
+    pub title: String,
+    /// One to eight points.
+    pub items: Vec<Point>,
+}
+
+/// One point: its lead in bold, then text, a link, or both.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Point {
+    /// In bold.
+    pub lead: String,
+    /// After the lead.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// After the text.
+    #[serde(default)]
+    pub link: Option<Link>,
+}
+
+/// A link: its text and where it goes.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    /// The link's text.
+    pub title: String,
+    /// A site path, or an `http(s)` or `mailto` URL.
+    pub url: String,
+}
+
+/// A first-person story: a title, paragraphs, a photo in one of them, and a signature.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Story {
+    /// The heading.
+    pub title: String,
+    /// One to eight paragraphs.
+    pub paragraphs: Vec<String>,
+    /// A photo the text of one paragraph wraps around.
+    #[serde(default)]
+    pub photo: Option<Photo>,
+    /// Under the story, such as the writer's name.
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+/// A photo from the repository's `static/`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Photo {
+    /// Its site path, such as `/story/photo.webp`: a file under `static/`.
+    pub src: String,
+    /// What it shows, for screen readers.
+    pub alt: String,
+    /// The paragraph it sits in, counting from one.
+    #[serde(default = "first")]
+    pub paragraph: usize,
+}
+
+fn first() -> usize {
+    1
+}
+
+/// A closing invitation: a heading, a line and an email button.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Closing {
+    /// The heading.
+    pub title: String,
+    /// The line under it.
+    pub text: String,
+    /// The email button.
+    #[serde(default)]
+    pub contact: Option<Contact>,
 }
 
 /// The hero.
@@ -152,6 +322,42 @@ pub enum TileVisual {
         /// The chips.
         chips: Vec<String>,
     },
+    /// Monthly amounts before (grey) and after (pink) a turning point, with extra amounts
+    /// stacked on some months, each in its own colour with the excuse given for it, under a
+    /// dashed line at `cap`.
+    Excuses {
+        /// What the picture shows, for screen readers.
+        label: String,
+        /// The amount the dashed line marks.
+        cap: f64,
+        /// Above the line's start, such as `$10,000`.
+        cap_label: String,
+        /// Beside the turning point, such as `they get access`.
+        #[serde(default)]
+        access: Option<String>,
+        /// Zero to twelve amounts before the turning point.
+        #[serde(default)]
+        before: Vec<f64>,
+        /// One to twenty-four amounts after it.
+        after: Vec<f64>,
+        /// One to three extra amounts, each on a month after the turning point.
+        excuses: Vec<Excuse>,
+    },
+}
+
+/// An extra amount, the excuse given for it, and an optional note beside it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Excuse {
+    /// The month after the turning point it lands on, counting from one.
+    pub month: usize,
+    /// The extra amount, stacked on that month.
+    pub amount: f64,
+    /// The excuse, in the legend.
+    pub text: String,
+    /// Beside the top of its bar, such as `lockout, same week`.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// A label and its count.
@@ -204,8 +410,9 @@ pub struct Step {
     /// Whether the step takes a whole row, its text beside its picture.
     #[serde(default)]
     pub wide: bool,
-    /// The picture.
-    pub visual: StepVisual,
+    /// The picture, if any. Steps without one are text only.
+    #[serde(default)]
+    pub visual: Option<StepVisual>,
 }
 
 /// A step's picture, by `kind`.
@@ -383,6 +590,164 @@ fn tile_problems(v: &TileVisual, found: &mut Vec<String>) {
                 found.push("a vault picture has at most six `chips`".into());
             }
         }
+        TileVisual::Excuses {
+            cap,
+            before,
+            after,
+            excuses,
+            ..
+        } => {
+            if !cap.is_finite() || *cap <= 0.0 {
+                found.push("an excuses picture's `cap` is more than zero".into());
+            }
+            if before.len() > 12 {
+                found.push("an excuses picture has at most twelve `before` amounts".into());
+            }
+            if !(1..=24).contains(&after.len()) {
+                found.push("an excuses picture has one to twenty-four `after` amounts".into());
+            }
+            let amounts = before
+                .iter()
+                .chain(after)
+                .chain(excuses.iter().map(|e| &e.amount));
+            if amounts.clone().any(|v| !v.is_finite() || *v < 0.0) {
+                found.push("an excuses picture's amounts are zero or more".into());
+            }
+            if !(1..=3).contains(&excuses.len()) {
+                found.push("an excuses picture has one to three `excuses`".into());
+            }
+            let mut months: Vec<usize> = excuses.iter().map(|e| e.month).collect();
+            if months.iter().any(|m| *m == 0 || *m > after.len()) {
+                found.push(format!(
+                    "an excuse's `month` counts from one, up to the {} `after` amounts",
+                    after.len()
+                ));
+            }
+            months.sort_unstable();
+            months.dedup();
+            if months.len() != excuses.len() {
+                found.push("two excuses land on the same `month`".into());
+            }
+        }
+    }
+}
+
+/// The site path a story photo names, without its leading slash, if it is one the template can
+/// serve from `static/`: a plain path to an image.
+pub fn photo_path(src: &str) -> Option<&str> {
+    let rest = src.strip_prefix('/')?;
+    let lower = rest.to_ascii_lowercase();
+    let image = [".webp", ".png", ".jpg", ".jpeg", ".avif"]
+        .iter()
+        .any(|e| lower.ends_with(e));
+    let plain = !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
+    (image && plain).then_some(rest)
+}
+
+/// What is wrong with the blocks around the tiles and steps, each with its line.
+fn block_problems(index: &Index, text: &str, found: &mut Vec<(Option<usize>, String)>) {
+    let at = |span: std::ops::Range<usize>| Some(line_of(text, span.start));
+    if let Some(f) = &index.familiar {
+        let line = at(f.span());
+        let f = f.get_ref();
+        if !(1..=9).contains(&f.quotes.len()) || f.quotes.iter().any(|q| blank(q)) {
+            found.push((
+                line,
+                "[familiar] has one to nine `quotes`, none empty".into(),
+            ));
+        }
+    }
+    if let Some(o) = &index.outcomes {
+        let line = at(o.span());
+        let o = o.get_ref();
+        if !(1..=6).contains(&o.items.len()) {
+            found.push((line, "[outcomes] has one to six `items`".into()));
+        }
+        if let Some(t) = &o.timeline
+            && !(1..=10).contains(&t.events.len())
+        {
+            found.push((line, "[outcomes.timeline] has one to ten `events`".into()));
+        }
+    }
+    if let Some(b) = &index.before {
+        let line = at(b.span());
+        let b = b.get_ref();
+        if !(1..=8).contains(&b.items.len()) {
+            found.push((line, "[before] has one to eight `items`".into()));
+        }
+        for p in &b.items {
+            if p.text.is_none() && p.link.is_none() {
+                found.push((
+                    line,
+                    format!("[before] point `{}` needs `text`, a `link` or both", p.lead),
+                ));
+            }
+            if let Some(l) = &p.link
+                && !super::safe_link(&l.url)
+            {
+                found.push((
+                    line,
+                    format!(
+                        "[before] link `{}` goes to `{}`: use a site path, or an http(s) or mailto URL",
+                        l.title, l.url
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(s) = &index.story {
+        let line = at(s.span());
+        let s = s.get_ref();
+        if !(1..=8).contains(&s.paragraphs.len()) || s.paragraphs.iter().any(|p| blank(p)) {
+            found.push((
+                line,
+                "[story] has one to eight `paragraphs`, none empty".into(),
+            ));
+        }
+        if let Some(p) = &s.photo {
+            if photo_path(&p.src).is_none() {
+                found.push((
+                    line,
+                    format!(
+                        "[story.photo] `src` `{}`: name an image under static/ by its site path, such as /story/photo.webp",
+                        p.src
+                    ),
+                ));
+            }
+            if p.paragraph == 0 || p.paragraph > s.paragraphs.len() {
+                found.push((
+                    line,
+                    format!(
+                        "[story.photo] `paragraph` counts from one, up to the {} paragraphs",
+                        s.paragraphs.len()
+                    ),
+                ));
+            }
+            if blank(&p.alt) {
+                found.push((line, "[story.photo] `alt` says what the photo shows".into()));
+            }
+        }
+    }
+    if let Some(c) = &index.closing {
+        let line = at(c.span());
+        if let Some(contact) = &c.get_ref().contact
+            && !plain_email(&contact.email)
+        {
+            found.push((
+                line,
+                format!(
+                    "[closing.contact] `email` `{}`: write a plain address, such as name@example.com",
+                    contact.email
+                ),
+            ));
+        }
     }
 }
 
@@ -496,10 +861,13 @@ pub fn parse_index(text: &str, problems: &mut Vec<Problem>) -> Option<Index> {
             }
             seen_narrow |= !st.wide;
             let mut msgs = Vec::new();
-            step_problems(&st.visual, &mut msgs);
+            if let Some(v) = &st.visual {
+                step_problems(v, &mut msgs);
+            }
             found.extend(msgs.into_iter().map(|m| (line, m)));
         }
     }
+    block_problems(&index, text, &mut found);
     if found.is_empty() {
         Some(index)
     } else {

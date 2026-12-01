@@ -1,4 +1,6 @@
-# The pigeon.dev page: the hero, what pigeon does, and how it works (branding@1).
+# The pigeon.dev page (branding@1, 1.1.0): the hero, quotes a reader may recognise, what they
+# get, what to know before starting, how pigeon works, how it helps, and a story beside a
+# closing invitation. The blocks render in that order, whatever their order here.
 
 [hero]
 wordmark = "pigeon"
@@ -18,23 +20,102 @@ label = "Email to learn more"
 email = "hello@pigeon.dev"
 subject = "Learn more about Pigeon"
 
+[familiar]
+label = "Does this sound familiar?"
+title = "When money stops making sense, there’s usually a reason"
+quotes = [
+    "Something feels wrong, but I can’t prove it.",
+    "My bank keeps locking me out, and no one can tell me why.",
+    "My credit report shows accounts I never opened.",
+    "I signed things I didn’t understand, because I trusted them.",
+    "They can see all my accounts. I can’t find anything.",
+    "Every time I ask where the money went, the story is different.",
+]
+note_lead = "Trust your instinct."
+note = "It’s normal to feel overwhelmed. Banks and credit bureaus each see one piece, so no one is looking at the whole picture. pigeon puts your statements, emails and messages together, so the pattern becomes easier to see."
+
+[outcomes]
+label = "What you get"
+title = "A clear account of what happened, with the proof attached"
+
+[[outcomes.items]]
+title = "Everything in one place, in order"
+text = "Years of statements, emails and texts become one timeline you can scroll, so you can see what happened, and when."
+
+[[outcomes.items]]
+title = "The things that don’t add up"
+text = "pigeon points out the transfers, new accounts and gaps that break from your usual pattern, and shows you why."
+
+[[outcomes.items]]
+title = "Answers you can check"
+text = "Ask questions in plain words. Every answer links back to the original statement, email or message it came from."
+
+[[outcomes.items]]
+title = "A report you can hand over"
+text = "A dated, numbered summary with the evidence attached, ready to share with the people who can help: an accountant, a lawyer, your bank, a counsellor or the police."
+
+[outcomes.timeline]
+title = "Your timeline"
+tag = "example"
+events = [
+    { date = "Feb 2022", text = "They’re given access to your online banking", source = "bank email" },
+    { date = "Jan 2023", text = "Loan agreement signed", source = "signed document", flag = "terms never explained" },
+    { date = "Feb 2023", text = "“My family needed it. You’ll get it back.”", source = "text message" },
+    { date = "May 2023", text = "Account locked for security, no reason given", source = "bank email", flag = "9th lockout this year" },
+    { date = "May 2023", text = "“No idea why the bank did that.”", source = "text message" },
+    { date = "Sep 2023", text = "Credit card opened in your name", source = "credit report", flag = "you didn’t apply" },
+    { date = "Oct 2023", text = "“I must have grabbed the wrong card.”", source = "text message" },
+]
+
+[before]
+title = "Before you start"
+
+[[before.items]]
+lead = "Use your own device and chat account."
+text = "Chat apps keep a history."
+
+[[before.items]]
+lead = "Upload, don’t forward."
+text = "Forwards show in your sent folder."
+
+[[before.items]]
+lead = "Joint accounts can send alerts."
+text = "Logins may notify them."
+
+[[before.items]]
+lead = "Downloads and history can be seen."
+text = "Clear what you need to."
+
+[[before.items]]
+lead = "Need support?"
+link = { title = "Find family violence services in Canada", url = "https://www.canada.ca/en/public-health/services/health-promotion/stop-family-violence/services.html" }
+
+[steps]
+label = "How pigeon works"
+title = "Get started in three steps"
+
+[[steps.items]]
+number = "1"
+title = "Set up your private space"
+text = "Ask Claude, ChatGPT or Grok to set pigeon up. It walks you through each step, and nothing happens without your permission."
+
+[[steps.items]]
+number = "2"
+title = "Add your files"
+text = "Drag in statements, screenshots, emails and texts from any bank or app. Your originals are kept exactly as they were."
+
+[[steps.items]]
+number = "3"
+title = "Ask what happened"
+text = "Ask in plain words, in the AI chat you already use. Your timeline and report build as you go."
+
 [features]
 label = "What pigeon does"
-title = "Built to make sense of the past"
+title = "How pigeon helps"
 
 [[features.tiles]]
-title = "One schema, one timeline"
-text = "Every record, from every source, becomes the same shape and lands on one line, in order."
-
-[features.tiles.visual]
-kind = "merge"
-label = "Three sources merging into one timeline"
-sources = ["statements", "emails", "messages"]
-caption = "one timeline"
-
-[[features.tiles]]
-title = "Any file, searchable"
-text = "Scans, photos, emails, chats, voice notes and spreadsheets are read, indexed and made searchable by what they say."
+title = "Reads everything you have"
+text = "Statements, scans, photos, emails, texts and voice notes become searchable by what they say, from any bank or app."
 
 [features.tiles.visual]
 kind = "search"
@@ -50,126 +131,52 @@ types = [
 ]
 
 [[features.tiles]]
-title = "Anomaly detection"
-text = "Spots what breaks from the usual: an amount, a day, a payee or a gap that doesn’t fit the pattern."
+title = "Spots the pattern"
+text = "Notices when money starts leaving after someone gets access, and puts each extra amount next to the explanation you were given."
 
 [features.tiles.visual]
-kind = "anomaly"
-label = "Monthly amounts with one outlier flagged"
-values = [400, 400, 410, 400, 395, 400, 2600, 400, 405, 400, 400, 400]
-note = "6.5× usual"
-
-[[features.tiles]]
-title = "Layering and skimming"
-text = "Follows money moved back and forth to blur where it came from, and shows what didn’t come back."
-
-[features.tiles.visual]
-kind = "layering"
-label = "Money layered through accounts with part of it skimmed"
-lanes = ["yours", "joint", "theirs"]
-from = "$8,000"
-to = "$6,500"
-skimmed = "−$1,500"
-
-[[features.tiles]]
-title = "Audit log and reports"
-text = "Every file, change and share is logged. Reports cite each record back to its original."
-
-[features.tiles.visual]
-kind = "log"
-entries = [
-    { time = "09:12", text = "Added 480 bank statements", status = "Completed", done = true },
-    { time = "09:14", text = "Added 36,184 emails", status = "Completed", done = true },
-    { time = "09:20", text = "Report exported", status = "Completed", done = true },
-    { time = "09:21", text = "Accountant access", status = "Granted" },
+kind = "excuses"
+label = "Monthly money out: grey before they get access, then pink climbing in waves. At each peak a larger extra amount is explained away: wrong card, then no idea, then my family needed it. The no idea amount goes over 10,000 dollars the same week as an account lockout; after it they back off, and the largest stays just under the line"
+cap = 10000
+cap_label = "$10,000"
+access = "they get access"
+before = [1100, 1250, 900, 1250, 1050]
+after = [1450, 2700, 4100, 1800, 3050, 4450, 5700, 1600, 1950, 2300, 2850, 1450]
+excuses = [
+    { month = 3, amount = 3400, text = "“wrong card”" },
+    { month = 7, amount = 5900, text = "“no idea”", note = "lockout, same week" },
+    { month = 11, amount = 6800, text = "“my family needed it”" },
 ]
 
 [[features.tiles]]
-title = "Privacy and security"
-text = "pigeon runs in a space that belongs to you. Nothing is copied out, and nothing changes without your say-so."
+title = "Private to you"
+text = "Your files stay in a space that belongs to you. Nothing is shared or changed without your say-so, and every step is recorded."
 
 [features.tiles.visual]
 kind = "vault"
 title = "Your private space"
 chips = ["Passkey sign-in", "You approve changes", "Only you"]
 
-[steps]
-label = "How pigeon works"
-title = "Four steps"
-
-[[steps.items]]
-number = "0"
-title = "Set up your space"
-text = "Ask Claude, ChatGPT or Grok to set pigeon up. Say what you want in your own words, and it guides you through every step with clear instructions, explaining what each one does."
-wide = true
-
-[steps.items.visual]
-kind = "setup"
-apps = ["Claude", "ChatGPT", "Grok"]
-more = "+ any MCP app"
-ask = "Can you start the pigeon.dev setup wizard?"
-checks = [
-    { title = "Runs in your own space", text = "Your own Cloudflare account" },
-    { title = "Only you have access", text = "Your files stay in your space, seen only by people or agents you invite" },
+[story]
+title = "I couldn’t see the pattern from inside it."
+paragraphs = [
+    "I kept every record, scattered across desperate backups and a maze of accounts that each held one piece.",
+    "I’ll never forget a stranger driving me and my dog eight hours to an airport in another country, leaving everything behind once again. I’d moved dozens of times across cities and countries, always running without seeing it was from him, and always ending up back. I didn’t know this time would break the pattern.",
+    "I justified it all as my responsibility, even paying for him to live alone. Then I was debanked, and he wouldn’t front me for candy at the dépanneur. Something that small is what finally broke through.",
+    "After three years of piecing it together, I’m building what I wish I’d had, so no one has to figure it out alone.",
 ]
-note = "Nothing happens without your permission."
+signature = "Willow Graysen"
 
-[[steps.items]]
-number = "1"
-title = "Add your files"
-text = "Drag in statements, screenshots, emails and texts from any bank or app. Your originals are kept exactly as they were."
+[story.photo]
+src = "/story/willow.webp"
+alt = "Willow Graysen with their dog in a carrier, in a mirror selfie"
+paragraph = 2
 
-[steps.items.visual]
-kind = "files"
-files = [
-    { type = "PDF", name = "Bank statement" },
-    { type = "IMG", name = "Screenshot" },
-    { type = "@", name = "Email" },
-    { type = "TXT", name = "Texts" },
-    { type = "M4A", name = "Voice memo" },
-    { type = "MP4", name = "Video" },
-    { type = "XLS", name = "Spreadsheet" },
-]
-caption = "Drop files here, or forward them"
+[closing]
+title = "If this sounds like you, I’d like to hear from you"
+text = "pigeon is in private testing. Write to hello@pigeon.dev and I’ll be in touch."
 
-[[steps.items]]
-number = "2"
-title = "Ask questions"
-text = "Ask in plain words, in the AI chat you already use. Answers come with dates and sources you can check."
-
-[steps.items.visual]
-kind = "chat"
-ask = "Which transfers or charges in 2023 look suspicious?"
-answer = "6 stand out, $15,236 in all"
-rows = [
-    { date = "14 Mar", text = "E-transfer to ··7781", amount = "$1,500", flags = ["new payee", "new device logged in"] },
-    { date = "19 Aug", text = "Joint account transfer out", amount = "$9,850", flags = ["routed through 5 accounts"] },
-    { date = "3 Oct", text = "Electronics store", amount = "$2,499", flags = ["card in your name", "not your shipping address"] },
-]
-more = "+3 more"
-checked_label = "Checked"
-checked = ["312 statements", "41 emails", "18 texts"]
-next = ["Compare with 2022 ›", "Add to a report ›"]
-
-[[steps.items]]
-number = "3"
-title = "Create reports"
-text = "Turn what you find into a dated report, with every piece of evidence numbered and attached, ready to print or share."
-
-[steps.items.visual]
-kind = "report"
-title = "Suspicious activity, 2023"
-tag = "PDF"
-rows = [
-    { date = "14 Mar 23", text = "New device logged in", ref = "1" },
-    { date = "14 Mar 23", text = "E-transfer to ··7781, $1,500, new payee", ref = "2" },
-    { date = "19 Aug 23", text = "Joint account transfer out, $9,850, routed through 5 accounts", ref = "2" },
-    { date = "3 Oct 23", text = "Electronics store, $2,499, card in your name", ref = "3" },
-    { date = "3 Oct 23", text = "Shipped to an address that isn’t yours", ref = "4" },
-]
-sources = [
-    { ref = "1", text = "Login alert email" },
-    { ref = "2", text = "Bank statements" },
-    { ref = "3", text = "Card statement" },
-    { ref = "4", text = "Order confirmation" },
-]
+[closing.contact]
+label = "Email to learn more"
+email = "hello@pigeon.dev"
+subject = "Learn more about Pigeon"

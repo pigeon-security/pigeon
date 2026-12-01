@@ -33,6 +33,31 @@ tests that use it.
 - **`site/`** is now the pigeon.dev page as `branding@1`, with the mockup's copy. Preview:
   `cargo run -p pigeon-capabilities --example branding --target x86_64-unknown-linux-gnu -- site <out> [commit]`.
 
+## 1.1.0: reader-first blocks
+
+The page was reworked around the reader (feedback that "What pigeon does" led with a technical
+schema): who it is for, what they get, then how it works. `branding@1` 1.1.0 adds, all optional,
+so 1.0.0 content renders unchanged:
+
+- `[familiar]`: a label, a heading, one to nine `quotes` (the template adds the quotation
+  marks) in a grid, and a note (`note_lead` in bold, then `note`).
+- `[outcomes]`: numbered `items` (title and text) beside an optional `timeline` of dated
+  `events` (`date`, `text`, `source`, optional `flag`; a flagged event gets the accent dot).
+- `[before]`: a title and one to eight points (`lead` in bold, then `text`, a `link`, or both;
+  links are checked like the footer's).
+- `[story]`: a title, `paragraphs`, a `signature`, and a `photo` (`src`, a site path of an image
+  under `static/`, which must exist; `alt`; `paragraph`, the one it floats in).
+- `[closing]`: a title, a line and an optional email button; beside the story when both exist.
+- Steps without a `visual` render as text; a row whose steps have none is `steps3 lite`.
+- Tile picture `excuses`: monthly amounts `before` (grey) and `after` (pink) a turning point
+  (`access`), a dashed line at `cap` (`cap_label`), and one to three `excuses`, each an extra
+  `amount` stacked on its `month` in its own colour, with its `text` in a legend and an optional
+  `note` beside the bar.
+
+The blocks render in a fixed order: hero, familiar, outcomes, before, steps, features, then the
+story beside the closing. The pigeon.dev copy and the story's photo (`site/static/story/`) are
+the person's own.
+
 ## No script
 
 The apex is served by core under `home::CSP` (no `script-src`, `default-src 'none'`) and a

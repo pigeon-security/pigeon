@@ -4558,6 +4558,10 @@ description = "An example page."
 "#
     .to_vec();
     branding[1].1 = include_bytes!("../../site/content/index.toml").to_vec();
+    branding.push((
+        "static/story/willow.webp".into(),
+        include_bytes!("../../site/static/story/willow.webp").to_vec(),
+    ));
     let Build::Ready(b) = build_as(branding.clone(), &commit, "branding@1", None).unwrap() else {
         panic!("a branding page builds when the record names branding@1")
     };

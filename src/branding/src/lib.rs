@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 pub const TEMPLATE: &str = "branding@1";
 
 /// The newest exact version this build carries. A deploy records the one it used.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
 
 /// The stylesheet, served at [`CSS_PATH`]: the pigeon.dev tokens (pink accent, light and dark)
 /// and every part of the page.
@@ -104,12 +104,20 @@ pub struct Change {
 }
 
 /// The template's changelog, newest first.
-pub const CHANGELOG: &[Change] = &[Change {
-    version: "1.0.0",
-    breaking: false,
-    summary: "The first version: a one-page brand site from content/index.toml (a dotted hero with the mark, a typed headline, feature tiles and numbered steps with small pictures, a footer with a second line), with no script: the motion is CSS and SVG computed at render time.",
-    migration: None,
-}];
+pub const CHANGELOG: &[Change] = &[
+    Change {
+        version: "1.1.0",
+        breaking: false,
+        summary: "Reader-first blocks, all optional: quotes a reader may recognise (`familiar`), outcomes beside an example timeline (`outcomes`), a list to read before starting (`before`), and a story with a photo from static/ (`story`) beside a closing invitation (`closing`); steps without a picture; an `excuses` tile picture; the steps now come before the tiles.",
+        migration: None,
+    },
+    Change {
+        version: "1.0.0",
+        breaking: false,
+        summary: "The first version: a one-page brand site from content/index.toml (a dotted hero with the mark, a typed headline, feature tiles and numbered steps with small pictures, a footer with a second line), with no script: the motion is CSS and SVG computed at render time.",
+        migration: None,
+    },
+];
 
 /// What a deploy hands the renderer.
 #[derive(Clone, Debug, Default)]
@@ -247,6 +255,22 @@ pub fn render_pinned(input: &Input, allows: &dyn Fn(&str) -> bool) -> Result<Out
     );
     for (path, bytes, kind) in t.assets {
         files.insert((*path).to_string(), (bytes.to_vec(), kind));
+    }
+    if let Some(photo) = index
+        .story
+        .as_ref()
+        .and_then(|s| s.get_ref().photo.as_ref())
+        && let Some(path) = content::photo_path(&photo.src)
+        && !input.statics.contains(path)
+    {
+        problems.push(Problem {
+            file: content::INDEX.into(),
+            line: None,
+            message: format!(
+                "[story.photo] `src` `{}` is not in the repository: add static/{path}",
+                photo.src
+            ),
+        });
     }
     for path in files.keys() {
         if input.statics.contains(path) {

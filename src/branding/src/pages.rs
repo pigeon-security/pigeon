@@ -1,9 +1,13 @@
 //! The pages, as Rust functions: the frame (head and footer), the page from [`Index`] (the
-//! hero with its typed headline and dots, the tiles, the steps), and the 404 page. Every text
+//! hero with its typed headline and dots, the quotes, the outcomes and timeline, the list
+//! before starting, the steps, the tiles, the story and the closing), and the 404 page. Every text
 //! is escaped, every link was checked when the content was parsed, and nothing here writes a
 //! script or an event handler.
 
-use super::content::{Contact, Features, Hero, Index, Step, StepVisual, Steps, TileVisual};
+use super::content::{
+    Before, Closing, Contact, Excuse, Familiar, Features, Hero, Index, Link, Outcomes, Step,
+    StepVisual, Steps, Story, TileVisual, Timeline,
+};
 use super::site::Settings;
 use super::{Rng, dots, esc, typing};
 
@@ -324,7 +328,164 @@ fn tile_visual(v: &TileVisual) -> String {
                 esc(title)
             )
         }
+        TileVisual::Excuses {
+            label,
+            cap,
+            cap_label,
+            access,
+            before,
+            after,
+            excuses,
+        } => excuses_svg(
+            label,
+            *cap,
+            cap_label,
+            access.as_deref(),
+            before,
+            after,
+            excuses,
+        ),
     }
+}
+
+/// The width of `text` in the pictures' 9px monospace labels, roughly.
+fn label_width(text: &str) -> f64 {
+    text.chars().count() as f64 * 5.4
+}
+
+/// Monthly bars, grey before the turning point and pink after, each excuse's extra amount
+/// stacked on its month in its own colour, a dashed line at the cap, and the excuses in a
+/// legend underneath. Drawn 300 wide, to fill a tile.
+fn excuses_svg(
+    label: &str,
+    cap: f64,
+    cap_label: &str,
+    access: Option<&str>,
+    before: &[f64],
+    after: &[f64],
+    excuses: &[Excuse],
+) -> String {
+    const W: f64 = 300.0;
+    const BASE: f64 = 74.0;
+    // The cap sits 56 units above the baseline unless a bar reaches past the top margin.
+    let extra = |k: usize| excuses.iter().find(|e| e.month == k + 1);
+    let tallest = before
+        .iter()
+        .copied()
+        .chain(
+            after
+                .iter()
+                .enumerate()
+                .map(|(k, v)| v + extra(k).map_or(0.0, |e| e.amount)),
+        )
+        .fold(0.0_f64, f64::max);
+    let mut scale = 56.0 / cap;
+    if tallest * scale > 68.0 {
+        scale = 68.0 / tallest;
+    }
+    let cap_y = BASE - cap * scale;
+    let n = (before.len() + after.len()) as f64;
+    let x0 = 6.0;
+    let step = (W - x0 - 4.0) / n;
+    let bar = step * 0.62;
+    let mut s = format!(
+        "<svg viewBox=\"0 0 300 96\" role=\"img\" aria-label=\"{}\"><line class=\"cap\" x1=\"4\" y1=\"{y}\" x2=\"296\" y2=\"{y}\"/><text class=\"fl\" x=\"4\" y=\"{}\">{}</text>",
+        esc(label),
+        trim(cap_y - 4.0),
+        esc(cap_label),
+        y = trim(cap_y),
+    );
+    let mut notes = String::new();
+    for (i, v) in before.iter().chain(after).enumerate() {
+        let x = x0 + i as f64 * step;
+        let h = v * scale;
+        let class = if i < before.len() { "bar" } else { "d-a" };
+        s.push_str(&format!(
+            "<rect class=\"{class}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"1.5\"/>",
+            trim(x),
+            trim(BASE - h),
+            trim(bar),
+            trim(h)
+        ));
+        let Some(k) = i.checked_sub(before.len()) else {
+            continue;
+        };
+        let Some((hue, e)) = excuses.iter().enumerate().find(|(_, e)| e.month == k + 1) else {
+            continue;
+        };
+        let eh = e.amount * scale;
+        let top = BASE - h - 1.5 - eh;
+        s.push_str(&format!(
+            "<rect class=\"x{}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"1.5\"/>",
+            hue + 1,
+            trim(x),
+            trim(top),
+            trim(bar),
+            trim(eh)
+        ));
+        if let Some(note) = &e.note {
+            // Beside the top of the bar: to its left when the label fits there, else its right.
+            let y = top.max(6.0) + 3.0;
+            if label_width(note) + 12.0 < x {
+                notes.push_str(&format!(
+                    "<line class=\"lead\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/><text class=\"fl note\" x=\"{}\" y=\"{}\" text-anchor=\"end\">{}</text>",
+                    trim(x - 7.0),
+                    trim(y),
+                    trim(x - 2.0),
+                    trim(y),
+                    trim(x - 9.0),
+                    trim(y + 3.0),
+                    esc(note)
+                ));
+            } else {
+                notes.push_str(&format!(
+                    "<line class=\"lead\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/><text class=\"fl note\" x=\"{}\" y=\"{}\">{}</text>",
+                    trim(x + bar + 2.0),
+                    trim(y),
+                    trim(x + bar + 7.0),
+                    trim(y),
+                    trim(x + bar + 9.0),
+                    trim(y + 3.0),
+                    esc(note)
+                ));
+            }
+        }
+    }
+    if !before.is_empty() {
+        let sx = x0 + before.len() as f64 * step - (step - bar) / 2.0;
+        s.push_str(&format!(
+            "<line class=\"ln2\" x1=\"{x}\" y1=\"{}\" x2=\"{x}\" y2=\"{}\"/>",
+            trim(cap_y + 3.0),
+            trim(BASE),
+            x = trim(sx)
+        ));
+        if let Some(a) = access {
+            s.push_str(&format!(
+                "<text class=\"fl\" x=\"{}\" y=\"{}\" text-anchor=\"end\">{}</text>",
+                trim(sx - 4.0),
+                trim((cap_y + BASE) / 2.0 + 6.0),
+                esc(a)
+            ));
+        }
+    }
+    s.push_str(&format!(
+        "<line class=\"sp\" x1=\"4\" y1=\"{y}\" x2=\"296\" y2=\"{y}\"/>",
+        y = trim(BASE + 0.5)
+    ));
+    s.push_str(&notes);
+    let mut lx = 4.0;
+    for (hue, e) in excuses.iter().enumerate() {
+        s.push_str(&format!(
+            "<rect class=\"x{}\" x=\"{}\" y=\"84.5\" width=\"7\" height=\"7\" rx=\"1.5\"/><text class=\"fl ink\" x=\"{}\" y=\"91\">{}</text>",
+            hue + 1,
+            trim(lx),
+            trim(lx + 10.0),
+            esc(&e.text)
+        ));
+        lx += 10.0 + label_width(&e.text) + 8.0;
+    }
+    s.push_str("</svg>");
+    s
 }
 
 /// A number with at most two decimals and no trailing zeros.
@@ -495,13 +656,19 @@ fn step_visual(v: &StepVisual) -> String {
     }
 }
 
+/// A step's picture in its frame, or nothing for a text-only step.
+fn step_frame(v: Option<&StepVisual>) -> String {
+    v.map(|v| format!("<div class=\"fv\">{}</div>", step_visual(v)))
+        .unwrap_or_default()
+}
+
 fn wide_step(s: &Step) -> String {
     format!(
-        "<div class=\"step0\"><span class=\"num\">{}</span><div class=\"s0copy\"><h3>{}</h3><p>{}</p></div><div class=\"fv\">{}</div></div>\n",
+        "<div class=\"step0\"><span class=\"num\">{}</span><div class=\"s0copy\"><h3>{}</h3><p>{}</p></div>{}</div>\n",
         esc(&s.number),
         esc(&s.title),
         esc(&s.text),
-        step_visual(&s.visual)
+        step_frame(s.visual.as_ref())
     )
 }
 
@@ -517,15 +684,21 @@ fn steps(s: &Steps) -> String {
         out.push_str(&wide_step(w));
     }
     if !rest.is_empty() {
+        // Steps with no picture at all lay out as text: number, heading, paragraph.
+        let lite = if rest.iter().all(|st| st.visual.is_none()) {
+            " lite"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "<ol class=\"steps3\" style=\"--n:{}\">\n",
+            "<ol class=\"steps3{lite}\" style=\"--n:{}\">\n",
             rest.len()
         ));
         for st in rest {
             out.push_str(&format!(
-                "<li><span class=\"num\">{}</span><div class=\"fv\">{}</div><h3>{}</h3><p>{}</p></li>\n",
+                "<li><span class=\"num\">{}</span>{}<h3>{}</h3><p>{}</p></li>\n",
                 esc(&st.number),
-                step_visual(&st.visual),
+                step_frame(st.visual.as_ref()),
                 esc(&st.title),
                 esc(&st.text)
             ));
@@ -536,16 +709,206 @@ fn steps(s: &Steps) -> String {
     out
 }
 
+/// A section heading: the small label over the heading.
+fn sechd(label: &str, id: &str, title: &str) -> String {
+    format!(
+        "<div class=\"sechd\"><span class=\"label\">{}</span><h2 id=\"{id}\">{}</h2></div>\n",
+        esc(label),
+        esc(title)
+    )
+}
+
+/// A link, marked when it leaves the site.
+fn link(l: &Link) -> String {
+    if outward(&l.url) {
+        format!(
+            "<a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}{OUT}</a>",
+            esc(&l.url),
+            esc(&l.title)
+        )
+    } else {
+        format!("<a href=\"{}\">{}</a>", esc(&l.url), esc(&l.title))
+    }
+}
+
+fn familiar(f: &Familiar) -> String {
+    let quotes: String = f
+        .quotes
+        .iter()
+        .map(|q| format!("<blockquote class=\"qt\">“{}”</blockquote>\n", esc(q)))
+        .collect();
+    let mut out = format!(
+        "<section class=\"fam\" aria-labelledby=\"fam-h\">\n{}<div class=\"qgrid\">\n{quotes}</div>\n",
+        sechd(&f.label, "fam-h", &f.title)
+    );
+    if f.note_lead.is_some() || f.note.is_some() {
+        out.push_str("<p class=\"famnote\">");
+        if let Some(l) = &f.note_lead {
+            out.push_str(&format!("<b>{}</b>", esc(l)));
+        }
+        if let Some(n) = &f.note {
+            if f.note_lead.is_some() {
+                out.push(' ');
+            }
+            out.push_str(&esc(n));
+        }
+        out.push_str("</p>\n");
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+fn timeline(t: &Timeline) -> String {
+    let tag = t
+        .tag
+        .as_ref()
+        .map(|g| format!("<span>{}</span>", esc(g)))
+        .unwrap_or_default();
+    let events: String = t
+        .events
+        .iter()
+        .map(|e| {
+            let flag = e
+                .flag
+                .as_ref()
+                .map(|f| format!("<span class=\"flagc\">{}</span>", esc(f)))
+                .unwrap_or_default();
+            format!(
+                "<li class=\"ev{}\"><span class=\"d\">{}</span><span class=\"dot\"></span><div><div class=\"t\">{}</div><div class=\"s\"><span class=\"src\">{}</span>{flag}</div></div></li>\n",
+                if e.flag.is_some() { " flag" } else { "" },
+                esc(&e.date),
+                esc(&e.text),
+                esc(&e.source)
+            )
+        })
+        .collect();
+    format!(
+        "<div class=\"fv\"><div class=\"tl\"><div class=\"tlhd\"><b>{}</b>{tag}</div>\n<ol class=\"tlist\">\n{events}</ol></div></div>\n",
+        esc(&t.title)
+    )
+}
+
+fn outcomes(o: &Outcomes) -> String {
+    let items: String = o
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            format!(
+                "<div class=\"out\"><span class=\"ic\">{}</span><div><h3>{}</h3><p>{}</p></div></div>\n",
+                i + 1,
+                esc(&it.title),
+                esc(&it.text)
+            )
+        })
+        .collect();
+    let (solo, side) = match &o.timeline {
+        Some(t) => ("", timeline(t)),
+        None => (" solo", String::new()),
+    };
+    format!(
+        "<section class=\"get\" aria-labelledby=\"get-h\">\n{}<div class=\"getgrid{solo}\">\n<div class=\"outs\">\n{items}</div>\n{side}</div>\n</section>\n",
+        sechd(&o.label, "get-h", &o.title)
+    )
+}
+
+fn before(b: &Before) -> String {
+    let items: String = b
+        .items
+        .iter()
+        .map(|p| {
+            let mut li = format!("<li><b>{}</b>", esc(&p.lead));
+            if let Some(t) = &p.text {
+                li.push_str(&format!(" {}", esc(t)));
+            }
+            if let Some(l) = &p.link {
+                li.push(' ');
+                li.push_str(&link(l));
+            }
+            li.push_str("</li>");
+            li
+        })
+        .collect();
+    format!(
+        "<section class=\"safeband\" aria-labelledby=\"safe-h\"><div class=\"safe\"><h2 id=\"safe-h\">{}</h2><ul class=\"safelist\">{items}</ul></div></section>\n",
+        esc(&b.title)
+    )
+}
+
+fn story(s: &Story) -> String {
+    let mut paras = String::new();
+    for (i, p) in s.paragraphs.iter().enumerate() {
+        let photo = s
+            .photo
+            .as_ref()
+            .filter(|ph| ph.paragraph == i + 1)
+            .map(|ph| {
+                format!(
+                    "<img class=\"storyimg\" src=\"{}\" alt=\"{}\" width=\"128\" height=\"160\">",
+                    esc(&ph.src),
+                    esc(&ph.alt)
+                )
+            })
+            .unwrap_or_default();
+        paras.push_str(&format!("<p>{photo}{}</p>", esc(p)));
+    }
+    let sig = s
+        .signature
+        .as_ref()
+        .map(|n| format!("<div class=\"byline\">{}</div>", esc(n)))
+        .unwrap_or_default();
+    format!(
+        "<article class=\"story\" aria-labelledby=\"story-h\"><h2 id=\"story-h\">{}</h2><div class=\"tell\">{paras}</div>{sig}</article>\n",
+        esc(&s.title)
+    )
+}
+
+fn closing(c: &Closing, tag: &str) -> String {
+    let mail = c.contact.as_ref().map(contact).unwrap_or_default();
+    format!(
+        "<{tag} class=\"closer\" aria-labelledby=\"close-h\"><div class=\"box\"><div><h2 id=\"close-h\">{}</h2><p>{}</p></div>{mail}</div></{tag}>\n",
+        esc(&c.title),
+        esc(&c.text)
+    )
+}
+
+/// The page's end: the story beside the closing invitation, or whichever there is.
+fn end(s: Option<&Story>, c: Option<&Closing>) -> String {
+    match (s, c) {
+        (Some(s), Some(c)) => format!(
+            "<section class=\"endband\">\n{}{}</section>\n",
+            story(s),
+            closing(c, "aside")
+        ),
+        (Some(s), None) => format!("<section class=\"endband solo\">\n{}</section>\n", story(s)),
+        (None, Some(c)) => closing(c, "section"),
+        (None, None) => String::new(),
+    }
+}
+
 /// The page, with its typed word and dots drawn from `seed`.
 pub fn index(site: &Site<'_>, index: &Index, seed: u64) -> String {
     let mut rng = Rng::new(seed);
     let (mut content, style) = hero(&index.hero, &mut rng);
-    if let Some(f) = &index.features {
-        content.push_str(&features(f));
+    if let Some(f) = &index.familiar {
+        content.push_str(&familiar(f.get_ref()));
+    }
+    if let Some(o) = &index.outcomes {
+        content.push_str(&outcomes(o.get_ref()));
+    }
+    if let Some(b) = &index.before {
+        content.push_str(&before(b.get_ref()));
     }
     if let Some(s) = &index.steps {
         content.push_str(&steps(s));
     }
+    if let Some(f) = &index.features {
+        content.push_str(&features(f));
+    }
+    content.push_str(&end(
+        index.story.as_ref().map(|s| s.get_ref()),
+        index.closing.as_ref().map(|c| c.get_ref()),
+    ));
     let s = site.settings;
     frame(site, &s.title, &s.description, &style, &content)
 }

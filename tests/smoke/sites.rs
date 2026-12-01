@@ -2618,13 +2618,14 @@ fn landing_template_problems_and_pages() {
     assert_eq!(render(&paged), render(&paged), "pure");
 }
 
-/// The pigeon.dev page as `branding@1` content (the repository's own `site/`).
+/// The pigeon.dev page as `branding@1` content (the repository's own `site/`), with its one
+/// static file, the story's photo.
 fn branding_site(commit: &str) -> pigeon_branding::Input {
     pigeon_branding::Input {
         site_toml: include_str!("../../site/.pigeon/site.toml").into(),
         index: Some(include_str!("../../site/content/index.toml").into()),
+        statics: ["story/willow.webp".to_string()].into(),
         commit: commit.into(),
-        ..pigeon_branding::Input::default()
     }
 }
 
@@ -2665,6 +2666,11 @@ title = "Bars"
 text = "One bar stands out."
 visual = { kind = "anomaly", label = "Bars", values = [1, 1, 9, 1], note = "9× usual" }
 
+[[features.tiles]]
+title = "Excuses"
+text = "Each extra amount has an excuse."
+visual = { kind = "excuses", label = "Excuses", cap = 10, cap_label = "ten", access = "then", before = [1, 2], after = [2, 3, 4], excuses = [{ month = 2, amount = 5, text = "one", note = "a note" }] }
+
 [steps]
 label = "How"
 title = "Two steps"
@@ -2680,6 +2686,38 @@ number = "2"
 title = "Report"
 text = "Make a report."
 visual = { kind = "report", title = "A report", rows = [{ date = "1 Jan", text = "A row", ref = "1" }], sources = [{ ref = "1", text = "A source" }] }
+
+[[steps.items]]
+number = "3"
+title = "Text"
+text = "A step with no picture."
+
+[familiar]
+label = "Familiar?"
+title = "Quotes"
+quotes = ["One.", "Two."]
+note_lead = "Lead."
+note = "The note."
+
+[outcomes]
+label = "You get"
+title = "Outcomes"
+items = [{ title = "First", text = "One thing." }]
+timeline = { title = "A timeline", tag = "example", events = [{ date = "1 Jan", text = "Something", source = "an email", flag = "odd" }, { date = "2 Jan", text = "Another", source = "a text" }] }
+
+[before]
+title = "Before"
+items = [{ lead = "Lead.", text = "Text." }, { lead = "Help?", link = { title = "Help", url = "https://example.com/help" } }]
+
+[story]
+title = "A story"
+paragraphs = ["First.", "Second."]
+signature = "A. Person"
+
+[closing]
+title = "Write"
+text = "Say hello."
+contact = { label = "Write to us", email = "hi@example.com" }
 "#
             .into(),
         ),
@@ -2697,8 +2735,9 @@ fn branding_template_renders_the_pigeon_dev_page() {
     use pigeon_core::site_publish::{is_script_type, scriptless};
 
     let out = pigeon_branding::render(&branding_site("abc1234")).expect("site/ renders");
-    assert_eq!((out.template, out.version), ("branding@1", "1.0.0"));
+    assert_eq!((out.template, out.version), ("branding@1", "1.1.0"));
     assert_eq!(out.digest, pigeon_branding::digest());
+    assert_eq!(out.statics, ["story/willow.webp"]);
     assert_eq!(
         out.files.keys().map(String::as_str).collect::<Vec<_>>(),
         [
@@ -2720,21 +2759,33 @@ fn branding_template_renders_the_pigeon_dev_page() {
         "<span class=\"bio2\">Take back what’s yours, starting with your timeline of what happened.</span>",
         "<span class=\"invite\">In private testing</span><span class=\"sep\" aria-hidden=\"true\">•</span>",
         "<a class=\"btn mail\" href=\"mailto:hello@pigeon.dev?subject=Learn%20more%20about%20Pigeon\">Email to learn more <span class=\"addr\">hello@pigeon.dev</span></a>",
-        "<h2 id=\"feats-h\">Built to make sense of the past</h2>",
-        "<h3>One schema, one timeline</h3>",
-        "<h3>Any file, searchable</h3>",
-        "<h3>Anomaly detection</h3>",
-        "<rect class=\"bar hot\"",
-        "<h3>Layering and skimming</h3>",
-        "<h3>Audit log and reports</h3>",
-        "<h3>Privacy and security</h3>",
-        "<h2 id=\"how-h\">Four steps</h2>",
-        "<div class=\"step0\"><span class=\"num\">0</span>",
-        "<span class=\"any\">+ any MCP app</span>",
-        "<ol class=\"steps3\" style=\"--n:3\">",
-        "<span class=\"f\"><i>M4A</i>Voice memo</span>",
-        "<b>6 stand out, $15,236 in all</b>",
-        "<div class=\"mr\"><span>3 Oct 23</span>Shipped to an address that isn’t yours<sup>4</sup></div>",
+        "<blockquote class=\"qt\">“Something feels wrong, but I can’t prove it.”</blockquote>",
+        "<p class=\"famnote\"><b>Trust your instinct.</b> It’s normal to feel overwhelmed.",
+        "<h2 id=\"get-h\">A clear account of what happened, with the proof attached</h2>",
+        "<div class=\"out\"><span class=\"ic\">4</span><div><h3>A report you can hand over</h3>",
+        "<li class=\"ev flag\"><span class=\"d\">May 2023</span>",
+        "<span class=\"flagc\">9th lockout this year</span>",
+        "<div class=\"t\">“I must have grabbed the wrong card.”</div>",
+        "<h2 id=\"safe-h\">Before you start</h2>",
+        "<li><b>Upload, don’t forward.</b> Forwards show in your sent folder.</li>",
+        "<a href=\"https://www.canada.ca/en/public-health/services/health-promotion/stop-family-violence/services.html\" target=\"_blank\" rel=\"noopener\">Find family violence services in Canada",
+        "<h2 id=\"how-h\">Get started in three steps</h2>",
+        "<ol class=\"steps3 lite\" style=\"--n:3\">",
+        "<li><span class=\"num\">3</span><h3>Ask what happened</h3>",
+        "<h2 id=\"feats-h\">How pigeon helps</h2>",
+        "<h3>Reads everything you have</h3>",
+        "<h3>Spots the pattern</h3>",
+        "<svg viewBox=\"0 0 300 96\" role=\"img\"",
+        "<rect class=\"x2\"",
+        ">“my family needed it”</text>",
+        "<text class=\"fl note\"",
+        "<h3>Private to you</h3>",
+        "<section class=\"endband\">",
+        "<h2 id=\"story-h\">I couldn’t see the pattern from inside it.</h2>",
+        "<p><img class=\"storyimg\" src=\"/story/willow.webp\" alt=\"Willow Graysen with their dog in a carrier, in a mirror selfie\" width=\"128\" height=\"160\">I’ll never forget",
+        "<div class=\"byline\">Willow Graysen</div>",
+        "<aside class=\"closer\" aria-labelledby=\"close-h\">",
+        "<h2 id=\"close-h\">If this sounds like you, I’d like to hear from you</h2>",
         "<input type=\"checkbox\" id=\"who\" class=\"who\"><label for=\"who\" class=\"copy\">",
         "<a class=\"ext\" href=\"https://noisypigeon.com\" target=\"_blank\" rel=\"noopener\">noisypigeon.com",
         "<svg class=\"pin\" aria-hidden=\"true\"",
@@ -2758,6 +2809,21 @@ fn branding_template_renders_the_pigeon_dev_page() {
             .map(|s| s.split("</em>").next().unwrap().to_string())
             .collect()
     };
+    // The blocks come in their fixed order, whatever their order in the file.
+    let at = |s: &str| index.find(s).unwrap_or_else(|| panic!("{s}"));
+    let blocks = [
+        "class=\"mast\"",
+        "class=\"fam\"",
+        "class=\"get\"",
+        "class=\"safeband\"",
+        "class=\"how\"",
+        "class=\"feats\"",
+        "class=\"endband\"",
+    ];
+    assert!(
+        blocks.windows(2).all(|w| at(w[0]) < at(w[1])),
+        "block order"
+    );
     let typed = order(&index);
     assert_eq!(typed.len(), 7);
     assert_eq!(typed[6], "uncertainty.");
@@ -2840,10 +2906,23 @@ fn branding_template_problems() {
         "<span class=\"f\"><i>PDF</i>A file</span>",
         "<span><sup>1</sup>A source</span>",
         "<span class=\"t1\">© 2026 Example Co.</span><span class=\"t2\">© 2026 Example Co., a fictional company</span>",
+        "<rect class=\"x1\"",
+        ">a note</text>",
+        "<ol class=\"steps3\" style=\"--n:3\">",
+        "<li><span class=\"num\">3</span><h3>Text</h3>",
+        "<blockquote class=\"qt\">“One.”</blockquote>",
+        "<p class=\"famnote\"><b>Lead.</b> The note.</p>",
+        "<li class=\"ev flag\"><span class=\"d\">1 Jan</span>",
+        "<span class=\"flagc\">odd</span>",
+        "<a href=\"https://example.com/help\" target=\"_blank\" rel=\"noopener\">Help",
+        "<section class=\"endband\">",
+        "<div class=\"byline\">A. Person</div>",
+        "<h2 id=\"close-h\">Write</h2>",
     ] {
         assert!(index.contains(copy), "{copy}");
     }
     assert!(!index.contains("class=\"step0\""), "no wide step");
+    assert!(!index.contains("storyimg"), "no photo");
 
     let problems = |input: &pigeon_branding::Input| -> Vec<String> {
         render(input)
@@ -2889,6 +2968,40 @@ fn branding_template_problems() {
         &with_index(&|s| s.replace("values = [1, 1, 9, 1]", "values = [1, -1]")),
         "`values` are zero or more",
     );
+    one(
+        &with_index(&|s| s.replace("month = 2", "month = 9")),
+        "an excuse's `month` counts from one, up to the 3 `after` amounts",
+    );
+    one(
+        &with_index(&|s| s.replace("quotes = [\"One.\", \"Two.\"]", "quotes = []")),
+        "[familiar] has one to nine `quotes`",
+    );
+    one(
+        &with_index(&|s| s.replace("https://example.com/help", "javascript:x")),
+        "[before] link `Help` goes to `javascript:x`",
+    );
+    let photo = |src: &str| {
+        with_index(&|s| {
+            s.replace(
+                "signature = \"A. Person\"",
+                &format!("signature = \"A. Person\"\nphoto = {{ src = \"{src}\", alt = \"Me\" }}"),
+            )
+        })
+    };
+    one(
+        &photo("/me.webp"),
+        "[story.photo] `src` `/me.webp` is not in the repository: add static/me.webp",
+    );
+    one(&photo("/../me.webp"), "name an image under static/");
+    let mut with_photo = photo("/me.webp");
+    with_photo.statics = ["me.webp".to_string()].into();
+    let shown = String::from_utf8(
+        render(&with_photo).expect("renders").files["index.html"]
+            .0
+            .clone(),
+    )
+    .unwrap();
+    assert!(shown.contains("<p><img class=\"storyimg\" src=\"/me.webp\" alt=\"Me\""));
     let mut bad_link = branding_example();
     bad_link.site_toml = bad_link
         .site_toml
@@ -2921,7 +3034,7 @@ fn branding_template_problems() {
         .iter()
         .map(ToString::to_string)
         .collect();
-    assert!(got[0].contains("carries branding@1 versions 1.0.0; the instance's pin allows none"));
+    assert!(got[0].contains("carries branding@1 versions 1.1.0; the instance's pin allows none"));
     let mut clash = branding_example();
     clash.statics = ["index.html".to_string(), "robots.txt".to_string()].into();
     one(
@@ -2955,7 +3068,7 @@ fn branding_template_problems() {
         commit: "abc1234".into(),
         ..s.parts
     };
-    let got = dispatch(&parts, &|t, v| t == Template::Branding && v == "1.0.0").unwrap();
+    let got = dispatch(&parts, &|t, v| t == Template::Branding && v == "1.1.0").unwrap();
     assert_eq!((got.kind, got.template), (Template::Branding, "branding@1"));
     assert_eq!(got.renderer_digest, pigeon_branding::renderer_digest());
     assert_eq!(got.statics, ["robots.txt"]);
@@ -2987,8 +3100,8 @@ fn branding_template_digest_tied_to_version() {
     use pigeon_core::versions::{Component, Entry, Kind};
 
     let pinned = [(
-        "1.0.0",
-        "fe703d2bd818214a8d5dfeba00cb31edf3c03552bb0798a42e931ad1d58d5412",
+        "1.1.0",
+        "050bd58e7dbb2c7c0be9f9cbd3ba0a587842db628397a4aa026ed237e291a6eb",
     )];
     assert_eq!(pigeon_branding::TEMPLATES.len(), pinned.len());
     for (t, (version, digest)) in pigeon_branding::TEMPLATES.iter().zip(pinned) {

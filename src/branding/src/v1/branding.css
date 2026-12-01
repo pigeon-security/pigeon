@@ -233,6 +233,87 @@ img { display: block; }
 .mrep .evs { display: flex; flex-wrap: wrap; gap: 4px 12px; padding-top: 8px; font-size: 10.5px; color: var(--muted); }
 .mrep .evs sup { margin-right: 4px; }
 
+/* Steps without pictures (`.lite`): number, heading and paragraph only. */
+.steps3.lite li { grid-row: auto; grid-template-rows: none; align-content: start; }
+.steps3.lite h3 { margin-top: 0; }
+.steps3.lite p { max-width: 44ch; }
+
+/* The excuses picture: one colour per excuse, the dashed cap, a note with its leader. */
+:root { --ex1: #A9521D; --ex2: #8A6A00; --ex3: #2F63A8; }
+@media (prefers-color-scheme: dark) { :root { --ex1: #E28B4E; --ex2: #D6B24A; --ex3: #7FA8E6; } }
+.fv .x1 { fill: var(--ex1); }
+.fv .x2 { fill: var(--ex2); }
+.fv .x3 { fill: var(--ex3); }
+.fv .cap { stroke: var(--muted); stroke-dasharray: 2 3; }
+.fv .lead { stroke: var(--ink-2); }
+.fv .fl.note { fill: var(--ink-2); font-weight: 600; }
+.fv .fl.ink { fill: var(--ink); }
+
+/* Quotes a reader may recognise, and the note under them. */
+.fam { padding-block: 8px 64px; }
+.qgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.qt { margin: 0; padding: 16px 18px; border: 1px solid var(--line); border-left: 3px solid var(--accent-line); border-radius: var(--r-2); background: var(--raised); font-size: 15px; line-height: 1.5; color: var(--ink); }
+.famnote { margin-top: 18px; font-size: 15px; line-height: 1.55; color: var(--ink-2); max-width: 68ch; }
+.famnote b { color: var(--ink); font-weight: 600; }
+@media (max-width: 860px) { .qgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .qgrid { grid-template-columns: minmax(0, 1fr); } }
+
+/* Outcomes beside an example timeline. */
+.get { padding-block: 8px 72px; }
+.getgrid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 28px; align-items: start; }
+.getgrid.solo { grid-template-columns: minmax(0, 1fr); }
+.outs { display: grid; gap: 18px; }
+.out { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 12px; }
+.out .ic { width: 28px; height: 28px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font: 600 13px/1 var(--font-ui); }
+.out h3 { font: 600 15px/1.3 var(--font-ui); margin-bottom: 4px; }
+.out p { color: var(--ink-2); font-size: 13.5px; line-height: 1.55; }
+.get .fv { height: auto; }
+.tl { display: grid; gap: 0; padding: 14px 16px; }
+.tlhd { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.tlhd b { font: 600 13px/1.3 var(--font-ui); }
+.tlhd span { font: 400 11px/1 var(--font-mono); color: var(--muted); }
+.tlist { display: grid; }
+.ev { display: grid; grid-template-columns: 72px 14px minmax(0, 1fr); gap: 10px; align-items: start; padding: 9px 0; position: relative; }
+.ev .d { font: 400 11px/1.6 var(--font-mono); color: var(--muted); white-space: nowrap; }
+.ev .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--line-strong); margin-top: 4px; position: relative; z-index: 1; }
+.ev::after { content: ""; position: absolute; left: calc(72px + 10px + 4px); top: 0; bottom: 0; width: 1px; background: var(--line); }
+.ev.flag .dot { background: var(--accent); }
+.ev .t { font-size: 13px; line-height: 1.45; }
+.ev .s { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; align-items: center; }
+.ev .flagc { display: inline-flex; align-items: center; padding: 3px 6px; border: 1px solid var(--accent-line); border-radius: var(--r-1); background: var(--accent-soft); font: 500 11px/1 var(--font-ui); color: var(--accent); white-space: nowrap; }
+@media (max-width: 860px) { .getgrid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 560px) {
+  .ev { grid-template-columns: 62px 14px minmax(0, 1fr); }
+  .ev::after { left: calc(62px + 10px + 4px); }
+}
+
+/* Before you start: a list of points, each led in bold. */
+.safeband { padding-block: 0 56px; }
+.safe { padding: 16px 18px; border: 1px solid var(--line); border-left: 3px solid var(--green); border-radius: var(--r-2); background: var(--raised); display: grid; gap: 4px; }
+.safe h2 { font: 600 14px/1.3 var(--font-ui); }
+.safelist { display: grid; gap: 6px; margin-top: 4px; }
+.safelist li { position: relative; padding-left: 16px; color: var(--ink-2); font-size: 14px; line-height: 1.5; }
+.safelist li::before { content: ""; position: absolute; left: 2px; top: .6em; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+.safelist b { color: var(--ink); font-weight: 600; }
+
+/* The story beside the closing invitation, the same width and height. */
+.endband { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; padding-block: 0 72px; }
+.endband.solo { grid-template-columns: minmax(0, 1fr); }
+.story { display: grid; gap: 8px; align-content: start; padding: 16px 18px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--r-2); background: var(--raised); }
+.story h2 { font: 600 18px/1.3 var(--font-ui); letter-spacing: -.01em; }
+.story .tell { display: grid; gap: 8px; }
+.story .tell p { color: var(--ink-2); font-size: 14px; line-height: 1.55; }
+.story .storyimg { float: left; width: 128px; height: 160px; object-fit: cover; border-radius: 10px; margin: 4px 16px 8px 0; }
+.story .byline { margin-top: 4px; font-size: 13px; color: var(--ink-2); font-weight: 500; }
+.closer { padding-block: 8px 72px; }
+.endband .closer { padding-block: 0; }
+.closer .box { border: 1px solid var(--accent-line); background: var(--accent-soft); border-radius: var(--r-2); padding: 24px; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; }
+.endband .closer .box { height: 100%; flex-direction: column; align-items: flex-start; justify-content: center; }
+.closer h2 { font: 600 20px/1.25 var(--font-ui); letter-spacing: -.01em; }
+.closer p { color: var(--ink-2); font-size: 14px; margin-top: 4px; }
+@media (max-width: 860px) { .endband { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 560px) { .story .storyimg { width: 104px; height: 130px; } }
+
 /* 404 */
 .lost { display: grid; gap: 10px; padding-block: 96px; }
 .lost h1 { font: 600 28px/1.2 var(--font-ui); letter-spacing: -.02em; }
