@@ -2074,3 +2074,74 @@ fn every_drawer_action_is_declared_or_static() {
         assert!(stores.iter().any(|w| w == store), "{store} never offered");
     }
 }
+
+/// Every credential's Set reaches a write (docs/plans/console-approvals-home.md, "Why": a Set
+/// for the DigitalOcean compute key once did nothing). Each declared credential's `set`, and the
+/// store-and-register write that stands in for a compute key's, is a `write::ACTIONS` row whose
+/// capability lists it in its `WRITES`, the ids its `write_check`, `write_probe` and
+/// `write_make` handle (any other is refused there, never made as another write). Pure.
+#[test]
+fn every_credential_set_has_a_write_that_handles_it() {
+    use pigeon_capabilities::console::write::{ACTIONS, Handler, action};
+    use pigeon_capabilities::{digitalocean, ingest, linked, secrets};
+
+    let handled = |cap: &str| -> Option<&'static [&'static str]> {
+        Some(match cap {
+            ingest::NAME => ingest::WRITES,
+            digitalocean::NAME => digitalocean::WRITES,
+            "linked" => linked::WRITES,
+            "secrets" => secrets::WRITES,
+            _ => return None,
+        })
+    };
+    // A compute key with no secret in its slot yet is set by its store write.
+    let stands_in = |set: &str| {
+        if set == ingest::scaleway_compute::SET {
+            Some(ingest::scaleway_compute::STORE)
+        } else if set == ingest::digitalocean_compute::SET {
+            Some(ingest::digitalocean_compute::STORE)
+        } else {
+            None
+        }
+    };
+    let mut seen = 0;
+    for (name, options) in DECLARED {
+        let credentials = options.connections.iter().flat_map(|c| match c {
+            Connection::Credential(c) => std::slice::from_ref(c),
+            Connection::Collection { credentials, .. } => credentials,
+            _ => &[],
+        });
+        for c in credentials {
+            for set in std::iter::once(c.set).chain(stands_in(c.set)) {
+                seen += 1;
+                let a = action(set).unwrap_or_else(|| {
+                    panic!("{name}'s credential {} sets with {set}, not a write", c.id)
+                });
+                let Handler::Capability(cap) = a.handler else {
+                    panic!("{name}'s credential {} sets with {set}, a tool", c.id);
+                };
+                let writes = handled(cap).unwrap_or_else(|| {
+                    panic!("{set} is handled by {cap}, which lists no WRITES here")
+                });
+                assert!(
+                    writes.contains(&set),
+                    "{name}'s credential {} sets with {set}, which {cap} does not handle",
+                    c.id
+                );
+            }
+        }
+    }
+    assert!(seen >= 8, "{seen}");
+    // And the other way: every write routed to these capabilities is one they handle.
+    for a in ACTIONS {
+        if let Handler::Capability(cap) = a.handler
+            && let Some(writes) = handled(cap)
+        {
+            assert!(
+                writes.contains(&a.id),
+                "{} is routed to {cap}, which refuses it",
+                a.id
+            );
+        }
+    }
+}

@@ -374,6 +374,10 @@ pub fn cloudflare_expiry(v: &Value) -> Expiry {
     }
 }
 
+/// The `console::write::ACTIONS` ids this capability's `write_make` handles; any other is
+/// refused.
+pub const WRITES: &[&str] = &["secret-set"];
+
 impl Capability for Secrets {
     fn name(&self) -> &'static str {
         "secrets"
@@ -449,7 +453,7 @@ impl Capability for Secrets {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
-            if w.action.id != "secret-set" {
+            if !WRITES.contains(&w.action.id) {
                 return Err(bad(&format!("secrets makes no write `{}`", w.action.id)));
             }
             let person = w.person;
