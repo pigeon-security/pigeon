@@ -7702,3 +7702,40 @@ fn ingest_digitalocean_token_probe_keeps_digitalocean_answer() {
     assert_eq!(secret_format("two\nlines").status, Status::Fail);
     assert_eq!(secret_format("abc").status, Status::Ok);
 }
+
+/// An ingest plan's card checks the connection it reads and whether large-file uploads are
+/// ready, from the same answers `data_ingest_connection_verify` and `data_ingest_multipart_check`
+/// give: a refused connection fails with the refusal kept; large files only ever warn. Pure.
+#[test]
+fn ingest_plan_card_checks_connection_and_multipart() {
+    use pigeon_capabilities::cards::Status;
+    use pigeon_capabilities::ingest::probe::{plan_connection, plan_multipart};
+    use serde_json::json;
+
+    let ok = plan_connection("archive", Ok(&json!({"verified": true})));
+    assert_eq!((ok.id.as_str(), ok.status), ("connection", Status::Ok));
+    let refused = plan_connection(
+        "archive",
+        Err("Backblaze refused a listing (403 AccessDenied)".into()),
+    );
+    assert_eq!(refused.status, Status::Fail);
+    assert!(refused.text.contains("archive"));
+    assert!(refused.code.unwrap().contains("403 AccessDenied"));
+
+    assert!(plan_multipart(Ok(&json!({"available": false}))).is_none());
+    let ready = plan_multipart(Ok(&json!({"available": true, "state": "verified"}))).unwrap();
+    assert_eq!(ready.status, Status::Ok);
+    for answer in [
+        json!({"available": true, "state": "saved", "note": "Saved."}),
+        json!({"available": true, "state": "failed", "canary": {"passed": false}}),
+    ] {
+        let c = plan_multipart(Ok(&answer)).unwrap();
+        assert_eq!(
+            (c.id.as_str(), c.status),
+            ("multipart", Status::Warn),
+            "{c:?}"
+        );
+    }
+    let unreachable = plan_multipart(Err("The Data Worker has no approved HTTPS origin.".into()));
+    assert_eq!(unreachable.unwrap().status, Status::Warn);
+}

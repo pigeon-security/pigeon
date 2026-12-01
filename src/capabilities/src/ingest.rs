@@ -38,6 +38,38 @@ pub const WRITES: &[&str] = &[
     multipart::SET_KEY,
     connections::SET_KEY,
 ];
+/// The checks of an ingest plan's card (`data-ingest-plan`, docs/plans/console-approvals-home.md
+/// phase 3): the connection it reads, verified as `data_ingest_connection_verify` verifies it,
+/// and whether large-file uploads are ready, as `data_ingest_multipart_check` says. The write
+/// is a tool's, so the card's check calls this with the change's `connection`. Stores nothing.
+pub async fn plan_checks(
+    env: &Env,
+    instance: &str,
+    connection: Option<&str>,
+) -> Result<Vec<crate::cards::Check>> {
+    let Some(record) = instances::one(env, instance).await? else {
+        return Ok(vec![crate::cards::Check::new(
+            "instance",
+            "Instance",
+            crate::cards::Status::Fail,
+            format!("There is no approved instance {instance}."),
+        )]);
+    };
+    let mut checks = Vec::new();
+    if let Some(name) = connection {
+        let verified = connections::verify(env, &record, name).await;
+        checks.push(probe::plan_connection(
+            name,
+            verified.as_ref().map_err(|e| e.to_string()),
+        ));
+    }
+    let multipart = multipart::check(env, instance).await;
+    checks.extend(probe::plan_multipart(
+        multipart.as_ref().map_err(|e| e.to_string()),
+    ));
+    Ok(checks)
+}
+
 const DATA_TOOLS: [crate::instances::tools::Registration; 10] = [
     crate::instances::tools::Registration {
         name: connections::LIST,

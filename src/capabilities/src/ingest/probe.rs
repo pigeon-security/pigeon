@@ -623,3 +623,87 @@ pub fn from_result(id: &str, label: &str, r: Result<()>, done: &str, failed: &st
         Err(e) => Check::new(id, label, Status::Fail, failed).code(quote(&e.to_string())),
     }
 }
+
+/// The `connection` check of an ingest plan's card: `data_ingest_connection_verify` of the
+/// connection the plan reads, as it answered (`Err`: its refusal, the provider's words kept).
+pub fn plan_connection(name: &str, verified: std::result::Result<&Value, String>) -> Check {
+    const LABEL: &str = "Bucket connection";
+    match verified {
+        Ok(v) if v["verified"] == true => Check::new(
+            "connection",
+            LABEL,
+            Status::Ok,
+            format!("The saved key for {name} reads its approved bucket prefix."),
+        ),
+        // Kept in the owning account: the Data Worker's own read answered.
+        Ok(v) => match v["error"].as_str().or(v["message"].as_str()) {
+            Some(why) => Check::new(
+                "connection",
+                LABEL,
+                Status::Fail,
+                format!("The key for {name} did not read its approved bucket prefix."),
+            )
+            .code(quote(why)),
+            None => Check::new(
+                "connection",
+                LABEL,
+                Status::Ok,
+                format!("The key for {name} in the owning account answered its check."),
+            ),
+        },
+        Err(why) => Check::new(
+            "connection",
+            LABEL,
+            Status::Fail,
+            format!("The key for {name} did not pass its check: the plan could not read it."),
+        )
+        .code(quote(&why)),
+    }
+}
+
+/// The `multipart` check of an ingest plan's card, from `data_ingest_multipart_check`'s answer:
+/// none where large-file uploads are not offered; a warning while objects over 16 MiB would be
+/// skipped (no key, a key not bound yet, or a failed canary), since the plan still runs.
+pub fn plan_multipart(checked: std::result::Result<&Value, String>) -> Option<Check> {
+    const LABEL: &str = "Large-file uploads";
+    let v = match checked {
+        Ok(v) => v,
+        Err(why) => {
+            return Some(
+                Check::new(
+                    "multipart",
+                    LABEL,
+                    Status::Warn,
+                    "Large-file uploads are not ready: this plan skips objects over 16 MiB.",
+                )
+                .code(quote(&why)),
+            );
+        }
+    };
+    if v["available"] == false {
+        return None;
+    }
+    let note = v["note"].as_str().unwrap_or_default();
+    Some(match v["state"].as_str() {
+        Some("verified") => Check::new(
+            "multipart",
+            LABEL,
+            Status::Ok,
+            "The Data Worker's canary passed: this plan writes objects over 16 MiB.",
+        ),
+        Some("saved") => Check::new(
+            "multipart",
+            LABEL,
+            Status::Warn,
+            "The large-file key is saved but not bound yet: this plan skips objects over 16 MiB.",
+        )
+        .code(quote(note)),
+        _ => Check::new(
+            "multipart",
+            LABEL,
+            Status::Warn,
+            "The Data Worker's canary failed: this plan skips objects over 16 MiB.",
+        )
+        .code(quote(&v["canary"].to_string())),
+    })
+}
