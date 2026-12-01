@@ -2,14 +2,16 @@
  * acting for them, rolled up one per real app (src/capabilities/src/delegates.rs). Ported from the first
  * console's keys.js (Credentials) and users.js (People, Delegation), mounted until now through
  * management.js, and the read-only copies in settings.js (C1: this is the only place they are
- * shown). Reads go through /app/op; every write is a ConfirmDialog on /console/write. A secret's
- * value is typed into the dialog, sent once at finish (begin carries only its SHA-256), and
- * never shown or kept; a token or invite link is shown once (ShowOnce). */
+ * shown). Reads go through /app/op. Nothing here writes (docs/plans/console-approvals-home.md,
+ * A8): each change is proposed as a card on Home (shell.cards.compose), approved there with a
+ * passkey; a secret's value is typed on the card, never here; a token or invite link is shown
+ * once, by the card's approval (ShowOnce). */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
   if (!shell) return;
-  const { register, el, pill, tag, code, button, field, input, facts, dataTable, confirm, sha256 } = shell;
+  const { register, el, pill, tag, code, button, field, input, facts, dataTable } = shell;
+  const compose = shell.cards.compose;
 
   const day = (ms) => (ms ? new Date(ms).toISOString().slice(0, 10) : "—");
   const DAY = 86_400_000;
@@ -30,21 +32,13 @@
     }
   }
 
+  // A secret's value is typed on its card, checked there, and sent again with the passkey.
   function setSecret(ctx, s) {
-    const value = input({ type: "password", mono: true, autocomplete: "off", spellcheck: "false", "aria-label": `Value for ${s.name}` });
-    confirm({
-      title: s.set ? "Replace secret" : "Set secret",
-      target: [["Secret", code(s.name)], ["Owner", s.owner], ["Purpose", s.purpose || "—"]],
-      form: field({ label: s.set ? "New value" : "Value", control: value,
-        hint: "Your passkey is bound to this name and a hash of this value. The value is never shown or kept on this page." }),
-      effect: s.set ? "The new value replaces the stored one at once." : null,
-      action: "secret-set", confirmLabel: "Save with passkey",
-      prepare: async () => {
-        const v = value.value.trim();
-        if (!v) throw new Error("Type the value first.");
-        return { id: s.name, change: { value: v }, begin: { digest: await sha256(v) } };
-      },
-      onDone: refresh(ctx),
+    return shell.cards.control({
+      space: ctx.instance.id, kind: "credential", title: `${s.set ? "Replace" : "Set"} the secret ${s.name}`,
+      why: [s.purpose, s.set ? "The new value replaces the stored one once approved." : null].filter(Boolean).join(" "),
+      writes: [{ action: "secret-set", target: s.name, change: null }], from: "Access › Secrets",
+      label: s.set ? "Replace…" : "Set…",
     });
   }
 
@@ -57,7 +51,7 @@
   const BUNDLE = "dev.pigeon.app";
 
   function appleSection(ctx) {
-    const run = (a) => confirm({
+    const run = (a) => compose({
       title: a.title, target: [["App", code(BUNDLE)], ["Effect", a.what]],
       action: a.action, id: BUNDLE, confirmLabel: "Run with passkey",
       onDone: refresh(ctx),
@@ -69,7 +63,7 @@
         columns: [
           { label: "Action", cell: (a) => el("strong", { text: a.title }) },
           { label: "What it does", cls: "wide", cell: (a) => el("span", { class: "ink2", text: a.what }) },
-          { label: "", cls: "acts", cell: (a) => button(a.label, () => run(a), { size: "sm" }) },
+          { label: "", cls: "acts", cell: (a) => button(`${a.label}…`, () => run(a), { size: "sm" }) },
         ],
         load: APPLE,
       }));
@@ -110,7 +104,7 @@
         { label: "Status", cell: (s) => (s.set ? pill("Set", "ok") : pill("Missing", "bad")) },
         { label: "Changed", cls: "num", cell: (s) => (s.modified ? String(s.modified).slice(0, 10) : "—") },
         { label: "Expiry", cell: (s) => (s.set ? expiryPill(s.expiry) : "—") },
-        { label: "", cls: "acts", cell: (s) => button(s.set ? "Replace" : "Set", () => setSecret(ctx, s), { size: "sm", variant: s.set ? null : "primary" }) },
+        { label: "", cls: "acts", cell: (s) => setSecret(ctx, s) },
       ],
       load: async () => {
         const [list, expiry] = await Promise.all([
@@ -136,7 +130,7 @@
       },
     });
     return el("div", { class: "view" },
-      intro("Values are never shown. Missing secrets come first; setting one asks for your passkey, bound to that name and value."),
+      intro("Values are never shown. Missing secrets come first; setting one proposes a card on Home, where you type the value and approve it with your passkey."),
       table, extras);
   }
 
@@ -150,7 +144,7 @@
   function issueToken(ctx) {
     const label = input({ maxlength: "64", placeholder: "ci-gateway session", "aria-label": "Label" });
     const days = input({ type: "number", min: "1", max: "90", value: "30", step: "1", "aria-label": "Lifetime in days" });
-    confirm({
+    compose({
       title: "Issue proxy token",
       form: el("div", { class: "section" },
         field({ label: "Label", control: label, hint: "Names the cloud session or machine that will hold it." }),
@@ -169,7 +163,7 @@
   }
 
   function revokeToken(ctx, t) {
-    confirm({
+    compose({
       title: "Revoke proxy token", danger: true,
       target: [["Token", [el("strong", { text: t.label }), " ", code(t.id)]], ["Issued by", t.person || "someone removed"], ["Expires", day(t.expires_at)]],
       effect: "Sessions using it lose proxy access at once.",
@@ -190,7 +184,7 @@
         { label: "Issued", cls: "num", cell: (t) => day(t.created_at) },
         { label: "Expires", cls: "num", cell: (t) => day(t.expires_at) },
         { label: "Status", cell: tokenStatus },
-        { label: "", cls: "acts", cell: (t) => button("Revoke", () => revokeToken(ctx, t), { size: "sm", variant: "danger" }) },
+        { label: "", cls: "acts", cell: (t) => button("Revoke…", () => revokeToken(ctx, t), { size: "sm" }) },
       ],
       load: async () => {
         const data = await ctx.op("app_proxy_tokens");
@@ -210,14 +204,14 @@
     });
     return el("div", { class: "view" },
       intro("A proxy token lets a cloud session reach the platform’s git and Cloudflare proxies, and nothing else. Each is shown once, when issued.",
-        button("Issue token", () => issueToken(ctx), { variant: "primary" })),
+        button("Issue…", () => issueToken(ctx))),
       table, ended);
   }
 
   // ---- People and their passkeys; invite with a one-time link (ShowOnce).
   function invitePerson(ctx) {
     const name = input({ maxlength: "64", placeholder: "Their name", "aria-label": "Name" });
-    confirm({
+    compose({
       title: "Invite person",
       form: field({ label: "Name", control: name, hint: "They register their own passkey from the link, which works once, within 15 minutes." }),
       action: "invite", confirmLabel: "Create invite with passkey",
@@ -231,7 +225,7 @@
   }
 
   function removePasskey(ctx, person, key) {
-    confirm({
+    compose({
       title: "Remove passkey", danger: true,
       target: [["Person", person.name], ["Passkey", key.name || "Unnamed passkey"], ["Added", day(key.created_at)]],
       effect: "That device can no longer sign in or approve.",
@@ -242,7 +236,7 @@
 
   // Make a person an admin, or a member again. Only an admin may; the last admin stays one.
   function setAdmin(ctx, person, make) {
-    confirm({
+    compose({
       title: make ? "Make admin" : "Make member", danger: !make,
       target: [["Person", person.name], ["Now", person.admin ? "Admin" : "Member"]],
       effect: make
@@ -266,7 +260,7 @@
   function setRole(ctx, person, instance, now) {
     const select = el("select", { class: "input", "aria-label": "Role" },
       ROLES.map((r) => el("option", { value: r, text: ROLE_TEXT[r], selected: r === (now || "none") })));
-    confirm({
+    compose({
       title: "Change role",
       target: [["Person", person.name], ["Instance", instance], ["Now", now || "None"]],
       form: field({ label: "Role", control: select }),
@@ -283,7 +277,7 @@
   // Remove a person and all that is theirs. Only an admin may, never themselves, and never the
   // last admin; begin answers exactly what goes, and the server checks again at finish.
   function removePerson(ctx, person) {
-    confirm({
+    compose({
       title: "Remove person", danger: true,
       target: [["Person", el("strong", { text: person.name })], ["Role", person.admin ? "Admin" : "Member"],
         ["Passkeys", String(person.passkeys.length)], ["Apps", String(person.apps.length)]],
@@ -300,7 +294,7 @@
 
   // Every client of one app for one person; the dialog lists them and the passkey covers them.
   function disconnectApp(ctx, a, personName) {
-    confirm({
+    compose({
       title: "Disconnect app", danger: true,
       target: [["App", el("strong", { text: a.label })], ["Kind", kinds(a)], ["Acting for", personName || "No one"],
         ["Clients", String(a.clients ?? 0)], ["Live tokens", String(a.tokens ?? 0)]],
@@ -313,7 +307,7 @@
 
   // One client or service user of an app: a single install can still be disconnected.
   function disconnectOne(ctx, a, m, personName) {
-    confirm({
+    compose({
       title: "Disconnect client", danger: true,
       target: [["App", el("strong", { text: a.label })], ["Client", m.name], ["Id", code(m.id)], ["Acting for", personName || "No one"],
         ["Live tokens", String(m.tokens ?? 0)]],
@@ -336,7 +330,7 @@
         { label: "Tokens", cls: "num", cell: (a) => String(a.tokens ?? 0) },
         { label: "Linked", cls: "num", cell: (a) => day(a.linked_at) },
         { label: "Last active", cls: "num", cell: (a) => (a.last_used_at ? day(a.last_used_at) : "never") },
-        { label: "", cls: "acts", cell: (a) => (meAdmin ? button("Disconnect", () => disconnectApp(ctx, a, personName), { size: "sm", variant: "danger" }) : null) },
+        { label: "", cls: "acts", cell: (a) => (meAdmin ? button("Disconnect…", () => disconnectApp(ctx, a, personName), { size: "sm" }) : null) },
       ],
       expand: (a) => el("div", {},
         (a.roles || []).length > 1
@@ -353,7 +347,7 @@
             { label: "Added", cls: "num", cell: (m) => day(m.created_at) },
             { label: "Last active", cls: "num", cell: (m) => (m.last_used_at ? day(m.last_used_at) : "never") },
             { label: "", cls: "acts", cell: (m) => (meAdmin && (a.members || []).length > 1
-              ? button("Disconnect", () => disconnectOne(ctx, a, m, personName), { size: "sm", variant: "danger" })
+              ? button("Disconnect…", () => disconnectOne(ctx, a, m, personName), { size: "sm" })
               : null) },
           ],
         })),
@@ -384,10 +378,10 @@
         { label: "Apps", cls: "num", cell: (p) => String(p.apps.length) },
         { label: "Instances", cell: (p) => (p.admin ? el("span", { class: "muted", text: "Owner of all, as admin" }) : rolesText(p)) },
         { label: "", cls: "acts", cell: (p) => (meAdmin && !p.me
-          ? [button(p.admin ? "Make member" : "Make admin", () => setAdmin(ctx, p, !p.admin), { size: "sm" }), " ",
+          ? [button(p.admin ? "Make member…" : "Make admin…", () => setAdmin(ctx, p, !p.admin), { size: "sm" }), " ",
             p.admin && admins <= 1
               ? el("span", { class: "muted", text: "Last admin" })
-              : button("Remove", () => removePerson(ctx, p), { size: "sm", variant: "danger" })]
+              : button("Remove…", () => removePerson(ctx, p), { size: "sm" })]
           : null) },
       ],
       expand: (p) => el("div", {}, facts([["Person ID", code(p.id)]]), dataTable({
@@ -399,7 +393,7 @@
           { label: "", cls: "acts", cell: (k) => (p.passkeys.length <= 1
             ? el("span", { class: "muted", text: "Only passkey" })
             : (p.me || meAdmin)
-              ? button("Remove", () => removePasskey(ctx, p, k), { size: "sm", variant: "danger" })
+              ? button("Remove…", () => removePasskey(ctx, p, k), { size: "sm" })
               : null) },
         ],
       }), appsTable(ctx, p.apps, { label: `Apps acting for ${p.name}`, personName: p.name, meAdmin,
@@ -410,7 +404,7 @@
           { label: "Instance", cls: "mono", cell: (r) => r.id },
           { label: "Role", cell: (r) => (p.admin ? pill("Owner (admin)", "plain") : r.role ? pill(r.role, "plain") : el("span", { class: "muted", text: "None" })) },
           { label: "", cls: "acts", cell: (r) => (manage.includes(r.id)
-            ? button("Change", () => setRole(ctx, p, r.id, r.role), { size: "sm" })
+            ? button("Change…", () => setRole(ctx, p, r.id, r.role), { size: "sm" })
             : null) },
         ],
       })),
@@ -420,7 +414,7 @@
         instances = Array.isArray(data?.instances) ? data.instances : [];
         manage = Array.isArray(data?.manage) ? data.manage : [];
         admins = (data?.people || []).filter((p) => p.admin).length;
-        actions.replaceChildren(meAdmin ? button("Invite person", () => invitePerson(ctx), { variant: "primary" }) : "");
+        actions.replaceChildren(meAdmin ? button("Invite…", () => invitePerson(ctx)) : "");
         const groups = data?.app_groups || [];
         const none = groups.filter((a) => !a.person);
         unassigned.replaceChildren(...(meAdmin && none.length

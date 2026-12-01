@@ -372,7 +372,9 @@
         const write = writes[w];
         if (write.action === "instance-put") {
           const list = await ctx.op("instances_list");
-          const record = JSON.parse(JSON.stringify((Array.isArray(list) ? list : []).find((x) => x.id === write.target) || null));
+          let record = JSON.parse(JSON.stringify((Array.isArray(list) ? list : []).find((x) => x.id === write.target) || null));
+          // The recorded spaces don't hold every card's space.
+          if (!record && shell.fixtures) record = { id: write.target };
           if (!record) throw new Error(`The record of ${write.target} couldn’t be read.`);
           for (const [path, v] of sets) setPath(record, path, v);
           write.change = { record: JSON.stringify(record) };

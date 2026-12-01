@@ -16,18 +16,17 @@
  * - rowsField(setting, ...): a `rows` setting, a list of rows or a map keyed by its key column.
  * - diffBar(...): the pending record diff, with Discard and Review and approve, which sends the
  *   drawer's `save` (instance-put) with {record} and any chosen ChoiceAnswer.change.
- * - credentialRow(credential, ...): a credential's state, never its value; Set or Replace sends
- *   its declared `set` write through confirm({prepare}) (the digest at begin, the value at
- *   finish), or, when its change arrives filled in, approves it as it is; Verify runs its
- *   `verify` read. Where it is kept outside pigeon (`held`), the row says so in place of Set.
- *   Each of its `offers` is a button that stages the offer's `writes` into the drawer's record
- *   diff, as a chosen mode's are, saved with the drawer's `save`.
+ * - credentialRow(credential, ...): a credential's state, never its value; Set… or Replace…
+ *   proposes its declared `set` write as a card on Home, where the value is typed, checked and
+ *   approved (docs/plans/console-approvals-home.md); its `offers` (use the owning account) go
+ *   on the same card as a first instance-put (A5). Verify runs its `verify` read. Where it is
+ *   kept outside pigeon (`held`), the row says so in place of Set.
  * - collection(connection, ...): items in the record (bucket connections), each with its own
  *   settings and credentials.
  * - checkRow(check, ...): a read check's answer, or a planned check's facts with Start/Cancel.
  * - savedGroup(group, ...): settings that are not in the record (`saves`: model defaults, AI
  *   agent limits, landing approval), their values from the group's read, saved by the group's
- *   own write: its "Save with passkey" sends `save` with the change built from the settings the
+ *   own write: its "Propose on Home" proposes `save` as a card with the change built from the settings the
  *   person changed (`into`: `change` text at each dotted path, `numbers` whole numbers there,
  *   `target` the one toggle as the write's target, `on` or `off`), never the record diff bar.
  *
@@ -39,7 +38,7 @@
   "use strict";
   const shell = window.pigeonShell;
   if (!shell) return;
-  const { el, pill, code, button, facts, segmented, input, field, diffBlock, dialog, confirm, toast, sha256 } = shell;
+  const { el, pill, code, button, facts, segmented, input, field, diffBlock, dialog, toast } = shell;
 
   // A node's children replaced by `kids`, flattened, without null or false.
   const fill = (node, ...kids) => node.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
@@ -243,11 +242,11 @@
     const lines = el("div", { hidden: true });
     const problem = el("small", { class: "bad-text", role: "status", hidden: true });
     const discard = button("Discard", () => onDiscard(), { disabled: true });
-    const review = button("Review and approve", () => onReview(), { variant: "primary", icon: "key", disabled: true });
+    const review = button("Propose on Home", () => onReview(), { variant: "primary", disabled: true });
     const node = el("div", { class: "diffbar", hidden: readOnly },
       el("div", { class: "diffbar-row" }, el("span", { class: "label", text: "Record diff" }), count, el("span", { class: "grow" }), note),
       lines, problem,
-      el("div", { class: "diffbar-row" }, el("span", { class: "muted grow hint", text: "An agent proposing this with instance_propose would wait on the timeline, under Needs you, with the same diff." }), discard, review));
+      el("div", { class: "diffbar-row" }, el("span", { class: "muted grow hint", text: "Proposes a card on Home with this diff. Its checks run there, and nothing changes until it is approved with a passkey." }), discard, review));
     return {
       node,
       update(diff, { error = null, version } = {}) {
@@ -274,7 +273,7 @@
     saved: ["Saved · not verified", "warn"],
     verified: ["Saved · verified", "ok"],
   };
-  // `offer`: { staged(o), toggle(o) } for the row's offers, from the drawer's record diff.
+  // `offer`: { put(writes) } for the row's offers: the record change they make, or null.
   function credentialRow(c, { instance, onDone, offer = null, disabled = false }) {
     const [text, tone] = c.state === "needs_action" ? [c.action || "Needs action", "warn"] : STATES[c.state] || STATES.missing;
     const status = el("small", { class: "muted", role: "status" });
@@ -292,60 +291,24 @@
         verify.disabled = false;
       }
     }, { size: "sm" }) : null;
-    const set = c.set ? button(c.state === "missing" ? "Set" : "Replace", () => setCredential(c, instance, onDone), { size: "sm" }) : null;
-    // An offer stages its record writes; staged, the row says what it does and offers Undo.
-    const offers = (c.offers || []).map((o) => {
-      const staged = Boolean(offer?.staged(o));
-      return {
-        note: staged ? el("small", { class: "muted", text: `${o.hint || o.label} Staged in the record diff below.` }) : null,
-        act: offer ? button(staged ? "Undo" : o.label, () => offer.toggle(o), { size: "sm", variant: staged ? "ghost" : null, disabled }) : null,
-      };
-    });
+    // Set or Replace is a card (docs/plans/console-approvals-home.md): the key is typed on it,
+    // checked with the provider, then approved. With offers (use the owning account), the card
+    // also holds the record change they make, first, under the same passkey (A5).
+    const first = (c.offers || []).length && offer?.put ? offer.put((c.offers || []).flatMap((o) => o.writes || [])) : null;
+    const writes = c.set ? [first, { action: c.set.action, target: c.set.target, change: c.set.change ?? null }].filter(Boolean) : null;
+    const set = writes ? shell.cards.control({
+      space: instance, kind: "credential", title: `${c.state === "missing" ? "Set" : "Replace"} ${c.label}`,
+      why: [c.why, c.scope && `Scope: ${c.scope}.`, first ? (c.offers || []).map((o) => o.hint || o.label).join(" ") : null].filter(Boolean).join(" "),
+      writes, from: "Settings", label: c.state === "missing" ? "Set…" : "Replace…", disabled,
+    }) : null;
+    const offers = first ? [el("small", { class: "muted", text: `The card also sets ${(c.offers || []).map((o) => `“${o.label.toLowerCase()}”`).join(" and ")}, under the same passkey.` })] : [];
     return el("div", { class: "item", hidden: !c.shown },
       el("div", { class: "item-main" }, el("strong", { text: c.label }),
         el("small", { text: [c.scope && `Scope ${c.scope}`, c.expires_ms && `expires ${when(c.expires_ms)}`].filter(Boolean).join(" · ") }),
         c.held ? el("small", { text: c.held }) : null,
-        c.why ? el("small", { text: c.why }) : null, offers.map((o) => o.note), status),
+        c.why ? el("small", { text: c.why }) : null, offers, status),
       pill(text, tone),
-      el("div", { class: "item-acts" }, verify, set, offers.map((o) => o.act)));
-  }
-  // A write's answer may say what comes next (a fingerprint to bind): shown once it is done.
-  const doneWith = (onDone) => (done) => {
-    const next = done?.data?.next;
-    if (typeof next === "string" && next) toast(next);
-    setTimeout(onDone, 0);
-  };
-  function setCredential(c, instance, onDone) {
-    const target = [["Instance", code(instance)], ["Credential", c.label], c.scope && ["Scope", c.scope]].filter(Boolean);
-    // A `set` whose change arrives filled in (a key registered from where it already is) has
-    // no value to type: it is approved as it is.
-    if (c.set.change != null) {
-      confirm({ title: c.set.title, target, action: c.set.action, id: c.set.target, change: c.set.change,
-        danger: c.set.destructive, confirmLabel: "Approve with passkey", onDone: doneWith(onDone) });
-      return;
-    }
-    const secret = (name, label) => input({ name, type: "password", mono: true, autocomplete: "off", spellcheck: "false", "aria-label": label });
-    const pair = c.input?.kind === "pair";
-    const first = secret("first", pair ? c.input.first : c.label);
-    const second = pair ? secret("second", c.input.second) : null;
-    confirm({
-      title: c.set.title,
-      target,
-      form: el("div", { class: "opt-stack" },
-        field({ label: pair ? c.input.first : c.label, control: first }),
-        pair ? field({ label: c.input.second, control: second }) : null,
-        el("small", { class: "muted", text: "The value goes to the platform once and is never shown again." })),
-      action: c.set.action, id: c.set.target, change: c.set.change, danger: c.set.destructive,
-      confirmLabel: "Verify and save with passkey",
-      prepare: async () => {
-        const a = first.value.trim();
-        const b = pair ? second.value.trim() : "";
-        if (!a || (pair && (!b || a.includes(c.input.sep)))) throw new Error(`Enter the ${pair ? `${c.input.first} and ${c.input.second}` : c.label.toLowerCase()}.`);
-        const value = pair ? `${a}${c.input.sep}${b}` : a;
-        return { change: { value }, begin: { digest: await sha256(value) } };
-      },
-      onDone: doneWith(onDone),
-    });
+      el("div", { class: "item-acts" }, verify, set));
   }
 
   // ---- 7. collection: items in the record, each with its own settings and credentials. Add,
@@ -422,7 +385,7 @@
     }
     const refresh = button("Refresh", null, { size: "sm" });
     refresh.addEventListener("click", run(check.status, refresh));
-    const write = (w, label) => () => confirm({
+    const write = (w, label) => () => shell.cards.compose({ space: instance,
       title: w.title, target: [["Instance", code(instance)], ["Check", check.label], ...check.facts],
       action: w.action, id: w.target, change: w.change, danger: w.destructive, confirmLabel: `${label} with passkey`,
       onDone: () => setTimeout(onDone, 0),
@@ -433,8 +396,8 @@
         check.facts.length ? facts(check.facts) : null, out),
       pill(check.state.replace(/^./, (c) => c.toUpperCase()), CHECK_STATES[check.state] || "plain"),
       el("div", { class: "item-acts" }, refresh,
-        check.cancel ? button("Cancel run", write(check.cancel, "Cancel"), { size: "sm" }) : null,
-        check.start ? button("Start", write(check.start, "Start"), { size: "sm", variant: "primary" }) : null));
+        check.cancel ? button("Cancel run…", write(check.cancel, "Cancel"), { size: "sm" }) : null,
+        check.start ? button("Start…", write(check.start, "Start"), { size: "sm" }) : null));
   }
 
   // ---- 9. savedGroup: settings saved by their own write, not the record.
@@ -460,7 +423,7 @@
     const error = () => pairs().map(([, f]) => (f.changed() ? f.error() : null)).find(Boolean)
       || (pairs().some(([, f]) => f.changed()) && !sent().length ? "A setting can’t be unset here: choose a value." : null);
     const discard = button("Discard", () => { for (const f of fields) f.reset(); update(); }, { size: "sm", disabled: true });
-    const save = button("Save with passkey", () => submit(), { variant: "primary", icon: "key", size: "sm", disabled: true });
+    const save = button("Propose on Home", () => submit(), { variant: "primary", size: "sm", disabled: true });
     function update() {
       const e = error();
       say.textContent = e || "";
@@ -480,7 +443,8 @@
         for (const [s, f] of picked) putPath(change, s.path, g.into === "numbers" ? Number(f.value()) : f.value());
       }
       const shown = (s, v) => (typeof v === "boolean" ? (v ? "On" : "Off") : (s.choices || []).find((c) => c.value === String(v))?.label || String(v));
-      confirm({
+      shell.cards.compose({
+        space: instance, kind: "setting",
         title: g.save.title,
         target: [["Instance", code(instance)], ...picked.map(([s, f]) => [s.label, [code(shown(s, s.value ?? "—")), " → ", code(shown(s, f.value()))]])],
         action: g.save.action, id, change, danger: g.save.destructive, confirmLabel: "Save with passkey",
@@ -589,7 +553,7 @@
       const saves = answer.saves || [];
       fill(notice,
         ro ? shell.strip("neutral", el("span", { class: "grow", text: saves.length
-          ? "The record can’t be changed here; the settings below save with their own passkey write."
+          ? "The record can’t be changed here; each group of settings below is proposed as its own card."
           : "Read-only here: changes to this capability land through code." })) : null,
         !ro && record && record.version !== answer.version ? shell.strip("bad", el("span", { class: "grow", text: `The record is at version ${record.version}; these options were read at ${answer.version}.` }),
           button("Reload", () => load(), { size: "sm" })) : null);
@@ -613,6 +577,7 @@
       // offer id: each its resolved `writes`.
       const offerEdits = new Map();
       const offerFor = (conn, item) => (c) => ({
+        put: (writes) => (edits.offerPut ? edits.offerPut(record, writes) : null),
         staged: (o) => offerEdits.has(`${conn}/${item ?? ""}/${c.id}/${o.id}`),
         toggle: (o) => {
           const k = `${conn}/${item ?? ""}/${c.id}/${o.id}`;
@@ -701,7 +666,7 @@
       const unmatched = answer.problems.filter((p) => !answer.settings.some((s) => s.path === p.path || (s.fields || []).includes(p.path)));
       fill(sects.settings.head, el("h3", { text: "Settings" }),
         answer.settings.length ? el("span", { class: "hint", text: `Writes ${answer.field} · one record diff` })
-          : saves.length ? el("span", { class: "hint", text: "Not in the record · each group is its own passkey write" }) : null);
+          : saves.length ? el("span", { class: "hint", text: "Not in the record · each group is its own card" }) : null);
       fill(sects.settings.body,
         unmatched.length ? shell.strip("bad", el("span", { class: "grow", text: unmatched.map((p) => p.message).join(" ") })) : null,
         controls.length || saves.length ? controls.map((c) => c.wrap)
@@ -738,7 +703,7 @@
           return node;
         });
         fill(sects.connections.head, el("h3", { text: "Connections and credentials" }),
-          conns.length ? el("span", { class: "hint", text: "Each is its own passkey write · values are never shown" }) : null);
+          conns.length ? el("span", { class: "hint", text: "Each is its own card on Home · values are never shown" }) : null);
         fill(sects.connections.body, ...(conns.length ? conns : [el("p", { class: "sect-empty", text: "None." })]));
       }
       drawConnections();

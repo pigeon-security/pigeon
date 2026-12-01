@@ -5,12 +5,15 @@
  * - Capabilities: the one place capabilities change. Enable, Configure, Upgrade and Disable each
  *   make one diff of the record, applied through instance-put with the passkey; Upgrade moves a
  *   pin (Q2), as capabilities_upgrade_plan suggests.
- * Both read the record fresh from instances_list, so the version they edit from is current. */
+ * Both read the record fresh from instances_list, so the version they edit from is current.
+ * Neither writes (docs/plans/console-approvals-home.md, A8): each record diff, and the link's
+ * changes, is proposed as a card on Home and approved there with a passkey. */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
   if (!shell) return;
-  const { register, el, pill, tag, code, button, facts, panel, segmented, input, field, diffBlock, dataTable, dialog, confirm, strip, toast, sha256 } = shell;
+  const { register, el, pill, tag, code, button, facts, panel, segmented, input, field, diffBlock, dataTable, dialog, strip, toast } = shell;
+  const compose = shell.cards.compose;
 
   const when = (ms) => (ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "—");
   const show = (v) => (v === undefined || v === null ? "none" : JSON.stringify(v));
@@ -81,20 +84,27 @@
       ...list.flatMap((c) => [c.from !== null && { op: "del", text: `${c.path}: ${show(c.from)}` },
         c.to !== null && { op: "add", text: `${c.path}: ${show(c.to)}` }].filter(Boolean))];
   }
-  // One record write: the exact diff, then the passkey, through instance-put. `write` is a
-  // drawer's resolved `save` ({action, target}), and `extra` what its chosen options add to the
-  // change (views/options.js).
-  function putRecord(ctx, { record, next, title, target = [], effect, danger = false, confirmLabel, jobsAudit, write, extra, onDone = ctx.refresh }) {
+  // One record change: the exact diff, proposed as a card on Home with the instance-put the
+  // passkey dialog made before. `write` is a drawer's resolved `save` ({action, target}), and
+  // `extra` what its chosen options add to the change (views/options.js).
+  function putRecord(ctx, { record, next, title, effect, jobsAudit, write, extra }) {
     const list = changes(record, next);
     if (!list.length) return toast("Nothing changes.", "info");
-    confirm({
-      title, danger, confirmLabel,
-      target: [["Instance", code(record.id)], ...target],
-      diff: diffLines(record, list), effect,
+    compose({
+      space: record.id, kind: "record", title, effect,
       action: write?.action || "instance-put", id: write ? write.target : record.id,
       change: { record: JSON.stringify(next), ...(jobsAudit ? { jobs_audit: jobsAudit } : {}), ...(extra || {}) },
-      onDone: () => setTimeout(onDone, 0),
     });
+  }
+  // The record change a list of offers' writes ({record_path, json}) makes, or null when it
+  // changes nothing: a key card's first write (A5).
+  function offerPut(record, writes) {
+    const next = clone(record);
+    for (const w of writes) {
+      if (w.json == null) delAt(next, w.record_path);
+      else setAt(next, w.record_path, w.json);
+    }
+    return changes(record, next).length ? { action: "instance-put", target: record.id, change: { record: JSON.stringify(next) } } : null;
   }
 
   // ---- Instance capabilities: the record field each one is enabled by, and what it adds.
@@ -293,7 +303,7 @@
         return (Array.isArray(list) ? list : []).find((r) => r.id === inst.id) || null;
       },
       getAt, setAt, delAt, changes, diffLines,
-      put: (o) => putRecord(ctx, o),
+      put: (o) => putRecord(ctx, o), offerPut,
     };
     function manage(c) {
       options.drawer({
@@ -326,7 +336,7 @@
         const view = gated.get(c.cap);
         const sm = { size: "sm" };
         const listedRow = options ? listed?.get(c.cap) : null;
-        const manageButton = options && (listedRow || unlisted) ? button("Manage", () => manage(c), sm) : null;
+        const manageButton = options && (listedRow || unlisted) ? button("Change…", () => manage(c), sm) : null;
         let status;
         let acts;
         if (enabled) {
@@ -338,19 +348,19 @@
           // A declared capability is managed in its drawer alone; the others keep their own
           // buttons beside Manage until their phase declares them.
           acts = [
-            step ? button("Upgrade", () => upgrade(c, step), { ...sm, variant: view ? "primary" : undefined }) : null,
+            step ? button("Upgrade…", () => upgrade(c, step), { ...sm, variant: view ? "primary" : undefined }) : null,
             ...(listedRow?.declared ? [] : [
               c.fields?.(record)?.length || c.configureLabel
-                ? button(c.configureLabel || "Configure", () => configure(c, true), { ...sm, variant: "ghost" }) : null,
+                ? button(`${c.configureLabel || "Change"}…`, () => configure(c, true), { ...sm, variant: "ghost" }) : null,
               ...(c.acts?.(ctx, record, { configure: (editing) => configure(c, editing) }) || []),
-              button("Disable", () => disable(c), { ...sm, variant: "danger" }),
+              button("Disable…", () => disable(c), sm),
             ]),
             manageButton,
           ];
         } else {
           const need = c.needs?.(record);
           status = pill(record[c.field]?.state === "disabled" ? "Disabled" : "Off", "plain");
-          acts = need ? el("span", { class: "muted", text: `Needs ${need}` }) : button("Enable", () => (listedRow || (options && unlisted) ? manage(c) : configure(c, false)), sm);
+          acts = need ? el("span", { class: "muted", text: `Needs ${need}` }) : button("Enable…", () => (listedRow || (options && unlisted) ? manage(c) : configure(c, false)), sm);
         }
         const pinText = !enabled ? el("span", { class: "muted", text: "—" })
           : pin ? [code(pin.requirement), " → ", code(pin.selected || "none")]
@@ -380,7 +390,7 @@
         // A built-in one whose drawer has settings of its own (the platform's, saved through
         // their own writes) is managed there.
         status, acts: listed?.get(e.name)?.declared && options
-          ? [button("Manage", () => manage({ cap: e.name }), { size: "sm" }), " ", el("span", { class: "muted", text: note })]
+          ? [button("Change…", () => manage({ cap: e.name }), { size: "sm" }), " ", el("span", { class: "muted", text: note })]
           : el("span", { class: "muted", text: note }),
       });
       if (inst.home) {
@@ -458,7 +468,7 @@
         body: [...controls.map(({ f, control }) => field({ label: f.label, hint: f.hint, control })),
           el("div", { class: "section" }, el("div", { class: "label", text: "Record diff" }), preview),
           el("p", { class: "muted", text: "An agent proposing this with instance_propose would wait on the timeline, under Needs you, with the same diff." })],
-        actions: [button("Cancel", () => d.close()), button("Review", review, { variant: "primary" })],
+        actions: [button("Cancel", () => d.close()), button("Propose on Home", review, { variant: "primary" })],
       });
       d.content.addEventListener("input", update);
       d.content.addEventListener("change", update);
@@ -562,7 +572,7 @@
         preview.replaceChildren();
       }
     }
-    const review = button("Review changes", () => {
+    const review = button("Propose on Home", () => {
       let to;
       try { to = next(); } catch (err) { problem.textContent = err.message; return; }
       putRecord(ctx, {
@@ -608,19 +618,14 @@
     const tone = l.status === "linked" ? "ok" : l.status === "not linked" ? "warn" : "bad";
     const linked = l.status && l.status !== "not linked" && !l.error;
     const status = el("p", { class: "muted", role: "status" });
-    const link = button(linked ? "Link again" : "Link Cloudflare account", async () => {
-      if (shell.fixtures) return toast("Link opens Cloudflare’s consent screen (fixture; nothing was sent).", "info");
-      link.disabled = true;
-      status.textContent = "Opening Cloudflare…";
-      try {
-        const begin = await window.pigeonPasskey.post("/linked/begin", { instance: inst.id });
-        location.assign(begin.url);
-      } catch (err) {
-        status.textContent = err.message;
-        link.disabled = false;
-      }
-    }, { variant: l.status === "linked" ? undefined : "primary" });
-    const unlink = linked ? button("Unlink", () => confirm({
+    // Relink is a card: Continue at Cloudflare on it, and back on Home it checks the token.
+    const link = shell.cards.control({
+      space: inst.id, kind: "link", title: `Relink Cloudflare for ${inst.title || inst.id}`, from: "Overview",
+      why: "A new token from Cloudflare for this space's account, checked before it replaces the current link.",
+      writes: [{ action: "linked-relink", target: inst.id, change: null }], label: linked ? "Relink…" : "Link…",
+      size: null,
+    });
+    const unlink = linked ? button("Unlink…", () => compose({
       title: `Unlink ${inst.title}`,
       target: [["Instance", code(inst.id)], l.account_name && ["Account", l.account_name], l.account_id && ["Account id", code(l.account_id)]].filter(Boolean),
       diff: [{ op: "del", text: `link: ${l.account_name || "account"} ${l.account_id || ""}`.trim() }],
@@ -633,7 +638,7 @@
         const review = await ctx.op("shared_sites_status", { instance: inst.id });
         if (review.admitted) { status.textContent = "This tenant is admitted to its shared Sites account."; return; }
         if (!review.target) throw new Error("Link this instance to its exact account first.");
-        confirm({
+        compose({
           title: "Admit a shared Sites tenant",
           target: [["Instance", code(inst.id)], ["Cloudflare account", code(review.target.account)]],
           effect: "Confirms administrator membership and admits this instance to the account's Sites inventory.",
@@ -660,7 +665,7 @@
         const verified = [
           ["Workers", workers], ["R2 buckets", buckets], ["Custom domains", hosts], ["Zone Email Routing", mail],
         ].filter(([, values]) => values.length).map(([label, values]) => [label, values.join(", ")]);
-        confirm({
+        compose({
           title: "Convert this account to shared Sites",
           target: [["Incumbent", code(inst.id)], ["Cloudflare account", code(review.target.account)], ...verified],
           diff: [{ op: "add", text: "Reserve the verified Worker, buckets, hostnames, and zones for the incumbent" }],
@@ -743,7 +748,7 @@
         return (Array.isArray(list) ? list : []).find((r) => r.id === id) || null;
       },
       getAt, setAt, delAt, changes, diffLines, clone,
-      put: (o) => putRecord(ctx, o),
+      put: (o) => putRecord(ctx, o), offerPut,
     }),
     entry: (field) => { if (field) ENTRY_PATHS.add(field); },
   });

@@ -15,13 +15,18 @@
  *   shows its name, Off and Enable. An area that is off opens as a preview with one Enable.
  * - Data › Mail: the forwarding panel. Its edits wait in a bar, "N changes not saved", and are
  *   saved together under one passkey.
- * An area's Enable or Disable and the forwarding are each one record change the platform plans
- * (app_area_plan, app_email_forward_plan) and the person approves through instance-put. */
+ * The sheet only reads (docs/plans/console-approvals-home.md, A8). Each changeable value has
+ * Change… (Enable…, Disable…, Relink…, Set…): it proposes a card on Home with the writes the
+ * old control made, an area's Enable or Disable and the forwarding each the record change the
+ * platform plans (app_area_plan, app_email_forward_plan) through instance-put, and Home opens
+ * on that card. Where a card is already open for it, the control says so and opens that card.
+ * Overview has the space's Cloudflare account, with Relink…, on every linked space. */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
   if (!shell) return;
-  const { el, pill, tag, code, button, facts, panel, segmented, input, field, strip, dataTable, confirm, toast } = shell;
+  const { el, pill, tag, code, button, facts, panel, segmented, input, field, strip, dataTable, toast } = shell;
+  const cards = shell.cards;
 
   const ABOUT = {
     site: "Publish a site, choose who can visit it, and the hosts it answers on.",
@@ -138,27 +143,45 @@
         access.people(viewCtx));
     }
 
-    // ---- An area's Enable or Disable: one record change, planned by the platform.
-    async function areaChange(a, on) {
-      let plan;
-      try {
-        plan = await op("app_area_plan", { instance: id, area: a.id, on });
-      } catch (err) {
-        return toast(err.message || String(err), "bad");
-      }
+    // ---- An area's Enable or Disable: one record change, planned by the platform, proposed as
+    // a card.
+    function areaChange(a, on, label) {
       const verb = on ? "Enable" : "Disable";
-      confirm({
-        title: `${verb} ${a.title} on ${title()}`,
-        target: [["Space", code(id)], ["Area", a.title], ["Parts", partsOf(a).map((p) => p.title).join(", ")]],
-        diff: plan.diff,
-        effect: on
-          ? "Turns the area’s parts on in one record change. Each part keeps its own component and version pin."
-          : "Turns the area’s parts off in one record change. Nothing in the account is deleted.",
-        action: "instance-put", id: plan.instance,
-        change: { record: plan.record, digest: plan.digest, ...(plan.jobs_audit ? { jobs_audit: plan.jobs_audit } : {}) },
-        danger: !on, confirmLabel: `${verb} with passkey`,
-        onDone: () => setTimeout(reload, 0),
+      return cards.control({
+        space: id, kind: "record", title: `${verb} ${a.title} on ${title()}`, from: `Settings › ${a.title}`,
+        why: `${on ? "Turns the area’s parts on" : "Turns the area’s parts off"} in one record change: ${partsOf(a).map((p) => p.title).join(", ")}. ${on ? "Each part keeps its own component and version pin." : "Nothing in the account is deleted."}`,
+        match: [{ action: "instance-put", target: id }], label: label || `${verb}…`,
+        writes: async () => {
+          const plan = await op("app_area_plan", { instance: id, area: a.id, on });
+          return [{ action: "instance-put", target: plan.instance,
+            change: { record: plan.record, digest: plan.digest, ...(plan.jobs_audit ? { jobs_audit: plan.jobs_audit } : {}) } }];
+        },
       });
+    }
+
+    // ---- The Cloudflare account this space is linked to, with Relink… (a card on Home).
+    function accountPanel() {
+      const head = el("div", { class: "section-head" }, el("h3", { text: "Cloudflare account" }));
+      const body = el("div", {}, loading());
+      const relink = cards.control({
+        space: id, kind: "link", title: `Relink Cloudflare for ${title()}`, from: "Settings › Overview",
+        why: "A new token from Cloudflare for this space’s account, checked before it replaces the current link.",
+        writes: [{ action: "linked-relink", target: id, change: null }], label: "Relink…",
+      });
+      op("app_linked_details", { instance: id }).then((d) => {
+        const l = d?.link || {};
+        const ok = l.status === "linked" && !l.error;
+        head.replaceChildren(el("h3", { text: "Cloudflare account" }), pill(l.status ? l.status.replace(/^./, (c) => c.toUpperCase()) : "Unknown", ok ? "ok" : l.status === "not linked" ? "warn" : "bad"),
+          el("span", { class: "grow" }), relink);
+        body.replaceChildren(facts([
+          ["Account", l.account_name ? [l.account_name, " ", code(l.account_id || "")] : code(l.account_id || "—")],
+          ["Scopes", l.scope ? el("span", { class: "toolbar" }, String(l.scope).split(/[\s,]+/).filter(Boolean).map((x) => tag(x))) : "—"],
+          ["Linked", [l.linked_ms ? when(l.linked_ms) + " UTC" : "—", l.linked_by ? `, by ${l.linked_by}` : ""].join("")],
+          l.access_expires_ms ? ["Access expires", `${when(l.access_expires_ms)} UTC`] : null,
+        ].filter(Boolean)), ...(l.error ? [el("p", { class: "bad-text", text: l.error })] : []));
+      }, (err) => { head.append(el("span", { class: "grow" }), relink); body.replaceChildren(fail(err)); });
+      head.append(el("span", { class: "grow" }), relink);
+      return el("section", { class: "panel" }, head, body);
     }
 
     // ---- Overview: the facts line and every area.
@@ -181,8 +204,8 @@
         const acts = a.home_only
           ? [pill("Home space", "plain")]
           : [pill(stateText, tone),
-            a.state !== "on" ? button(a.state === "off" ? "Enable" : "Enable all", () => areaChange(a, true), { size: "sm", variant: "primary" }) : null,
-            a.state !== "off" ? button("Disable", () => areaChange(a, false), { size: "sm", variant: "danger" }) : null];
+            a.state !== "on" ? areaChange(a, true, a.state === "off" ? "Enable…" : "Enable all…") : null,
+            a.state !== "off" ? areaChange(a, false) : null];
         return el("div", { class: "item" },
           el("div", { class: "item-main" },
             el("button", { type: "button", class: "btn btn-ghost btn-sm", text: a.title, on: { click: () => go(a.id) } }),
@@ -192,10 +215,11 @@
       });
       return el("div", { class: "view" },
         factsLine,
+        isHome() ? null : accountPanel(),
         el("div", { class: "section-head" }, el("h3", { text: "Capabilities" }),
           el("span", { class: "muted", text: `${own.filter((a) => a.state !== "off").length} of ${own.length} on` })),
         panel(null, rows),
-        el("p", { class: "muted", text: "Enable or Disable is one record change across the parts listed, approved with your passkey once. Each part keeps its own component and version pin underneath." }));
+        el("p", { class: "ro-note", text: "Read-only. Enable…, Disable…, Change… and Relink… each propose a card on Home, where it is checked and approved with a passkey. Nothing on this sheet saves anything." }));
     }
 
     // ---- An area page.
@@ -211,8 +235,8 @@
           : off ? strip("neutral",
             el("span", { class: "grow" }, el("strong", { text: `${a.title} is off for ${title()}. ` }),
               "A preview of what it holds. Enabling turns its parts on in one record change."),
-            button(`Enable ${a.title}`, () => areaChange(a, true), { variant: "primary" }))
-            : el("div", { class: "toolbar" }, button(`Disable ${a.title}`, () => areaChange(a, false), { variant: "danger" })));
+            areaChange(a, true, `Enable ${a.title}…`))
+            : el("div", { class: "toolbar" }, areaChange(a, false, `Disable ${a.title}…`)));
     }
 
     // One part: on, what it holds and its options in place; off, its name, Off and Enable.
@@ -223,10 +247,10 @@
         pill(p.on ? "On" : "Off", p.on ? "ok" : "plain"),
         el("span", { class: "grow" }));
       if (!p.on) {
-        if (!preview) head.append(p.can_enable ? button("Enable", () => manage(p.name, null), { size: "sm" }) : el("span", { class: "muted", text: "Not offered here" }));
+        if (!preview) head.append(p.can_enable ? button("Enable…", () => manage(p.name, null), { size: "sm" }) : el("span", { class: "muted", text: "Not offered here" }));
         return el("section", { class: "panel" }, head, OFF[p.name] ? el("p", { class: "muted", text: OFF[p.name] }) : null);
       }
-      const toggle = button("Options", () => {
+      const toggle = button("Change…", () => {
         if (slot.firstChild) { inlineOpen?.close(); return; }
         manage(p.name, slot, toggle);
       }, { size: "sm", "aria-expanded": "false" });
@@ -458,7 +482,7 @@
             el("div", { class: "grow" }, el("strong", { text: `${list.length} change${list.length === 1 ? "" : "s"} not saved` }),
               el("small", { class: "muted", text: ` · ${list.map(words).join(" · ")}` })),
             button("Discard", () => { Object.assign(draft, JSON.parse(JSON.stringify(base))); editing = null; draw(); }, { size: "sm" }),
-            button("Save with passkey", () => save(list), { size: "sm", variant: "primary", icon: "key" })) : null);
+            button("Propose on Home", () => save(list), { size: "sm", variant: "primary" })) : null);
       }
       async function save(list) {
         let plan;
@@ -467,12 +491,10 @@
         } catch (err) {
           return toast(err.message || String(err), "bad");
         }
-        confirm({
-          title: `Save mail forwarding on ${title()}`,
-          target: [["Space", code(id)], ["Changes", list.map(words).join(" · ")]],
-          diff: plan.diff, effect: "The next plan of the space carries the forwarding to its data Worker. A new destination gets a verification link from Cloudflare first.",
+        cards.compose({
+          space: id, kind: "record", title: `Mail forwarding on ${title()}`, from: "Settings › Data › Mail",
+          why: `${list.map(words).join(" · ")}. The next plan of the space carries the forwarding to its data Worker. A new destination gets a verification link from Cloudflare first.`,
           action: "instance-put", id: plan.instance, change: { record: plan.record, digest: plan.digest },
-          confirmLabel: "Save with passkey", onDone: () => setTimeout(reload, 0),
         });
       }
       // What each destination's verification and each mailbox's count are; the panel draws

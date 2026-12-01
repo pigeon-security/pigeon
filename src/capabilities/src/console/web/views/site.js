@@ -5,7 +5,9 @@
  * - Visitors (P7): each passkey-protected hostname (app_site_hosts) with its visitors
  *   (app_site_visitors), loaded with the view; invite is visitor-invite, whose link is shown
  *   once, and Remove is visitor-revoke.
- * Every write goes through the shell's confirm dialog; every read through ctx.op. */
+ * Publish (site-deploy, one click) goes through the shell's confirm dialog; inviting and removing
+ * a visitor each propose a card on Home (docs/plans/console-approvals-home.md). Reads go through
+ * ctx.op. */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
@@ -100,14 +102,14 @@
     const target = { instance: ctx.instance.id, site, host, ...(segment ? { segment } : {}) };
     const address = segment ? `${host}/${segment}/` : host;
     const closed = el("p", { class: "muted", hidden: true, text: "This hostname’s allowlist does not admit new visitors, so none can be invited." });
-    const invite = button("Invite visitor", () => inviteDialog(), { size: "sm", disabled: true });
+    const invite = button("Invite…", () => inviteDialog(), { size: "sm", disabled: true });
     const table = dataTable({
       label: `Visitors of ${address}`, noun: "visitors", signal: ctx.signal,
       empty: "No visitors invited for this hostname.",
       columns: [
         { label: "Visitor", cell: (v) => [el("strong", { text: v.name }), el("span", { class: "sub mono", text: v.id })] },
         { label: "Status", cell: (v) => (Number(v.enrolled) ? pill("Passkey registered", "ok") : pill("Invite pending", "warn")) },
-        { label: "", cls: "acts", cell: (v) => button("Remove", () => revoke(v), { variant: "danger", size: "sm" }) },
+        { label: "", cls: "acts", cell: (v) => button("Remove…", () => revoke(v), { size: "sm" }) },
       ],
       load: async () => {
         const data = await ctx.op("app_site_visitors", target);
@@ -120,7 +122,7 @@
     const where = [["Hostname", code(address)], ["Site", site], ["Space", code(ctx.instance.id)]];
 
     function revoke(v) {
-      confirm({
+      shell.cards.compose({
         title: `Remove ${v.name}`,
         target: [["Visitor", v.name], ["Id", code(v.id)], ...where],
         diff: [{ op: "del", text: `visitor ${v.name} and their passkeys` }],
@@ -140,7 +142,8 @@
       function review() {
         const who = name.value.trim();
         if (!who) { name.focus(); return d.say("Give the visitor a name.", true); }
-        confirm({
+        d.close();
+        shell.cards.compose({
           title: `Invite ${who}`,
           target: [["Visitor", who], ...where],
           diff: [{ op: "add", text: `visitor ${who}, invited` }],

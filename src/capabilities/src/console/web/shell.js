@@ -722,7 +722,9 @@
         diff: (card.writes || []).map((w) => ({ op: "add", text: `${w.action} on ${targetText(w.target)}` })),
         effect: "Your passkey signs this card: its writes, the check results and the steps. pigeon makes the writes in order, now, as you.",
         action: "card-approve", id: card.id, change: values ? { values } : {},
-        prepare: values ? async () => {
+        // Fixture mode sends nothing, so it hashes nothing (a plain-http harness has no
+        // crypto.subtle).
+        prepare: values && !FIXTURES ? async () => {
           const begin = {};
           for (const [i, v] of Object.entries(values)) begin[i] = { digest: await sha256(v.value) };
           return { begin: { values: begin } };
@@ -748,6 +750,49 @@
       return begin;
     },
     show: showCard,
+    // What Settings and the capability pages make instead of a write (A8): the writes the old
+    // passkey dialog sent, proposed as one card, which then opens on Home. Takes ConfirmDialog's
+    // arguments: with a `form`, a dialog asks for its fields first and `prepare()` answers
+    // { id, change }; a secret's value (`begin` in its answer) is never proposed, the card asks
+    // for it. `writes` (a list) replaces the one write `action`, `id`, `change` name.
+    compose({ title, target = [], diff, effect, form, prepare, action, id, change, writes, space, kind, from, why }) {
+      const at = space || sheet?.id || current?.to?.instance || (instances || []).find(isHome)?.id || null;
+      const go = async (ready = {}) => {
+        const secret = ready.begin !== undefined;
+        const list = writes || [{ action, target: ready.id ?? id, change: secret ? null : (ready.change ?? change ?? null) }];
+        const card = await cards.propose({ space: at, kind, title, why: why || effect, writes: list, from: from || (sheet ? "Settings" : "Console") });
+        toast(card.state === "draft" ? "A draft card is on Home." : "The card is on Home.");
+        showCard(card);
+        return card;
+      };
+      if (!form) {
+        go().catch((err) => toast(err.message || String(err), "bad"));
+        return null;
+      }
+      const cancel = button("Cancel", () => d.close());
+      const ok = button("Propose on Home", async () => {
+        let ready = {};
+        try {
+          if (prepare) ready = await prepare();
+        } catch (err) {
+          return d.say(err.message || String(err), true);
+        }
+        ok.disabled = true;
+        try {
+          d.close();
+          await go(ready);
+        } catch (err) {
+          toast(err.message || String(err), "bad");
+        }
+      }, { variant: "primary" });
+      const d = dialog({ title, actions: [cancel, ok], body: [
+        target.length ? el("div", { class: "changes" }, facts(target)) : null,
+        diff?.length ? el("div", { class: "section" }, el("div", { class: "label", text: "Change" }), diffBlock(diff)) : null,
+        form,
+        el("p", { class: "muted", text: "This proposes a card on Home. Its checks run there, and it changes nothing until someone approves it with a passkey. A secret is typed on the card, never here." }),
+      ] });
+      return d;
+    },
     // The card Home should open now, once.
     take() { const f = cardFocus; cardFocus = null; return f; },
     watch(fn) { cardWatchers.add(fn); return () => cardWatchers.delete(fn); },
