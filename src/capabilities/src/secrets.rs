@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use worker::{Error, Result};
 
+use crate::cards::{Check, Status};
 use crate::console::sections::Section;
 use crate::expiry::{self, Expiry};
 use crate::instances::record::Instance;
@@ -324,6 +325,41 @@ impl Secrets {
     }
 }
 
+/// The most a pasted secret may hold, in bytes: far more than any key or token the platform
+/// declares, so a longer paste is a mistake (two values, or a file).
+pub const MAX_SECRET_BYTES: usize = 16 * 1024;
+
+/// The format check of a secret's value for `secret-set`: not empty once trimmed, within
+/// [`MAX_SECRET_BYTES`], and no control characters. Never echoes the value.
+pub fn secret_format(value: &str) -> Check {
+    let value = value.trim();
+    let (status, text) = if value.is_empty() {
+        (
+            Status::Fail,
+            "The value is empty: paste it again.".to_string(),
+        )
+    } else if value.len() > MAX_SECRET_BYTES {
+        (
+            Status::Fail,
+            format!(
+                "The value is {} bytes, more than the {MAX_SECRET_BYTES} a secret may hold: paste only the one value.",
+                value.len()
+            ),
+        )
+    } else if value.chars().any(char::is_control) {
+        (
+            Status::Fail,
+            "The value holds a line break or control character: paste it as one line.".into(),
+        )
+    } else {
+        (
+            Status::Ok,
+            format!("{} characters, one line.", value.chars().count()),
+        )
+    };
+    Check::new("format", "Format", status, text)
+}
+
 /// What Cloudflare's tokens/verify answer `v` says of a token's expiry: refused unless its
 /// status is `active`, else its `expires_on`, or never without one.
 pub fn cloudflare_expiry(v: &Value) -> Expiry {
@@ -366,12 +402,56 @@ impl Capability for Secrets {
         })
     }
 
+    /// `secret-set` for a card (A3): the name is declared, and the value's format. A secret has
+    /// no provider to ask here; its owner's own check runs when it is set.
+    fn write_probe<'a>(
+        &'a self,
+        cx: &'a Context<'a>,
+        w: &'a crate::console::write::Write<'a>,
+    ) -> Call<'a> {
+        Box::pin(async move {
+            let name = w.text();
+            let owner = match self.owner(cx, name) {
+                Ok(Some(c)) => Check::new(
+                    "owner",
+                    "Declared",
+                    Status::Ok,
+                    format!("{} declares {name}.", c.name()),
+                ),
+                Ok(None) => Check::new(
+                    "owner",
+                    "Declared",
+                    Status::Ok,
+                    format!("{name} is the platform's own parent token."),
+                ),
+                Err(e) => Check::new("owner", "Declared", Status::Fail, e.to_string()),
+            };
+            let value = w.change["value"].as_str().unwrap_or_default();
+            let checks = vec![
+                owner,
+                secret_format(value),
+                Check::new(
+                    "slot",
+                    "Where it is kept",
+                    Status::Ok,
+                    format!(
+                        "The platform's Secrets Store, as {name}; its owner checks it once set."
+                    ),
+                ),
+            ];
+            Ok(crate::ingest::probe::answer(checks))
+        })
+    }
+
     fn write_make<'a>(
         &'a self,
         cx: &'a Context<'a>,
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id != "secret-set" {
+                return Err(bad(&format!("secrets makes no write `{}`", w.action.id)));
+            }
             let person = w.person;
             let value = w.change["value"].as_str().unwrap_or_default();
             self.put(cx, w.text(), value, person).await

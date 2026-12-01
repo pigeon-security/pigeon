@@ -455,7 +455,7 @@ pub(super) async fn save_token(cx: &Context<'_>, w: &Write<'_>) -> Result<Value>
         .as_str()
         .filter(|s| (1..=512).contains(&s.len()))
         .ok_or_else(|| bad("invalid DigitalOcean provisioning token"))?;
-    crate::cloud_scope::verify_digitalocean(&record, token).await?;
+    crate::ingest::probe::refuse(&super::token_checks(team, token).await)?;
     let key = crate::linked::sealing_key(cx.env).await?;
     let sealed = crypto::seal(&key, token.as_bytes(), &associated_data(&record.id, team)).await?;
     let value = serde_json::to_string(&Credential {

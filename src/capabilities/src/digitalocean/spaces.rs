@@ -10,6 +10,7 @@ use crate::console::options::{
     Choices, Credential, Input, Kind, Pattern, Probe, Problem, Setting, State, hint, optional_mono,
 };
 use crate::console::write::Write;
+use crate::ingest::probe::{self, Check, Status};
 use crate::instances::record::Instance;
 use crate::{Context, users::directory};
 
@@ -304,10 +305,64 @@ pub(crate) async fn ingest_sample(
     s3::parse_list_objects(&response.text().await?)
 }
 
-async fn check(env: &Env, record: &Instance, pair: &str) -> Result<()> {
-    let keys = s3::parse_keys(pair)?;
-    let pat = open_pat(record, env).await?;
-    crate::cloud_scope::verify_digitalocean_spaces(record, &pat, &keys).await
+/// The card checks of a Spaces key (A3): its format, then the team's API token and
+/// DigitalOcean's answer for the key: its exact read grant on the bucket and a bounded listing
+/// of the approved prefix. Stores nothing.
+pub(crate) async fn checks(env: &Env, record: &Instance, pair: &str) -> Result<Vec<Check>> {
+    let binding = required(record)?;
+    let (format, keys) = probe::pair(pair, 1024);
+    let Some(keys) = keys else {
+        return Ok(vec![format]);
+    };
+    let Ok(pat) = open_pat(record, env).await else {
+        return Ok(vec![
+            format,
+            Check::new(
+                "token",
+                "API token",
+                Status::Fail,
+                "Set the DigitalOcean API token (with spaces_key:read) first: it is what checks a Spaces key.",
+            ),
+        ]);
+    };
+    let granted = crate::cloud_scope::verify_digitalocean_spaces(record, &pat, &keys).await;
+    let grant = probe::from_result(
+        "grant",
+        "Key grant and listing",
+        granted,
+        &format!(
+            "Read-only on {}, and it lists {}.",
+            binding.bucket,
+            if binding.prefix.is_empty() {
+                "the bucket".to_string()
+            } else {
+                format!("the prefix {}", binding.prefix)
+            }
+        ),
+        &format!(
+            "DigitalOcean did not confirm a key with only a read grant on {}.",
+            binding.bucket
+        ),
+    );
+    let mut more = vec![format!("bucket: {}", binding.bucket)];
+    if !binding.prefix.is_empty() {
+        more.push(format!("prefix: {}", binding.prefix));
+    }
+    let grant = match grant.code.clone() {
+        Some(code) => grant.code(format!("{code} \u{b7} {}", more.join(" \u{b7} "))),
+        None => grant.code(more.join(" \u{b7} ")),
+    };
+    Ok(vec![format, grant, sealed_slot()])
+}
+
+/// The `slot` check of a DigitalOcean credential pigeon keeps.
+pub(crate) fn sealed_slot() -> Check {
+    Check::new(
+        "slot",
+        "Where it is kept",
+        Status::Ok,
+        "Sealed by pigeon for the approved team; replaced only by another approved Set.",
+    )
 }
 
 pub(super) async fn check_write(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
@@ -320,11 +375,8 @@ pub(super) async fn save(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     let record = for_write(cx.env, &w.target).await?;
     let binding = required(&record)?;
     let pair = w.change["value"].as_str().unwrap_or_default();
-    if pair.len() > 1024 {
-        return Err(bad("the Spaces key is too long"));
-    }
     let key = crate::linked::sealing_key(cx.env).await?;
-    check(cx.env, &record, pair).await?;
+    probe::refuse(&checks(cx.env, &record, pair).await?)?;
     let sealed = crypto::seal(&key, pair.as_bytes(), &context(&record, binding)?).await?;
     let value = serde_json::to_string(&Saved {
         team_id: expected(&record)?.to_string(),

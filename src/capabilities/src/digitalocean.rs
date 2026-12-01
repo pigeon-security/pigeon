@@ -11,6 +11,7 @@ use crate::console::options::{
     State, Summary, mono, toggle,
 };
 use crate::console::write::Write;
+use crate::ingest::probe;
 use crate::instances::{
     self,
     record::Instance,
@@ -361,6 +362,53 @@ async fn for_write(env: &Env, target: &Value) -> Result<Instance> {
     Ok(record)
 }
 
+/// The card checks of a DigitalOcean API or provisioning token for `team` (A3): its format,
+/// and DigitalOcean's own answer to `GET /v2/account` with it, which must name the team.
+pub(crate) async fn token_checks(team: &str, token: &str) -> Vec<probe::Check> {
+    let format = probe::token(token, 512, Some("dop_v1_"));
+    if format.status == probe::Status::Fail {
+        return vec![format];
+    }
+    let account = probe::digitalocean_token(token, team).await;
+    vec![format, account, spaces::sealed_slot()]
+}
+
+/// The card checks of each credential write this capability makes, by action: the target
+/// first (the approved team, and runner checks on for the provisioning token), then the
+/// value's own checks. Never stores anything.
+async fn credential_checks(cx: &Context<'_>, w: &Write<'_>) -> Result<Vec<probe::Check>> {
+    let fail = |text: String| {
+        vec![probe::Check::new(
+            "team",
+            "Approved team",
+            probe::Status::Fail,
+            text,
+        )]
+    };
+    let record = match for_write(cx.env, &w.target).await {
+        Ok(record) => record,
+        Err(e) => return Ok(fail(e.to_string())),
+    };
+    let team = expected(&record)?;
+    let value = w.change["value"].as_str().unwrap_or_default();
+    match w.action.id {
+        spaces::SET_KEY => spaces::checks(cx.env, &record, value).await,
+        health::SET_TOKEN if !health::enabled(&record) => Ok(fail(
+            "Turn on Droplet runner checks for this instance first.".into(),
+        )),
+        _ => Ok(token_checks(team, value).await),
+    }
+}
+
+/// The `console::write::ACTIONS` ids this capability's writes handle; any other is refused.
+pub const WRITES: &[&str] = &[
+    SET_TOKEN,
+    spaces::SET_KEY,
+    health::SET_TOKEN,
+    health::START,
+    health::CANCEL,
+];
+
 async fn save(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     let record = for_write(cx.env, &w.target).await?;
     let expected = expected(&record)?;
@@ -369,7 +417,7 @@ async fn save(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
         return Err(bad("the DigitalOcean token is too long"));
     }
     let key = crate::linked::sealing_key(cx.env).await?;
-    crate::cloud_scope::verify_digitalocean(&record, token).await?;
+    probe::refuse(&token_checks(expected, token).await)?;
     let sealed = crypto::seal(&key, token.as_bytes(), &token_context(&record.id, expected)).await?;
     let value = serde_json::to_string(&Credential {
         team_id: expected.into(),
@@ -477,10 +525,24 @@ impl Capability for DigitalOcean {
                 health::START | health::SET_TOKEN | health::CANCEL => {
                     return health::check_write(cx, w).await;
                 }
-                _ => {}
+                SET_TOKEN => {}
+                other => return Err(bad(&format!("DigitalOcean makes no write `{other}`."))),
             }
             for_write(cx.env, &w.target).await?;
             Ok(Value::Null)
+        })
+    }
+
+    /// The card checks of the three credential writes (docs/plans/console-approvals-home.md,
+    /// A3), with DigitalOcean's own answers; the runner check's writes keep the default.
+    fn write_probe<'a>(&'a self, cx: &'a Context<'a>, w: &'a Write<'a>) -> Call<'a> {
+        Box::pin(async move {
+            match w.action.id {
+                SET_TOKEN | spaces::SET_KEY | health::SET_TOKEN => {
+                    Ok(probe::answer(credential_checks(cx, w).await?))
+                }
+                _ => Ok(crate::cards::probe_default(self.write_check(cx, w).await)),
+            }
         })
     }
 
@@ -491,7 +553,8 @@ impl Capability for DigitalOcean {
                 health::START => health::start(cx, w).await,
                 health::CANCEL => health::cancel(cx, w).await,
                 health::SET_TOKEN => health::save_token(cx, w).await,
-                _ => save(cx, w).await,
+                SET_TOKEN => save(cx, w).await,
+                other => Err(bad(&format!("DigitalOcean makes no write `{other}`."))),
             }
         })
     }
