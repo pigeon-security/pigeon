@@ -731,4 +731,20 @@
 
   register("overview", null, overview);
   register("capabilities", null, capabilities);
+
+  // The record diff and its one write, for the settings sheet (views/settings.js): the same
+  // `edits` the Capabilities view hands a capability drawer, for space `id`, and `entry(field)`,
+  // which marks a catalogue capability's field (`data`, `data.email`) as its own entry, so
+  // turning it on with `{}` is a change, as record::diff counts it.
+  window.pigeonRecord = Object.freeze({
+    edits: (ctx, id) => ({
+      load: async () => {
+        const list = await shell.op("instances_list");
+        return (Array.isArray(list) ? list : []).find((r) => r.id === id) || null;
+      },
+      getAt, setAt, delAt, changes, diffLines, clone,
+      put: (o) => putRecord(ctx, o),
+    }),
+    entry: (field) => { if (field) ENTRY_PATHS.add(field); },
+  });
 })();

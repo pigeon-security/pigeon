@@ -836,6 +836,53 @@ pub fn needs(
     out
 }
 
+/// A record field that follows another part instead of being a switch of its own
+/// (docs/plans/console-timeline.md, T13): its dotted field, the value it should hold (`None`:
+/// absent), and the capability it follows.
+pub struct Follows {
+    pub field: &'static str,
+    pub value: Option<serde_json::Value>,
+    pub follows: &'static str,
+}
+
+/// What follows from `record` (T13), each only where the record differs from it:
+/// - the job audit, on with ingest: a linked space with its account and `data-ingest` keeps
+///   every run's audit in one private bucket (`jobs.audit_bucket`,
+///   [`crate::jobs_audit::with_ingest`]); without ingest, Jobs goes with it;
+/// - Metrics, on for any space with a Worker (`observability`).
+pub fn defaults(record: &Instance) -> Vec<Follows> {
+    let mut out = Vec::new();
+    let ingest = record.capabilities.contains_key(crate::ingest::NAME);
+    let jobs = record.capabilities.contains_key(JOBS);
+    if let Some(entry) = crate::jobs_audit::with_ingest(record) {
+        out.push(Follows {
+            field: JOBS,
+            value: Some(entry),
+            follows: crate::ingest::NAME,
+        });
+    } else if !ingest && jobs {
+        out.push(Follows {
+            field: JOBS,
+            value: None,
+            follows: crate::ingest::NAME,
+        });
+    }
+    if metrics_follow(record) {
+        out.push(Follows {
+            field: "observability",
+            value: Some(serde_json::json!({ "state": "enabled" })),
+            follows: "observability",
+        });
+    }
+    out
+}
+
+/// Whether Metrics should be turned on for `record`: it has a Worker and `observability` is
+/// not enabled (T13: Metrics follows the Worker and is shown on Overview, not switched).
+pub fn metrics_follow(record: &Instance) -> bool {
+    record.worker.is_some() && !record.observability.is_some_and(|t| t.enabled())
+}
+
 /// The capabilities Disable of `name` also removes: those that require it (by their catalogue
 /// entry or profile), transitively, in catalogue then profile order.
 pub fn dependents(name: &str) -> Vec<&'static str> {

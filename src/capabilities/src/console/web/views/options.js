@@ -7,7 +7,9 @@
  *
  * - optionsRow(row): a List row's Options cell, its summary and attention pill.
  * - drawer({...}): the standard drawer, its four sections in fixed order: Settings, Connections
- *   and credentials, Checks, Danger zone; a diff bar under them.
+ *   and credentials, Checks, Danger zone; a diff bar under them. With `into` (a container), the
+ *   same drawer drawn in place, in a page (the settings sheet's area pages), not over it: one
+ *   at a time, as the shell allows one drawer's declared names at a time.
  * - settingField(setting, ...): one setting (text, choice, toggle, list, placement, multi: several
  *   of a set of choices, modes: one choice whose options each write several fields, which the
  *   drawer writes all of from the chosen option's `writes`).
@@ -496,9 +498,9 @@
   // `onDisable(answer)` and `onEnable(answer)` run the Capabilities view's own Disable (with its
   // dependents) and Enable; `onChanged()` runs after any write.
   let open = null;
-  function drawer({ instance, capability, edits, onDisable, onEnable, onChanged }) {
+  function drawer({ instance, capability, edits, onDisable, onEnable, onChanged, into = null }) {
     open?.close();
-    const last = document.activeElement;
+    const last = into ? null : document.activeElement;
     const closeBtn = button("Close", () => close(), { variant: "ghost", size: "sm" });
     const heading = el("h2", { class: "mono", tabindex: "-1", text: capability });
     const pills = el("span", { class: "toolbar" });
@@ -518,7 +520,9 @@
     body.prepend(status);
     let bar = null;
     const barSlot = el("div", {});
-    const panel = el("section", { class: "drawer", role: "dialog", "aria-modal": "true", "aria-label": `Manage ${capability}` },
+    const panel = el("section", into
+      ? { class: "drawer inline", "aria-label": `Options of ${capability}` }
+      : { class: "drawer", role: "dialog", "aria-modal": "true", "aria-label": `Manage ${capability}` },
       el("div", { class: "drawer-head" },
         el("div", { class: "drawer-title" }, heading, pills, el("span", { class: "grow" }), closeBtn),
         about, meta, tabs),
@@ -530,10 +534,14 @@
       e.preventDefault();
       close();
     };
-    document.addEventListener("keydown", keys);
     window.addEventListener("popstate", close);
-    document.body.append(scrim, panel);
-    heading.focus();
+    if (into) {
+      into.replaceChildren(panel);
+    } else {
+      document.addEventListener("keydown", keys);
+      document.body.append(scrim, panel);
+      heading.focus();
+    }
 
     function close() {
       if (!panel.isConnected) return;
@@ -541,6 +549,7 @@
       scrim.replaceWith();
       document.removeEventListener("keydown", keys);
       window.removeEventListener("popstate", close);
+      onClose?.();
       shell.allowDeclared(null);
       if (open === handle) open = null;
       if (last?.isConnected) last.focus();
@@ -755,7 +764,8 @@
       update();
     }
 
-    const handle = { close, reload: load };
+    let onClose = null;
+    const handle = { close, reload: load, set onClose(fn) { onClose = fn; } };
     open = handle;
     load();
     return handle;

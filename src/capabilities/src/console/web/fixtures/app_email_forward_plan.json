@@ -1,0 +1,24 @@
+{
+  "instance": "home",
+  "version": 31,
+  "record": "{\"id\":\"home\",\"title\":\"Pigeon Platform\",\"account\":{\"kind\":\"home\"},\"version\":31}",
+  "digest": "Zm9yLXRoZS1maXh0dXJlLW9ubHktYWxzby1ub3QtcmVhbC0",
+  "diff": [
+    {
+      "op": "note",
+      "text": "record version 31 → 32"
+    },
+    {
+      "op": "add",
+      "text": "data.email.forward.to: \"person@example.com\""
+    },
+    {
+      "op": "del",
+      "text": "data.email.forward.scope: \"listed\""
+    },
+    {
+      "op": "add",
+      "text": "data.email.forward.scope: \"all\""
+    }
+  ]
+}

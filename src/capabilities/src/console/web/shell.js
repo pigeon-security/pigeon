@@ -50,7 +50,7 @@
   const READS = Object.freeze(["shared_sites_conversion_status", "shared_sites_status", "console_manifest", "instances_list", "app_inbox", "app_linked_details", "app_jobs_audit_plan", "app_federation_people",
     "data_read_list_objects", "source_resolve_revision", "source_read_file", "ci_jobs", "ci_status",
     "observability_worker_metrics", "jobs_list", "jobs_get", "digitalocean_status", "digitalocean_verify",
-    "data_email_mailboxes", "data_email_list", "data_email_get", "data_read_get_object",
+    "data_email_mailboxes", "data_email_list", "data_email_get", "data_email_status", "data_read_list_buckets", "data_read_get_object",
     "data_ingest_connections", "data_ingest_connection_verify",
     "digitalocean_spaces_status", "digitalocean_spaces_verify", "digitalocean_droplet_status",
     "ai_agents_status", "ai_agents_compare", "cost_daily", "land_list",

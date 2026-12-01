@@ -90,6 +90,10 @@ pub struct SeenData {
     /// Whether the catch-all is enabled with some other action (forward, drop).
     pub catch_all_other: bool,
     pub destinations: Vec<SeenDestination>,
+    /// Whether the job audit bucket ingest needs exists (docs/plans/console-timeline.md, T13);
+    /// `None` when it was not looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_audit_bucket: Option<bool>,
 }
 
 /// What the DNS review found.
@@ -743,6 +747,34 @@ pub fn data_parts(
                 });
             }
         }
+    }
+    // The job audit is always on with ingest (docs/plans/console-timeline.md, T13): a linked
+    // space's ingest keeps every run's audit in one private bucket of its account, which the
+    // `instance-put` that sets `jobs.audit_bucket` creates or reuses; the plan names it, and
+    // makes it again when it is gone.
+    if let Some(bucket) = crate::jobs_audit::planned_bucket(instance) {
+        steps.push(
+            match (
+                crate::jobs_audit::configured_bucket(instance),
+                seen.jobs_audit_bucket,
+            ) {
+                (None, _) => Step::Pending {
+                    what: format!("job audit bucket {bucket}"),
+                    why: "ingest keeps every run's audit in it; turning Data on in Settings sets \
+                          it up with the passkey"
+                        .into(),
+                },
+                (Some(_), Some(false)) => Step::CreateBucket {
+                    name: bucket,
+                    jurisdiction: None,
+                    protected: false,
+                },
+                (Some(_), _) => Step::Ok {
+                    what: "job audit bucket".into(),
+                    name: bucket,
+                },
+            },
+        );
     }
     if let Some(config) = crate::email::config(instance) {
         if seen.config_digest.as_deref() != Some(config.digest().as_str()) {

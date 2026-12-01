@@ -1,0 +1,26 @@
+{
+  "instance": "home",
+  "version": 31,
+  "connections": [
+    {
+      "name": "archive",
+      "binding": {
+        "provider": "backblaze",
+        "bucket": "example-archive"
+      },
+      "state": "configured",
+      "generation": "g1",
+      "reseal_pending": false
+    },
+    {
+      "name": "photos",
+      "binding": {
+        "provider": "scaleway",
+        "bucket": "example-photos"
+      },
+      "state": "missing",
+      "generation": null,
+      "reseal_pending": false
+    }
+  ]
+}
