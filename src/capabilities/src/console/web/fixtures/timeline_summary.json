@@ -18,17 +18,17 @@
       "spans": [],
       "events": [
         {
-          "id": "release:release-aaaa",
+          "id": "release:release-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "at_ms": 1796108400000,
           "tone": "ok"
         },
         {
-          "id": "release:release-bbbb",
+          "id": "release:release-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "at_ms": 1795946400000,
           "tone": "stop"
         },
         {
-          "id": "release:release-cccc",
+          "id": "release:release-ccccccccccccccccccccccccccccccccccccccccccc",
           "at_ms": 1795874400000,
           "tone": "ok"
         }
