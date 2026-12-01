@@ -2223,6 +2223,40 @@ fn digitalocean_refusal_keeps_the_providers_reason() {
     assert!(!refusal_with("the Droplet", 403, "").contains("said"));
 }
 
+/// A 403 is put down to the token's scopes only when DigitalOcean says so: an account refused
+/// for its outstanding balance says DigitalOcean's own words, and what to do.
+#[test]
+fn digitalocean_403_blames_the_token_only_for_scopes() {
+    use pigeon_capabilities::ingest::digitalocean::refusal_with;
+    use pigeon_cloud::digitalocean_ingest::reason;
+    let balance = reason(
+        r#"{"id":"forbidden","message":"There is currently an outstanding balance on your account. Please pay it before creating new resources."}"#,
+    );
+    assert_eq!(
+        refusal_with("the Droplet", 403, &balance),
+        "DigitalOcean refused to create the Droplet (HTTP 403): forbidden: There is currently an \
+         outstanding balance on your account. Please pay it before creating new resources. \
+         Settle the DigitalOcean account's balance, then plan again."
+    );
+    let locked = refusal_with("the Droplet", 403, "forbidden: Your account is locked");
+    assert_eq!(
+        locked,
+        "DigitalOcean refused to create the Droplet (HTTP 403): forbidden: Your account is locked."
+    );
+    assert!(!locked.contains("scope") && !locked.contains("balance"));
+    let scope = refusal_with(
+        "the Droplet",
+        403,
+        "forbidden: You are not authorized to perform this operation",
+    );
+    assert_eq!(
+        scope,
+        "DigitalOcean refused to create the Droplet (HTTP 403): the compute token lacks a create \
+         scope (block_storage, droplet or tag). DigitalOcean said: forbidden: You are not \
+         authorized to perform this operation"
+    );
+}
+
 /// The run's Droplet is created first; the volume is created after it and attached through the
 /// volume's actions. A refused create carries the provider's reason. Attaching reads the volume
 /// first: attached to the run's Droplet is done and sends nothing, attached elsewhere is an
