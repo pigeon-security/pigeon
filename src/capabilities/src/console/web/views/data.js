@@ -133,8 +133,8 @@
       onChange: (to) => { source = to; location = locationOf(); open(""); } }) : null;
     return el("div", { class: "view" },
       el("div", { class: "section-head" }, el("h2", { text: hasS3 ? "Approved location" : "Data store" }),
-        readOnly(hasS3 ? "Read-only. Only this instance’s approved bucket and prefix."
-          : "Read-only. The instance’s data store: originals under blobs/, derived files under derived/.")),
+        readOnly(hasS3 ? "Read-only. Only this space’s approved bucket and prefix."
+          : "Read-only. The space’s data store: originals under blobs/, derived files under derived/.")),
       sources ? el("div", { class: "toolbar" }, el("span", { class: "label", text: "Source" }), sources) : null,
       hasS3 && (s.store || s.bucket) ? facts([
         s.store && ["Store", code(s.store)],
@@ -204,7 +204,7 @@
     path.value = "README.md";
     read(true);
     return el("div", { class: "view" },
-      readOnly(repo ? `Read-only. ${repo}, the instance’s approved repository.` : "Read-only. The instance’s approved repository."),
+      readOnly(repo ? `Read-only. ${repo}, the space’s approved repository.` : "Read-only. The space’s approved repository."),
       el("div", { class: "cols" }, panel("Revision", revisionForm, revisionFacts), panel("Read a file", pathForm, recentNode)),
       file);
   }
@@ -246,7 +246,7 @@
       el("option", { value: "", text: "Every state" }), CI_STATES.map((s) => el("option", { value: s, text: s.replace(/_/g, " ") })));
     const table = dataTable({
       label: "CI jobs", noun: "CI jobs", filter: "Filter jobs", signal: ctx.signal,
-      empty: "No jobs for this instance yet.",
+      empty: "No jobs for this space yet.",
       expand: (row) => ciJob(ctx, row),
       columns: [
         { label: "Job", cls: "nowrap", cell: (j) => [code(j.job), el("span", { class: "sub mono", text: short(j.id, 16) })] },
@@ -265,7 +265,7 @@
       },
     });
     return el("div", { class: "view" },
-      el("div", { class: "toolbar" }, readOnly("Read-only. Jobs of this instance’s repository and approved job names, newest first."),
+      el("div", { class: "toolbar" }, readOnly("Read-only. Jobs of this space’s repository and approved job names, newest first."),
         el("span", { class: "grow" }), select),
       table);
   }
@@ -332,7 +332,7 @@
     return el("div", { class: "view" },
       el("div", { class: "toolbar" }, readOnly(ctx.record?.account?.kind === "home"
         ? "Read-only. Request counts, errors and time for every platform Worker."
-        : "Read-only. Request counts, errors and time for the instance’s approved Worker."),
+        : "Read-only. Request counts, errors and time for the space’s approved Worker."),
         el("span", { class: "grow" }), el("span", { class: "label", text: "Window" }), windows),
       body);
   }
@@ -382,7 +382,7 @@
     if (actions.size_bytes) { change.size_bytes = actions.size_bytes; change.max_live_bytes = actions.size_bytes; }
     return button(label, () => shell.confirm({
       title: label, action: "data-ingest-plan", id: ctx.instance.id, change,
-      target: [["Instance", ctx.instance.id], ["After run", code(job.id)], ["Connection", actions.connection]],
+      target: [["Space", ctx.instance.id], ["After run", code(job.id)], ["Connection", actions.connection]],
       effect: "This makes a plan and asks for your passkey approval in Inbox. Nothing runs until you approve it there.",
       confirmLabel: "Make the plan with passkey",
     }), { size: "sm", variant: primary ? "primary" : null });
@@ -459,7 +459,7 @@
     let all = null;
     const table = dataTable({
       label: "Jobs", noun: "jobs", filter: "Filter jobs", signal: ctx.signal,
-      empty: "Nothing has run on temporary compute for this instance yet.",
+      empty: "Nothing has run on temporary compute for this space yet.",
       expand: (j) => jobDetail(ctx, j),
       columns: [
         { label: "Job", cls: "nowrap", cell: (j) => [code(shortId(j.id)), el("span", { class: "sub mono", text: j.revision ? short(j.revision, 9) : "—" })] },
@@ -481,7 +481,7 @@
     const hosts = segmented({ label: "Host", options: HOSTS, value: host, onChange: (id) => { host = id; table.reload(); } });
     table.querySelector("[data-filter]")?.after(kinds, hosts);
     return el("div", { class: "view" },
-      readOnly("Read-only. Everything this instance ran on temporary compute — copy runs, dry runs, large-file pick-ups and runner checks — newest first. Starting and stopping a run stay in MCP."),
+      readOnly("Read-only. Everything this space ran on temporary compute — copy runs, dry runs, large-file pick-ups and runner checks — newest first. Starting and stopping a run stay in MCP."),
       table);
   }
 
@@ -572,7 +572,7 @@
           title: m.address ? `${m.address}${m.forward ? `, forwarded to ${m.forward}` : ""}` : "Every address not listed" })),
     ], "the mailboxes");
     return el("div", { class: "view" },
-      readOnly("Read-only. Everything sent to this instance’s domain is kept here; listed addresses have mailboxes of their own."),
+      readOnly("Read-only. Everything sent to this space’s domain is kept here; listed addresses have mailboxes of their own."),
       el("div", { class: "mail" }, boxes, el("div", {}, table, el("div", { class: "toolbar" }, moreButton)), reading));
   }
 

@@ -3083,6 +3083,170 @@ fn console_shell_contract() {
     );
 }
 
+/// The timeline as home (docs/plans/console-timeline.md, phases 2 and 3): its routes are pages
+/// the Worker serves, the shell parses them before any area and hands the settings sheet to a
+/// `page("settings", …)` hook; the home reads only the ops it lists, each on `/app/op`; the
+/// cost colours are tokens in light and dark; and fixture mode draws the home from recordings.
+#[test]
+fn console_timeline_home_routes_reads_and_tokens() {
+    use pigeon_capabilities::console::{Get, page};
+
+    // Routes: All spaces, a space's timeline (a dotted id spelled %2E, so it stays a page), its
+    // settings sheet, and an area's page as before.
+    assert_eq!(page::space_url(None), "/app");
+    assert_eq!(page::space_url(Some("home")), "/app/home");
+    assert_eq!(page::space_url(Some("pigeon.dev")), "/app/pigeon%2Edev");
+    assert_eq!(
+        page::space_url(Some("example-org/platform")),
+        "/app/example-org%2Fplatform"
+    );
+    assert_eq!(
+        page::settings_url("pigeon.dev", Some("access")),
+        "/app/pigeon.dev/settings/access"
+    );
+    assert_eq!(page::settings_url("home", None), "/app/home/settings");
+    for path in [
+        page::space_url(None),
+        page::space_url(Some("home")),
+        page::space_url(Some("pigeon.dev")),
+        page::settings_url("pigeon.dev", Some("access")),
+        page::settings_url("home", None),
+        page::url("home", "inbox", None),
+        page::url("pigeon.dev", "site", Some("visitors")),
+    ] {
+        assert_eq!(Get::route(&path, None), Some(Get::App), "GET {path}");
+    }
+    assert_eq!(
+        page::page_instance(&page::space_url(Some("pigeon.dev"))),
+        Some(("pigeon.dev".to_string(), ""))
+    );
+    for asset in ["/app/shell.css", "/app/shell.js", "/app/views.js"] {
+        assert!(
+            matches!(Get::route(asset, None), Some(Get::Asset(..))),
+            "{asset}"
+        );
+    }
+
+    let asset = |name: &str| {
+        page::ASSETS
+            .iter()
+            .find(|(path, ..)| path.ends_with(name))
+            .unwrap_or_else(|| panic!("the shell loads {name}"))
+            .2
+    };
+    let shell = asset("/shell.js");
+    // The settings tab is parsed before an area; "settings" is no area of the manifest's.
+    assert!(shell.contains("if (area === SETTINGS) return { page: SETTINGS"));
+    assert!(shell.contains("const SETTINGS = \"settings\";"));
+    assert!(
+        pigeon_capabilities::console::sections::area_named("settings").is_none(),
+        "settings is a page, not an area"
+    );
+    assert!(shell.contains("const PAGES = new Set([\"timeline\", SETTINGS]);"));
+    assert!(shell.contains("function page(name, render)"));
+    assert!(shell.contains("    mailFrame, saveFile, allowDeclared, page, lib, svg,"));
+    // Dots in a lone space segment, as page::space_url spells them.
+    assert!(shell.contains("if (segs.length === 1) segs[0] = segs[0].replace(/\\./g, \"%2E\");"));
+    let timeline = asset("/views/timeline.js");
+    assert!(timeline.contains("shell.page(\"timeline\", timeline);"));
+    // views.js lends the Inbox's lines to Needs you.
+    let views = asset("/views.js");
+    assert!(views.contains("shell.lib.inboxItems = inboxItems;"));
+    assert!(views.contains("shell.lib.planLines = planLines;"));
+
+    // The home's reads: exactly these, each in the shell's READS and on /app/op.
+    const HOME_READS: &[&str] = &["timeline_list", "timeline_summary", "app_inbox"];
+    let reads = js_array(shell, "const READS");
+    let used: std::collections::BTreeSet<String> = js_calls(timeline, "op")
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(
+        used,
+        HOME_READS.iter().map(|s| s.to_string()).collect(),
+        "the timeline reads only its own ops"
+    );
+    for name in HOME_READS
+        .iter()
+        .chain(&["app_site_footer", "instances_list"])
+    {
+        assert!(reads.iter().any(|r| r == name), "{name} is in READS");
+        assert!(read_keys(name).is_some(), "{name} is on /app/op");
+    }
+    assert!(shell.contains("op(\"app_site_footer\", { instance: id })"));
+    // The timeline's actions are writes of the one write path, named by its rows.
+    for name in [
+        "approval-approve",
+        "approval-deny",
+        "run-stop",
+        "land-cancel",
+        "site-rollback",
+        "data-ingest-plan",
+    ] {
+        assert!(
+            timeline.contains(&format!("\"{name}\"")),
+            "timeline: {name}"
+        );
+        assert!(action(name).is_some(), "{name} is a write");
+    }
+    assert!(timeline.contains("action: a.action, id: a.target"));
+
+    // The three cost colours, light and dark (the stylesheet's three token blocks).
+    let css = asset("/shell.css");
+    let blocks: Vec<&str> = [
+        ":root {",
+        ":root:not([data-theme=\"light\"]) {",
+        ":root[data-theme=\"dark\"] {",
+    ]
+    .iter()
+    .map(|open| {
+        let at = css.find(open).unwrap_or_else(|| panic!("{open}"));
+        &css[at..at + css[at..].find('}').unwrap()]
+    })
+    .collect();
+    for token in ["--cost-sites:", "--cost-data:", "--cost-platform:"] {
+        let values: Vec<&str> = blocks
+            .iter()
+            .map(|b| {
+                let at = b.find(token).unwrap_or_else(|| panic!("{token} in {b}"));
+                b[at + token.len()..].split(';').next().unwrap().trim()
+            })
+            .collect();
+        assert_ne!(values[0], values[1], "{token} differs in dark");
+        assert_eq!(values[1], values[2], "{token}: both dark blocks agree");
+        assert!(css.contains(&format!("var({})", token.trim_end_matches(':'))));
+    }
+
+    // Fixture mode draws the home from these recordings.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/console/web/fixtures");
+    let footer: Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{dir}/app_site_footer.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(footer["text"].is_string());
+    assert!(
+        footer["link"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://")
+    );
+    let list: Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{dir}/timeline_list.json")).unwrap(),
+    )
+    .unwrap();
+    for row in list["pinned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(list["rows"].as_array().unwrap())
+    {
+        for a in row["actions"].as_array().unwrap() {
+            let name = a["action"].as_str().unwrap();
+            assert!(timeline.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
+}
+
 /// The first console is gone for good (docs/plans/console-redesign.md, decommission
 /// checklist): none of its files comes back, no source names its routes, panels or tools, its
 /// assets and APIs answer 404, and each old bookmark is either one redirect to a page of the

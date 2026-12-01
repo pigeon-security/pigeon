@@ -1,23 +1,29 @@
-/* The console shell at /app (docs/plans/console-redesign.md): the frame every view lives in, and
- * the one component set views build from (P13).
+/* The console shell at /app (docs/plans/console-redesign.md, docs/plans/console-timeline.md): the
+ * frame every view lives in, and the one component set views build from (P13). "Space" is the
+ * display word for an instance (T1); ids, ops and URLs keep "instance".
  *
  * What the shell owns:
- * - The sidebar: the instance switcher at the top, the only way to pick an instance (P1); the
- *   nav, built only from console_manifest(instance) (M3), Inbox first with its count (P5), then
- *   the selected instance's areas in the manifest's order, with no group headings: each area
- *   is there because a capability enabled on the instance fills it
- *   (docs/plans/capability-scoping.md). Each area's `group` is not read.
- * - Routing: <base>/<instance>/<area>/<view>, from the manifest's stable ids (P12). The
+ * - The top bar: the pigeon mark on the left; Settings, the space switcher (All spaces first,
+ *   with a badge for what waits; the only way to pick a space, `o` opens it) and the account
+ *   menu on the right (T8). There is no sidebar: the timeline is home.
+ * - Routing (P12, T8, T10): <base> is the All spaces timeline, <base>/<instance> that space's
+ *   timeline, <base>/<instance>/settings/<tab> the settings sheet over it; pages registered
+ *   with page(name, render) draw them ("timeline": views/timeline.js; "settings":
+ *   views/settings.js, inside the sheet the shell opens). The areas' own pages stay at
+ *   <base>/<instance>/<area>/<view>, from the manifest's stable ids. The
  *   Worker redirects the first console's bookmarks here in one hop (C7). Switching to an instance
  *   without the current area opens its Overview and says why in a toast (M5). A view newer
  *   than the instance's selected capability version opens on an upgrade notice (M4).
+ * - The footer: the space's site footer, from app_site_footer (T15); nothing when it answers
+ *   none.
  * - The read path (op → POST /app/op) and the write path (write → /console/write/<action>/
  *   {begin,finish}, only through ConfirmDialog). Both refuse names outside READS and WRITES,
  *   but for those the open capability drawer's answer lists (docs/plans/capability-options.md):
  *   allowDeclared(answer) takes only an answer this shell's op("capability_options") returned,
  *   and allows exactly its `reads` and `writes` until the next call (null: none). The platform
  *   still checks every read and write.
- * - The keyboard map: o instance switcher, g then a letter for an area, / filter, ? help.
+ * - The keyboard map: o space switcher, g then a letter for an area (on an area's page), / filter
+ *   or search, ? help.
  * - Fixture mode (P14): only on a page that carries data-fixtures (the harness, fixtures.html,
  *   which the Worker never serves) and only with ?fixtures=1. Every read then comes from the
  *   recorded JSON in fixtures/, writes and passkeys are simulated, and no request reaches the
@@ -27,7 +33,14 @@
  * every view of the area. render(ctx) returns a Node or a Promise of one; ctx is
  * { instance, record, area, view, manifest, signal, op, nav, refresh }. Return detached nodes
  * built with el(); never parse HTML or set inline styles. tests/smoke/console.rs (P15) reads
- * READS, WRITES and every register call. */
+ * READS, WRITES and every register call.
+ *
+ * Pages register with pigeonShell.page(name, render): "timeline" gets { instance (an id, or null
+ * for All spaces), record, spaces, home, signal, op, nav, refresh, waiting(pinned), settings() };
+ * "settings" gets { instance, record, tab, spaces, signal, op, manifest(), nav, go(tab, opts),
+ * close(), refresh() } and returns the sheet's content; the shell owns the sheet itself (scrim,
+ * Escape, focus kept inside, full screen on a phone). Helpers views share across files sit in
+ * pigeonShell.lib (views.js puts inboxItems and planLines there). */
 (() => {
   "use strict";
   const root = document.getElementById("pigeon-shell");
@@ -78,7 +91,7 @@
 
   // ---- Elements: text only, never HTML.
   const TAGS = new Set("a aside b button code dd details div dl dt em footer form h1 h2 h3 header hr img input kbd label li main nav ol option p picture pre section select small source span strong summary table tbody td textarea th thead time tr ul".split(" "));
-  const ATTRS = /^(?:aria-[\w-]+|data-[\w-]+|id|class|role|tabindex|title|href|src|alt|type|name|value|placeholder|disabled|hidden|spellcheck|selected|checked|for|autocomplete|rows|colspan|scope|datetime|min|max|maxlength|step|media|srcset)$/;
+  const ATTRS = /^(?:aria-[\w-]+|data-[\w-]+|id|class|role|tabindex|title|href|src|alt|type|name|value|placeholder|disabled|hidden|spellcheck|selected|checked|for|autocomplete|rows|colspan|scope|datetime|min|max|maxlength|step|media|srcset|rel|target)$/;
   function el(tag, attrs = {}, ...children) {
     if (!TAGS.has(tag)) throw new TypeError(`Unsupported tag: ${tag}`);
     const node = document.createElement(tag);
@@ -127,6 +140,9 @@
     moon: "M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z",
     keyboard: "M1.5 4h13v8h-13zM4 7h1M7 7h2M11 7h1M5 9.5h6",
     signout: "M6 2.5H3v11h3M10.5 5L13.5 8l-3 3M13.5 8H6",
+    gear: "M8 5.8a2.2 2.2 0 1 1 0 4.4 2.2 2.2 0 0 1 0-4.4zM8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4",
+    ext: "M6.5 3.5h6v6M12.5 3.5 4 12",
+    search: "M7 2.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zM10.3 10.3 13.5 13.5",
   };
   const SVG = "http://www.w3.org/2000/svg";
   function icon(name) {
@@ -190,6 +206,20 @@
       at += w;
     }
     return svg;
+  }
+  // Svg: one element of a chart, its look set by class (shell.css), never by a style attribute.
+  const SVG_TAGS = new Set(["svg", "g", "rect", "line", "text", "title", "circle", "path"]);
+  function svg(tag, attrs = {}, ...children) {
+    if (!SVG_TAGS.has(tag)) throw new TypeError(`Unsupported SVG tag: ${tag}`);
+    const node = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === "text") node.textContent = v;
+      else if (/^(?:on|style$)/i.test(k)) throw new TypeError(`Unsupported attribute: ${k}`);
+      else node.setAttribute(k, String(v));
+    }
+    for (const child of children.flat(Infinity)) if (child != null && child !== false) node.append(child);
+    return node;
   }
   function meter(value, max, text, { tone } = {}) {
     const f = max > 0 && Number.isFinite(value) ? value / max : null;
@@ -553,12 +583,17 @@
   }
 
   // ---- Routes. In fixture mode the route lives in the hash, so a static server can serve it.
+  // <base>: All spaces. <base>/<instance>: one space's timeline. <base>/<instance>/settings/<tab>:
+  // the settings sheet over it. <base>/<instance>/<area>/<view>: an area's page, as before.
   const STABLE = ["inbox", "overview", "site", "storage", "source", "ci", "metrics", "jobs", "capabilities",
     "sessions", "cost", "access", "instances", "platform"];
+  const SETTINGS = "settings";
   function parseRoute() {
     const raw = FIXTURES ? location.hash.replace(/^#\/?/, "") : location.pathname.slice(base.length);
     const [instance, area, view] = raw.split("/").filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return ""; } });
-    return { instance: instance || null, area: area || null, view: view || null };
+    if (!area) return { page: "timeline", instance: instance || null, area: null, view: null };
+    if (area === SETTINGS) return { page: SETTINGS, instance, tab: view || null, area: null, view: null };
+    return { page: "area", instance: instance || null, area: area || null, view: view || null };
   }
   function cleanSearch() {
     const q = new URLSearchParams(location.search);
@@ -567,18 +602,32 @@
   }
   // Where the browser is, as href() spells it: the hash is part of a route only in fixture mode.
   const here = () => location.pathname + location.search + (FIXTURES ? location.hash : "");
-  function href({ instance, area, view }) {
-    const path = [instance, area, view].filter(Boolean).map(encodeURIComponent).join("/");
-    return FIXTURES ? `${location.pathname}${cleanSearch()}#/${path}` : `${base}/${path}`;
+  // A space's own timeline is one segment, so a dot in its id is spelled %2E: the Worker serves a
+  // dotted last segment as a file (page.rs is_page), never as a page.
+  function href({ instance, area, view, page, tab }) {
+    const parts = page === SETTINGS ? [instance, SETTINGS, tab] : [instance, area, view];
+    const segs = parts.filter(Boolean).map(encodeURIComponent);
+    if (segs.length === 1) segs[0] = segs[0].replace(/\./g, "%2E");
+    const path = segs.join("/");
+    return FIXTURES ? `${location.pathname}${cleanSearch()}#/${path}` : `${base}${path ? `/${path}` : ""}`;
   }
 
-  // ---- Renderers.
+  // ---- Renderers: an area's views (register), and the shell's own pages (page).
   const renderers = new Map();
   function register(area, view, render) {
     const key = `${area}/${view ?? "*"}`;
     if (renderers.has(key)) throw new Error(`Duplicate renderer: ${key}`);
     renderers.set(key, render);
   }
+  const PAGES = new Set(["timeline", SETTINGS]);
+  const pages = new Map();
+  function page(name, render) {
+    if (!PAGES.has(name)) throw new Error(`Unknown page: ${name}`);
+    if (pages.has(name)) throw new Error(`Duplicate page: ${name}`);
+    pages.set(name, render);
+  }
+  // Helpers one view file lends another (views.js: inboxItems, planLines).
+  const lib = {};
 
   // ---- State.
   let instances = null;
@@ -590,7 +639,9 @@
   let accountOpen = false;
   // What a redirected route presets in the view it opens, taken once.
   let preset = null;
-  let app, side, main;
+  let app, top, main, foot;
+  // What waits for the person's passkey, per space, as the timeline last read it.
+  const waitingBy = new Map();
 
   const isHome = (record) => record?.account?.kind === "home";
   async function loadInstances() {
@@ -611,6 +662,7 @@
     return manifests.get(key);
   }
   const ordered = (views) => [...(views || [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const titleOf = (id) => instances?.find((r) => r.id === id)?.title || id;
 
   // ---- Navigation.
   function nav(to, { replace = false } = {}) {
@@ -621,14 +673,40 @@
 
   async function render({ focus = false } = {}) {
     if (person === undefined) return signIn();
+    const asked = parseRoute();
+    frame();
+    // The sheet opening, closing or changing tab over the timeline it opened from leaves that
+    // timeline be.
+    const key = asked.page === "area" ? null : asked.instance || "*";
+    if (key && current?.page === "timeline" && (current.key === key || (asked.page === SETTINGS && sheetBack))) {
+      return route(asked, null, focus);
+    }
     viewLoad?.abort();
     const { signal } = (viewLoad = new AbortController());
-    frame();
     if (!current) main.replaceChildren(el("p", { class: "muted", role: "status", text: "Loading the console…" }));
     let list = [];
-    try { list = await loadInstances(); } catch { /* The switcher shows only the current instance. */ }
+    try { list = await loadInstances(); } catch { /* The switcher shows only the current space. */ }
     if (signal.aborted) return;
-    const asked = parseRoute();
+    return route(asked, signal, focus, list);
+  }
+
+  async function route(asked, signal, focus, list = instances || []) {
+    if (asked.page !== "area") {
+      const home = list.find(isHome)?.id || null;
+      const id = asked.instance || null;
+      if (signal) {
+        // A new timeline: All spaces, or one space's.
+        current = { page: "timeline", key: id || "*", to: { instance: id }, record: list.find((r) => r.id === id) || null, manifest: null, sheet: null };
+        document.title = `${id ? titleOf(id) : "All spaces"} · ${site}`;
+        topbar();
+        renderTimeline(signal, focus, home);
+        footer(id || home);
+      } else topbar();
+      if (asked.page === SETTINGS && id) openSheet(id, asked.tab, list);
+      else closeSheetNode();
+      return;
+    }
+    closeSheetNode();
     // Ingest › Runs became Jobs › Runs (docs/plans/jobs-unified.md): an old Ingest link opens
     // Jobs with Kind preset to Copy.
     if (asked.area === "ingest") {
@@ -642,7 +720,8 @@
       manifest = await manifestFor(instanceId);
     } catch (err) {
       if (signal.aborted) return;
-      sidebar(null, null);
+      current = null;
+      topbar();
       return main.replaceChildren(el("div", { class: "page-head" }, el("h1", { text: site })),
         strip("bad", el("span", { class: "grow", text: `Couldn’t load the console for ${instanceId || "this platform"}: ${err.message}` }),
           button("Retry", () => { manifests.delete(instanceId || ""); render(); }, { size: "sm" })));
@@ -652,13 +731,11 @@
     const fallback = areas.find((a) => a.id === (manifest.instance?.home ? "inbox" : "overview")) || areas[0];
     let area = areas.find((a) => a.id === asked.area);
     if (!area) {
-      // M5: the instance has no such area, so its Overview opens and the toast says why.
-      if (asked.area) {
-        const overview = areas.find((a) => a.id === "overview") || fallback;
-        const was = current?.manifest.areas.find((a) => a.id === asked.area)?.title || asked.area;
-        toast(`${manifest.instance?.title || "This instance"} has no ${was} section, so its ${overview.title} opened instead.`, "info");
-        area = overview;
-      } else area = fallback;
+      // M5: the space has no such area, so its Overview opens and the toast says why.
+      const overview = areas.find((a) => a.id === "overview") || fallback;
+      const was = current?.manifest?.areas.find((a) => a.id === asked.area)?.title || asked.area;
+      toast(`${manifest.instance?.title || "This space"} has no ${was} section, so its ${overview.title} opened instead.`, "info");
+      area = overview;
     }
     const views = ordered(area.views);
     const view = views.find((v) => v.id === asked.view) || views[0] || null;
@@ -666,67 +743,101 @@
     const canonical = href(to);
     if (canonical !== here()) history.replaceState(null, "", canonical + (FIXTURES ? "" : location.hash));
     const record = list.find((r) => r.id === to.instance) || null;
-    current = { manifest, area, view, record, to };
+    current = { page: "area", key: null, manifest, area, view, record, to };
     document.title = `${area.title} · ${manifest.instance?.title || site}`;
-    sidebar(manifest, list);
+    topbar();
+    footer(to.instance);
     renderMain(signal, focus);
   }
 
   function frame() {
     if (app?.isConnected) return;
-    side = el("aside", { class: "side" });
+    top = el("header", { class: "top" });
     main = el("main", { class: "main", id: "main", tabindex: "-1" });
-    app = el("div", { class: "app" }, side, main);
+    foot = el("footer", { class: "foot", hidden: true });
+    app = el("div", { class: "app" }, top, main, foot);
     root.replaceChildren(el("a", { class: "skip", href: "#main", text: "Skip to content" }), app);
   }
 
-  // ---- Sidebar.
+  // ---- The top bar: the mark, then Settings, the space switcher and the account on the right.
   const initial = (title) => ([...String(title || "?")][0] || "?").toUpperCase();
   const ini = (title, home) => el("span", { class: home ? "ini home" : "ini", "aria-hidden": "true", text: initial(title) });
   function instanceText(title, host, strongTitle) {
     return el("span", { class: "sw-text" }, el(strongTitle ? "strong" : "span", { text: title }), el("small", { text: host || "—" }));
   }
-  function sidebar(manifest, list) {
-    const inst = manifest?.instance;
-    const switcher = el("div", { class: "switcher" });
+  const waitingIn = (id) => (id ? waitingBy.get(id) || 0 : [...waitingBy.values()].reduce((a, n) => a + n, 0));
+  const badge = (n, label) => (n ? el("span", { class: "badge", "aria-label": label || `${n} waiting`, text: String(n) }) : null);
+  // Where picking a space goes from here: the same page of that space (an area's page, the
+  // settings tab), else its timeline; All spaces is always the timeline.
+  function routeFor(id) {
+    if (!id) return { instance: null };
+    if (current?.page === "area") return { instance: id, area: current.area.id, view: current.view?.id };
+    const asked = parseRoute();
+    if (asked.page === SETTINGS) return { instance: id, page: SETTINGS, tab: asked.tab };
+    return { instance: id };
+  }
+  function topbar() {
+    if (!top) return;
+    const list = instances || [];
+    const at = current?.to?.instance || null;
+    const scoped = current?.page === "area" || Boolean(at);
+    const record = list.find((r) => r.id === at);
+    const title = scoped ? record?.title || current?.manifest?.instance?.title || at : "All spaces";
+    const n = waitingIn(scoped ? at : null);
+    const homeLink = routeLink({ instance: null }, [el("span", { class: "mark", "aria-hidden": "true" }), el("span", { class: "brand-name", text: site })],
+      { class: "brand", "aria-label": `${site}: All spaces` });
+    const settingsTo = at || list.find(isHome)?.id || list[0]?.id || null;
+    const gear = settingsTo
+      ? el("a", { href: href({ instance: settingsTo, page: SETTINGS }), class: "btn top-btn", "aria-haspopup": "dialog",
+        "aria-label": `Settings for ${titleOf(settingsTo)}`, "data-settings": "" }, icon("gear"), el("span", { text: "Settings" }))
+      : null;
+    gear?.addEventListener("click", (e) => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      switcherOpen = false;
+      accountOpen = false;
+      // Closing goes back to the timeline it opened over.
+      if (current?.page === "timeline") sheetBack = { instance: current.to.instance };
+      nav({ instance: settingsTo, page: SETTINGS });
+    });
     const swButton = el("button", {
       type: "button", class: "sw-btn", "aria-haspopup": "menu", "aria-expanded": String(switcherOpen),
-      "aria-label": `Instance: ${inst?.title || site}. Switch instance (o)`,
-    }, ini(inst?.title || site, inst?.home), instanceText(inst?.title || site, inst?.host, true), icon("chev"));
+      "aria-label": `Space: ${title}${n ? `, ${n} waiting` : ""}. Switch space (o)`,
+    }, scoped ? ini(title, isHome(record) || current?.manifest?.instance?.home) : el("span", { class: "ini all", "aria-hidden": "true", text: "∗" }),
+    el("span", { class: "sw-title", text: title }), badge(n), el("span", { class: "car", "aria-hidden": "true" }), el("kbd", { text: "o" }));
     swButton.addEventListener("click", () => toggleSwitcher());
-    switcher.append(swButton);
+    const switcher = el("div", { class: "switcher" }, swButton);
     if (switcherOpen) {
-      const pop = el("div", { class: "sw-pop", role: "menu", "aria-label": "Instances" }, el("div", { class: "label", text: "Switch instance" }));
-      const choices = list?.length ? list : inst ? [{ id: inst.id, title: inst.title, zones: [inst.host], account: { kind: inst.home ? "home" : "linked" } }] : [];
-      for (const x of choices) {
-        const link = el("a", { role: "menuitem", href: href({ instance: x.id, area: current?.area.id, view: current?.view?.id }),
-          "aria-current": String(x.id === inst?.id) }, ini(x.title || x.id, isHome(x)), instanceText(x.title || x.id, x.zones?.[0]),
-          isHome(x) ? pill("Home", "accent") : null);
-        link.addEventListener("click", (e) => {
+      const item = (id, label, sub, home) => {
+        const count = waitingIn(id);
+        const a = el("a", { role: "menuitemradio", href: href(routeFor(id)), "aria-checked": String((scoped ? at : null) === id) },
+          id ? ini(label, home) : el("span", { class: "ini all", "aria-hidden": "true", text: "∗" }), instanceText(label, sub),
+          count ? badge(count) : home ? pill("Home", "accent") : null);
+        a.addEventListener("click", (e) => {
           if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
           e.preventDefault();
           switcherOpen = false;
-          nav({ instance: x.id, area: current?.area.id, view: current?.view?.id });
+          nav(routeFor(id));
         });
-        pop.append(link);
-      }
-      const home = choices.find(isHome);
-      if (home) {
-        pop.append(el("hr"), routeLink({ instance: home.id, area: "instances", view: "list" }, el("span", { class: "sw-text" }, el("span", { text: "All instances" })), { role: "menuitem" }));
-      }
+        return a;
+      };
+      const choices = list.length ? list : record ? [record] : [];
+      const pop = el("div", { class: "sw-pop", role: "menu", "aria-label": "Spaces" },
+        item(null, "All spaces", `${choices.length} ${choices.length === 1 ? "space" : "spaces"}, one timeline`),
+        el("hr"), el("div", { class: "label", text: "Spaces" }),
+        choices.map((x) => item(x.id, x.title || x.id, [x.zones?.[0], isHome(x) ? "home" : x.account?.kind].filter(Boolean).join(" · "), isHome(x))));
       switcher.append(pop);
     }
-    const navNode = el("nav", { class: "nav", "aria-label": "Console" });
-    const areas = manifest?.areas || [];
-    const link = (a) => {
-      const count = a.id === "inbox" ? Number(manifest.inbox?.count) || 0 : 0;
-      return routeLink({ instance: inst.id, area: a.id, view: ordered(a.views)[0]?.id || null },
-        [icon(a.id), a.title, count ? el("span", { class: "count", "aria-label": `${count} waiting`, text: String(count) }) : null,
-          a.key ? el("kbd", { text: `g ${a.key}` }) : null],
-        { "aria-current": current?.area.id === a.id ? "page" : null });
-    };
-    navNode.append(...areas.map(link));
-    side.replaceChildren(switcher, navNode, accountFoot());
+    top.replaceChildren(el("div", { class: "top-in" }, homeLink, el("span", { class: "grow" }), gear, switcher, accountFoot()));
+  }
+  // The timeline reports what it pinned: pending approvals per space.
+  function setWaiting(scope, pinned) {
+    const counts = new Map();
+    for (const r of pinned || []) if (r?.kind === "approval") counts.set(r.instance, (counts.get(r.instance) || 0) + 1);
+    if (!scope) waitingBy.clear();
+    else waitingBy.delete(scope);
+    for (const [id, n] of counts) waitingBy.set(id, n);
+    if (!switcherOpen) topbar();
   }
   const initials = (name) => String(name || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => initial(w)).join("");
   function routeLink(to, children, attrs = {}) {
@@ -743,9 +854,8 @@
   function toggleSwitcher(open = !switcherOpen) {
     switcherOpen = open;
     if (open) accountOpen = false;
-    if (!current) return;
-    sidebar(current.manifest, instances);
-    const target = open ? side.querySelector(".sw-pop a[aria-current='true']") || side.querySelector(".sw-pop a") : side.querySelector(".sw-btn");
+    topbar();
+    const target = open ? top.querySelector(".sw-pop a[aria-checked='true']") || top.querySelector(".sw-pop a") : top.querySelector(".sw-btn");
     target?.focus();
   }
 
@@ -757,7 +867,7 @@
     else document.documentElement.dataset.theme = t;
   }
 
-  // The account menu, the sidebar's footer: the theme, the shortcuts and sign out. It follows
+  // The account menu, at the top bar's right: the theme, the shortcuts and sign out. It follows
   // the switcher's menu pattern: ↑ ↓ move between the theme, "Keyboard shortcuts" and
   // "Sign out"; ← → move within the theme's radios; Escape or a click outside closes it.
   const THEME_LABELS = { system: ["System", "system"], light: ["Light", "sun"], dark: ["Dark", "moon"] };
@@ -809,9 +919,9 @@
     });
     const btn = el("button", { type: "button", class: "acct-btn", "aria-haspopup": "menu", "aria-expanded": String(accountOpen),
       "aria-controls": "acct-menu", "aria-label": `Account: ${person || ""}` },
-      el("span", { class: "avatar", "aria-hidden": "true", text: initials(person) }), el("span", { class: "name", text: person || "" }), icon("updown"));
+      el("span", { class: "avatar", "aria-hidden": "true", text: initials(person) }));
     btn.addEventListener("click", () => toggleAccount());
-    return el("div", { class: "side-foot acct" }, pop, btn, status);
+    return el("div", { class: "acct" }, btn, pop, status);
   }
   // Opens or closes the account menu; opening it closes the switcher. Focus moves to the
   // checked theme when it opens, and back to the account button when it closes, unless `focus`
@@ -820,10 +930,10 @@
     accountOpen = open;
     if (open && switcherOpen) {
       switcherOpen = false;
-      if (current) sidebar(current.manifest, instances);
+      topbar();
     }
-    const pop = side?.querySelector(".acct-pop");
-    const btn = side?.querySelector(".acct-btn");
+    const pop = top?.querySelector(".acct-pop");
+    const btn = top?.querySelector(".acct-btn");
     if (!pop || !btn) return;
     pop.hidden = !open;
     btn.setAttribute("aria-expanded", String(open));
@@ -831,14 +941,156 @@
     (open ? pop.querySelector("[role='radio'][tabindex='0']") : btn)?.focus();
   }
 
-  // ---- Main column.
+  // ---- The footer (T15): the space's site footer; its alternate wording shows while the
+  // checkbox on its label is ticked, as on the site. Nothing when it answers none.
+  let footFor;
+  async function footer(id) {
+    if (!foot || footFor === id) return;
+    footFor = id;
+    foot.hidden = true;
+    foot.replaceChildren();
+    if (!id) return;
+    let f = null;
+    try { f = await op("app_site_footer", { instance: id }); } catch { f = null; }
+    if (footFor !== id || !f || typeof f !== "object" || !f.text) return;
+    const line = el("p", { class: "cline" });
+    if (f.alternate) {
+      const box = el("input", { type: "checkbox", id: "foot-alt", class: "who" });
+      line.append(box, el("label", { for: "foot-alt", class: "copy" }, el("span", { class: "t1", text: f.text }), el("span", { class: "t2", text: f.alternate })));
+    } else line.append(el("span", { text: f.text }));
+    let link = null;
+    try { link = f.link?.url && new URL(f.link.url).protocol === "https:" ? f.link : null; } catch { link = null; }
+    if (link) line.append(" ", el("a", { class: "ext", href: link.url, target: "_blank", rel: "noopener noreferrer" }, link.title || link.url, icon("ext")));
+    foot.replaceChildren(el("div", { class: "wrap" }, line));
+    foot.hidden = false;
+  }
+
+  // ---- The timeline page (views/timeline.js), All spaces or one space.
+  async function renderTimeline(signal, focus, home) {
+    const id = current.to.instance;
+    const renderer = pages.get("timeline");
+    const outlet = el("div", { class: "view home", "aria-busy": "true" });
+    main.replaceChildren(outlet);
+    if (focus) main.focus({ preventScroll: true });
+    if (!renderer) {
+      outlet.removeAttribute("aria-busy");
+      return outlet.append(strip("neutral", el("span", { text: "This console has no timeline yet." })));
+    }
+    const ctx = {
+      instance: id, record: current.record, spaces: instances || [], home, signal,
+      op: (name, args) => op(name, args, signal, true),
+      nav, href, refresh: () => refresh(),
+      waiting: (pinned) => { if (!signal.aborted) setWaiting(id, pinned); },
+      settings: () => (id || home ? href({ instance: id || home, page: SETTINGS }) : null),
+    };
+    try {
+      const node = await renderer(ctx);
+      if (!signal.aborted) outlet.replaceChildren(node);
+    } catch (err) {
+      if (!signal.aborted) {
+        outlet.replaceChildren(strip("bad", el("span", { class: "grow", text: err.message || String(err) }),
+          button("Retry", () => render({ focus: true }), { size: "sm" })));
+      }
+    } finally {
+      outlet.removeAttribute("aria-busy");
+    }
+  }
+
+  // ---- The settings sheet (T10): over the timeline; views/settings.js draws what is in it.
+  // Escape, the scrim or the page's own close() goes back to where it opened from; focus stays
+  // inside while it is open and comes back to Settings when it closes.
+  let sheet = null;
+  let sheetLoad = null;
+  let sheetBack = null;
+  function sheetTrap(e) {
+    if (openDialog) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSheet(); return; }
+    if (e.key !== "Tab") return;
+    const items = [...sheet.box.querySelectorAll("button:not(:disabled), input:not(:disabled), textarea, select, a[href], [tabindex='0']")]
+      .filter((n) => !n.closest("[hidden]"));
+    if (!items.length) { e.preventDefault(); return; }
+    const [first, end] = [items[0], items[items.length - 1]];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === sheet.box)) { e.preventDefault(); end.focus(); }
+    else if (!e.shiftKey && document.activeElement === end) { e.preventDefault(); first.focus(); }
+  }
+  async function openSheet(id, tab, list) {
+    const fresh = !sheet;
+    if (fresh) {
+      const box = el("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": `Settings for ${titleOf(id)}`, tabindex: "-1" });
+      const scrim = el("div", { class: "sheet-scrim" });
+      scrim.addEventListener("mousedown", (e) => { if (e.target === scrim) closeSheet(); });
+      box.addEventListener("keydown", sheetTrap);
+      sheet = { box, scrim, last: document.activeElement, id: null, tab: null };
+      document.documentElement.classList.add("sheet-open");
+      document.body.append(scrim, box);
+      if (!sheetBack) sheetBack = { instance: current?.to?.instance || null };
+    }
+    if (!fresh && sheet.id === id && sheet.tab === tab) return;
+    sheet.id = id;
+    sheet.tab = tab;
+    sheet.box.setAttribute("aria-label", `Settings for ${titleOf(id)}`);
+    current.sheet = { id, tab };
+    sheetLoad?.abort();
+    const { signal } = (sheetLoad = new AbortController());
+    const renderer = pages.get(SETTINGS);
+    const record = (list || []).find((r) => r.id === id) || null;
+    const close = button("Close", () => closeSheet(), { variant: "ghost", size: "sm" });
+    if (!renderer) {
+      sheet.box.replaceChildren(el("div", { class: "sh-hd" }, el("h2", { text: `Settings · ${titleOf(id)}` }), close),
+        el("div", { class: "sh-body" }, strip("neutral", el("span", { text: "This console has no settings page yet." }))));
+    } else {
+      if (fresh) sheet.box.replaceChildren(el("div", { class: "sh-hd" }, el("h2", { text: `Settings · ${titleOf(id)}` }), close),
+        el("p", { class: "sh-body muted", role: "status", text: "Loading…" }));
+      const ctx = {
+        instance: id, record, tab, spaces: list || [], signal,
+        op: (name, args) => op(name, args, signal, true),
+        manifest: () => manifestFor(id),
+        nav, href,
+        go: (to, { replace = false } = {}) => nav({ instance: id, page: SETTINGS, tab: to }, { replace }),
+        close: () => closeSheet(),
+        refresh: () => { manifests.delete(id); refresh(); },
+      };
+      try {
+        const node = await renderer(ctx);
+        if (signal.aborted || !sheet) return;
+        sheet.box.replaceChildren(node);
+      } catch (err) {
+        if (signal.aborted || !sheet) return;
+        sheet.box.replaceChildren(el("div", { class: "sh-hd" }, el("h2", { text: `Settings · ${titleOf(id)}` }), close),
+          el("div", { class: "sh-body" }, strip("bad", el("span", { class: "grow", text: err.message || String(err) }),
+            button("Retry", () => { sheet.tab = null; openSheet(id, tab, list); }, { size: "sm" }))));
+      }
+    }
+    if (!sheet || signal.aborted) return;
+    const into = sheet.box.querySelector("[aria-current='page']") || sheet.box.querySelector("[autofocus], h2[tabindex], button, a[href], input") || sheet.box;
+    if (fresh || !sheet.box.contains(document.activeElement)) into.focus({ preventScroll: true });
+  }
+  function closeSheet() {
+    const back = sheetBack || { instance: current?.to?.instance || null };
+    sheetBack = null;
+    nav(back);
+  }
+  function closeSheetNode() {
+    if (!sheet) return;
+    sheetLoad?.abort();
+    const { box, scrim, last } = sheet;
+    sheet = null;
+    sheetBack = null;
+    if (current) current.sheet = null;
+    box.remove();
+    scrim.remove();
+    document.documentElement.classList.remove("sheet-open");
+    (last?.isConnected && last !== document.body ? last : top?.querySelector("[data-settings]"))?.focus({ preventScroll: true });
+  }
+
+  // ---- An area's page.
   async function renderMain(signal, focus) {
     const { manifest, area, view } = current;
     const inst = manifest.instance || {};
     const views = ordered(area.views);
     const heading = el("h1", { tabindex: "-1", text: area.title });
     const head = el("div", { class: "page-head" },
-      el("div", { class: "grow" }, el("div", { class: "crumbs", text: `${inst.title} /` }), heading));
+      el("div", { class: "grow" }, el("div", { class: "crumbs" }, routeLink({ instance: inst.id }, inst.title || inst.id), " /"), heading));
     const outlet = el("div", { class: "view", "aria-busy": "true" });
     main.replaceChildren(head);
     if (views.length > 1) {
@@ -875,12 +1127,15 @@
       outlet.removeAttribute("aria-busy");
     }
   }
-  // After a write: the manifest (the Inbox count, the areas) and the view read again.
+  // After a write: the manifest (the Inbox count, the areas), the spaces and the page read
+  // again; an open sheet is drawn again too.
   function refresh() {
-    manifests.delete(current?.to.instance || "");
+    manifests.delete(current?.to?.instance || "");
     manifests.delete("");
     instances = null;
     instancesLoad = null;
+    if (current) current.key = null;
+    if (sheet) { sheet.tab = Symbol("again"); }
     render();
   }
 
@@ -891,25 +1146,25 @@
     const capsArea = current.manifest.areas.find((a) => a.id === "capabilities");
     return el("div", { class: "notice" },
       el("strong", { text: `${view.title} needs ${view.capability} ${since} or later.` }),
-      el("p", { class: "ink2", text: `${inst.title} runs ${view.capability} ${selected}. Upgrading changes the pin on the instance record, like every capability change, and you approve it with your passkey.` }),
+      el("p", { class: "ink2", text: `${inst.title} runs ${view.capability} ${selected}. Upgrading changes the pin on the space’s record, like every capability change, and you approve it with your passkey.` }),
       capsArea ? el("div", { class: "toolbar" }, routeLink({ instance: inst.id, area: "capabilities", view: ordered(capsArea.views)[0]?.id || null },
         `Upgrade ${view.capability} in Capabilities`, { class: "btn btn-primary" })) : null);
   }
 
   // ---- Help overlay and keyboard map.
   function help() {
-    const areas = current?.manifest.areas || [];
+    const areas = current?.page === "area" ? current.manifest.areas : [];
     const row = (keys, text) => [el("span", {}, keys.map((k, i) => [i ? " " : "", el("kbd", { text: k })])), el("span", { text })];
     const got = button("Got it", () => d.close(), { variant: "primary" });
     const d = dialog({
       title: "Keyboard shortcuts", actions: [got],
-      body: [el("p", { class: "muted", text: "Area shortcuts follow the current instance’s navigation." }),
+      body: [el("p", { class: "muted", text: areas.length ? "Area shortcuts follow the current space’s sections." : "On the timeline, Enter opens or closes the focused card." }),
         el("div", { class: "help-grid" },
-          row(["o"], "Switch instance (↑ ↓ to move, Enter to open)"),
+          row(["o"], "Switch space (↑ ↓ to move, Enter to open)"),
           areas.filter((a) => a.key).map((a) => row(["g", a.key], `Go to ${a.title}`)),
-          row(["/"], "Filter the list on this page"),
-          row(["Enter"], "Expand the focused row"),
-          row(["Esc"], "Close a dialog or menu"),
+          row(["/"], "Search the timeline, or filter the list on this page"),
+          row(["Enter"], "Open the focused card or row"),
+          row(["Esc"], "Close a dialog, menu or the settings"),
           row(["?"], "Show these shortcuts"))],
     });
   }
@@ -921,21 +1176,22 @@
     if (switcherOpen) {
       if (e.key === "Escape") { e.preventDefault(); toggleSwitcher(false); return; }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const items = [...side.querySelectorAll(".sw-pop a")];
+        const items = [...top.querySelectorAll(".sw-pop a")];
         const at = items.indexOf(document.activeElement);
         items[(at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
         e.preventDefault();
         return;
       }
     }
+    if (sheet) return;
     if (e.target.closest?.("input, textarea, select, [contenteditable]") || e.metaKey || e.ctrlKey || e.altKey) return;
     if (Date.now() - pendingG < 1200) {
       pendingG = 0;
-      const a = current.manifest.areas.find((x) => x.key === e.key);
+      const a = current.manifest?.areas.find((x) => x.key === e.key);
       if (a) { e.preventDefault(); nav({ instance: current.to.instance, area: a.id, view: ordered(a.views)[0]?.id || null }); }
       return;
     }
-    if (e.key === "g") { pendingG = Date.now(); return; }
+    if (e.key === "g" && current.page === "area") { pendingG = Date.now(); return; }
     if (e.key === "?") { e.preventDefault(); help(); return; }
     if (e.key === "o") { e.preventDefault(); toggleSwitcher(); return; }
     if (e.key === "/") {
@@ -958,6 +1214,7 @@
     accountOpen = false;
     current = null;
     viewLoad?.abort();
+    closeSheetNode();
     const status = el("p", { class: "muted", role: "status" });
     const passkey = window.pigeonPasskey;
     const go = button("Sign in with passkey", async () => {
@@ -1020,7 +1277,7 @@
   window.pigeonShell = Object.freeze({
     register, op: (name, args) => op(name, args), el, icon, pill, tag, code, button, facts, segmented, input, field,
     panel, strip, bar, meter, diffBlock, dataTable, toast, dialog, confirm, sha256, showOnce, copyField, href,
-    mailFrame, saveFile, allowDeclared,
+    mailFrame, saveFile, allowDeclared, page, lib, svg,
     get fixtures() { return Boolean(FIXTURES); },
   });
 
