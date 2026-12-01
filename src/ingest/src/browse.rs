@@ -194,7 +194,9 @@ pub fn indexed_file_paths(key: &str, by_sha: bool, cursor: i64, limit: usize) ->
     let field = if by_sha { "sha256" } else { "id" };
     Statement {
         sql: format!(
-            "SELECT rowid AS position, id AS sighting, account, bucket, key, parent_sha256, +             member_path, member_index, depth, size, decision, reason, run, seen_ms +             FROM index_sightings WHERE {field}=? AND rowid>? ORDER BY rowid LIMIT ?"
+            "SELECT rowid AS position, id AS sighting, account, bucket, key, parent_sha256,
+             member_path, member_index, depth, size, decision, reason, run, seen_ms
+             FROM index_sightings WHERE {field}=? AND rowid>? ORDER BY rowid LIMIT ?"
         ),
         params: vec![json!(key), json!(cursor), json!(limit)],
     }
