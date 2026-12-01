@@ -1236,7 +1236,8 @@ fn shared_tenant_ingest_claims_only_its_own_slots_token_and_buckets() {
 
 /// What a tenant may enable is still narrow (docs/plans/shared-tenant-ingest.md): Jobs only
 /// with its own audit bucket, reserved before it is made and never adopted; ingest only from
-/// DigitalOcean Spaces; no Secrets capability, Backblaze, Scaleway, backup or email. A tenant
+/// named DigitalOcean Spaces or Scaleway connections; no Secrets capability, Backblaze, the
+/// single-source Scaleway field, backup or email. A tenant
 /// plan creates the account's store where a dedicated one waits for it, and a dedicated record
 /// with the same profile claims nothing.
 #[test]
@@ -1268,9 +1269,11 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
                 "bucket": "source-bucket"}),
             "only from DigitalOcean",
         ),
+        // A named Scaleway connection is a tenant's (docs/plans/shared-tenant-scaleway.md);
+        // the single-source Scaleway field, with its hand-made Worker secrets, is not.
         (
-            "/data/ingest/connections/scw",
-            json!({"provider": "scaleway", "project": "12345678-1234-1234-1234-123456789abc",
+            "/data/ingest/scaleway",
+            json!({"project": "12345678-1234-1234-1234-123456789abc",
                 "region": "fr-par", "bucket": "source-bucket"}),
             "only from DigitalOcean",
         ),
@@ -1282,7 +1285,7 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
         (
             "/data/email_import",
             json!({}),
-            "Jobs and DigitalOcean ingest only",
+            "Jobs and DigitalOcean or Scaleway ingest only",
         ),
         (
             "/data/multipart_publisher",
@@ -1292,7 +1295,7 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
         (
             "/capabilities/secrets",
             json!({}),
-            "Jobs and DigitalOcean ingest only",
+            "Jobs and DigitalOcean or Scaleway ingest only",
         ),
     ] {
         let (parent, key) = path.rsplit_once('/').unwrap();
@@ -1374,4 +1377,275 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
             .prepare(&dedicated, &[])
             .is_err()
     );
+}
+
+/// A shared account tenant with Scaleway ingest on a Scaleway Instance
+/// (docs/plans/shared-tenant-scaleway.md): the Data store in its own Worker, a minted
+/// publisher, Jobs with its own audit bucket, and one named Scaleway connection in `project`,
+/// its read key staged in the account's Secrets Store.
+fn scaleway_tenant(id: &str, account: &str, project: &str) -> Instance {
+    serde_json::from_value(json!({
+        "id": id,
+        "title": id,
+        "account": {"kind": "linked", "account_id": account},
+        "shared_sites": true,
+        "data": {
+            "placement": "own_worker",
+            "multipart_mint": true,
+            "ingest": {
+                "connections": {"archive": {
+                    "provider": "scaleway", "project": project, "region": "fr-par",
+                    "bucket": "source-bucket", "prefix": "canary/"}},
+                "source_generations": {"archive": "g".repeat(43)},
+            },
+        },
+        "jobs": {"audit_bucket": format!("{id}-jobs-audit")},
+        "version": 1
+    }))
+    .unwrap()
+}
+
+fn scaleway_slot(instance: &str, project: &str, generation: &str) -> String {
+    pigeon_ingest::scaleway::ComputePin {
+        project: project.into(),
+        generation: generation.into(),
+    }
+    .binding(instance)
+    .unwrap()
+}
+
+const SCW_PROJECT: &str = "12345678-1234-1234-1234-123456789abc";
+const SCW_OTHER_PROJECT: &str = "87654321-4321-4321-4321-cba987654321";
+
+/// A tenant's Data Worker upload binding its own publisher slot and two Scaleway compute
+/// generations in `project`.
+fn scaleway_upload(id: &str, account: &str, store: &str, project: &str) -> serde_json::Value {
+    use pigeon_capabilities::instances::data_publisher;
+    let data = format!("{id}-data");
+    json!({"step": "upload_data_worker", "name": data, "artifact": "a",
+        "bucket": data, "database": data, "module": "m", "replaces": true,
+        "publisher": {"account": account, "bucket": data, "store": store,
+            "slot": data_publisher::slot_for(id, &"c".repeat(64)),
+            "generation": "1", "fingerprint": "c".repeat(64)},
+        "scaleway_compute": {"account": account, "store": store, "pins": [
+            {"pin": {"project": project, "generation": "e".repeat(24)}, "fingerprint": "f"},
+            {"pin": {"project": project, "generation": "a".repeat(24)}, "fingerprint": "f"}]}})
+}
+
+/// A shared account tenant may run Scaleway ingest on a Scaleway Instance as an independent
+/// connection (docs/plans/shared-tenant-scaleway.md): its own compute slot namespace, keyed to
+/// the instance and the project, even in the same Scaleway project as a sibling; its own staged
+/// source slot; bound only into its own Data Worker. No sibling or incumbent reaches its slots,
+/// in a plan or outside one.
+#[test]
+fn shared_tenant_scaleway_ingest_claims_only_its_own_compute_namespace() {
+    use pigeon_capabilities::ingest::connections;
+    use pigeon_capabilities::instances::{
+        data_plan, data_publisher,
+        tenancy::{
+            Kind, Resource, STORE, overlaps, profile_problem, resources, scaleway_compute_prefix,
+        },
+    };
+
+    let account = "4".repeat(32);
+    let store = "5".repeat(32);
+    let dawn = scaleway_tenant("dawn", &account, SCW_PROJECT);
+    // The same Scaleway project, but a separate connection.
+    let june = scaleway_tenant("june", &account, SCW_PROJECT);
+    assert_eq!(profile_problem(&dawn), None);
+    assert_eq!(profile_problem(&june), None);
+    let rules = pigeon_capabilities::instances::record::Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    assert_eq!(
+        pigeon_capabilities::instances::record::validate(
+            &dawn,
+            std::slice::from_ref(&june),
+            &rules
+        ),
+        Vec::<String>::new()
+    );
+
+    // Exact claims: the Data names, the audit bucket, the store, the staged source slot, the
+    // publisher namespace and the Scaleway compute namespace for (dawn, project).
+    let source = connections::owned_bindings(&dawn).unwrap().remove(0).slot;
+    let compute = scaleway_compute_prefix("dawn", SCW_PROJECT).unwrap();
+    let full = scaleway_slot("dawn", SCW_PROJECT, &"0".repeat(24));
+    assert_eq!(compute, full[..full.len() - 24]);
+    assert!(compute.starts_with("SCW_COMPUTE_") && compute.ends_with('_'));
+    assert!(source.starts_with("INGEST_SRC_"));
+    let mut expected = vec![
+        (Kind::Worker, "dawn-data".to_string()),
+        (Kind::Bucket, "dawn-data".into()),
+        (Kind::Bucket, "dawn-jobs-audit".into()),
+        (Kind::Database, "dawn-data".into()),
+        (Kind::SecretsStore, STORE.into()),
+        (Kind::Secret, source.clone()),
+        (Kind::SecretPrefix, data_publisher::slot_prefix("dawn")),
+        (Kind::SecretPrefix, compute.clone()),
+    ];
+    expected.sort();
+    let claimed: Vec<(Kind, String)> = resources(&dawn)
+        .into_iter()
+        .map(|r| (r.kind, r.id))
+        .collect();
+    assert_eq!(claimed, expected);
+    // Two tenants in one project: disjoint namespaces; only the store is common.
+    let june_compute = scaleway_compute_prefix("june", SCW_PROJECT).unwrap();
+    assert_ne!(compute, june_compute);
+    assert!(!compute.starts_with(&june_compute) && !june_compute.starts_with(&compute));
+    let common: Vec<Resource> = resources(&june)
+        .into_iter()
+        .filter(|r| resources(&dawn).iter().any(|mine| overlaps(mine, r)))
+        .collect();
+    assert_eq!(common.len(), 1);
+    assert_eq!(common[0].kind, Kind::SecretsStore);
+    // A second project is a second namespace of its own.
+    let mut two = serde_json::to_value(&dawn).unwrap();
+    two["data"]["ingest"]["connections"]["other"] = json!({"provider": "scaleway",
+        "project": SCW_OTHER_PROJECT, "region": "nl-ams", "bucket": "other-bucket"});
+    let two: Instance = serde_json::from_value(two).unwrap();
+    assert_eq!(profile_problem(&two), None);
+    let other = scaleway_compute_prefix("dawn", SCW_OTHER_PROJECT).unwrap();
+    assert!(resources(&two).contains(&Resource {
+        kind: Kind::SecretPrefix,
+        id: other.clone()
+    }));
+    assert_ne!(other, compute);
+
+    let (noisy, mut group) = ingest_incumbent(&account);
+    group.admit("dawn", group.revision).unwrap();
+    group.admit("june", group.revision).unwrap();
+
+    // The whole plan the planner makes for it passes: the store, bucket, D1, migrations and
+    // the Data Worker binding its staged source slot and Scaleway compute registry.
+    let registry: pigeon_capabilities::ingest::scaleway_compute::Registry = serde_json::from_value(
+        scaleway_upload("dawn", &account, &store, SCW_PROJECT)["scaleway_compute"].clone(),
+    )
+    .unwrap();
+    let seen = data_plan::SeenData {
+        artifact: Some("artifact".into()),
+        scaleway_compute: Some(registry),
+        source_slots: vec![source.clone()],
+        ..data_plan::SeenData::default()
+    };
+    let parts = data_plan::data_parts(&dawn, &seen, &Ledger::default(), None);
+    let mut planned = vec![data_step(
+        json!({"step": "create_secrets_store", "name": "pigeon"}),
+    )];
+    planned.extend(parts.store.iter().cloned());
+    planned.extend(parts.rest.iter().cloned());
+    assert!(!planned.iter().any(Step::stops), "{planned:?}");
+    assert!(planned.iter().any(|step| matches!(
+        step,
+        Step::UploadDataWorker {
+            scaleway_compute: Some(_),
+            ..
+        }
+    )));
+    let proof = group.prepare(&dawn, &planned).unwrap();
+    assert_eq!(proof.resources, resources(&dawn));
+
+    // With its publisher too; then reserved, and the store recorded.
+    let upload = scaleway_upload("dawn", &account, &store, SCW_PROJECT);
+    let proof = group.prepare(&dawn, &[data_step(upload.clone())]).unwrap();
+    group.reserve(&dawn, &proof, "dawn-apply").unwrap();
+    assert!(group.record_store("dawn", "dawn-apply", &store));
+    assert!(group.finish("dawn-apply"));
+    let june_upload = scaleway_upload("june", &account, &store, SCW_PROJECT);
+    let june_proof = group.prepare(&june, &[data_step(june_upload)]).unwrap();
+    group.reserve(&june, &june_proof, "june-apply").unwrap();
+    assert!(group.finish("june-apply"));
+    assert!(
+        resources(&dawn)
+            .iter()
+            .filter(|r| r.kind != Kind::SecretsStore)
+            .all(|r| group.owner(r).is_some_and(|c| c.owner == "dawn"))
+    );
+
+    // Crafted uploads: another account or store, a project it does not connect, a Container.
+    for (path, field) in [
+        ("/scaleway_compute/account", json!("b".repeat(32))),
+        ("/scaleway_compute/store", json!("6".repeat(32))),
+        ("/scaleway_compute/store", json!("not-a-store")),
+        (
+            "/scaleway_compute/pins/0/pin/project",
+            json!(SCW_OTHER_PROJECT),
+        ),
+        (
+            "/ingest_runtime",
+            json!({"image": format!(
+                "registry.cloudflare.com/{account}/pigeon-ingest-runner@sha256:{}",
+                "b".repeat(64)), "revision": "c".repeat(40)}),
+        ),
+    ] {
+        let crafted = with_field(upload.clone(), path, field);
+        assert!(group.prepare(&dawn, &[crafted]).is_err(), "{path}");
+    }
+
+    // Outside a plan (store, register, activate): only its own namespace.
+    let generation = "b".repeat(24);
+    let slot = |instance: &str, project: &str| scaleway_slot(instance, project, &generation);
+    assert!(group.permits_secret(&dawn, &slot("dawn", SCW_PROJECT)));
+    assert!(!group.permits_secret(&dawn, &slot("june", SCW_PROJECT)));
+    assert!(!group.permits_secret(&june, &slot("dawn", SCW_PROJECT)));
+    assert!(!group.permits_secret(&dawn, &slot("dawn", SCW_OTHER_PROJECT)));
+    assert!(!group.permits_secret(&dawn, &slot("noisy", SCW_PROJECT)));
+    assert!(!group.permits_secret(&june, &source));
+    // The incumbent keeps a slot of its own and never reaches a tenant's.
+    assert!(group.permits_secret(&noisy, &slot("noisy", SCW_PROJECT)));
+    assert!(!group.permits_secret(&noisy, &slot("dawn", SCW_PROJECT)));
+    assert!(!group.permits_secret(&noisy, &source));
+}
+
+/// A tenant's Scaleway ingest stays on the Scaleway Instance
+/// (docs/plans/shared-tenant-scaleway.md): `host: "cloudflare"` and any Container runtime are
+/// refused for it, while a dedicated instance keeps both hosts and claims nothing in an account
+/// inventory.
+#[test]
+fn shared_tenant_scaleway_keeps_to_the_instance_host() {
+    use pigeon_capabilities::ingest::scaleway_source::{RunHost, record_host};
+    use pigeon_capabilities::instances::tenancy::{Group, profile_problem, resources};
+
+    let account = "4".repeat(32);
+    let dawn = scaleway_tenant("dawn", &account, SCW_PROJECT);
+    let scaleway = Some("scaleway");
+    assert_eq!(
+        record_host(&dawn, scaleway, &json!({})),
+        Ok(RunHost::Instance)
+    );
+    assert_eq!(
+        record_host(&dawn, scaleway, &json!({"host": "scaleway"})),
+        Ok(RunHost::Instance)
+    );
+    assert!(
+        record_host(&dawn, scaleway, &json!({"host": "cloudflare"}))
+            .unwrap_err()
+            .contains("Scaleway Instance only")
+    );
+
+    // A Container runtime on any connection is refused for a tenant.
+    let mut runtime = serde_json::to_value(&dawn).unwrap();
+    runtime["data"]["ingest"]["connections"]["b2"] = json!({
+        "provider": "backblaze", "name": "b2", "region": "ca-east-006", "bucket": "b2-source",
+        "runtime": {"image": format!(
+            "registry.cloudflare.com/{account}/pigeon-ingest-runner@sha256:{}", "b".repeat(64)),
+            "revision": "c".repeat(40)}});
+    let runtime: Instance = serde_json::from_value(runtime).unwrap();
+    assert!(profile_problem(&runtime).is_some());
+
+    // Dedicated: unchanged, both hosts, no claims, not a tenant.
+    let mut dedicated = serde_json::to_value(&dawn).unwrap();
+    dedicated["shared_sites"] = json!(false);
+    let dedicated: Instance = serde_json::from_value(dedicated).unwrap();
+    assert_eq!(profile_problem(&dedicated), None);
+    assert!(resources(&dedicated).is_empty());
+    assert_eq!(
+        record_host(&dedicated, scaleway, &json!({"host": "cloudflare"})),
+        Ok(RunHost::Container)
+    );
+    assert!(Group::new(account).prepare(&dedicated, &[]).is_err());
 }

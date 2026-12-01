@@ -1716,6 +1716,18 @@ impl Directory {
                 {
                     return Ok(json!(false));
                 }
+                // In a shared account, only a slot of this instance's own namespace
+                // (docs/plans/shared-tenant-scaleway.md).
+                let group = self.linked_group(account, t)?;
+                let slot = pin.binding(instance).unwrap_or_default();
+                if (record.shared_sites || group.is_some())
+                    && !group.is_some_and(|group| {
+                        group.permits_secret(&record, &slot)
+                            && group.store_id().is_none_or(|id| id == store)
+                    })
+                {
+                    return Ok(json!(false));
+                }
                 let key = compute::registry_key(instance);
                 let mut registry = self
                     .setting_value(&key, t)?

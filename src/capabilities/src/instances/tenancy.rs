@@ -49,7 +49,7 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
     {
         return Some(
             "A shared account tenant permits Sites, a Data store in its own Worker, MCP \
-             Federation, Jobs and DigitalOcean ingest only.",
+             Federation, Jobs and DigitalOcean or Scaleway ingest only.",
         );
     }
     if let Some(reason) = data_problem(record) {
@@ -124,8 +124,10 @@ fn data_problem(record: &Instance) -> Option<&'static str> {
 }
 
 /// Jobs, the Cloud Gateway, DigitalOcean and Data ingest for a shared account tenant
-/// (docs/plans/shared-tenant-ingest.md): each inline, Jobs with its own default audit bucket,
-/// and ingest only from DigitalOcean Spaces into its own Data store.
+/// (docs/plans/shared-tenant-ingest.md, docs/plans/shared-tenant-scaleway.md): each inline, Jobs
+/// with its own default audit bucket, and ingest only through named DigitalOcean Spaces or
+/// Scaleway Object Storage connections into its own Data store: never the single-source
+/// `scaleway` or `backblaze` fields, nor a Container runtime (`data_problem`).
 fn ingest_problem(record: &Instance) -> Option<&'static str> {
     use crate::catalogue::Placement;
     let apart = [
@@ -160,6 +162,7 @@ fn ingest_problem(record: &Instance) -> Option<&'static str> {
             !matches!(
                 binding,
                 crate::ingest::connections::Binding::DigitalOcean(_)
+                    | crate::ingest::connections::Binding::Scaleway(_)
             )
         })
         || ingest
@@ -169,8 +172,8 @@ fn ingest_problem(record: &Instance) -> Option<&'static str> {
         || crate::ingest::connections::owned_bindings(record).is_err()
     {
         return Some(
-            "A shared account tenant ingests only from DigitalOcean Spaces into its own Data \
-             store.",
+            "A shared account tenant ingests only from DigitalOcean Spaces or Scaleway Object \
+             Storage connections into its own Data store.",
         );
     }
     None
@@ -211,10 +214,37 @@ pub fn compute_prefix(instance: &str, team: &str) -> Option<String> {
     Some(slot[..slot.len() - 24].to_string())
 }
 
+/// The namespace of `instance`'s Scaleway compute slots for `project`
+/// (`SCW_COMPUTE_<scope>_`, the scope keyed to the instance and the project), if the project is
+/// valid (docs/plans/shared-tenant-scaleway.md).
+pub fn scaleway_compute_prefix(instance: &str, project: &str) -> Option<String> {
+    let probe = pigeon_ingest::scaleway::ComputePin {
+        project: project.into(),
+        generation: "0".repeat(24),
+    };
+    let slot = probe.binding(instance)?;
+    Some(slot[..slot.len() - 24].to_string())
+}
+
+/// The Scaleway projects of `record`'s named Scaleway connections, each once.
+fn scaleway_projects(record: &Instance) -> BTreeSet<&str> {
+    record
+        .capabilities
+        .get(crate::ingest::NAME)
+        .into_iter()
+        .flat_map(|settings| settings.connections.values())
+        .filter_map(|binding| match binding {
+            crate::ingest::connections::Binding::Scaleway(source) => Some(source.project.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The Secrets Store names a tenant's record needs: its minted publisher's slot namespace, its
-/// DigitalOcean compute slot namespace, each staged Spaces source slot, and, with any of them,
-/// the account's one store (owned by the account, [`SHARED`]). Each slot name is derived from
-/// the instance id, so no two instances' names can be the same.
+/// DigitalOcean compute slot namespace, a Scaleway compute slot namespace for each Scaleway
+/// project it connects, each staged source slot (Spaces or Scaleway), and, with any of them, the
+/// account's one store (owned by the account, [`SHARED`]). Each slot name is derived from the
+/// instance id, so no two instances' names can be the same.
 pub fn secret_resources(record: &Instance) -> Vec<Resource> {
     let mut out = Vec::new();
     if !record.shared_sites || !crate::data_store::enabled(record) {
@@ -230,6 +260,11 @@ pub fn secret_resources(record: &Instance) -> Vec<Resource> {
         crate::digitalocean::team(record).and_then(|team| compute_prefix(&record.id, team))
     {
         out.push(Resource::new(Kind::SecretPrefix, &prefix));
+    }
+    for project in scaleway_projects(record) {
+        if let Some(prefix) = scaleway_compute_prefix(&record.id, project) {
+            out.push(Resource::new(Kind::SecretPrefix, &prefix));
+        }
     }
     for source in crate::ingest::connections::owned_bindings(record).unwrap_or_default() {
         out.push(Resource::new(Kind::Secret, &source.slot));
@@ -776,9 +811,13 @@ impl Group {
             Step::UploadDataWorker {
                 publisher,
                 digitalocean_compute,
+                scaleway_compute,
                 ..
             } if publisher.as_ref().is_some_and(|p| !store_ok(&p.store))
                 || digitalocean_compute
+                    .as_ref()
+                    .is_some_and(|c| !store_ok(&c.store))
+                || scaleway_compute
                     .as_ref()
                     .is_some_and(|c| !store_ok(&c.store)) =>
             {
@@ -1046,9 +1085,18 @@ fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
         Step::UploadDataWorker {
             publisher,
             digitalocean_compute,
+            scaleway_compute,
             ..
         } => {
             let mut slots: Vec<String> = publisher.iter().map(|p| p.slot.clone()).collect();
+            if let Some(compute) = scaleway_compute {
+                slots.extend(
+                    compute
+                        .pins
+                        .iter()
+                        .filter_map(|entry| entry.pin.binding(&record.id)),
+                );
+            }
             if let Some(compute) = digitalocean_compute {
                 slots.extend(
                     compute
@@ -1133,7 +1181,6 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                 && !*mail_import
                 && mail_import_audit.is_none()
                 && ingest_runtime.is_none()
-                && scaleway_compute.is_none()
                 // A publisher only for its own bucket, in its own slot namespace.
                 && publisher.as_ref().is_none_or(|p| {
                     p.account == proof.account_id
@@ -1143,6 +1190,15 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                 })
                 // Compute slots only in its own namespaces, in this account.
                 && digitalocean_compute.as_ref().is_none_or(|c| {
+                    c.account == proof.account_id
+                        && cloudflare_id(&c.store)
+                        && c.pins.iter().all(|entry| {
+                            entry.pin.binding(&proof.instance).is_some_and(|slot| {
+                                proof.resources.iter().any(|r| covers(r, &slot))
+                            })
+                        })
+                })
+                && scaleway_compute.as_ref().is_none_or(|c| {
                     c.account == proof.account_id
                         && cloudflare_id(&c.store)
                         && c.pins.iter().all(|entry| {
