@@ -816,6 +816,7 @@ pub const PLAN_TOOLS: &[&str] = &[
     "observability_monitors_apply",
     "data_ingest_start",
     "cloud_apply",
+    pigeon_ingest::archive_delete::APPLY_TOOL,
 ];
 
 /// Tools renamed outright (docs/plans/record-reshape.md, docs/plans/data-ingest-names.md), old
@@ -934,6 +935,16 @@ pub fn follow_up(r: &Record) -> std::result::Result<Option<FollowUp>, String> {
                 }))
             }
             crate::ingest::KIND => plan("data_ingest_start"),
+            pigeon_ingest::archive_delete::KIND => {
+                let instance = r.payload["instance"]
+                    .as_str()
+                    .ok_or("the archive deletion plan does not name an instance")?;
+                Ok(Some(FollowUp {
+                    tool: pigeon_ingest::archive_delete::APPLY_TOOL.into(),
+                    args: json!({ "plan": r.id }),
+                    scope: Some(instance.into()),
+                }))
+            }
             "cloud_change" => plan("cloud_apply"),
             _ => Ok(None),
         },
@@ -987,7 +998,9 @@ pub fn recall_answer(
     if o.tool != tool {
         return None;
     }
-    if o.status == approval::RunStatus::Failed && tool == "instance_retire_apply" {
+    if o.status == approval::RunStatus::Failed
+        && (tool == "instance_retire_apply" || tool == pigeon_ingest::archive_delete::APPLY_TOOL)
+    {
         return None;
     }
     approval::recall(r, caller_id)

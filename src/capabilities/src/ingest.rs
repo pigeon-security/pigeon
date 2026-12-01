@@ -25,7 +25,7 @@ pub mod throughput;
 
 pub const NAME: &str = "data-ingest";
 pub use declaration::OPTIONS;
-const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
+const DATA_TOOLS: [crate::instances::tools::Registration; 10] = [
     crate::instances::tools::Registration {
         name: connections::LIST,
         description: None,
@@ -90,11 +90,13 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 8] = [
         description: Some("Stop a run owned by this instance."),
         arguments: &["run"],
     },
+    crate::data_archive_delete::REGISTRATIONS[0],
+    crate::data_archive_delete::REGISTRATIONS[1],
 ];
 
 /// The ingest tools and Jobs' reads, for an instance whose `jobs` capability is off: Jobs ›
 /// Runs is then this capability's (docs/plans/jobs-unified.md).
-const DATA_AND_JOBS: [crate::instances::tools::Registration; 10] = [
+const DATA_AND_JOBS: [crate::instances::tools::Registration; 12] = [
     DATA_TOOLS[0],
     DATA_TOOLS[1],
     DATA_TOOLS[2],
@@ -103,6 +105,8 @@ const DATA_AND_JOBS: [crate::instances::tools::Registration; 10] = [
     DATA_TOOLS[5],
     DATA_TOOLS[6],
     DATA_TOOLS[7],
+    DATA_TOOLS[8],
+    DATA_TOOLS[9],
     crate::jobs::TOOLS[0],
     crate::jobs::TOOLS[1],
 ];
@@ -1856,7 +1860,7 @@ impl Capability for Ingest {
         let instance =
             json!({ "type": "string", "description": "The instance, such as `willowgraysen`." });
         let run = json!({ "type": "string", "description": "A run id from data_ingest_plan or data_ingest_status." });
-        vec![
+        let mut tools = vec![
             tool(
                 connections::LIST,
                 "List this instance's approved bucket connections and credential state.",
@@ -1959,7 +1963,9 @@ impl Capability for Ingest {
                 json!({ "instance": instance, "id": { "type": "string", "description": "The job's id from jobs_list." } }),
                 &["instance", "id"],
             ),
-        ]
+        ];
+        tools.extend(crate::data_archive_delete::tools());
+        tools
     }
 
     fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
@@ -2043,6 +2049,12 @@ impl Capability for Ingest {
                 "data_ingest_status" => self.status(cx, args).await,
                 "data_ingest_report" => self.report(cx, args).await,
                 "data_ingest_stop" => self.stop(cx, args).await,
+                pigeon_ingest::archive_delete::PLAN_TOOL => {
+                    crate::data_archive_delete::plan(cx, args).await
+                }
+                pigeon_ingest::archive_delete::APPLY_TOOL => {
+                    crate::data_archive_delete::apply(cx, args).await
+                }
                 crate::jobs::LIST => crate::jobs::list(self, cx.env, args).await,
                 crate::jobs::GET => crate::jobs::get(self, cx.env, args).await,
                 other => Err(unknown(other)),

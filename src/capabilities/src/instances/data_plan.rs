@@ -453,7 +453,9 @@ pub fn data_parts(
             !crate::data_store::inline(instance)
                 || !matches!(
                     m.id,
-                    pigeon_ingest::browse::MIGRATION | pigeon_ingest::browse_run::MIGRATION
+                    pigeon_ingest::browse::MIGRATION
+                        | pigeon_ingest::browse_run::MIGRATION
+                        | pigeon_ingest::archive_delete::MIGRATION
                 )
         })
         .map(|m| m.id.to_string())

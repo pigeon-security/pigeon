@@ -270,6 +270,10 @@ CREATE INDEX IF NOT EXISTS deliveries_outcome ON email_deliveries (outcome, at)"
         id: crate::browse_run::MIGRATION,
         sql: crate::browse_run::SCHEMA,
     },
+    Migration {
+        id: crate::archive_delete::MIGRATION,
+        sql: crate::archive_delete::SCHEMA,
+    },
 ];
 
 /// The migration that makes ingest.md 13.4's dedupe index in the lite store, its tables prefixed

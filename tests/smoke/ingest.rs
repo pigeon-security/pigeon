@@ -6454,3 +6454,647 @@ fn data_browse_migration_does_not_build_indexes_over_legacy_rows() {
             .any(|row| row["detail"].as_str().unwrap().contains("TEMP B-TREE"))
     );
 }
+
+// ---- deleting archives a run proved redundant (docs/plans/data-delete-archives.md) ----
+
+/// The lite store's D1 with every migration applied, in memory, and the instance's bucket as a
+/// map of key to size and `sha256` metadata; deletes can be made to fail, as an interruption.
+struct ArchiveStore {
+    db: rusqlite::Connection,
+    objs: std::cell::RefCell<HashMap<String, (u64, Option<String>)>>,
+    failing_deletes: std::cell::Cell<u32>,
+}
+
+impl ArchiveStore {
+    fn new() -> Self {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute(pigeon_ingest::datastore::MIGRATIONS_TABLE, [])
+            .unwrap();
+        for m in pigeon_ingest::datastore::MIGRATIONS {
+            for s in pigeon_ingest::datastore::migration_statements(m, "now") {
+                sql_run(&db, &s);
+            }
+        }
+        Self {
+            db,
+            objs: Default::default(),
+            failing_deletes: Default::default(),
+        }
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        sql_count(&self.db, sql)
+    }
+
+    /// Applies one manifest part as the Data Worker's `index_part` does: the index, the fence,
+    /// then the evidence projection of a run that does not keep archives.
+    fn index(&self, job: &JobSpec, seq: u64, lines: &[ManifestLine]) {
+        let key = pigeon_ingest::manifest::part_key(&job.run, seq);
+        let mut statements = pigeon_ingest::index::apply_part(&key, lines, job.dry_run, 5);
+        statements.push(pigeon_ingest::archive_delete::fence());
+        if pigeon_ingest::archive_delete::projects(job) {
+            statements.extend(pigeon_ingest::archive_delete::project_part(
+                &job.run, seq, lines, 0,
+            ));
+        }
+        for s in statements {
+            sql_run(&self.db, &s);
+        }
+    }
+}
+
+impl pigeon_ingest::archive_delete::Store for ArchiveStore {
+    async fn rows(
+        &self,
+        s: &pigeon_ingest::index::Statement,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        Ok(sql_rows(&self.db, s))
+    }
+    async fn batch(&self, s: Vec<pigeon_ingest::index::Statement>) -> Result<(), String> {
+        self.db.execute_batch("BEGIN").unwrap();
+        for st in &s {
+            if let Err(e) = self
+                .db
+                .execute(&st.sql, rusqlite::params_from_iter(sql_params(st)))
+            {
+                self.db.execute_batch("ROLLBACK").unwrap();
+                return Err(e.to_string());
+            }
+        }
+        self.db.execute_batch("COMMIT").unwrap();
+        Ok(())
+    }
+    async fn head(&self, key: &str) -> Result<Option<(u64, Option<String>)>, String> {
+        Ok(self.objs.borrow().get(key).cloned())
+    }
+    async fn delete(&self, key: &str) -> Result<(), String> {
+        if self.failing_deletes.get() > 0 {
+            self.failing_deletes.set(self.failing_deletes.get() - 1);
+            return Err("interrupted".into());
+        }
+        self.objs.borrow_mut().remove(key);
+        Ok(())
+    }
+}
+
+fn hash_of(n: u32) -> String {
+    format!("{n:064x}")
+}
+
+/// A manifest line of `key` at member `chain` (under `parent`), as the engine writes them.
+#[allow(clippy::too_many_arguments)]
+fn archive_case_line(
+    key: &str,
+    chain: &[u64],
+    parent: Option<&str>,
+    sha: &str,
+    verdict: Verdict,
+    reason: Reason,
+    archive: bool,
+    extracted: Option<u64>,
+) -> ManifestLine {
+    let origin = pigeon_ingest::manifest::Origin {
+        account: "digitalocean:legacy".into(),
+        bucket: "takeout".into(),
+        key: key.into(),
+        etag: Some("e".into()),
+        listed_size: 1000,
+        modified: None,
+    };
+    ManifestLine {
+        id: pigeon_ingest::manifest::line_id(&origin, chain),
+        member: parent.map(|p| pigeon_ingest::manifest::Member {
+            parent_sha256: p.into(),
+            path: format!("m{}", chain.last().unwrap()),
+            raw_name: format!("m{}", chain.last().unwrap()),
+            index: *chain.last().unwrap(),
+            depth: chain.len() as u32,
+            chain: chain.to_vec(),
+        }),
+        origin,
+        sha256: sha.into(),
+        blake3: format!("b3-{sha}"),
+        size: 1000,
+        mime: if archive {
+            "application/zip"
+        } else {
+            "text/plain"
+        }
+        .into(),
+        kind: if archive {
+            pigeon_ingest::metrics::Kind::Archive
+        } else {
+            pigeon_ingest::metrics::Kind::Text
+        },
+        norm_name: key.into(),
+        simhash: None,
+        verdict,
+        reason,
+        flags: Vec::new(),
+        hints: Vec::new(),
+        r2_key: matches!(verdict, Verdict::Upload | Verdict::Duplicate).then(|| blob_key(sha)),
+        error: None,
+        at_ms: 10,
+        not_opened: None,
+        transform: Vec::new(),
+        extracted: extracted.map(|n| pigeon_ingest::manifest::Extracted {
+            members: n,
+            member_bytes: n * 1000,
+            reopened: true,
+        }),
+    }
+}
+
+/// An earlier run stored three zips whole (one also at a second path); a run that does not keep
+/// archives re-opened them: `z` with every member held (one a nested zip itself extracted), `y`
+/// with a failed member, and `w` only at its first path. Answers the store and the run's facts.
+fn archive_case() -> (ArchiveStore, pigeon_ingest::archive_delete::RunFacts) {
+    use Reason::*;
+    use Verdict::*;
+    let (z, y, w, nz) = (hash_of(0xa1), hash_of(0xa2), hash_of(0xa3), hash_of(0xc1));
+    let (m1, m2, n1, y2, w1) = (
+        hash_of(0xb1),
+        hash_of(0xb2),
+        hash_of(0xc2),
+        hash_of(0xb4),
+        hash_of(0xb5),
+    );
+    let line = archive_case_line;
+    let store = ArchiveStore::new();
+    let old = job("old", false, 1);
+    store.index(
+        &old,
+        0,
+        &[
+            line("a.zip", &[], None, &z, Upload, New, true, None),
+            line("y.zip", &[], None, &y, Upload, New, true, None),
+            line("w.zip", &[], None, &w, Upload, New, true, None),
+            line(
+                "other/w.zip",
+                &[],
+                None,
+                &w,
+                Duplicate,
+                SeenInRun,
+                true,
+                None,
+            ),
+        ],
+    );
+    let mut re = job("re", false, 1);
+    re.keep_archives = false;
+    store.index(
+        &re,
+        0,
+        &[
+            line("a.zip", &[], None, &z, NotKept, Extracted, true, Some(3)),
+            line("a.zip", &[0], Some(&z), &m1, Upload, New, false, None),
+            line("a.zip", &[1], Some(&z), &m2, Duplicate, InR2, false, None),
+            line(
+                "a.zip",
+                &[2],
+                Some(&z),
+                &nz,
+                NotKept,
+                Extracted,
+                true,
+                Some(1),
+            ),
+            line("a.zip", &[2, 0], Some(&nz), &n1, Upload, New, false, None),
+        ],
+    );
+    let mut failed = line("y.zip", &[0], Some(&y), "", Failed, Error, false, None);
+    failed.r2_key = None;
+    store.index(
+        &re,
+        1,
+        &[
+            line("y.zip", &[], None, &y, NotKept, Extracted, true, Some(2)),
+            failed,
+            line("y.zip", &[1], Some(&y), &y2, Upload, New, false, None),
+            line("w.zip", &[], None, &w, NotKept, Extracted, true, Some(1)),
+            line("w.zip", &[0], Some(&w), &w1, Upload, New, false, None),
+        ],
+    );
+    for sha in [&z, &y, &w, &m1, &m2, &n1, &y2, &w1] {
+        store
+            .objs
+            .borrow_mut()
+            .insert(blob_key(sha), (1000, Some(sha.clone())));
+    }
+    let status: pigeon_ingest::manifest::Status = serde_json::from_value(serde_json::json!({
+        "run": "re", "state": "done", "dry_run": false,
+        "counters": pigeon_ingest::manifest::Counters::default(),
+        "started_ms": 1, "updated_ms": 2, "read_rate": 0.0, "eta_s": null, "last_error": null,
+    }))
+    .unwrap();
+    let report: Report = serde_json::from_value(serde_json::json!({
+        "run": "re", "state": "done", "dry_run": false,
+        "counters": pigeon_ingest::manifest::Counters::default(), "flags": [],
+        "conflicts": [], "failures": [], "not_opened": [], "top_duplicates": [],
+        "started_ms": 1, "finished_ms": 2,
+    }))
+    .unwrap();
+    let facts = pigeon_ingest::archive_delete::RunFacts {
+        instance: "t".into(),
+        run: "re".into(),
+        job: Some(re),
+        status: Some(status),
+        report: Some(report),
+        checkpoint: Some(Checkpoint {
+            seq: 2,
+            ..Checkpoint::default()
+        }),
+        projected: 0,
+        invalid: 0,
+    };
+    let rows = sql_rows(
+        &store.db,
+        &pigeon_ingest::archive_delete::projected_parts("re", 2),
+    );
+    let facts = pigeon_ingest::archive_delete::with_projection(facts, &rows);
+    (store, facts)
+}
+
+fn archive_review(
+    store: &ArchiveStore,
+    facts: &pigeon_ingest::archive_delete::RunFacts,
+    args: pigeon_ingest::archive_delete::Review,
+) -> serde_json::Value {
+    super::core::token_block_on(pigeon_ingest::archive_delete::review(store, facts, &args)).unwrap()
+}
+
+/// A review lists exactly the archive whose every member the run held and that no other
+/// sighting keeps, with its evidence; refuses one with a bad member and one kept at another
+/// path, each with a reason; and refuses the whole run when it is unfinished, failed, keeps
+/// archives, or its evidence is not all projected.
+#[test]
+fn data_archive_delete_review_lists_only_archives_proven_redundant() {
+    use pigeon_ingest::archive_delete::{Review, RunFacts, judge_run};
+    use pigeon_ingest::manifest::RunState;
+    let (store, facts) = archive_case();
+    let (z, y, w) = (hash_of(0xa1), hash_of(0xa2), hash_of(0xa3));
+    let all = |cursor: Option<String>, limit: Option<usize>| Review {
+        run: "re".into(),
+        cursor,
+        limit,
+        ..Review::default()
+    };
+    let only = |list: Vec<String>| Review {
+        run: "re".into(),
+        sha256s: Some(list),
+        ..Review::default()
+    };
+    let answer = archive_review(&store, &facts, all(None, None));
+    assert_eq!(answer["run_refused"], serde_json::Value::Null);
+    let eligible = answer["eligible"].as_array().unwrap();
+    assert_eq!(eligible.len(), 1, "{answer}");
+    assert_eq!(eligible[0]["sha256"], z.as_str());
+    let evidence = &eligible[0]["evidence"];
+    assert_eq!(evidence["members"], 3);
+    assert_eq!(evidence["member_bytes"], 3000);
+    assert_eq!(evidence["reopened"], true);
+    assert_eq!(evidence["parts"], 2);
+    assert_eq!(evidence["nested"], serde_json::json!([hash_of(0xc1)]));
+    assert_eq!(evidence["sightings"].as_array().unwrap().len(), 1);
+    let refused: BTreeMap<String, String> = answer["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["sha256"].as_str().unwrap().to_string(),
+                r["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(refused[&y], "member_not_held");
+    assert_eq!(refused[&w], "referenced_elsewhere");
+    // Paging: one at a time, the cursor carries on, the same evidence comes back.
+    let first = archive_review(&store, &facts, all(None, Some(1)));
+    assert_eq!(first["next_cursor"], z.as_str());
+    assert_eq!(
+        first["eligible"][0]["evidence_digest"],
+        eligible[0]["evidence_digest"]
+    );
+    let rest = archive_review(&store, &facts, all(Some(z.clone()), Some(5)));
+    assert_eq!(rest["eligible"].as_array().unwrap().len(), 0);
+    assert_eq!(rest["refused"].as_array().unwrap().len(), 2);
+    assert_eq!(rest["next_cursor"], serde_json::Value::Null);
+    // A member blob and an unknown blob are refused, each with its reason.
+    let named = archive_review(&store, &facts, only(vec![hash_of(0xb1), hash_of(0xff)]));
+    let reasons: Vec<&str> = named["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons, ["not_archive", "not_stored"]);
+    // A nested archive's lost member makes its outer archive unproven.
+    let (bad_store, bad_facts) = archive_case();
+    sql_run(
+        &bad_store.db,
+        &pigeon_ingest::index::Statement {
+            sql: "UPDATE archive_delete_members SET class = 0 WHERE parent_sha256 = ?".into(),
+            params: vec![serde_json::json!(hash_of(0xc1))],
+        },
+    );
+    let nested = archive_review(&bad_store, &bad_facts, only(vec![z.clone()]));
+    assert_eq!(nested["refused"][0]["reason"], "nested_unproven");
+    // So does a missing member line.
+    sql_run(
+        &bad_store.db,
+        &pigeon_ingest::index::Statement {
+            sql: "DELETE FROM archive_delete_members WHERE parent_sha256 = ?".into(),
+            params: vec![serde_json::json!(z)],
+        },
+    );
+    let missing = archive_review(&bad_store, &bad_facts, only(vec![z.clone()]));
+    assert_eq!(missing["refused"][0]["reason"], "members_missing");
+
+    // The run itself: unfinished, failed, keeping archives, partly projected, a dry run.
+    let refusal = |f: &RunFacts| judge_run(f).unwrap_err().reason;
+    let mut f = facts.clone();
+    f.status.as_mut().unwrap().state = RunState::Running;
+    assert_eq!(refusal(&f), "not_finished");
+    let unfinished = archive_review(&store, &f, all(None, None));
+    assert_eq!(unfinished["run_refused"]["reason"], "not_finished");
+    assert_eq!(unfinished["eligible"].as_array().unwrap().len(), 0);
+    f.status.as_mut().unwrap().state = RunState::Failed;
+    assert_eq!(refusal(&f), "not_succeeded");
+    let mut f = facts.clone();
+    f.report = None;
+    assert_eq!(refusal(&f), "not_finished");
+    let mut f = facts.clone();
+    f.job.as_mut().unwrap().keep_archives = true;
+    assert_eq!(refusal(&f), "keeps_archives");
+    let mut f = facts.clone();
+    f.job.as_mut().unwrap().dry_run = true;
+    assert_eq!(refusal(&f), "dry_run");
+    let mut f = facts.clone();
+    f.checkpoint.as_mut().unwrap().seq = 3;
+    assert_eq!(refusal(&f), "evidence_incomplete");
+    let mut f = facts.clone();
+    f.instance = "other".into();
+    assert_eq!(refusal(&f), "run_not_found");
+}
+
+/// The owner approves the exact list and evidence digests; the apply re-checks them, refuses a
+/// changed digest, deletes the object and its index row and keeps everything else; one stopped
+/// by an interrupted delete is fenced from re-indexing, then resumes; running it again changes
+/// nothing.
+#[test]
+fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
+    use super::core::token_block_on as block;
+    use pigeon_capabilities::approvals;
+    use pigeon_capabilities::data_archive_delete::{digest, summary_lines};
+    use pigeon_core::approval::{self, Kind};
+    use pigeon_ingest::archive_delete::{
+        APPLY_TOOL, Apply, Item, KIND, PLAN_TOOL, Review, apply, approval_payload, payload_items,
+    };
+    let (store, facts) = archive_case();
+    let z = hash_of(0xa1);
+    let only_z = || Review {
+        run: "re".into(),
+        sha256s: Some(vec![z.clone()]),
+        ..Review::default()
+    };
+    let reviewed = archive_review(&store, &facts, only_z());
+    let e = &reviewed["eligible"][0];
+    let item = Item {
+        sha256: z.clone(),
+        size: e["size"].as_u64().unwrap(),
+        evidence_digest: e["evidence_digest"].as_str().unwrap().into(),
+    };
+
+    // The approval binds the instance, run, list and each evidence digest.
+    let payload = approval_payload("willowgraysen", "re", std::slice::from_ref(&item));
+    let bound = digest("willowgraysen", &payload);
+    assert_eq!(
+        payload_items(&payload),
+        Some(("willowgraysen".into(), "re".into(), vec![item.clone()]))
+    );
+    let other_digest = Item {
+        evidence_digest: hash_of(7),
+        ..item.clone()
+    };
+    let other_blob = Item {
+        sha256: hash_of(0xa3),
+        ..item.clone()
+    };
+    for changed in [
+        approval_payload("willowgraysen", "re", std::slice::from_ref(&other_digest)),
+        approval_payload("willowgraysen", "re", &[item.clone(), other_blob.clone()]),
+        approval_payload("willowgraysen", "re2", std::slice::from_ref(&item)),
+    ] {
+        assert_ne!(digest("willowgraysen", &changed), bound);
+    }
+    assert_ne!(digest("noisypigeon", &payload), bound);
+    // A repeated or unsorted list is no plan.
+    assert_eq!(
+        payload_items(&approval_payload("w", "re", &[item.clone(), item.clone()])),
+        None
+    );
+    assert_eq!(
+        payload_items(&approval_payload(
+            "w",
+            "re",
+            &[other_blob.clone(), item.clone()]
+        )),
+        None
+    );
+    let lines = summary_lines(
+        "willowgraysen",
+        "re",
+        std::slice::from_ref(&item),
+        std::slice::from_ref(e),
+    );
+    assert!(lines[0].contains("1 archive blob "), "{lines:?}");
+    assert!(lines[2].contains("3 members"), "{lines:?}");
+    // Once approved, the platform runs the apply tool on this instance.
+    let record = approval::new(
+        "ap1".into(),
+        Kind::named(KIND),
+        "willowgraysen".into(),
+        bound.clone(),
+        serde_json::json!({ "plan": lines }),
+        payload.clone(),
+        "svc".into(),
+        Some("willow".into()),
+        1,
+    );
+    let follow = approvals::follow_up(&record).unwrap().unwrap();
+    assert_eq!(
+        (follow.tool.as_str(), follow.args, follow.scope.as_deref()),
+        (
+            APPLY_TOOL,
+            serde_json::json!({ "plan": "ap1" }),
+            Some("willowgraysen")
+        )
+    );
+    assert!(approvals::PLAN_TOOLS.contains(&APPLY_TOOL));
+    assert!(!approvals::PLAN_TOOLS.contains(&PLAN_TOOL));
+
+    let indexed = |sha: &str| {
+        store.count(&format!(
+            "SELECT count(*) FROM index_blobs WHERE sha256 = '{sha}'"
+        ))
+    };
+    let stored = |sha: &str| store.objs.borrow().contains_key(&blob_key(sha));
+    let outcome = |answer: &serde_json::Value| {
+        answer["outcomes"][0]["outcome"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let plan = |approval: &str, item: &Item| Apply {
+        approval: approval.into(),
+        run: "re".into(),
+        items: vec![item.clone()],
+    };
+
+    // A digest other than the evidence's: refused, nothing changes.
+    let a = block(apply(&store, &facts, &plan("ap0", &other_digest), 20)).unwrap();
+    assert_eq!(outcome(&a), "refused");
+    assert_eq!(a["outcomes"][0]["reason"], "evidence_changed");
+    assert!(stored(&z) && indexed(&z) == 1);
+    // That approval cannot be used again for another list.
+    assert_eq!(
+        block(apply(&store, &facts, &plan("ap0", &item), 21))
+            .unwrap_err()
+            .reason,
+        "changed"
+    );
+
+    // Interrupted at the object's delete: the index row is gone and fenced, the object stays.
+    store.failing_deletes.set(1);
+    assert!(block(apply(&store, &facts, &plan("ap1", &item), 30)).is_err());
+    assert_eq!(indexed(&z), 0);
+    assert!(stored(&z));
+    assert_eq!(
+        store.count("SELECT count(*) FROM archive_deletions WHERE state = 'deleting'"),
+        1
+    );
+    // A part decided before the deletion (the earlier run's, applied again) does not index it.
+    let old_line = || {
+        archive_case_line(
+            "a.zip",
+            &[],
+            None,
+            &z,
+            Verdict::Upload,
+            Reason::New,
+            true,
+            None,
+        )
+    };
+    store.index(&job("old", false, 1), 0, &[old_line()]);
+    assert_eq!(indexed(&z), 0);
+    let during = archive_review(&store, &facts, only_z());
+    assert_eq!(during["refused"][0]["reason"], "deletion_in_progress");
+
+    // Resumed: the object goes and the tombstone closes.
+    let a = block(apply(&store, &facts, &plan("ap1", &item), 40)).unwrap();
+    assert_eq!(outcome(&a), "deleted");
+    assert_eq!(a["deleted_bytes"], 1000);
+    assert!(!stored(&z));
+    assert_eq!(indexed(&z), 0);
+    assert_eq!(
+        store.count(
+            "SELECT count(*) FROM archive_deletions WHERE state = 'deleted' AND finished_ms = 40"
+        ),
+        1
+    );
+    assert_eq!(
+        store.count("SELECT count(*) FROM archive_delete_audit WHERE approval = 'ap1'"),
+        2
+    );
+    // Nothing else went: the members, the other archives, and the sightings (history).
+    for sha in [
+        hash_of(0xb1),
+        hash_of(0xb2),
+        hash_of(0xc2),
+        hash_of(0xa2),
+        hash_of(0xa3),
+    ] {
+        assert!(stored(&sha) && indexed(&sha) == 1, "{sha}");
+    }
+    assert_eq!(
+        store.count(&format!(
+            "SELECT count(*) FROM index_sightings WHERE sha256 = '{z}'"
+        )),
+        1
+    );
+    // Again: nothing changes, and it says so.
+    let again = block(apply(&store, &facts, &plan("ap1", &item), 50)).unwrap();
+    assert_eq!(outcome(&again), "already_deleted");
+    assert_eq!(again["deleted_bytes"], 0);
+    let after = archive_review(&store, &facts, only_z());
+    assert_eq!(after["refused"][0]["reason"], "already_deleted");
+    // A later run that stores it again is indexed again: the fence holds only older lines.
+    let mut later = old_line();
+    later.at_ms = 60;
+    store.index(&job("later", false, 1), 0, &[later]);
+    assert_eq!(indexed(&z), 1);
+}
+
+/// A run that does not keep archives marks each archive it extracted completely with its member
+/// count and bytes (the ingest branch's `extracted`), and the projection holds each such archive
+/// with them and its members, so the reviewer's counts agree with the marker.
+#[test]
+fn data_archive_delete_engine_marks_complete_extractions() {
+    let source = archive_planted(false);
+    let dest = archive_dest();
+    let mut j = archive_job("mark", false, 1);
+    j.keep_archives = false;
+    go(&j, &source, &dest);
+    let lines = dest.lines("mark");
+    let mut marked = 0;
+    for l in &lines {
+        if (l.verdict, l.reason) == (Verdict::NotKept, Reason::Extracted) {
+            let chain = l.member.as_ref().map_or(&[][..], |m| m.chain.as_slice());
+            let members: Vec<&ManifestLine> = lines
+                .iter()
+                .filter(|m| {
+                    m.origin.key == l.origin.key
+                        && m.member.as_ref().is_some_and(|mm| {
+                            mm.parent_sha256 == l.sha256
+                                && mm.chain.len() == chain.len() + 1
+                                && mm.chain.starts_with(chain)
+                        })
+                })
+                .collect();
+            let marker = l
+                .extracted
+                .as_ref()
+                .expect("an extracted line has its marker");
+            assert_eq!(marker.members, members.len() as u64, "{}", l.norm_name);
+            assert_eq!(
+                marker.member_bytes,
+                members.iter().map(|m| m.size).sum::<u64>(),
+                "{}",
+                l.norm_name
+            );
+            marked += 1;
+        } else {
+            assert_eq!(l.extracted, None, "{}", l.norm_name);
+        }
+    }
+    assert!(marked >= 2, "{marked}");
+    let store = ArchiveStore::new();
+    for (seq, key) in dest.part_keys("mark").iter().enumerate() {
+        let text = String::from_utf8(dest.get(key).unwrap()).unwrap();
+        let part: Vec<ManifestLine> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        store.index(&j, seq as u64, &part);
+    }
+    assert_eq!(
+        store.count(
+            "SELECT count(*) FROM archive_delete_archives \
+             WHERE verdict = 'not_kept' AND reason = 'extracted' AND members > 0"
+        ),
+        marked
+    );
+}
