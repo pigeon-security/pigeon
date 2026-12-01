@@ -709,7 +709,7 @@ async fn probe(env: &Env, record: &Instance, binding: &Binding, keys: &s3::Keys)
         .await
         .map_err(|_| super::bad("The provider could not be reached."))?;
     if status != 200 {
-        return Err(super::bad(&format!(
+        return Err(super::bad(format!(
             "The provider did not allow a read of the approved bucket prefix ({}).",
             provider_refusal(status, &body)
         )));
