@@ -61,7 +61,7 @@ workspace crate the Worker crate pulls in, directly or not.
 - Tests: only `tests/smoke.rs` and its area modules in `tests/smoke/`. A test name starts
   with its Worker's name. Never add a test elsewhere.
   Modules:
-  `accounts`, `ai_agents`, `apple`, `ci`, `cloud`, `console`, `core`, `federation`, `ingest`, `ingest_reopen`, `ingest_source_retry`, `ingest_spool`, `ingest_stall`, `instances`, `jobs_audit`, `land`, `models`, `observability`, `options`, `policy`, `producers`, `proxy`, `settings`, `sites`, `tenancy`, `tenancy_evidence`, `timeline`
+  `accounts`, `ai_agents`, `apple`, `cards`, `ci`, `cloud`, `console`, `core`, `federation`, `ingest`, `ingest_reopen`, `ingest_source_retry`, `ingest_spool`, `ingest_stall`, `instances`, `jobs_audit`, `land`, `models`, `observability`, `options`, `policy`, `producers`, `proxy`, `settings`, `sites`, `tenancy`, `tenancy_evidence`, `timeline`
 - CI: `.pigeon/ci.toml` defines the jobs, `ci/runner` holds their scripts. Jobs:
   `smoke`, `smoke-fail`, `test`, `allowlist`, `deploy`, `sleep`, `deploy-sites`, `deploy-model-gateway`, `deploy-cloud-gateway`, `deploy-ci-gateway`, `deploy-proxy`, `deploy-ai-agents`, `ios-check`, `ios-release`, `data-worker-build`
   Run the gate with `sh ci/runner/test.sh`.

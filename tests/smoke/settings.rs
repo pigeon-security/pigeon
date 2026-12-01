@@ -489,6 +489,7 @@ fn settings_view_names_only_listed_reads_and_writes() {
         "console_manifest",
         "instances_list",
         "app_area_plan",
+        "app_linked_details",
         "app_email_forward_plan",
         "app_site_footer",
         "capabilities_options",
@@ -519,9 +520,14 @@ fn settings_view_names_only_listed_reads_and_writes() {
         );
         assert!(read_keys(name).is_some(), "{name} is not on /app/op");
     }
+    // The sheet makes no write itself (docs/plans/console-approvals-home.md, A8): every action
+    // it names is one it proposes as a card on Home.
     for (at, _) in js.match_indices("action: \"") {
         let name = js[at + 9..].split('"').next().unwrap();
-        assert_eq!(name, "instance-put", "settings.js writes {name}");
+        assert!(
+            ["instance-put", "linked-relink"].contains(&name),
+            "settings.js proposes {name}"
+        );
     }
     for banned in [
         "innerHTML",
