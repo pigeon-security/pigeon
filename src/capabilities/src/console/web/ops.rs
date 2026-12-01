@@ -48,6 +48,9 @@ pub const READS: &[(&str, &[&str])] = &[
     // person.
     ("app_inbox", &["instance"]),
     ("approvals_list", &[]),
+    // Approval cards (docs/plans/console-approvals-home.md): the open ones, and those ended in
+    // the last day, that the person may see; of one space when given.
+    (APP_CARDS, &["space"]),
     ("land_list", &["limit", "state", "since"]),
     ("ai_agents_inbox", &["since", "brief", "report", "fields"]),
     // Instances: the list, a record's overview, its link, its capabilities.
@@ -165,6 +168,9 @@ pub const READS: &[(&str, &[&str])] = &[
     (LAND_APPROVAL, &[]),
 ];
 
+/// The console's read of approval cards: `[cards::View]`.
+pub const APP_CARDS: &str = "app_cards";
+
 /// The console's read of the landing-approval setting.
 pub const LAND_APPROVAL: &str = "app_land_approval";
 
@@ -213,7 +219,7 @@ pub fn inbox_for(mut listing: Value, instance: &str, home: bool) -> Value {
         .into_iter()
         .any(|i| i.as_str() == Some(instance))
     };
-    for list in ["calls", "drafts", "plans", "other", "recent"] {
+    for list in ["calls", "drafts", "plans", "other", "recent", "cards"] {
         if let Some(items) = listing[list].as_array_mut() {
             items.retain(of);
         }
@@ -231,6 +237,8 @@ pub fn app_read_instance<'a>(name: &str, args: &'a Value) -> Option<Option<&'a s
     let instance = args["instance"].as_str().filter(|id| !id.is_empty());
     match name {
         "app_inbox" if instance.is_none() => None,
+        // Each card is read by its own space's role.
+        APP_CARDS => None,
         n if n.starts_with("app_") => Some(instance),
         _ => None,
     }
@@ -507,6 +515,7 @@ pub(super) async fn serve(
                 crate::jobs_audit::setup_plan(cx.env, host, &record).await
             }
             "app_inbox" => inbox(&person_cx, args).await,
+            APP_CARDS => crate::cards::app_cards(cx.env, &caller.user, args).await,
             "app_proxy_tokens" => proxy_tokens(&person_cx).await,
             "app_people" => people(&person_cx, &caller.user.id).await,
             "app_site_hosts" => site_access::site_hosts(host, cx.env, args).await,

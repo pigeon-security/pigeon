@@ -443,6 +443,13 @@ pub async fn decide(env: &Env, id: &str, approve: bool, person: &User) -> Result
         serde_json::from_value(directory(env, "approval.get", json!({ "id": id })).await?)?;
     let r =
         r.ok_or_else(|| Error::RustError(approval::Refusal::NotFound(id.into()).to_string()))?;
+    // A card's writes are made when it is approved, so only `card-approve` approves one; it is
+    // denied here as any approval is.
+    if approve && r.kind.name() == crate::cards::KIND {
+        return Err(Error::RustError(format!(
+            "{id} is a card: approve it on Home, where its writes are made with your passkey."
+        )));
+    }
     let decided = directory(
         env,
         "approval.decide",
@@ -521,6 +528,9 @@ pub async fn decide(env: &Env, id: &str, approve: bool, person: &User) -> Result
             "Denied: nothing starts.".to_string()
         } }));
     }
+    if r.kind.name() == crate::cards::KIND {
+        return Ok(json!({ "message": "Denied: the card's writes are not made." }));
+    }
     if r.kind == ApprovalKind::LinkedPlan {
         return Ok(json!({ "message": if approve {
             format!("Approved: the plan for `{}` is applied once, by the agent that asked, if the account still gives the same plan.", r.subject)
@@ -593,6 +603,13 @@ impl Approvals {
         if let Some(after) = &r.after {
             out["after"] = json!(after);
         }
+        // A card's own state: draft, failed, waiting, ready, applying, done, broken, denied or
+        // expired (docs/plans/console-approvals-home.md).
+        if let Some(card) = crate::cards::state_now(cx.env, &r).await? {
+            out["state"] = crate::to_value(card);
+            out["title"] = r.summary["title"].clone();
+            out["instance"] = json!(r.subject);
+        }
         Ok(out)
     }
 }
@@ -623,12 +640,15 @@ impl Capability for Approvals {
                           person, or an app acting for one.",
                 input_schema: json!({ "type": "object", "properties": {} }),
             },
+            crate::cards::propose_tool(),
             Tool {
                 name: "approvals_status",
                 description: "Where one of your approvals stands: pending, approved, denied, \
                           expired or used; and, once the person approved it, what the platform \
                           ran: `outcome` (running, done with its result, or failed with why) \
-                          and `next`, the approval that run asked for, if any.",
+                          and `next`, the approval that run asked for, if any. For a card \
+                          (`card_propose`), `state` is the card's: draft, failed, waiting, ready, \
+                          applying, done, broken, denied or expired.",
                 input_schema: json!({
                     "type": "object",
                     "properties": { "id": { "type": "string" } },
@@ -643,6 +663,7 @@ impl Capability for Approvals {
             match tool {
                 "approvals_status" => self.status(cx, args).await,
                 "approvals_list" => self.list(cx).await,
+                crate::cards::PROPOSE_TOOL => crate::cards::propose_by_agent(cx, args).await,
                 other => Err(unknown(other)),
             }
         })
@@ -703,12 +724,25 @@ pub fn listing(open: &[Record]) -> Value {
             )
         })
         .collect();
+    // Approval cards are approved on Home (`app_cards`), not here: listed under `cards` with
+    // their title only, so a list that offers approve never offers it for one.
+    let cards: Vec<Value> = open
+        .iter()
+        .filter(|r| r.state == State::Pending && r.kind.name() == crate::cards::KIND)
+        .map(|r| {
+            json!({
+                "id": r.id, "instance": r.subject, "title": r.summary["title"],
+                "created_ms": r.created_ms, "expires_ms": r.expires_ms,
+            })
+        })
+        .collect();
     // Any other kind (such as `observability_monitors`) is listed under `other`, so it can
     // be approved. The first three lists keep their fields.
     let other: Vec<Value> = open
         .iter()
         .filter(|r| {
             r.state == State::Pending
+                && r.kind.name() != crate::cards::KIND
                 && !matches!(
                     r.kind,
                     ApprovalKind::ToolCall | ApprovalKind::InstanceDraft | ApprovalKind::LinkedPlan
@@ -728,7 +762,7 @@ pub fn listing(open: &[Record]) -> Value {
             })
         })
         .collect();
-    json!({ "calls": calls, "drafts": drafts, "plans": plans, "other": other })
+    json!({ "calls": calls, "drafts": drafts, "plans": plans, "other": other, "cards": cards })
 }
 
 /// One plain sentence saying what approving the tool call `tool` with `args` does, for the
@@ -946,6 +980,8 @@ pub fn follow_up(r: &Record) -> std::result::Result<Option<FollowUp>, String> {
                 }))
             }
             "cloud_change" => plan("cloud_apply"),
+            // A card's writes are made in its approve request itself, never queued (A11).
+            crate::cards::KIND => Ok(None),
             _ => Ok(None),
         },
     }
@@ -1129,7 +1165,11 @@ pub fn decided_item(r: &Record) -> Value {
     json!({
         "id": r.id,
         "kind": r.kind.name(),
-        "subject": r.subject,
+        // A card by its title, not its space.
+        "subject": match r.summary["title"].as_str() {
+            Some(title) if r.kind.name() == crate::cards::KIND => title,
+            _ => r.subject.as_str(),
+        },
         "instance": crate::instances::manifest::approval_instance(r),
         "state": r.state.name(),
         // What ran, else the tool a tool call asked for; null for a draft or plan not run.

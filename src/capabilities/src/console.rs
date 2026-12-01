@@ -164,25 +164,40 @@ pub enum Post {
     SignOut,
     /// One of the console's writes, `/console/write/{action}/{step}`.
     Write,
+    /// An approval card's steps before its passkey (docs/plans/console-approvals-home.md).
+    Card(CardStep),
+}
+
+/// A step of an approval card that needs no passkey: `/console/card/{step}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardStep {
+    Propose,
+    Update,
+    Check,
+    Discard,
 }
 
 impl Post {
     pub fn route(path: &str) -> Option<Self> {
         Some(match path {
-            "/app/op" => Self::AppOp,                        // route: session
-            "/console/sign-in/begin" => Self::SignInBegin,   // route: sign-in
-            "/console/sign-in/finish" => Self::SignInFinish, // route: sign-in
-            "/console/sign-out" => Self::SignOut,            // route: session
+            "/app/op" => Self::AppOp,                                 // route: session
+            "/console/sign-in/begin" => Self::SignInBegin,            // route: sign-in
+            "/console/sign-in/finish" => Self::SignInFinish,          // route: sign-in
+            "/console/sign-out" => Self::SignOut,                     // route: session
+            "/console/card/propose" => Self::Card(CardStep::Propose), // route: session
+            "/console/card/update" => Self::Card(CardStep::Update),   // route: session
+            "/console/card/check" => Self::Card(CardStep::Check),     // route: session
+            "/console/card/discard" => Self::Card(CardStep::Discard), // route: session
             p if write::route(p).is_some() => Self::Write,
             _ => return None,
         })
     }
 
     /// Whether an app may make this POST by bearer for the person it acts for, instead of the
-    /// session cookie: the reads, and the writes whose action allows it
+    /// session cookie: the reads, a card's steps, and the writes whose action allows it
     /// ([`write::Action::by_bearer`]). Signing in and out are the browser's own.
     pub fn takes_bearer(&self) -> bool {
-        matches!(self, Self::AppOp | Self::Write)
+        matches!(self, Self::AppOp | Self::Write | Self::Card(_))
     }
 }
 
@@ -339,6 +354,22 @@ impl Console {
                 Ok(person) => ops::serve(cx, &self.host, person, &body).await,
                 Err(refused) => Ok(refused),
             },
+            Post::Card(step) => {
+                let person = match self.person(cx.env, &req, bearer.as_deref()).await? {
+                    Ok(person) => person,
+                    Err(refused) => return Ok(refused),
+                };
+                let done = match step {
+                    CardStep::Propose => crate::cards::propose(cx.env, &person, &body).await,
+                    CardStep::Update => crate::cards::update(cx.env, &person, &body).await,
+                    CardStep::Check => crate::cards::check(cx, &person, &body).await,
+                    CardStep::Discard => crate::cards::discard(cx.env, &person, &body).await,
+                };
+                match done {
+                    Ok(v) => answer(&v, 200),
+                    Err(e) => failed(&e),
+                }
+            }
             Post::SignInBegin => match self.passkeys.sign_in_begin(cx.env, SIGN_IN, None).await {
                 Ok(v) => answer(&v, 200),
                 Err(e) => answer(&json!({ "error": e.to_string() }), 400),
@@ -387,6 +418,11 @@ impl Console {
                         403,
                     );
                 }
+                // Phase 5: the web makes a card action through a card on Home; the app's bearer
+                // keeps its own `begin` and `finish` until the app draws cards (phase 6).
+                if let Some(gone) = write::gone_for_web(action, bearer.is_some()) {
+                    return answer(&json!({ "error": gone, "card": true }), 410);
+                }
                 let person = match self.person(cx.env, &req, bearer.as_deref()).await? {
                     Ok(person) => person,
                     Err(refused) => return Ok(refused),
@@ -419,6 +455,7 @@ impl Console {
             "land-approve" => crate::land::approve(env, target, &person.name).await?,
             "land-approval" => crate::land::set_approval(env, target == "on", &person.name).await?,
             "approval-approve" => crate::approvals::decide(env, target, true, person).await?,
+            crate::cards::APPROVE => crate::cards::approve(cx, w).await?,
             "approval-deny" => crate::approvals::decide(env, target, false, person).await?,
             "visitor-invite" => {
                 let name = w.change["name"].as_str().unwrap_or_default();
@@ -505,6 +542,9 @@ impl Capability for Console {
                 }
                 "visitor-revoke" => {
                     site_access::selection(&self.host, cx.env, &w.target).await?;
+                }
+                crate::cards::APPROVE => {
+                    crate::cards::approve_check(cx.env, w).await?;
                 }
                 _ => {}
             }

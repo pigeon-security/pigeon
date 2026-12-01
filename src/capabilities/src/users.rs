@@ -2774,6 +2774,27 @@ impl Directory {
                 let expired = self.approvals_sweep(t)?;
                 let digest = s("digest");
                 let caller = s("caller_id");
+                // An approval card (docs/plans/console-approvals-home.md) already open for the
+                // same request, whoever asked, is answered instead; cards count against their
+                // own, larger limit, so a person proposing several is not stopped.
+                let card = s("kind") == crate::cards::KIND;
+                if card {
+                    let cards: Vec<approval::Record> =
+                        self.approvals_where(crate::cards::OPEN_CARDS_SQL, vec![])?;
+                    let want = a["summary"]["key"].as_str();
+                    if let Some(r) = cards
+                        .iter()
+                        .find(|r| want.is_some() && r.summary["key"].as_str() == want)
+                    {
+                        return Ok(json!({ "record": r, "existing": true, "expired": expired }));
+                    }
+                    let mine = cards.iter().filter(|r| r.caller_id == caller).count();
+                    if mine >= crate::cards::MAX_OPEN_PER_CALLER {
+                        return Err(bad(&format!(
+                            "{mine} cards already wait for this caller; discard or decide one first"
+                        )));
+                    }
+                }
                 let pending: Vec<approval::Record> = self.approvals_where(
                     "SELECT record FROM approvals WHERE caller_id = ? AND state = 'pending'",
                     vec![caller.into()],
@@ -2781,10 +2802,13 @@ impl Directory {
                 if let Some(r) = pending.iter().find(|r| r.digest == digest) {
                     return Ok(json!({ "record": r, "existing": true, "expired": expired }));
                 }
-                if pending.len() >= approval::MAX_PENDING_PER_CALLER {
+                let counted = pending
+                    .iter()
+                    .filter(|r| r.kind.name() != crate::cards::KIND)
+                    .count();
+                if !card && counted >= approval::MAX_PENDING_PER_CALLER {
                     return Err(bad(&format!(
-                        "{} approvals already wait for this caller; ask again once one is decided or expired",
-                        pending.len()
+                        "{counted} approvals already wait for this caller; ask again once one is decided or expired"
                     )));
                 }
                 let mut r = approval::new(
@@ -2806,6 +2830,64 @@ impl Directory {
                 }
                 self.approval_put(&r)?;
                 json!({ "record": r, "existing": false, "expired": expired })
+            }
+            // An approval card's new payload and digest (its writes replaced, or checked), only
+            // while it is pending and still has the digest `was` it was read with.
+            "approval.card_update" => {
+                let id = s("id");
+                let mut r = self
+                    .approval_get(id)?
+                    .ok_or_else(|| bad(&approval::Refusal::NotFound(id.into()).to_string()))?;
+                approval::expire(&mut r, t);
+                let refused = if r.kind.name() != crate::cards::KIND {
+                    Some(format!("{id} is not a card"))
+                } else if r.state != approval::State::Pending {
+                    Some(format!(
+                        "card {id} is {}, so it no longer changes",
+                        r.state.name()
+                    ))
+                } else if r.digest != s("was") {
+                    Some(format!("card {id} changed meanwhile; read it again"))
+                } else {
+                    None
+                };
+                if let Some(why) = refused {
+                    self.approval_put(&r)?;
+                    return Ok(json!({ "record": r, "refused": why }));
+                }
+                r.payload = a["payload"].clone();
+                r.digest = s("digest").to_string();
+                if let Some(o) = r.summary.as_object_mut() {
+                    o.insert("title".into(), r.payload["title"].clone());
+                }
+                self.approval_put(&r)?;
+                json!({ "record": r })
+            }
+            // An approval card ended before approval by who proposed it or an owner: denied,
+            // with `note`. Nothing changes, so no passkey.
+            "approval.card_discard" => {
+                let id = s("id");
+                let mut r = self
+                    .approval_get(id)?
+                    .ok_or_else(|| bad(&approval::Refusal::NotFound(id.into()).to_string()))?;
+                approval::expire(&mut r, t);
+                if r.kind.name() != crate::cards::KIND || r.state != approval::State::Pending {
+                    self.approval_put(&r)?;
+                    return Ok(json!({ "record": r, "refused": format!("card {id} is not open") }));
+                }
+                r.state = approval::State::Denied;
+                r.decided_ms = Some(t);
+                r.note = Some(s("note").to_string());
+                self.approval_put(&r)?;
+                json!({ "record": r })
+            }
+            // The approval cards open, or that could have ended at or after `since_ms`.
+            "approval.cards" => {
+                let expired = self.approvals_sweep(t)?;
+                let since = a["since_ms"].as_i64().unwrap_or(t);
+                let cards: Vec<approval::Record> = self
+                    .approvals_where(crate::cards::CARDS_SQL, vec![since.into(), since.into()])?;
+                json!({ "cards": cards, "expired": expired })
             }
             "approval.list" => {
                 let expired = self.approvals_sweep(t)?;

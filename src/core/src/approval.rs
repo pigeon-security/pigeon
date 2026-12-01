@@ -16,6 +16,8 @@ pub const LINKED_PLAN_TTL_MS: i64 = 30 * 60 * 1000;
 pub const USE_TTL_MS: i64 = 10 * 60 * 1000;
 /// Most pending approvals one caller may hold at once.
 pub const MAX_PENDING_PER_CALLER: usize = 5;
+/// The kind an approval card is kept as (`pigeon_capabilities::cards::KIND`).
+pub const CARD: &str = "card";
 /// Shown in place of a secret value.
 pub const REDACTED: &str = "‹redacted›";
 
@@ -66,9 +68,11 @@ impl Kind {
         }
     }
 
-    /// Pending lifetime: 10 min, 7 days, 30 min; an unknown kind's is a tool call's.
+    /// Pending lifetime: 10 min, 7 days, 30 min; an approval card's (`card`) is a draft's 7
+    /// days (docs/plans/console-approvals-home.md); any other kind's is a tool call's.
     pub fn ttl_ms(&self) -> i64 {
         match self {
+            Kind::Other(k) if k == CARD => INSTANCE_DRAFT_TTL_MS,
             Kind::ToolCall | Kind::Other(_) => TOOL_CALL_TTL_MS,
             Kind::InstanceDraft => INSTANCE_DRAFT_TTL_MS,
             Kind::LinkedPlan => LINKED_PLAN_TTL_MS,

@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use worker::{Error, Result};
 
 use crate::Context;
+use crate::cards::Kind as CardKind;
 use crate::passkeys::Passkeys;
 use crate::users::{Caller, User};
 
@@ -126,7 +127,13 @@ pub enum Change {
     /// for after a run (docs/plans/jobs-unified.md): a continuation, or a pick-up of the files a
     /// run skipped as too large (`only: too_large`) or failed (`only: failed`).
     IngestPlan,
+    /// `{values?}`: an approval card's secrets by the index of their write, each `{value}`, or at
+    /// `begin` only `{digest}`, as [`Change::Secret`]. Bound by their digests.
+    CardValues,
 }
+
+/// The most writes an approval card holds, and so the most values `card-approve` takes.
+pub const MAX_CARD_WRITES: usize = 8;
 
 /// The most grants one app's disconnect names.
 pub const MAX_MEMBERS: usize = 100;
@@ -148,6 +155,10 @@ pub struct Action {
     pub by_bearer: bool,
     pub target: Target,
     pub change: Change,
+    /// The kind of approval card it is made through (docs/plans/console-approvals-home.md,
+    /// A1), and so who approves it by default; `None` for a one-click action (A7), which keeps
+    /// its own `begin` and `finish`.
+    pub card: Option<CardKind>,
 }
 
 const fn act(
@@ -171,6 +182,15 @@ const fn act(
         by_bearer: false,
         target,
         change,
+        card: None,
+    }
+}
+
+/// `a`, made through an approval card of `kind` (A1): its web `begin` and `finish` answer 410.
+const fn card(kind: CardKind, a: Action) -> Action {
+    Action {
+        card: Some(kind),
+        ..a
     }
 }
 
@@ -189,101 +209,137 @@ use Handler::{Capability as Cap, Tool};
 /// (docs/plans/console-redesign.md, "Bearer parity"); `land-approval` and the two Apple
 /// signing writes are not in the app, so they stay the console's own.
 pub const ACTIONS: &[Action] = &[
-    act(
-        crate::instances::tenancy::ADMIT,
-        "Admit a shared Sites tenant",
-        Cap("instances"),
-        false,
-        Target::SharedSitesAdmission,
-        Change::Nothing,
+    card(
+        CardKind::Plan,
+        act(
+            crate::instances::tenancy::ADMIT,
+            "Admit a shared Sites tenant",
+            Cap("instances"),
+            false,
+            Target::SharedSitesAdmission,
+            Change::Nothing,
+        ),
     ),
-    act(
-        crate::instances::tenancy::conversion::ACTION,
-        "Convert an existing account to shared Sites",
-        Cap("instances"),
-        false,
-        Target::SharedSitesConversion,
-        Change::Nothing,
+    card(
+        CardKind::Plan,
+        act(
+            crate::instances::tenancy::conversion::ACTION,
+            "Convert an existing account to shared Sites",
+            Cap("instances"),
+            false,
+            Target::SharedSitesConversion,
+            Change::Nothing,
+        ),
     ),
-    app(act(
-        "secret-set",
-        "Set a secret",
-        Cap("secrets"),
-        false,
-        Target::Secret,
-        Change::Secret,
-    )),
-    act(
-        crate::ingest::scaleway_compute::SET,
-        "Register a Scaleway compute credential",
-        Cap(crate::ingest::NAME),
-        false,
-        Target::IngestCompute,
-        Change::Nothing,
+    card(
+        CardKind::Credential,
+        app(act(
+            "secret-set",
+            "Set a secret",
+            Cap("secrets"),
+            false,
+            Target::Secret,
+            Change::Secret,
+        )),
     ),
-    act(
-        crate::ingest::digitalocean_compute::SET,
-        "Register a DigitalOcean compute credential",
-        Cap(crate::ingest::NAME),
-        false,
-        Target::IngestCompute,
-        Change::Nothing,
+    card(
+        CardKind::Credential,
+        act(
+            crate::ingest::scaleway_compute::SET,
+            "Register a Scaleway compute credential",
+            Cap(crate::ingest::NAME),
+            false,
+            Target::IngestCompute,
+            Change::Nothing,
+        ),
     ),
-    act(
-        crate::ingest::scaleway_compute::STORE,
-        "Store and register a Scaleway compute credential",
-        Cap(crate::ingest::NAME),
-        false,
-        Target::IngestComputeStore,
-        Change::Secret,
+    card(
+        CardKind::Credential,
+        act(
+            crate::ingest::digitalocean_compute::SET,
+            "Register a DigitalOcean compute credential",
+            Cap(crate::ingest::NAME),
+            false,
+            Target::IngestCompute,
+            Change::Nothing,
+        ),
     ),
-    act(
-        crate::ingest::digitalocean_compute::STORE,
-        "Store and register a DigitalOcean compute credential",
-        Cap(crate::ingest::NAME),
-        false,
-        Target::IngestComputeStore,
-        Change::Secret,
+    card(
+        CardKind::Credential,
+        act(
+            crate::ingest::scaleway_compute::STORE,
+            "Store and register a Scaleway compute credential",
+            Cap(crate::ingest::NAME),
+            false,
+            Target::IngestComputeStore,
+            Change::Secret,
+        ),
     ),
-    act(
-        crate::ingest::connections::SET_KEY,
-        "Set a bucket connection credential",
-        Cap(crate::ingest::NAME),
-        false,
-        Target::IngestConnection,
-        Change::Secret,
+    card(
+        CardKind::Credential,
+        act(
+            crate::ingest::digitalocean_compute::STORE,
+            "Store and register a DigitalOcean compute credential",
+            Cap(crate::ingest::NAME),
+            false,
+            Target::IngestComputeStore,
+            Change::Secret,
+        ),
     ),
-    act(
-        crate::ingest::multipart::SET_KEY,
-        "Check and store an R2 key for large-file uploads",
-        Cap(crate::ingest::NAME),
-        false,
-        Target::Instance,
-        Change::Secret,
+    card(
+        CardKind::Credential,
+        act(
+            crate::ingest::connections::SET_KEY,
+            "Set a bucket connection credential",
+            Cap(crate::ingest::NAME),
+            false,
+            Target::IngestConnection,
+            Change::Secret,
+        ),
     ),
-    act(
-        crate::digitalocean::SET_TOKEN,
-        "Set a DigitalOcean token",
-        Cap(crate::digitalocean::NAME),
-        false,
-        Target::DigitalOceanTeam,
-        Change::Secret,
+    card(
+        CardKind::Credential,
+        act(
+            crate::ingest::multipart::SET_KEY,
+            "Check and store an R2 key for large-file uploads",
+            Cap(crate::ingest::NAME),
+            false,
+            Target::Instance,
+            Change::Secret,
+        ),
     ),
-    act(
-        crate::digitalocean::spaces::SET_KEY,
-        "Set a DigitalOcean Spaces key",
-        Cap(crate::digitalocean::NAME),
-        false,
-        Target::DigitalOceanTeam,
-        Change::Secret,
+    card(
+        CardKind::Credential,
+        act(
+            crate::digitalocean::SET_TOKEN,
+            "Set a DigitalOcean token",
+            Cap(crate::digitalocean::NAME),
+            false,
+            Target::DigitalOceanTeam,
+            Change::Secret,
+        ),
     ),
-    act(
-        crate::digitalocean::health::SET_TOKEN,
-        "Set a Droplet provisioning token",
-        Cap(crate::digitalocean::NAME),
-        false,
-        Target::DigitalOceanTeam,
-        Change::Secret,
+    card(
+        CardKind::Credential,
+        act(
+            crate::digitalocean::spaces::SET_KEY,
+            "Set a DigitalOcean Spaces key",
+            Cap(crate::digitalocean::NAME),
+            false,
+            Target::DigitalOceanTeam,
+            Change::Secret,
+        ),
+    ),
+    card(
+        CardKind::Credential,
+        act(
+            crate::digitalocean::health::SET_TOKEN,
+            "Set a Droplet provisioning token",
+            Cap(crate::digitalocean::NAME),
+            false,
+            Target::DigitalOceanTeam,
+            Change::Secret,
+        ),
     ),
     act(
         crate::digitalocean::health::START,
@@ -301,115 +357,167 @@ pub const ACTIONS: &[Action] = &[
         Target::DigitalOceanTeam,
         Change::DropletHealthJob,
     ),
-    app(act(
-        "token-issue",
-        "Issue a proxy token",
-        Cap("proxy"),
-        false,
-        Target::Label,
-        Change::Days,
-    )),
-    app(act(
-        "token-revoke",
-        "Revoke a proxy token",
-        Cap("proxy"),
-        true,
-        Target::Token,
-        Change::Nothing,
-    )),
-    app(act(
-        "linked-unlink",
-        "Unlink a Cloudflare account",
-        Cap("linked"),
-        true,
-        Target::Instance,
-        Change::Nothing,
-    )),
-    app(act(
-        "instance-put",
-        "Save an instance record",
-        Cap("instances"),
-        false,
-        Target::Instance,
-        Change::Record,
-    )),
-    app(act(
-        "visitor-invite",
-        "Invite a site visitor",
-        Cap("console"),
-        false,
-        Target::Site,
-        Change::Visitor,
-    )),
-    app(act(
-        "visitor-revoke",
-        "Remove a site visitor",
-        Cap("console"),
-        true,
-        Target::Site,
-        Change::VisitorUser,
-    )),
-    app(act(
-        "passkey-remove",
-        "Remove a passkey",
-        Cap("users"),
-        true,
-        Target::Id,
-        Change::Nothing,
-    )),
-    app(act(
-        "app-disconnect",
-        "Disconnect an app",
-        Cap("users"),
-        true,
-        Target::Id,
-        Change::Nothing,
-    )),
+    card(
+        CardKind::Access,
+        app(act(
+            "token-issue",
+            "Issue a proxy token",
+            Cap("proxy"),
+            false,
+            Target::Label,
+            Change::Days,
+        )),
+    ),
+    card(
+        CardKind::Access,
+        app(act(
+            "token-revoke",
+            "Revoke a proxy token",
+            Cap("proxy"),
+            true,
+            Target::Token,
+            Change::Nothing,
+        )),
+    ),
+    card(
+        CardKind::Link,
+        app(act(
+            "linked-unlink",
+            "Unlink a Cloudflare account",
+            Cap("linked"),
+            true,
+            Target::Instance,
+            Change::Nothing,
+        )),
+    ),
+    // Relink through a card (docs/plans/console-approvals-home.md, "Relink through a card"):
+    // `linked` checks the pending link the OAuth return sealed, and swaps it in.
+    card(
+        CardKind::Link,
+        act(
+            "linked-relink",
+            "Relink a Cloudflare account",
+            Cap("linked"),
+            false,
+            Target::Instance,
+            Change::Nothing,
+        ),
+    ),
+    card(
+        CardKind::Record,
+        app(act(
+            "instance-put",
+            "Save an instance record",
+            Cap("instances"),
+            false,
+            Target::Instance,
+            Change::Record,
+        )),
+    ),
+    card(
+        CardKind::Access,
+        app(act(
+            "visitor-invite",
+            "Invite a site visitor",
+            Cap("console"),
+            false,
+            Target::Site,
+            Change::Visitor,
+        )),
+    ),
+    card(
+        CardKind::Access,
+        app(act(
+            "visitor-revoke",
+            "Remove a site visitor",
+            Cap("console"),
+            true,
+            Target::Site,
+            Change::VisitorUser,
+        )),
+    ),
+    card(
+        CardKind::Access,
+        app(act(
+            "passkey-remove",
+            "Remove a passkey",
+            Cap("users"),
+            true,
+            Target::Id,
+            Change::Nothing,
+        )),
+    ),
+    card(
+        CardKind::Access,
+        app(act(
+            "app-disconnect",
+            "Disconnect an app",
+            Cap("users"),
+            true,
+            Target::Id,
+            Change::Nothing,
+        )),
+    ),
     // Console only: every client of one app for one person, as Access › People lists them. The
     // target is any one of them; the change lists all the dialog showed.
-    act(
-        "app-group-disconnect",
-        "Disconnect an app",
-        Cap("users"),
-        true,
-        Target::Id,
-        Change::Members,
+    card(
+        CardKind::Access,
+        act(
+            "app-group-disconnect",
+            "Disconnect an app",
+            Cap("users"),
+            true,
+            Target::Id,
+            Change::Members,
+        ),
     ),
-    app(act(
-        "invite",
-        "Invite a person",
-        Cap("users"),
-        false,
-        Target::Name,
-        Change::Nothing,
-    )),
+    card(
+        CardKind::Access,
+        app(act(
+            "invite",
+            "Invite a person",
+            Cap("users"),
+            false,
+            Target::Name,
+            Change::Nothing,
+        )),
+    ),
     // Console only: the iOS app does not make admins.
-    act(
-        "person-admin",
-        "Change whether a person is an admin",
-        Cap("users"),
-        false,
-        Target::Id,
-        Change::Admin,
+    card(
+        CardKind::Access,
+        act(
+            "person-admin",
+            "Change whether a person is an admin",
+            Cap("users"),
+            false,
+            Target::Id,
+            Change::Admin,
+        ),
     ),
     // Console only, as making admins is: who belongs to an instance (docs/plans/membership.md).
-    act(
-        "member-set",
-        "Change a person's role on an instance",
-        Cap("users"),
-        false,
-        Target::Instance,
-        Change::Member,
+    card(
+        CardKind::Access,
+        act(
+            "member-set",
+            "Change a person's role on an instance",
+            Cap("users"),
+            false,
+            Target::Instance,
+            Change::Member,
+        ),
     ),
     // Console only, as making admins is: removing a person and all that is theirs. `begin`
     // answers what goes (`users::removal_lines`); the rules are asked again at `finish`.
-    act(
-        "user-remove",
-        "Remove a person",
-        Cap("users"),
-        true,
-        Target::Id,
-        Change::Nothing,
+    card(
+        CardKind::Access,
+        act(
+            "user-remove",
+            "Remove a person",
+            Cap("users"),
+            true,
+            Target::Id,
+            Change::Nothing,
+        ),
     ),
     app(act(
         "land-approve",
@@ -419,13 +527,16 @@ pub const ACTIONS: &[Action] = &[
         Target::Id,
         Change::Nothing,
     )),
-    act(
-        "land-approval",
-        "Set whether landings wait for approval",
-        Cap("console"),
-        false,
-        Target::Switch,
-        Change::Nothing,
+    card(
+        CardKind::Setting,
+        act(
+            "land-approval",
+            "Set whether landings wait for approval",
+            Cap("console"),
+            false,
+            Target::Switch,
+            Change::Nothing,
+        ),
     ),
     app(Action {
         policy: Policy::Approval,
@@ -446,39 +557,64 @@ pub const ACTIONS: &[Action] = &[
         Target::Id,
         Change::Nothing,
     )),
+    // An approval card's one passkey (A4): bound to the card's digest, which covers its writes
+    // (a secret by its SHA-256) and its checks; the writes are made in this request (A11).
+    Action {
+        policy: Policy::Approval,
+        ..act(
+            "card-approve",
+            "Approve a card",
+            Cap("console"),
+            false,
+            Target::Id,
+            Change::CardValues,
+        )
+    },
     // Apple signing (P8): shown in Access › Secrets once APPLE_ASC_KEY is set.
-    act(
-        "apple-adopt",
-        "Adopt the app's bundle id",
-        Cap("apple"),
-        false,
-        Target::Fixed(pigeon_core::apple::BUNDLE_ID),
-        Change::Nothing,
+    card(
+        CardKind::Setting,
+        act(
+            "apple-adopt",
+            "Adopt the app's bundle id",
+            Cap("apple"),
+            false,
+            Target::Fixed(pigeon_core::apple::BUNDLE_ID),
+            Change::Nothing,
+        ),
     ),
-    act(
-        "apple-identity",
-        "Create the app's signing identity",
-        Cap("apple"),
-        false,
-        Target::Fixed(pigeon_core::apple::BUNDLE_ID),
-        Change::Nothing,
+    card(
+        CardKind::Setting,
+        act(
+            "apple-identity",
+            "Create the app's signing identity",
+            Cap("apple"),
+            false,
+            Target::Fixed(pigeon_core::apple::BUNDLE_ID),
+            Change::Nothing,
+        ),
     ),
-    app(act(
-        "model-defaults",
-        "Set model defaults",
-        Tool("ai_agents_models"),
-        false,
-        Target::Fixed("models"),
-        Change::Models,
-    )),
-    app(act(
-        "agents-config",
-        "Set AI agent limits",
-        Tool("ai_agents_config"),
-        false,
-        Target::Fixed("limits"),
-        Change::Caps,
-    )),
+    card(
+        CardKind::Setting,
+        app(act(
+            "model-defaults",
+            "Set model defaults",
+            Tool("ai_agents_models"),
+            false,
+            Target::Fixed("models"),
+            Change::Models,
+        )),
+    ),
+    card(
+        CardKind::Setting,
+        app(act(
+            "agents-config",
+            "Set AI agent limits",
+            Tool("ai_agents_config"),
+            false,
+            Target::Fixed("limits"),
+            Change::Caps,
+        )),
+    ),
     app(act(
         "site-rollback",
         "Roll a site back to a release",
@@ -497,13 +633,16 @@ pub const ACTIONS: &[Action] = &[
     )),
     // The timeline: plan what follows an ingest run. The plan only asks for the person's passkey
     // approval (Needs you); nothing runs from here (docs/plans/jobs-unified.md).
-    act(
-        "data-ingest-plan",
-        "Plan what follows an ingest run",
-        Tool("data_ingest_plan"),
-        false,
-        Target::Instance,
-        Change::IngestPlan,
+    card(
+        CardKind::Ingest,
+        act(
+            "data-ingest-plan",
+            "Plan what follows an ingest run",
+            Tool("data_ingest_plan"),
+            false,
+            Target::Instance,
+            Change::IngestPlan,
+        ),
     ),
     app(act(
         "run-stop",
@@ -546,6 +685,19 @@ pub fn action(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|a| a.id == id)
 }
 
+/// What the web's `begin` or `finish` of `action` answers instead of making it, by 410, when
+/// `action` is made through an approval card (phase 5); `None` for a one-click action, and for
+/// an app by bearer, which keeps its own until it draws cards.
+pub fn gone_for_web(action: &Action, by_bearer: bool) -> Option<String> {
+    (action.card.is_some() && !by_bearer).then(|| {
+        format!(
+            "{} is made through a card on Home now: use Change… to propose it, then check it and \
+             approve it there with your passkey.",
+            action.title
+        )
+    })
+}
+
 /// A write's two steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -586,14 +738,14 @@ pub const CAPS: &[&str] = &[
 /// The amounts a run may be extended by.
 pub const EXTEND: &[&str] = &["cost_usd", "turns", "wall_min", "sandbox_min", "executors"];
 
-fn id_like(s: &str) -> bool {
+pub fn id_like(s: &str) -> bool {
     (1..=200).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// An instance's id as a write may name it (see [`Target::Instance`]).
-fn instance_like(s: &str) -> bool {
+pub fn instance_like(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.matches('/').count() <= 1
         && !s.starts_with(['/', '.'])
@@ -605,6 +757,30 @@ fn instance_like(s: &str) -> bool {
 
 fn digest_like(s: &str) -> bool {
     s.len() == 43 && id_like(s)
+}
+
+/// A secret's change, checked, at `step`: `{value}`, trimmed and not empty; or at `begin` only
+/// `{digest}`, the value's base64url SHA-256, so the value is sent once.
+fn secret(raw: &Value, step: Step) -> std::result::Result<Value, String> {
+    let o = object(raw)?;
+    only(&o, &["value", "digest"], true)?;
+    let s = |k: &str| o.get(k).and_then(Value::as_str);
+    Ok(match (s("value").map(str::trim), s("digest"), step) {
+        (Some(""), ..) => return Err("the value is empty".into()),
+        (Some(v), None, _) => json!({ "value": v }),
+        (None, Some(d), Step::Begin) if digest_like(d) => json!({ "digest": d }),
+        (None, Some(_), Step::Begin) => return Err("not a SHA-256 digest".into()),
+        _ => return Err("the change is {value}, or {digest} to begin".into()),
+    })
+}
+
+/// The digest a checked secret change is bound by: its value's base64url SHA-256 (the form
+/// [`pigeon_core::oauth::hash`] answers), or the digest it was sent as.
+pub fn secret_digest(change: &Value) -> Value {
+    match change["value"].as_str() {
+        Some(v) => json!(hash(v)),
+        None => change["digest"].clone(),
+    }
 }
 
 /// `v` as an object, null or `{}` as an empty one.
@@ -815,16 +991,7 @@ impl Action {
                 only(&o, &[], false)?;
                 json!({})
             }
-            Change::Secret => {
-                only(&o, &["value", "digest"], true)?;
-                match (s("value").map(str::trim), s("digest"), step) {
-                    (Some(""), ..) => return Err("the value is empty".into()),
-                    (Some(v), None, _) => json!({ "value": v }),
-                    (None, Some(d), Step::Begin) if digest_like(d) => json!({ "digest": d }),
-                    (None, Some(_), Step::Begin) => return Err("not a SHA-256 digest".into()),
-                    _ => return Err("the change is {value}, or {digest} to begin".into()),
-                }
-            }
+            Change::Secret => secret(raw, step)?,
             Change::DropletHealthJob => {
                 only(&o, &["run"], true)?;
                 let run = s("run")
@@ -1002,6 +1169,24 @@ impl Action {
                 }
                 out
             }
+            Change::CardValues => {
+                only(&o, &["values"], false)?;
+                let values = match o.get("values") {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(v)) => v.clone(),
+                    Some(_) => return Err("`values` is an object by write index".into()),
+                };
+                let mut out = Map::new();
+                for (k, v) in values {
+                    let index = k
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|i| *i < MAX_CARD_WRITES && i.to_string() == k)
+                        .ok_or("each value is keyed by its write's index")?;
+                    out.insert(index.to_string(), secret(&v, step)?);
+                }
+                json!({ "values": out })
+            }
             Change::Extend => {
                 only(&o, EXTEND, true)?;
                 let ok = o.iter().all(|(k, v)| {
@@ -1023,10 +1208,16 @@ impl Action {
     /// value and a record by their digest.
     pub fn bound(&self, change: &Value) -> Value {
         match self.change {
-            Change::Secret => match change["value"].as_str() {
-                Some(v) => json!({ "digest": hash(v) }),
-                None => json!({ "digest": change["digest"] }),
-            },
+            Change::CardValues => {
+                let values: Map<String, Value> = change["values"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| (k.clone(), json!({ "digest": secret_digest(v) })))
+                    .collect();
+                json!({ "values": values })
+            }
+            Change::Secret => json!({ "digest": secret_digest(change) }),
             Change::Record => {
                 let mut bound = json!({ "digest": hash(change["record"].as_str().unwrap_or("")) });
                 if let Some(action) = change.get("jobs_audit") {
@@ -1220,6 +1411,93 @@ fn owner<'a>(cx: &'a Context<'a>, name: &str) -> Result<&'a dyn crate::Capabilit
         })
 }
 
+/// `raw` as `action`'s change for checked `target`, at `step`, with what the platform binds to it
+/// now: for `linked-unlink`, the digest of the link it removes.
+pub async fn checked_change(
+    cx: &Context<'_>,
+    action: &'static Action,
+    target: &Value,
+    raw: &Value,
+    step: Step,
+) -> Result<Value> {
+    let mut change = action.change(raw, step).map_err(bad)?;
+    if action.id == "linked-unlink" {
+        let instance = target.as_str().unwrap_or_default();
+        change["link_digest"] = json!(crate::linked::unlink_digest(cx.env, instance).await?);
+    }
+    Ok(change)
+}
+
+/// Refuses a write its person may not make: [`crate::membership::check_write`], except for
+/// `card-approve`, which needs operator or above on the card's space here (a viewer never
+/// approves) and its kind's role at `finish` ([`crate::cards::approve`]).
+pub async fn check_person(cx: &Context<'_>, w: &Write<'_>) -> Result<()> {
+    if w.action.id == crate::cards::APPROVE {
+        return crate::cards::check_approver(cx.env, w.person, w.text()).await;
+    }
+    crate::membership::check_write(cx.env, w).await
+}
+
+/// Probes a write for an approval card (`Capability::write_probe`): its checks. A tool's write is
+/// asked of the person's policy only, as `begin` asks it.
+pub async fn probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    match w.action.handler {
+        Handler::Capability(name) => owner(cx, name)?.write_probe(cx, w).await,
+        Handler::Tool(tool) => {
+            let check = match crate::approvals::refused(&w.person.name, tool) {
+                Some(why) => crate::cards::Check::new(
+                    "policy",
+                    "Policy",
+                    crate::cards::Status::Fail,
+                    format!("{why}."),
+                ),
+                None => crate::cards::Check::new(
+                    "policy",
+                    "Policy",
+                    crate::cards::Status::Ok,
+                    format!(
+                        "Your policy lets `{tool}` run; it runs once, as you, when the card is approved."
+                    ),
+                ),
+            };
+            Ok(json!({ "checks": [check] }))
+        }
+    }
+}
+
+/// Makes an approved write `w`, once: by its capability's `write_make`, or by its tool through
+/// `dispatch` for the person, under the same policy gate as MCP. Both `finish` and an approval
+/// card's apply make writes here.
+pub async fn make(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let (action, person) = (w.action, w.person);
+    match action.handler {
+        Handler::Capability(name) => owner(cx, name)?.write_make(cx, w).await,
+        Handler::Tool(tool) => {
+            let mut args = action.args(&w.target, &w.change);
+            if let Some(id) = crate::approvals::approve_own(cx.env, person, tool, &args).await? {
+                args[crate::approvals::ARG] = json!(id);
+            }
+            // A plan is made for the person who asked, who approves it with their passkey.
+            let caller = Caller {
+                user: person.clone(),
+                acting_for: (tool == "data_ingest_plan").then(|| person.clone()),
+                run: None,
+            };
+            let person_cx = Context {
+                account: cx.account,
+                env: cx.env,
+                hosted: cx.hosted,
+                caller: Some(&caller),
+                caller_note: None,
+                instance: None,
+                worker: cx.worker,
+            };
+            let data = crate::dispatch(&person_cx, tool, &args).await?;
+            Ok(json!({ "message": format!("{}: done.", action.title), "data": data }))
+        }
+    }
+}
+
 /// The checked target and change, and the purpose bound to them for `who`.
 async fn bind(
     cx: &Context<'_>,
@@ -1230,11 +1508,7 @@ async fn bind(
     step: Step,
 ) -> Result<(Value, Value, Value, String)> {
     let target = action.target(target).map_err(bad)?;
-    let mut change = action.change(change, step).map_err(bad)?;
-    if action.id == "linked-unlink" {
-        let instance = target.as_str().unwrap_or_default();
-        change["link_digest"] = json!(crate::linked::unlink_digest(cx.env, instance).await?);
-    }
+    let change = checked_change(cx, action, &target, change, step).await?;
     let bound = action.bound(&change);
     let anchor = match action.policy {
         Policy::Approval => {
@@ -1265,7 +1539,7 @@ pub async fn begin(
         person,
     };
     // The person's role on the instance the write is about (docs/plans/membership.md).
-    crate::membership::check_write(cx.env, &w).await?;
+    check_person(cx, &w).await?;
     let checked = match action.handler {
         Handler::Capability(name) => owner(cx, name)?.write_check(cx, &w).await?,
         Handler::Tool(tool) => {
@@ -1316,31 +1590,6 @@ pub async fn finish(
         person,
     };
     // Asked again, now: a role taken away since `begin` holds.
-    crate::membership::check_write(cx.env, &w).await?;
-    match action.handler {
-        Handler::Capability(name) => owner(cx, name)?.write_make(cx, &w).await,
-        Handler::Tool(tool) => {
-            let mut args = action.args(&w.target, &w.change);
-            if let Some(id) = crate::approvals::approve_own(cx.env, person, tool, &args).await? {
-                args[crate::approvals::ARG] = json!(id);
-            }
-            // A plan is made for the person who asked, who approves it with their passkey.
-            let caller = Caller {
-                user: person.clone(),
-                acting_for: (tool == "data_ingest_plan").then(|| person.clone()),
-                run: None,
-            };
-            let person_cx = Context {
-                account: cx.account,
-                env: cx.env,
-                hosted: cx.hosted,
-                caller: Some(&caller),
-                caller_note: None,
-                instance: None,
-                worker: cx.worker,
-            };
-            let data = crate::dispatch(&person_cx, tool, &args).await?;
-            Ok(json!({ "message": format!("{}: done.", action.title), "data": data }))
-        }
-    }
+    check_person(cx, &w).await?;
+    make(cx, &w).await
 }

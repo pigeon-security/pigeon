@@ -116,6 +116,10 @@ pub struct Row {
     pub approved_by: Option<Box<Row>>,
     pub actions: Vec<RowAction>,
     pub links: BTreeMap<&'static str, String>,
+    /// An approval card's row: the card itself, which carries its own steps (check, approve,
+    /// discard) in place of the generic approve and deny.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<crate::cards::View>,
     /// The source's own id, such as a run's or a landing's.
     #[serde(skip)]
     pub source: String,
@@ -162,6 +166,7 @@ impl Row {
             approved_by: None,
             actions: Vec::new(),
             links: BTreeMap::new(),
+            card: None,
             source: source.to_string(),
             live: false,
         }
@@ -705,6 +710,55 @@ pub fn pending_rows(listing: &Value, home: &str) -> Vec<Row> {
         );
     }
     out
+}
+
+/// A card state's tone: waiting for the person (`warn`), refused (`bad`), being made (`run`),
+/// made (`ok`) or ended unmade (`stop`).
+pub fn card_tone(state: crate::cards::State) -> &'static str {
+    use crate::cards::State;
+    match state {
+        State::Draft | State::Waiting | State::Ready => "warn",
+        State::Failed | State::Broken => "bad",
+        State::Applying => "run",
+        State::Done => "ok",
+        State::Denied | State::Expired => "stop",
+    }
+}
+
+/// The open approval cards among `views` as rows: each pinned, with its card on the row
+/// (docs/plans/console-approvals-home.md). Ended cards are left to the decided approvals.
+pub fn card_rows(views: &[crate::cards::View]) -> Vec<Row> {
+    use crate::cards::State;
+    views
+        .iter()
+        .filter(|v| {
+            !matches!(
+                v.state,
+                State::Done | State::Broken | State::Denied | State::Expired
+            )
+        })
+        .map(|v| {
+            let state = crate::to_value(v.state);
+            let mut row = Row::new(
+                "appr",
+                "card",
+                &v.id,
+                &v.space,
+                v.title.clone(),
+                state.as_str().unwrap_or("draft"),
+                v.created_ms,
+            );
+            row.tone = card_tone(v.state);
+            row.subtitle = Some(v.label.clone());
+            row.by = Some(v.asked.by.clone());
+            row.live = true;
+            row.fact("Expires", v.expires_ms.to_string());
+            row.links.insert("card", v.id.clone());
+            row.card = Some(v.clone());
+            row.settle();
+            row
+        })
+        .collect()
 }
 
 /// The `recent` items of an `approvals_list` answer (what ran on approval in the last day) in
@@ -1359,12 +1413,13 @@ async fn gather(
     };
     let none = json!({});
     let decided_since = since.unwrap_or(0).max(now_ms() - 31 * DAY_MS);
-    let approvals = futures_util::future::join(
+    let approvals = futures_util::future::join3(
         within(SOURCE_MS, crate::dispatch(cx, "approvals_list", &none)),
         within(
             SOURCE_MS,
             crate::approvals::decided_for(cx.env, person, decided_since),
         ),
+        within(SOURCE_MS, crate::cards::for_person(cx.env, person, None)),
     );
     let (jobs, sites, landings, agents, approvals) = futures_util::future::join5(
         per_space(crate::jobs::LIST, jobs_calls),
@@ -1415,10 +1470,15 @@ async fn gather(
         }
     }
     let fallback_home = access.home.clone().unwrap_or_default();
-    let (listing, decided) = approvals;
+    let (listing, decided, cards) = approvals;
     match &listing {
         Ok(listing) => rows.extend(pending_rows(listing, &fallback_home)),
         Err(e) => unavailable.push(missing("approvals_list", e)),
+    }
+    // Approval cards are pinned with the card on the row; `approvals_list` leaves them out.
+    match cards {
+        Ok(cards) => rows.extend(card_rows(&cards)),
+        Err(e) => unavailable.push(missing("app_cards", e)),
     }
     // Decided approvals: `approvals::decided_for` (kept 31 days); when it can't be read, what
     // ran on approval in the last day, from `approvals_list`.
