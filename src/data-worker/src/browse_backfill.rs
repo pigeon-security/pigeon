@@ -114,13 +114,14 @@ pub(crate) async fn command(env: &Env, storage: Storage, req: &mut Request) -> R
     if command.action != "start" {
         return json_answer(400, json!({"error":"invalid backfill action"}));
     }
-    let ready = async {
+    let ready: Result<bool> = async {
         Ok(!store::catalog_rows(env, &browse::ready_query())
             .await?
             .is_empty()
             && browse_run::ready(env).await?)
-    };
-    match ready.await {
+    }
+    .await;
+    match ready {
         Ok(true) => (),
         Ok(false) => {
             return json_answer(409, json!({"error":"Data browse migrations are not ready"}));
