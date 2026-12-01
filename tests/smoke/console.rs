@@ -5068,6 +5068,7 @@ mod email {
                 instance: "pigeon.dev",
                 bucket: "pigeon-data",
                 database_id: "db1",
+                catalog_id: None,
                 data_key: "k",
                 mail_import: true,
                 backup: Some((&b, "store1", "DATA_B2_PIGEON_DATA")),
