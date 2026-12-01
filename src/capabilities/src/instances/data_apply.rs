@@ -1004,7 +1004,9 @@ fn catalog_binding(settings: &Value) -> Option<&str> {
         .as_array()?
         .iter()
         .find(|b| b["name"] == "CATALOG" && b["type"] == "d1")?;
-    binding["id"].as_str()
+    binding["database_id"]
+        .as_str()
+        .or_else(|| binding["id"].as_str())
 }
 
 pub(crate) async fn verify_catalog_runtime(env: &Env, instance: &Instance) -> Result<()> {
