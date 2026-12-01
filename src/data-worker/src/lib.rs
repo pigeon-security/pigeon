@@ -267,7 +267,7 @@ pub(crate) async fn index_part(env: &Env, key: &str, text: &str, dry_run: bool) 
     let mut statements = index::apply_part(key, &lines, dry_run, now_ms());
     // Archive deletions (docs/plans/data-delete-archives.md): a blob being deleted, or deleted
     // after this part's line of it was decided, is never indexed again by it.
-    let deletions = archive_delete::ready(env).await;
+    let deletions = archive_delete::ready(env).await?;
     if deletions && !dry_run {
         statements.push(pigeon_ingest::archive_delete::fence());
     }

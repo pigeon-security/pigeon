@@ -6457,10 +6457,12 @@ fn data_browse_migration_does_not_build_indexes_over_legacy_rows() {
 
 // ---- deleting archives a run proved redundant (docs/plans/data-delete-archives.md) ----
 
-/// The lite store's D1 with every migration applied, in memory, and the instance's bucket as a
-/// map of key to size and `sha256` metadata; deletes can be made to fail, as an interruption.
+/// The main index and the catalog use independent SQLite connections. A map stands in for
+/// the instance's bucket, and deletes can be made to fail as an interruption.
 struct ArchiveStore {
     db: rusqlite::Connection,
+    catalog: rusqlite::Connection,
+    catalog_down: std::cell::Cell<bool>,
     objs: std::cell::RefCell<HashMap<String, (u64, Option<String>)>>,
     failing_deletes: std::cell::Cell<u32>,
 }
@@ -6471,12 +6473,23 @@ impl ArchiveStore {
         db.execute(pigeon_ingest::datastore::MIGRATIONS_TABLE, [])
             .unwrap();
         for m in pigeon_ingest::datastore::MIGRATIONS {
+            if m.id == pigeon_ingest::archive_delete::MIGRATION {
+                continue;
+            }
             for s in pigeon_ingest::datastore::migration_statements(m, "now") {
                 sql_run(&db, &s);
             }
         }
+        db.execute_batch(pigeon_ingest::archive_delete::STATE_SCHEMA)
+            .unwrap();
+        let catalog = rusqlite::Connection::open_in_memory().unwrap();
+        catalog
+            .execute_batch(pigeon_ingest::archive_delete::EVIDENCE_SCHEMA)
+            .unwrap();
         Self {
             db,
+            catalog,
+            catalog_down: Default::default(),
             objs: Default::default(),
             failing_deletes: Default::default(),
         }
@@ -6486,19 +6499,33 @@ impl ArchiveStore {
         sql_count(&self.db, sql)
     }
 
-    /// Applies one manifest part as the Data Worker's `index_part` does: the index, the fence,
-    /// then the evidence projection of a run that does not keep archives.
+    fn project(
+        &self,
+        run: &str,
+        seq: u64,
+        lines: &[ManifestLine],
+        mode: pigeon_ingest::archive_delete::Projection,
+    ) {
+        for s in pigeon_ingest::archive_delete::project_part(run, seq, lines, 0, mode) {
+            sql_run(&self.catalog, &s);
+        }
+    }
+
+    /// Applies the index batch and the catalog projection independently.
     fn index(&self, job: &JobSpec, seq: u64, lines: &[ManifestLine]) {
         let key = pigeon_ingest::manifest::part_key(&job.run, seq);
         let mut statements = pigeon_ingest::index::apply_part(&key, lines, job.dry_run, 5);
         statements.push(pigeon_ingest::archive_delete::fence());
-        if pigeon_ingest::archive_delete::projects(job) {
-            statements.extend(pigeon_ingest::archive_delete::project_part(
-                &job.run, seq, lines, 0,
-            ));
-        }
         for s in statements {
             sql_run(&self.db, &s);
+        }
+        if pigeon_ingest::archive_delete::projects(job) {
+            self.project(
+                &job.run,
+                seq,
+                lines,
+                pigeon_ingest::archive_delete::Projection::Live,
+            );
         }
     }
 }
@@ -6509,6 +6536,16 @@ impl pigeon_ingest::archive_delete::Store for ArchiveStore {
         s: &pigeon_ingest::index::Statement,
     ) -> Result<Vec<serde_json::Value>, String> {
         Ok(sql_rows(&self.db, s))
+    }
+
+    async fn catalog_rows(
+        &self,
+        s: &pigeon_ingest::index::Statement,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        if self.catalog_down.get() {
+            return Err("catalog unavailable".into());
+        }
+        Ok(sql_rows(&self.catalog, s))
     }
     async fn batch(&self, s: Vec<pigeon_ingest::index::Statement>) -> Result<(), String> {
         self.db.execute_batch("BEGIN").unwrap();
@@ -6709,7 +6746,7 @@ fn archive_case() -> (ArchiveStore, pigeon_ingest::archive_delete::RunFacts) {
         invalid: 0,
     };
     let rows = sql_rows(
-        &store.db,
+        &store.catalog,
         &pigeon_ingest::archive_delete::projected_parts("re", 2),
     );
     let facts = pigeon_ingest::archive_delete::with_projection(facts, &rows);
@@ -6793,7 +6830,7 @@ fn data_archive_delete_review_lists_only_archives_proven_redundant() {
     // A nested archive's lost member makes its outer archive unproven.
     let (bad_store, bad_facts) = archive_case();
     sql_run(
-        &bad_store.db,
+        &bad_store.catalog,
         &pigeon_ingest::index::Statement {
             sql: "UPDATE archive_delete_members SET class = 0 WHERE parent_sha256 = ?".into(),
             params: vec![serde_json::json!(hash_of(0xc1))],
@@ -6803,7 +6840,7 @@ fn data_archive_delete_review_lists_only_archives_proven_redundant() {
     assert_eq!(nested["refused"][0]["reason"], "nested_unproven");
     // So does a missing member line.
     sql_run(
-        &bad_store.db,
+        &bad_store.catalog,
         &pigeon_ingest::index::Statement {
             sql: "DELETE FROM archive_delete_members WHERE parent_sha256 = ?".into(),
             params: vec![serde_json::json!(z)],
@@ -6993,8 +7030,17 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
     let during = archive_review(&store, &facts, only_z());
     assert_eq!(during["refused"][0]["reason"], "deletion_in_progress");
 
-    // Resumed: the object goes and the tombstone closes.
-    let a = block(apply(&store, &facts, &plan("ap1", &item), 40)).unwrap();
+    // Resumed without a catalog: the object goes and the tombstone closes.
+    store.catalog_down.set(true);
+    let a = block(pigeon_ingest::archive_delete::resume(
+        &store,
+        &facts.instance,
+        "test outage".into(),
+        &plan("ap1", &item),
+        40,
+    ))
+    .unwrap();
+    store.catalog_down.set(false);
     assert_eq!(outcome(&a), "deleted");
     assert_eq!(a["deleted_bytes"], 1000);
     assert!(!stored(&z));
@@ -7091,10 +7137,170 @@ fn data_archive_delete_engine_marks_complete_extractions() {
         store.index(&j, seq as u64, &part);
     }
     assert_eq!(
-        store.count(
+        sql_count(
+            &store.catalog,
             "SELECT count(*) FROM archive_delete_archives \
              WHERE verdict = 'not_kept' AND reason = 'extracted' AND members > 0"
         ),
         marked
+    );
+}
+
+/// A parent marker can be in a later part. Rebuild discovers markers first; only members of
+/// marked archives (including extracted nested archives) survive the second pass.
+#[test]
+fn data_archive_delete_rebuild_discovers_late_parents_and_skips_unrelated_members() {
+    use pigeon_ingest::archive_delete::{Projection, discovered_parts, projected_parts};
+    let store = ArchiveStore::new();
+    let (parent, nested, held, unrelated) = (hash_of(1), hash_of(2), hash_of(3), hash_of(4));
+    let part0 = [
+        archive_case_line(
+            "a.zip",
+            &[0, 0],
+            Some(&nested),
+            &held,
+            Verdict::Upload,
+            Reason::New,
+            false,
+            None,
+        ),
+        archive_case_line(
+            "a.zip",
+            &[0],
+            Some(&parent),
+            &nested,
+            Verdict::NotKept,
+            Reason::Extracted,
+            true,
+            Some(1),
+        ),
+        archive_case_line(
+            "b.zip",
+            &[0],
+            Some(&unrelated),
+            &held,
+            Verdict::Upload,
+            Reason::New,
+            false,
+            None,
+        ),
+    ];
+    let part1 = [
+        archive_case_line(
+            "a.zip",
+            &[],
+            None,
+            &parent,
+            Verdict::NotKept,
+            Reason::Extracted,
+            true,
+            Some(1),
+        ),
+        archive_case_line(
+            "b.zip",
+            &[],
+            None,
+            &unrelated,
+            Verdict::Upload,
+            Reason::New,
+            true,
+            None,
+        ),
+    ];
+    store.project("re", 0, &part0, Projection::Discover);
+    store.project("re", 1, &part1, Projection::Discover);
+    assert_eq!(
+        sql_rows(&store.catalog, &discovered_parts("re", 2))[0]["discovered"],
+        2
+    );
+    assert_eq!(
+        sql_count(
+            &store.catalog,
+            "SELECT count(*) FROM archive_delete_members"
+        ),
+        0
+    );
+    assert_eq!(
+        sql_rows(&store.catalog, &projected_parts("re", 2))[0]["parts"],
+        0
+    );
+    store.project("re", 0, &part0, Projection::Members);
+    store.project("re", 1, &part1, Projection::Members);
+    // Retrying a part is harmless.
+    store.project("re", 0, &part0, Projection::Members);
+    assert_eq!(
+        sql_count(
+            &store.catalog,
+            "SELECT count(*) FROM archive_delete_members"
+        ),
+        2
+    );
+    assert_eq!(
+        sql_count(
+            &store.catalog,
+            &format!(
+                "SELECT count(*) FROM archive_delete_members WHERE parent_sha256 = '{unrelated}'"
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        sql_rows(&store.catalog, &projected_parts("re", 2))[0]["parts"],
+        2
+    );
+}
+
+#[test]
+fn data_archive_delete_projects_a_dense_part_in_bounded_batches() {
+    use pigeon_ingest::archive_delete::{Projection, project_part};
+    let store = ArchiveStore::new();
+    let parent = hash_of(1);
+    let unrelated = hash_of(2);
+    let held = hash_of(3);
+    let mut lines = Vec::with_capacity(5001);
+    lines.push(archive_case_line(
+        "a.zip",
+        &[],
+        None,
+        &parent,
+        Verdict::NotKept,
+        Reason::Extracted,
+        true,
+        Some(1),
+    ));
+    lines.push(archive_case_line(
+        "a.zip",
+        &[0],
+        Some(&parent),
+        &held,
+        Verdict::Upload,
+        Reason::New,
+        false,
+        None,
+    ));
+    for i in 0..4999 {
+        lines.push(archive_case_line(
+            "b.zip",
+            &[i],
+            Some(&unrelated),
+            &held,
+            Verdict::Upload,
+            Reason::New,
+            false,
+            None,
+        ));
+    }
+    let statements = project_part("re", 0, &lines, 0, Projection::Live);
+    assert!(statements.len() < 30, "{}", statements.len());
+    for s in &statements {
+        assert!(s.params.len() < 100);
+        sql_run(&store.catalog, s);
+    }
+    assert_eq!(
+        sql_count(
+            &store.catalog,
+            "SELECT count(*) FROM archive_delete_members"
+        ),
+        1
     );
 }

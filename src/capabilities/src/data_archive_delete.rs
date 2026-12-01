@@ -68,7 +68,7 @@ pub fn tools() -> Vec<Tool> {
                         "maxItems": rule::MAX_ITEMS, "description": "Only these blobs." },
                     "cursor": { "type": "string", "description": "The previous page's next_cursor." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": rule::MAX_ITEMS },
-                    "rebuild_evidence": { "type": "boolean", "description": "Rebuild the run's evidence projection from its manifest; answers next_part to continue from." },
+                    "rebuild_evidence": { "type": "boolean", "description": "Rebuild the completed run's evidence projection in two passes; answers next_part as the resume cursor." },
                     "part": { "type": "integer", "minimum": 0, "description": "With rebuild_evidence: the part to start from." },
                 },
                 "required": ["instance", "run"],
@@ -222,8 +222,8 @@ pub async fn plan(cx: &Context<'_>, args: &Value) -> Result<Value> {
         )
         .await?;
         answer["note"] = json!(
-            "Derived evidence rows only; nothing is deleted. Call again with part = next_part \
-             until it is null, then review."
+            "Pass next_part back as part until it is null, then review. If paused, resume from \
+             next_part after addressing the reason."
         );
         return Ok(answer);
     }

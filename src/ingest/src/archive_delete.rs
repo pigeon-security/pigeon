@@ -24,8 +24,12 @@ use crate::index::Statement;
 use crate::manifest::{Checkpoint, JobSpec, ManifestLine, Report, RunState, Status};
 use crate::metrics::Kind;
 
-/// The D1 migration that makes the evidence projection and the deletion records.
+/// The historical main D1 migration that created evidence and deletion state together.
 pub const MIGRATION: &str = "0010_archive_delete";
+/// The main D1 migration that keeps fences and records required to resume deletion.
+pub const STATE_MIGRATION: &str = "0011_archive_delete_state";
+/// The catalog D1 migration that holds the rebuildable evidence projection.
+pub const EVIDENCE_MIGRATION: &str = "0003_archive_delete_evidence";
 /// The signed path on the Data Worker.
 pub const PATH: &str = "/data/archive-delete";
 /// The approval kind of a deletion plan.
@@ -90,6 +94,78 @@ CREATE TABLE IF NOT EXISTS archive_delete_members (
   line INTEGER NOT NULL,
   PRIMARY KEY (run, parent_sha256, sighting)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS archive_deletions (
+  sha256 TEXT NOT NULL,
+  approval TEXT NOT NULL,
+  run TEXT NOT NULL,
+  r2_key TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  evidence TEXT NOT NULL,
+  state TEXT NOT NULL,
+  started_ms INTEGER NOT NULL,
+  finished_ms INTEGER,
+  PRIMARY KEY (sha256, approval)
+);
+CREATE TABLE IF NOT EXISTS archive_delete_jobs (
+  approval TEXT PRIMARY KEY,
+  instance TEXT NOT NULL,
+  run TEXT NOT NULL,
+  items TEXT NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS archive_delete_audit (
+  approval TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  step TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  detail TEXT NOT NULL,
+  PRIMARY KEY (approval, sha256, step)
+)";
+
+/// The rebuildable projection in the catalog D1.
+pub const EVIDENCE_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS archive_delete_parts (
+  run TEXT NOT NULL,
+  part INTEGER NOT NULL,
+  lines INTEGER NOT NULL,
+  invalid INTEGER NOT NULL,
+  discovered INTEGER NOT NULL,
+  projected INTEGER NOT NULL,
+  PRIMARY KEY (run, part)
+);
+CREATE TABLE IF NOT EXISTS archive_delete_archives (
+  run TEXT NOT NULL,
+  sighting TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  depth INTEGER NOT NULL,
+  verdict TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  flags TEXT NOT NULL,
+  members INTEGER,
+  member_bytes INTEGER,
+  reopened INTEGER NOT NULL,
+  part INTEGER NOT NULL,
+  line INTEGER NOT NULL,
+  PRIMARY KEY (run, sighting)
+);
+CREATE INDEX IF NOT EXISTS archive_delete_archives_sha ON archive_delete_archives (run, sha256);
+CREATE TABLE IF NOT EXISTS archive_delete_members (
+  run TEXT NOT NULL,
+  parent_sha256 TEXT NOT NULL,
+  sighting TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  class INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  part INTEGER NOT NULL,
+  line INTEGER NOT NULL,
+  PRIMARY KEY (run, parent_sha256, sighting)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS archive_delete_members_held_sha ON archive_delete_members
+(run, parent_sha256, sha256) WHERE class = 2";
+
+/// The deletion journal in the main D1, alongside the index fence.
+pub const STATE_SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS archive_deletions (
   sha256 TEXT NOT NULL,
   approval TEXT NOT NULL,
@@ -197,7 +273,7 @@ impl Review {
     }
 }
 
-/// `project`'s arguments: the first part to read.
+/// `project`'s arguments: the cursor returned by the previous rebuild call, or zero to start.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -290,21 +366,29 @@ fn archive_line(l: &ManifestLine) -> bool {
     !l.sha256.is_empty() && (l.kind == Kind::Archive || l.verdict == Verdict::NotKept)
 }
 
-/// The statements that project manifest part `part` of `run` (its `lines`, and how many lines
-/// did not parse) for a live run that does not keep archives. Idempotent and independent of
-/// the order parts are applied in: a sighting recorded twice (a run that resumed inside an
-/// object records it again whole) keeps its latest line. Members are kept only of an archive
-/// the index holds as a blob, or of one this run did not keep.
+/// Rebuild first discovers archive markers across the complete manifest, then projects members.
+/// Live indexing can project members whose markers are already available. A review that lacks
+/// earlier member rows can use a rebuild to fill them in.
+#[derive(Clone, Copy)]
+pub enum Projection {
+    Discover,
+    Members,
+    Live,
+}
+
+/// The statements that project a manifest part. Latest sightings win by part and line, so
+/// repeated parts and deliveries arriving out of order are safe to apply.
 pub fn project_part(
     run: &str,
     part: u64,
     lines: &[ManifestLine],
     invalid: usize,
+    mode: Projection,
 ) -> Vec<Statement> {
     let mut archives = Vec::new();
     let mut members = Vec::new();
     for (n, l) in lines.iter().enumerate() {
-        if archive_line(l) {
+        if !matches!(mode, Projection::Members) && archive_line(l) {
             let flags: Vec<String> = l.flags.iter().map(name).collect();
             archives.push(json!({
                 "s": l.id, "h": l.sha256, "d": l.member.as_ref().map_or(0, |m| m.depth),
@@ -314,7 +398,9 @@ pub fn project_part(
                 "o": l.extracted.as_ref().is_some_and(|x| x.reopened), "l": n,
             }));
         }
-        if let Some(m) = &l.member {
+        if !matches!(mode, Projection::Discover)
+            && let Some(m) = &l.member
+        {
             members.push(json!({
                 "p": m.parent_sha256, "s": l.id, "h": l.sha256, "c": member_class(l),
                 "z": l.size, "l": n,
@@ -346,9 +432,9 @@ AND excluded.line >= archive_delete_archives.line)",
 SELECT ?1, json_extract(value, '$.p'), json_extract(value, '$.s'), json_extract(value, '$.h'), \
 json_extract(value, '$.c'), json_extract(value, '$.z'), ?2, json_extract(value, '$.l') \
 FROM json_each(?3) \
-WHERE EXISTS (SELECT 1 FROM index_blobs b WHERE b.sha256 = json_extract(value, '$.p')) \
-OR EXISTS (SELECT 1 FROM archive_delete_archives a WHERE a.run = ?1 \
-AND a.sha256 = json_extract(value, '$.p') AND a.verdict = 'not_kept') \
+WHERE EXISTS (SELECT 1 FROM archive_delete_archives a WHERE a.run = ?1 \
+AND a.sha256 = json_extract(value, '$.p') AND a.verdict = 'not_kept' \
+AND a.reason = 'extracted' AND a.members > 0) \
 ON CONFLICT (run, parent_sha256, sighting) DO UPDATE SET sha256 = excluded.sha256, \
 class = excluded.class, size = excluded.size, part = excluded.part, line = excluded.line \
 WHERE excluded.part > archive_delete_members.part OR (excluded.part = archive_delete_members.part \
@@ -357,13 +443,18 @@ AND excluded.line >= archive_delete_members.line)",
         ));
     }
     out.push(statement(
-        "INSERT INTO archive_delete_parts (run, part, lines, invalid) VALUES (?, ?, ?, ?) \
-ON CONFLICT (run, part) DO UPDATE SET lines = excluded.lines, invalid = excluded.invalid",
+        "INSERT INTO archive_delete_parts (run, part, lines, invalid, discovered, projected) \
+VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (run, part) DO UPDATE SET \
+lines = excluded.lines, invalid = excluded.invalid, \
+discovered = MAX(archive_delete_parts.discovered, excluded.discovered), \
+projected = MAX(archive_delete_parts.projected, excluded.projected)",
         vec![
             json!(run),
             json!(part),
             json!(lines.len() + invalid),
             json!(invalid),
+            json!(u8::from(matches!(mode, Projection::Discover))),
+            json!(u8::from(!matches!(mode, Projection::Discover))),
         ],
     ));
     out
@@ -432,11 +523,20 @@ pub struct RunFacts {
     pub invalid: u64,
 }
 
+/// Counts discovery coverage before a rebuild proceeds to its member pass.
+pub fn discovered_parts(run: &str, seq: u64) -> Statement {
+    statement(
+        "SELECT COUNT(*) AS discovered FROM archive_delete_parts \
+WHERE run = ? AND part < ? AND discovered = 1",
+        vec![json!(run), json!(seq)],
+    )
+}
+
 /// The statement that counts a run's projected parts below `seq`.
 pub fn projected_parts(run: &str, seq: u64) -> Statement {
     statement(
         "SELECT COUNT(*) AS parts, COALESCE(SUM(invalid), 0) AS invalid \
-FROM archive_delete_parts WHERE run = ? AND part < ?",
+FROM archive_delete_parts WHERE run = ? AND part < ? AND projected = 1",
         vec![json!(run), json!(seq)],
     )
 }
@@ -849,7 +949,9 @@ pub fn judge(run: &RunEvidence, f: &BlobFacts) -> Result<Evidence, Refusal> {
 pub trait Store {
     /// The rows of one query, as JSON objects.
     async fn rows(&self, s: &Statement) -> Result<Vec<Value>, String>;
-    /// Runs statements as one transaction.
+    /// The rows of one query in the rebuildable catalog.
+    async fn catalog_rows(&self, s: &Statement) -> Result<Vec<Value>, String>;
+    /// Runs statements as one transaction in the main database.
     async fn batch(&self, s: Vec<Statement>) -> Result<(), String>;
     /// The size and `sha256` metadata of the object at `key`, if any.
     async fn head(&self, key: &str) -> Result<Option<(u64, Option<String>)>, String>;
@@ -857,9 +959,46 @@ pub trait Store {
     async fn delete(&self, key: &str) -> Result<(), String>;
 }
 
+/// Checks held hashes against the main D1. Pages keep the catalog response and the JSON
+/// parameter to the index count well below D1's 2 MiB limit.
+async fn missing_members<S: Store>(s: &S, run: &str, sha: &str) -> Result<u64, String> {
+    const PAGE: usize = 2048;
+    let mut after = String::new();
+    loop {
+        let rows = s
+            .catalog_rows(&statement(
+                "SELECT DISTINCT sha256 FROM archive_delete_members \
+WHERE run = ? AND parent_sha256 = ? AND class = 2 AND sha256 > ? \
+ORDER BY sha256 LIMIT ?",
+                vec![json!(run), json!(sha), json!(after), json!(PAGE)],
+            ))
+            .await?;
+        let hashes: Vec<String> = rows.iter().map(|r| text(r, "sha256")).collect();
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        let missing = s
+            .rows(&statement(
+                "SELECT COUNT(*) AS missing FROM json_each(?) WHERE NOT EXISTS \
+(SELECT 1 FROM index_blobs WHERE sha256 = value)",
+                vec![json!(
+                    serde_json::to_string(&hashes).map_err(|e| e.to_string())?
+                )],
+            ))
+            .await?;
+        let missing = missing
+            .first()
+            .map_or(hashes.len() as u64, |r| int(r, "missing"));
+        if missing > 0 || hashes.len() < PAGE {
+            return Ok(missing);
+        }
+        after = hashes.last().cloned().unwrap_or_default();
+    }
+}
+
 async fn archive_facts<S: Store>(s: &S, run: &str, sha: &str) -> Result<ArchiveFacts, String> {
     let lines = s
-        .rows(&statement(
+        .catalog_rows(&statement(
             "SELECT sighting, verdict, reason, flags, members, member_bytes, reopened \
 FROM archive_delete_archives \
 WHERE run = ? AND sha256 = ? ORDER BY sighting LIMIT ?",
@@ -878,18 +1017,17 @@ WHERE run = ? AND sha256 = ? ORDER BY sighting LIMIT ?",
         })
         .collect();
     let tally = s
-        .rows(&statement(
+        .catalog_rows(&statement(
             "SELECT COUNT(*) AS total, COALESCE(SUM(m.size), 0) AS bytes, \
 COALESCE(SUM(m.class = 2), 0) AS held, \
-COALESCE(SUM(m.class = 1), 0) AS nested, COALESCE(SUM(m.class = 0), 0) AS bad, \
-COALESCE(SUM(m.class = 2 AND NOT EXISTS (SELECT 1 FROM index_blobs b WHERE b.sha256 = m.sha256)), 0) \
-AS unstored FROM archive_delete_members m WHERE m.run = ? AND m.parent_sha256 = ?",
+COALESCE(SUM(m.class = 1), 0) AS nested, COALESCE(SUM(m.class = 0), 0) AS bad \
+FROM archive_delete_members m WHERE m.run = ? AND m.parent_sha256 = ?",
             vec![json!(run), json!(sha)],
         ))
         .await?;
     let row = tally.first().cloned().unwrap_or(Value::Null);
     let nested = s
-        .rows(&statement(
+        .catalog_rows(&statement(
             "SELECT DISTINCT sha256 FROM archive_delete_members \
 WHERE run = ? AND parent_sha256 = ? AND class = 1 ORDER BY sha256 LIMIT ?",
             vec![json!(run), json!(sha), json!(MAX_NESTED + 1)],
@@ -906,7 +1044,11 @@ WHERE run = ? AND parent_sha256 = ? AND class = 1 ORDER BY sha256 LIMIT ?",
             held: int(&row, "held"),
             nested: int(&row, "nested"),
             bad: int(&row, "bad"),
-            unstored: int(&row, "unstored"),
+            unstored: if int(&row, "held") == 0 {
+                0
+            } else {
+                missing_members(s, run, sha).await?
+            },
         },
         nested,
     })
@@ -955,12 +1097,19 @@ pub async fn blob_facts<S: Store>(s: &S, run: &str, sha: &str) -> Result<BlobFac
         queue.extend(facts.nested.iter().cloned());
         archives.insert(next, facts);
     }
+    let mut approved_sightings: Vec<&str> = archives
+        .get(sha)
+        .into_iter()
+        .flat_map(|a| &a.lines)
+        .filter(|l| l.verdict == "not_kept")
+        .map(|l| l.sighting.as_str())
+        .collect();
+    approved_sightings.sort_unstable();
     let counts = s
         .rows(&statement(
-            "SELECT COUNT(*) AS sightings, COALESCE(SUM(s.id IN (SELECT a.sighting FROM \
-archive_delete_archives a WHERE a.run = ? AND a.sha256 = ? AND a.verdict = 'not_kept')), 0) AS covered \
-FROM index_sightings s WHERE s.sha256 = ?",
-            vec![json!(run), json!(sha), json!(sha)],
+            "SELECT COUNT(*) AS sightings, COALESCE(SUM(s.id IN (SELECT value FROM json_each(?))), 0) \
+AS covered FROM index_sightings s WHERE s.sha256 = ?",
+            vec![json!(serde_json::to_string(&approved_sightings).map_err(|e| e.to_string())?), json!(sha)],
         ))
         .await?;
     let records = s
@@ -990,12 +1139,12 @@ AND kind IN ('transform_exact', 'transform_ambiguous')",
     })
 }
 
-/// The run's candidates after `after`: SHA-256 of archives it extracted that the index holds.
+/// The run's extracted archives after `after`, to be checked against the main index.
 pub fn candidates(run: &str, after: &str, limit: usize) -> Statement {
     statement(
         "SELECT DISTINCT a.sha256 FROM archive_delete_archives a \
 WHERE a.run = ? AND a.verdict = 'not_kept' AND a.reason = 'extracted' AND a.sha256 > ? \
-AND EXISTS (SELECT 1 FROM index_blobs b WHERE b.sha256 = a.sha256) ORDER BY a.sha256 LIMIT ?",
+ORDER BY a.sha256 LIMIT ?",
         vec![json!(run), json!(after), json!(limit)],
     )
 }
@@ -1030,18 +1179,28 @@ pub async fn review<S: Store>(s: &S, run: &RunFacts, args: &Review) -> Result<Va
         }
         None => {
             let rows = s
-                .rows(&candidates(
+                .catalog_rows(&candidates(
                     &run.run,
                     args.cursor.as_deref().unwrap_or(""),
                     limit + 1,
                 ))
                 .await?;
             let mut list: Vec<String> = rows.iter().map(|r| text(r, "sha256")).collect();
-            let next = (list.len() > limit).then(|| {
+            let next = if list.len() > limit {
                 list.truncate(limit);
                 list.last().cloned()
-            });
-            (list, next.flatten())
+            } else {
+                None
+            };
+            let indexed = s.rows(&statement(
+                "SELECT sha256 FROM index_blobs WHERE sha256 IN (SELECT value FROM json_each(?)) \
+ORDER BY sha256",
+                vec![json!(serde_json::to_string(&list).map_err(|e| e.to_string())?)],
+            )).await?;
+            (
+                indexed.iter().map(|row| text(row, "sha256")).collect(),
+                next,
+            )
         }
     };
     let mut eligible = Vec::new();
@@ -1090,11 +1249,14 @@ pub fn begin(approval: &str, run: &str, e: &Evidence, digest: &str, now_ms: i64)
             "INSERT INTO archive_deletions \
 (sha256, approval, run, r2_key, size, evidence, state, started_ms) \
 SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'deleting', ?7 \
-WHERE EXISTS (SELECT 1 FROM index_blobs WHERE sha256 = ?1 AND size = ?5 AND r2_key = ?4) \
+WHERE EXISTS (SELECT 1 FROM index_blobs WHERE sha256 = ?1 AND size = ?5 AND r2_key = ?4 \
+AND mime = ?9 AND kind = 'archive' AND blake3 = ?10) \
+AND NOT EXISTS (SELECT 1 FROM archive_deletions WHERE sha256 = ?1 AND state = 'deleting') \
 AND NOT EXISTS (SELECT 1 FROM index_sightings s WHERE s.sha256 = ?1 AND s.id NOT IN \
-(SELECT a.sighting FROM archive_delete_archives a WHERE a.run = ?3 AND a.sha256 = ?1 \
-AND a.verdict = 'not_kept')) \
+(SELECT value FROM json_each(?8))) \
 AND NOT EXISTS (SELECT 1 FROM items WHERE sha256 = ?1) \
+AND NOT EXISTS (SELECT 1 FROM index_hints WHERE a = ?1 \
+AND kind IN ('transform_exact', 'transform_ambiguous')) \
 ON CONFLICT DO NOTHING",
             vec![
                 json!(e.sha256),
@@ -1104,6 +1266,9 @@ ON CONFLICT DO NOTHING",
                 json!(e.size),
                 json!(digest),
                 json!(now_ms),
+                json!(json!(e.sightings).to_string()),
+                json!(e.mime),
+                json!(e.blake3),
             ],
         ),
         statement(
@@ -1111,7 +1276,17 @@ ON CONFLICT DO NOTHING",
 WHERE d.sha256 = ?1 AND d.approval = ?2 AND d.state = 'deleting')",
             vec![json!(e.sha256), json!(approval)],
         ),
-        audit(approval, &e.sha256, "index_removed", now_ms, digest),
+        statement(
+            "INSERT OR IGNORE INTO archive_delete_audit (approval, sha256, step, at_ms, detail) \
+SELECT ?1, ?2, 'index_removed', ?3, ?4 FROM archive_deletions \
+WHERE approval = ?1 AND sha256 = ?2 AND state = 'deleting'",
+            vec![
+                json!(approval),
+                json!(e.sha256),
+                json!(now_ms),
+                json!(digest),
+            ],
+        ),
     ]
 }
 
@@ -1144,8 +1319,40 @@ pub async fn apply<S: Store>(
     args: &Apply,
     now_ms: i64,
 ) -> Result<Value, Refusal> {
+    if args.run != run.run {
+        return Err(refuse("invalid", "Not an approved plan's list."));
+    }
+    apply_bound(s, &run.instance, judge_run(run), args, now_ms).await
+}
+
+/// Resumes fenced items from their durable state when the catalog cannot be read. Unstarted
+/// items are refused until the same approved plan can be re-judged.
+pub async fn resume<S: Store>(
+    s: &S,
+    instance: &str,
+    problem: String,
+    args: &Apply,
+    now_ms: i64,
+) -> Result<Value, Refusal> {
+    apply_bound(
+        s,
+        instance,
+        Err(refuse("evidence_unavailable", problem)),
+        args,
+        now_ms,
+    )
+    .await
+}
+
+async fn apply_bound<S: Store>(
+    s: &S,
+    instance: &str,
+    run_evidence: Result<RunEvidence, Refusal>,
+    args: &Apply,
+    now_ms: i64,
+) -> Result<Value, Refusal> {
     let fail = |e: String| refuse("unavailable", e);
-    if !args.valid() || args.run != run.run {
+    if !args.valid() {
         return Err(refuse("invalid", "Not an approved plan's list."));
     }
     let items = serde_json::to_string(&args.items).unwrap_or_default();
@@ -1154,7 +1361,7 @@ pub async fn apply<S: Store>(
 VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         vec![
             json!(args.approval),
-            json!(run.instance),
+            json!(instance),
             json!(args.run),
             json!(items),
             json!(now_ms),
@@ -1170,16 +1377,13 @@ VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         .await
         .map_err(fail)?;
     if !job.first().is_some_and(|j| {
-        text(j, "instance") == run.instance
-            && text(j, "run") == args.run
-            && text(j, "items") == items
+        text(j, "instance") == instance && text(j, "run") == args.run && text(j, "items") == items
     }) {
         return Err(refuse(
             "changed",
             "This approval was used for another list of blobs.",
         ));
     }
-    let run_evidence = judge_run(run);
     let mut outcomes = Vec::new();
     let mut deleted_bytes = 0u64;
     for item in &args.items {
@@ -1269,7 +1473,7 @@ AND state = 'deleting'",
                 if started.is_empty() {
                     let why = refuse(
                         "changed",
-                        "A new sighting or record appeared; nothing was changed.",
+                        "The index, references, or deletion state changed; nothing was deleted.",
                     );
                     outcomes.push(outcome(sha, "refused", Some(&why)));
                     continue;
