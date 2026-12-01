@@ -136,6 +136,10 @@ pub async fn zone_id(token: &str, account_id: &str, domain: &str) -> Result<Opti
 }
 
 /// Runs one D1 query and answers its rows.
+/// The most delete batches one catalog cleanup apply runs before it asks for another plan, so an
+/// apply stays well inside a request's time: 400 × [`datastore::LEGACY_CLEAR_BATCH`] rows.
+const LEGACY_CLEAR_BATCHES: usize = 400;
+
 async fn d1(token: &str, account_id: &str, db: &str, s: &Statement) -> Result<Vec<Value>> {
     let out = call(
         token,
@@ -569,18 +573,44 @@ pub async fn run(
                     ));
                 }
                 verify_catalog_runtime(a.env, instance).await?;
+                // A multi-GB table cannot be dropped in one D1 statement: empty it in bounded
+                // batches first, then drop it. Every statement is safe to repeat, so a cleanup that
+                // stops (a D1 timeout, the batch budget) resumes from where it was on a new plan.
+                let mut batches = 0usize;
                 for table in tables {
-                    d1(
-                        t,
-                        acc,
-                        db,
-                        &Statement {
-                            sql: format!("DROP TABLE IF EXISTS {table}"),
-                            params: Vec::new(),
-                        },
-                    )
-                    .await
-                    .map_err(|error| bad(format!("dropping derived table {table}: {error}")))?;
+                    let failed = |error: Error| {
+                        bad(format!(
+                            "clearing derived table {table}: {error}; nothing outside it changed, \
+                             plan the cleanup again to continue"
+                        ))
+                    };
+                    let pk: Vec<String> = d1(t, acc, db, &datastore::primary_key_query(table))
+                        .await
+                        .map_err(failed)?
+                        .iter()
+                        .filter_map(|row| row["name"].as_str().map(str::to_string))
+                        .collect();
+                    let clear = datastore::legacy_clear(table, &pk).ok_or_else(|| {
+                        bad("the approved catalog cleanup names an unexpected table or key")
+                    })?;
+                    if d1(t, acc, db, &clear.exists)
+                        .await
+                        .map_err(failed)?
+                        .is_empty()
+                    {
+                        continue;
+                    }
+                    while !d1(t, acc, db, &clear.any).await.map_err(failed)?.is_empty() {
+                        if batches >= LEGACY_CLEAR_BATCHES {
+                            return Err(bad(format!(
+                                "cleared {batches} batches of derived rows; plan the cleanup again \
+                                 to continue with {table}"
+                            )));
+                        }
+                        d1(t, acc, db, &clear.delete).await.map_err(failed)?;
+                        batches += 1;
+                    }
+                    d1(t, acc, db, &clear.drop).await.map_err(failed)?;
                 }
                 format!(
                     "dropped {} derived tables, rebuildable from retained manifests",

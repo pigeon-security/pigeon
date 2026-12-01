@@ -336,6 +336,65 @@ pub const LEGACY_CATALOG_TABLES: &[&str] = &[
     "archive_delete_members",
 ];
 
+/// Rows one statement of the legacy catalog cleanup deletes: small enough that each stays well
+/// inside D1's per-statement limit even on a multi-GB table, where one `DROP TABLE` times out.
+pub const LEGACY_CLEAR_BATCH: usize = 10_000;
+
+/// The statements that empty a legacy catalog table in bounded batches and then drop it, for
+/// `table` (one of [`LEGACY_CATALOG_TABLES`]) whose primary key columns are `pk` (empty for a
+/// rowid table). `exists` answers one row while the table is there; `any` one row while it still
+/// holds rows; `delete` removes up to [`LEGACY_CLEAR_BATCH`] of them; `drop` drops the empty
+/// table. Each is safe to repeat, so a cleanup that stops part way resumes where it left off.
+pub struct LegacyClear {
+    pub exists: Statement,
+    pub any: Statement,
+    pub delete: Statement,
+    pub drop: Statement,
+}
+
+/// [`LegacyClear`] for `table`, or `None` when it is not a legacy catalog table or a key column
+/// is not a plain identifier (the names come from the database's own schema).
+pub fn legacy_clear(table: &str, pk: &[String]) -> Option<LegacyClear> {
+    let ident =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !LEGACY_CATALOG_TABLES.contains(&table) || !pk.iter().all(|c| ident(c)) {
+        return None;
+    }
+    let key = if pk.is_empty() {
+        "rowid".to_string()
+    } else {
+        pk.join(", ")
+    };
+    let tuple = if pk.len() > 1 {
+        format!("({key})")
+    } else {
+        key.clone()
+    };
+    let plain = |sql: String| Statement {
+        sql,
+        params: Vec::new(),
+    };
+    Some(LegacyClear {
+        exists: Statement {
+            sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?".into(),
+            params: vec![json!(table)],
+        },
+        any: plain(format!("SELECT 1 FROM {table} LIMIT 1")),
+        delete: plain(format!(
+            "DELETE FROM {table} WHERE {tuple} IN (SELECT {key} FROM {table} LIMIT {LEGACY_CLEAR_BATCH})"
+        )),
+        drop: plain(format!("DROP TABLE IF EXISTS {table}")),
+    })
+}
+
+/// The query for a table's primary key columns, in key order (`name` per row).
+pub fn primary_key_query(table: &str) -> Statement {
+    Statement {
+        sql: "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk".into(),
+        params: vec![json!(table)],
+    }
+}
+
 /// The migration that makes ingest.md 13.4's dedupe index in the lite store, its tables prefixed
 /// `index_` (docs/plans/ingest-index-dry-run.md). The data Worker indexes manifest parts, and
 /// `head-many` answers from `index_blobs` first, only once it is applied.

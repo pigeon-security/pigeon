@@ -7410,3 +7410,57 @@ fn data_archive_delete_projects_a_dense_part_in_bounded_batches() {
         1
     );
 }
+
+/// The legacy catalog cleanup empties a table in bounded batches before it drops it, because one
+/// `DROP TABLE` of a multi-GB table times out in D1: a rowid table and a WITHOUT ROWID table with
+/// a composite key both clear, a repeat after the drop is a no-op, and anything that is not a
+/// legacy catalog table, or a key that is not a plain identifier, is refused.
+#[test]
+fn legacy_catalog_tables_clear_in_batches_then_drop() {
+    use pigeon_ingest::datastore::{LEGACY_CLEAR_BATCH, legacy_clear, primary_key_query};
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE browse_entries (id TEXT, size INTEGER);
+         CREATE INDEX browse_entries_size ON browse_entries (size);
+         CREATE TABLE archive_delete_members (run TEXT, parent_sha256 TEXT, sighting TEXT,
+           PRIMARY KEY (run, parent_sha256, sighting)) WITHOUT ROWID;",
+    )
+    .unwrap();
+    let rows = LEGACY_CLEAR_BATCH * 2 + 17;
+    let tx = db.unchecked_transaction().unwrap();
+    for n in 0..rows {
+        tx.execute(
+            "INSERT INTO browse_entries VALUES (?1, ?2)",
+            rusqlite::params![format!("e{n}"), n as i64],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO archive_delete_members VALUES ('r', ?1, ?2)",
+            rusqlite::params![format!("p{}", n % 7), format!("s{n}")],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    for table in ["browse_entries", "archive_delete_members"] {
+        let pk: Vec<String> = sql_rows(&db, &primary_key_query(table))
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect();
+        let clear = legacy_clear(table, &pk).unwrap();
+        assert_eq!(sql_rows(&db, &clear.exists).len(), 1);
+        let mut batches = 0;
+        while !sql_rows(&db, &clear.any).is_empty() {
+            sql_run(&db, &clear.delete);
+            batches += 1;
+            assert!(batches <= 3, "{table} took more than 3 batches");
+        }
+        assert_eq!(batches, 3, "{table}");
+        sql_run(&db, &clear.drop);
+        assert!(sql_rows(&db, &clear.exists).is_empty());
+        // Repeating after the drop changes nothing.
+        sql_run(&db, &clear.drop);
+    }
+    assert!(legacy_clear("index_blobs", &[]).is_none());
+    assert!(legacy_clear("browse_entries", &["id; DROP TABLE index_blobs".into()]).is_none());
+}
