@@ -1,0 +1,20 @@
+{
+  "instance": "docs",
+  "version": 12,
+  "record": "{\"id\":\"docs\",\"title\":\"Docs site\",\"version\":12,\"account\":{\"kind\":\"linked\",\"account_id\":\"a1b2c3d4e5f60718293a4b5c6d7e77f0\"},\"repo\":{\"kind\":\"github\",\"full_name\":\"example-org/docs\",\"source\":{\"state\":\"enabled\"}}}",
+  "digest": "Zm9yLXRoZS1maXh0dXJlLW9ubHktbm90LWEtcmVhbC1kaWc",
+  "diff": [
+    {
+      "op": "note",
+      "text": "record version 12 → 13"
+    },
+    {
+      "op": "note",
+      "text": "CI stays off: Needs a home-account Artifacts repository."
+    },
+    {
+      "op": "add",
+      "text": "repo.source: {\"state\":\"enabled\"}"
+    }
+  ]
+}

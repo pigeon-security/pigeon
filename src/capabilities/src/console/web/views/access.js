@@ -442,4 +442,7 @@
   register("access", "secrets", secrets);
   register("access", "tokens", tokens);
   register("access", "people", people);
+  // The same renderers for the settings sheet (views/settings.js): Access, and Platform's
+  // Keys & tokens. Each takes a view's ctx ({ instance, op, signal, refresh }).
+  window.pigeonAccess = Object.freeze({ secrets, tokens, people });
 })();

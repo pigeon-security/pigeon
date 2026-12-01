@@ -105,6 +105,116 @@
       "views": []
     }
   ],
+  "capability_areas": [
+    {
+      "home_only": false,
+      "id": "site",
+      "sections": [
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "publishing",
+              "on": true,
+              "title": "Publishing"
+            },
+            {
+              "can_enable": false,
+              "name": "site_passkeys",
+              "on": true,
+              "title": "Passkey visitors"
+            },
+            {
+              "can_enable": false,
+              "name": "redirects",
+              "on": true,
+              "title": "Redirects"
+            }
+          ],
+          "title": null
+        }
+      ],
+      "state": "on",
+      "switchable": true,
+      "title": "Site"
+    },
+    {
+      "home_only": false,
+      "id": "data",
+      "sections": [
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "data",
+              "on": true,
+              "title": "Buckets"
+            },
+            {
+              "can_enable": false,
+              "name": "data-read",
+              "on": true,
+              "title": "Reading storage"
+            },
+            {
+              "can_enable": false,
+              "name": "data-ingest",
+              "on": true,
+              "title": "Ingest"
+            },
+            {
+              "can_enable": true,
+              "name": "data-email",
+              "on": false,
+              "title": "Email"
+            },
+            {
+              "can_enable": true,
+              "name": "data-ingest-email",
+              "on": false,
+              "title": "Mail import"
+            },
+            {
+              "can_enable": false,
+              "name": "digitalocean",
+              "on": true,
+              "title": "DigitalOcean"
+            }
+          ],
+          "title": null
+        }
+      ],
+      "state": "partial",
+      "switchable": true,
+      "title": "Data"
+    },
+    {
+      "home_only": false,
+      "id": "code",
+      "sections": [
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "source",
+              "on": true,
+              "title": "Source"
+            },
+            {
+              "can_enable": false,
+              "name": "ci",
+              "on": true,
+              "title": "CI"
+            }
+          ],
+          "title": null
+        }
+      ],
+      "state": "on",
+      "switchable": true,
+      "title": "Code"
+    }
+  ],
   "inbox": {
     "count": 1
   }

@@ -1,0 +1,41 @@
+{
+  "instance": "home",
+  "enabled": true,
+  "domain": "example.dev",
+  "store": "pigeon-data",
+  "mailboxes": [
+    "cloudflare",
+    "buildkite",
+    "apple",
+    "catch-all"
+  ],
+  "forward": {
+    "scope": "listed",
+    "to": null,
+    "listed": [
+      {
+        "local": "cloudflare",
+        "forward": "person@example.com"
+      },
+      {
+        "local": "buildkite",
+        "forward": null
+      },
+      {
+        "local": "apple",
+        "forward": null
+      }
+    ],
+    "destinations": [
+      {
+        "email": "person@example.com",
+        "verified": true
+      }
+    ],
+    "destinations_note": null
+  },
+  "live": {
+    "config_digest": "fixture"
+  },
+  "note": null
+}

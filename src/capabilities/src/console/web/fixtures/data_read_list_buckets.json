@@ -1,0 +1,11 @@
+{
+  "account": "scaleway:archive",
+  "buckets": [
+    {
+      "name": "platform-assets"
+    },
+    {
+      "name": "example-backups"
+    }
+  ]
+}

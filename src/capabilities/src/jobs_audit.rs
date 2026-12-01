@@ -64,6 +64,33 @@ pub(crate) fn configured_bucket(record: &Instance) -> Option<&str> {
     record.capabilities.get("jobs")?.audit_bucket.as_deref()
 }
 
+/// The audit bucket a space's ingest keeps its runs' audits in (docs/plans/console-timeline.md,
+/// T13: always on with ingest): its configured one, else [`default_bucket`]. `None` without
+/// ingest, or on a space that is not linked to its own account (home keeps no audit bucket of
+/// its own).
+pub fn planned_bucket(record: &Instance) -> Option<String> {
+    let linked = matches!(
+        &record.account,
+        AccountRef::Linked {
+            account_id: Some(_)
+        }
+    );
+    (linked && record.capabilities.contains_key(crate::ingest::NAME)).then(|| {
+        configured_bucket(record)
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_bucket(&record.id))
+    })
+}
+
+/// The `jobs` entry ingest brings with it when the record has none yet: `{audit_bucket}` with
+/// the [`planned_bucket`]. `None` when there is nothing to add.
+pub fn with_ingest(record: &Instance) -> Option<Value> {
+    if configured_bucket(record).is_some() {
+        return None;
+    }
+    planned_bucket(record).map(|bucket| json!({ "audit_bucket": bucket }))
+}
+
 fn setup_target(record: &Instance) -> Result<(Target, r2::Bucket)> {
     let AccountRef::Linked {
         account_id: Some(account),

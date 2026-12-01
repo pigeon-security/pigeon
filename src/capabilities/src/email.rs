@@ -279,6 +279,163 @@ pub fn with_forward(
     Ok(next)
 }
 
+/// The record with several forwarding changes applied in order, as the console's forwarding
+/// panel saves them under one passkey (`app_email_forward_plan`). Each change is one of:
+/// - `{local, add: true, to?}`: list address `local`, forwarding it to `to` when given;
+/// - `{local, remove: true}`: stop listing `local`;
+/// - `{local, to}`: forward `local` to `to` (null: to the default);
+/// - `{to?, scope?}` without `local`: the default destination (null: stop forwarding) and the
+///   scope, `listed` or `all`; a change without `to` keeps the default.
+///
+/// Refused, naming the change, when one cannot apply ([`with_address`], [`with_forward`]) or
+/// when the result has a problem the declarations find.
+pub fn with_changes(record: &Instance, changes: &Value) -> std::result::Result<Instance, String> {
+    let list = changes
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or("changes is a list of at least one change")?;
+    if list.len() > 64 {
+        return Err("at most 64 changes at once".into());
+    }
+    let mut next = record.clone();
+    for (i, c) in list.iter().enumerate() {
+        let n = i + 1;
+        let o = c
+            .as_object()
+            .ok_or_else(|| format!("change {n} is not an object"))?;
+        if let Some(k) = o
+            .keys()
+            .find(|k| !["local", "to", "scope", "remove", "add"].contains(&k.as_str()))
+        {
+            return Err(format!("change {n} has an unknown key {k}"));
+        }
+        let to = match o.get("to") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(t)) => Some(Some(t.as_str())),
+            Some(_) => return Err(format!("change {n}: to is an address or null")),
+        };
+        let scope = match o.get("scope").map(Value::as_str) {
+            None => None,
+            Some(Some("listed")) => Some(ForwardScope::Listed),
+            Some(Some("all")) => Some(ForwardScope::All),
+            Some(_) => return Err(format!("change {n}: scope is listed or all")),
+        };
+        let flag = |k: &str| o.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let at = |e: String| format!("change {n}: {e}");
+        match o.get("local").and_then(Value::as_str) {
+            Some(local) => {
+                if scope.is_some() {
+                    return Err(format!(
+                        "change {n}: scope is for all of the mail, not one address"
+                    ));
+                }
+                match (flag("add"), flag("remove")) {
+                    (true, true) => return Err(format!("change {n} both adds and removes")),
+                    (true, false) => {
+                        next = with_address(&next, local, false).map_err(at)?;
+                        if let Some(Some(t)) = to {
+                            next = with_forward(&next, Some(local), Some(t), None).map_err(at)?;
+                        }
+                    }
+                    (false, true) => next = with_address(&next, local, true).map_err(at)?,
+                    (false, false) => {
+                        let to = to
+                            .ok_or_else(|| format!("change {n}: give to (null for the default)"))?;
+                        next = with_forward(&next, Some(local), to, None).map_err(at)?;
+                    }
+                }
+            }
+            None => {
+                if flag("add") || flag("remove") {
+                    return Err(format!("change {n}: adding or removing needs local"));
+                }
+                if to.is_none() && scope.is_none() {
+                    return Err(format!(
+                        "change {n}: give to (null to stop forwarding) or scope"
+                    ));
+                }
+                if let Some(to) = to {
+                    next = with_forward(&next, None, to, None).map_err(at)?;
+                }
+                if let Some(scope) = scope {
+                    next = with_forward(&next, None, None, Some(scope)).map_err(at)?;
+                }
+            }
+        }
+    }
+    let found: Vec<String> = crate::console::options::problems(&next)
+        .into_iter()
+        .filter(|p| p.capability == NAME)
+        .map(|p| p.message)
+        .collect();
+    if found.is_empty() {
+        Ok(next)
+    } else {
+        Err(found.join(" "))
+    }
+}
+
+/// Each forward destination of `config` with whether Cloudflare has verified it, from the
+/// account's Email Routing destination addresses (`listed`, as its API answers them): verified
+/// once its `verified` time is set, as the data plan reads it (`data_apply::observe_mail`).
+pub fn destinations(config: &EmailConfig, listed: &Value) -> Vec<Value> {
+    let verified: Vec<String> = listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| !d["verified"].is_null())
+        .filter_map(|d| d["email"].as_str().map(str::to_ascii_lowercase))
+        .collect();
+    config
+        .destinations()
+        .into_iter()
+        .map(|email| json!({ "verified": verified.contains(&email), "email": email }))
+        .collect()
+}
+
+/// The account's Email Routing destination addresses for `record`: with a `data_home` token
+/// on home, with the link's on a linked space.
+async fn listed_destinations(cx: &Context<'_>, record: &Instance, domain: &str) -> Result<Value> {
+    use crate::instances::record::AccountRef;
+    const PATH: &str = "email/routing/addresses?per_page=50";
+    match &record.account {
+        AccountRef::Home => {
+            let zone_id = pigeon_core::zones::active(cx.account, domain)
+                .await
+                .map(|z| z.id)
+                .unwrap_or_default();
+            let a = cx.account.id.clone();
+            crate::instances::data_apply::with_token(cx.account, &zone_id, |token| async move {
+                pigeon_core::cloudflare::call_fresh(
+                    &token,
+                    worker::Method::Get,
+                    &format!("/accounts/{a}/{PATH}"),
+                    None,
+                )
+                .await
+            })
+            .await
+        }
+        AccountRef::Linked { .. } => {
+            let host = cx.env.var("PLATFORM_HOST")?.to_string();
+            let account =
+                crate::linked::account_for_capability(cx.env, &host, &record.id, NAME).await?;
+            let token = account
+                .bearer
+                .as_deref()
+                .ok_or_else(|| bad("the space's account is not a linked one"))?;
+            pigeon_core::cloudflare::call(
+                token,
+                worker::Method::Get,
+                &format!("/accounts/{}/{PATH}", account.id),
+                None,
+            )
+            .await
+        }
+    }
+}
+
 /// The instance tools and the Email tab while the record enables mail.
 const TOOLS: &[Registration] = &[
     Registration {
@@ -387,6 +544,19 @@ impl Email {
             }
             Err(e) => (Value::Null, Some(leak_free(&e))),
         };
+        // Whether each destination is verified: read from the account; a read that fails
+        // leaves it unknown (null, with why), not unverified.
+        let (destinations, destinations_note) = if config.destinations().is_empty() {
+            (json!([]), Value::Null)
+        } else {
+            match listed_destinations(cx, &record, &config.domain).await {
+                Ok(listed) => (json!(destinations(&config, &listed)), Value::Null),
+                Err(_) => (
+                    Value::Null,
+                    json!("couldn't read the account's destination addresses just now"),
+                ),
+            }
+        };
         Ok(json!({
             "instance": record.id,
             "enabled": true,
@@ -397,6 +567,8 @@ impl Email {
                 "scope": config.scope.as_str(),
                 "to": config.forward_to,
                 "listed": config.addresses.iter().map(|a| json!({ "local": a.local, "forward": a.forward })).collect::<Vec<_>>(),
+                "destinations": destinations,
+                "destinations_note": destinations_note,
             },
             "live": store,
             "note": note,

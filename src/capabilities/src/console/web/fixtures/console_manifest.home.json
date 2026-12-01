@@ -271,6 +271,182 @@
       ]
     }
   ],
+  "capability_areas": [
+    {
+      "home_only": false,
+      "id": "site",
+      "sections": [
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "publishing",
+              "on": true,
+              "title": "Publishing"
+            },
+            {
+              "can_enable": false,
+              "name": "site_passkeys",
+              "on": true,
+              "title": "Passkey visitors"
+            },
+            {
+              "can_enable": true,
+              "name": "redirects",
+              "on": false,
+              "title": "Redirects"
+            }
+          ],
+          "title": null
+        }
+      ],
+      "state": "partial",
+      "switchable": true,
+      "title": "Site"
+    },
+    {
+      "home_only": false,
+      "id": "data",
+      "sections": [
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "data",
+              "on": true,
+              "title": "Buckets"
+            },
+            {
+              "can_enable": false,
+              "name": "data-read",
+              "on": true,
+              "title": "Reading storage"
+            },
+            {
+              "can_enable": false,
+              "name": "data-ingest",
+              "on": true,
+              "title": "Ingest"
+            },
+            {
+              "can_enable": false,
+              "name": "data-email",
+              "on": true,
+              "title": "Email"
+            },
+            {
+              "can_enable": true,
+              "name": "data-ingest-email",
+              "on": false,
+              "title": "Mail import"
+            },
+            {
+              "can_enable": false,
+              "name": "digitalocean",
+              "on": false,
+              "title": "DigitalOcean"
+            }
+          ],
+          "title": null
+        }
+      ],
+      "state": "partial",
+      "switchable": true,
+      "title": "Data"
+    },
+    {
+      "home_only": false,
+      "id": "code",
+      "sections": [
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "source",
+              "on": true,
+              "title": "Source"
+            },
+            {
+              "can_enable": false,
+              "name": "ci",
+              "on": true,
+              "title": "CI"
+            }
+          ],
+          "title": null
+        }
+      ],
+      "state": "on",
+      "switchable": true,
+      "title": "Code"
+    },
+    {
+      "home_only": true,
+      "id": "platform",
+      "sections": [
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "secrets",
+              "on": true,
+              "title": "Secrets"
+            },
+            {
+              "can_enable": false,
+              "name": "proxy",
+              "on": true,
+              "title": "Tokens"
+            },
+            {
+              "can_enable": true,
+              "name": "mcp-federation",
+              "on": false,
+              "title": "Federation"
+            }
+          ],
+          "title": "Keys & tokens"
+        },
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "models",
+              "on": true,
+              "title": "Models"
+            },
+            {
+              "can_enable": false,
+              "name": "ai-agents",
+              "on": true,
+              "title": "AI agents"
+            }
+          ],
+          "title": "Agents"
+        },
+        {
+          "parts": [
+            {
+              "can_enable": false,
+              "name": "instances",
+              "on": true,
+              "title": "Spaces"
+            },
+            {
+              "can_enable": true,
+              "name": "cloud",
+              "on": false,
+              "title": "Cloud Gateway"
+            }
+          ],
+          "title": "Spaces"
+        }
+      ],
+      "state": "partial",
+      "switchable": false,
+      "title": "Platform"
+    }
+  ],
   "inbox": {
     "count": 5
   }

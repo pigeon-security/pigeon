@@ -154,6 +154,9 @@ pub fn manifest(
             "id": record.id, "title": record.title, "home": home, "host": host(record),
         },
         "areas": areas,
+        // The settings sheet's areas (docs/plans/console-timeline.md, T11): a grouping of the
+        // capabilities above, each part on or off as `capabilities_options` says.
+        "capability_areas": crate::console::areas::capability_areas(record),
         "inbox": { "count": inbox },
     })
 }
