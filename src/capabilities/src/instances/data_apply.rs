@@ -456,6 +456,9 @@ pub struct Apply<'a> {
     pub account_id: &'a str,
     pub secrets_store: &'a str,
     pub built: Option<&'a Artifact>,
+    /// The active shared account apply's token, when the instance is a shared account tenant:
+    /// what it mints is recorded as its own in the account inventory.
+    pub shared_token: Option<&'a str>,
 }
 
 /// Applies each changing step of `steps` in order, recording each in `ledger` as it is done.
@@ -720,6 +723,23 @@ pub async fn run(
                     worker::js_sys::Date::now() as i64,
                 )
                 .await?;
+                if let Some(shared) = a.shared_token {
+                    // The token is this tenant's alone; unrecorded, it is revoked at once.
+                    let recorded = crate::users::directory(
+                        a.env,
+                        "cf.tenancy.token",
+                        serde_json::json!({
+                            "account": acc, "instance": instance.id, "token": shared,
+                            "id": minted.token,
+                        }),
+                    )
+                    .await
+                    .and_then(super::tenancy::success);
+                    if let Err(error) = recorded {
+                        let _ = super::data_mint::revoke(t, acc, &minted.token).await;
+                        return Err(error);
+                    }
+                }
                 let line = format!(
                     "minted bucket-scoped R2 token {} ({}) for {bucket}; plan again to bind it",
                     minted.name, minted.token

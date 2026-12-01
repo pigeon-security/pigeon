@@ -944,6 +944,24 @@ impl Instances {
         ));
         steps.extend(data.rest);
         steps.extend(plan::capability_steps(&instance, &caps));
+        // A shared account tenant's ingest, compute and publisher slots need the account's one
+        // Secrets Store: the first reviewed apply that needs it creates it
+        // (docs/plans/shared-tenant-ingest.md).
+        if instance.shared_sites
+            && tenancy::needs_store(&instance)
+            && !steps
+                .iter()
+                .any(|step| matches!(step, plan::Step::CreateSecretsStore { .. }))
+        {
+            let granted = crate::linked::link(env, id).await?.and_then(|l| l.scope);
+            if crate::linked::capability_refusal(id, "secrets", granted.as_deref()).is_none()
+                && crate::secrets::linked_store(&account).await?.is_none()
+            {
+                steps.push(plan::Step::CreateSecretsStore {
+                    name: crate::secrets::LINKED_STORE.into(),
+                });
+            }
+        }
         if browse_backfill {
             let ready = crate::data_store::enabled(&instance)
                 && !crate::data_store::inline(&instance)
@@ -1210,6 +1228,7 @@ impl Instances {
                     account_id: &cx.account.id,
                     secrets_store: &cx.account.secrets_store,
                     built,
+                    shared_token: None,
                 };
                 data_apply::run(&apply, instance, steps, l).await
             }
@@ -1550,6 +1569,7 @@ impl Instances {
                     account_id: &account.id,
                     secrets_store: &secrets_store,
                     built: built.as_ref(),
+                    shared_token,
                 };
                 let lines =
                     data_apply::run(&apply, instance, std::slice::from_ref(step), &mut l).await;
@@ -1743,9 +1763,31 @@ impl Instances {
                         .ok_or_else(|| bad("the instance's account is not a linked one"))?;
                     let path = format!("/accounts/{}/secrets_store/stores", account.id);
                     let body = json!({ "name": name });
-                    pigeon_core::cloudflare::call(token, Method::Post, &path, Some(&body))
-                        .await
-                        .map_err(|e| bad(&crate::linked::explain(id, "secrets", &e.to_string())))?;
+                    let made =
+                        pigeon_core::cloudflare::call(token, Method::Post, &path, Some(&body))
+                            .await
+                            .map_err(|e| {
+                                bad(&crate::linked::explain(id, "secrets", &e.to_string()))
+                            })?;
+                    if let Some(shared) = shared_token {
+                        // The account's one store, recorded so no tenant creates another.
+                        let store = match made["id"].as_str() {
+                            Some(store) => Some(store.to_string()),
+                            None => crate::secrets::linked_store(account).await?,
+                        }
+                        .ok_or_else(|| bad("Cloudflare answered no Secrets Store id"))?;
+                        tenancy::success(
+                            directory(
+                                cx.env,
+                                "cf.tenancy.store",
+                                json!({
+                                    "account": account.id, "instance": id, "token": shared,
+                                    "store": store,
+                                }),
+                            )
+                            .await?,
+                        )?;
+                    }
                     format!("created the Secrets Store {name}")
                 }
                 plan::Step::RegisterSiteMount { mount } => {

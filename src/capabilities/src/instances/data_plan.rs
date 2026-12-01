@@ -672,6 +672,11 @@ pub fn data_parts(
                         bucket: name.clone(),
                         store: store.clone(),
                     },
+                    // A shared account tenant's plan creates the account's one store
+                    // (docs/plans/shared-tenant-ingest.md); the next plan mints into it.
+                    None if instance.shared_sites => Step::CreateSecretsStore {
+                        name: crate::secrets::LINKED_STORE.into(),
+                    },
                     None => Step::Blocked {
                         why: "Set up the linked instance's Secrets Store for the minted \
                               multipart publisher."

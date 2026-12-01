@@ -198,6 +198,7 @@ async fn reviewed(
     let slot = pin
         .binding(&record.id)
         .ok_or_else(|| bad("invalid DigitalOcean team credential"))?;
+    crate::instances::tenancy::require_secret(cx.env, record, &slot).await?;
     let account = registration_account(cx, record).await?;
     let fingerprint = fingerprint(&account, &slot).await?;
     if target["fingerprint"].as_str() != Some(&fingerprint) {
@@ -302,6 +303,7 @@ pub(super) async fn store_check(cx: &Context<'_>, w: &Write<'_>) -> Result<Value
     let slot = pin
         .binding(&record.id)
         .ok_or_else(|| bad("invalid DigitalOcean compute scope"))?;
+    crate::instances::tenancy::require_secret(cx.env, &record, &slot).await?;
     registration_account(cx, &record).await?;
     Ok(
         json!({"team": team, "slot": slot, "generation": pin.generation, "stores_in": "the linked account's Secrets Store"}),
@@ -318,6 +320,7 @@ pub(super) async fn store(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     let slot = pin
         .binding(&record.id)
         .ok_or_else(|| bad("invalid DigitalOcean compute scope"))?;
+    crate::instances::tenancy::require_secret(cx.env, &record, &slot).await?;
     let account = registration_account(cx, &record).await?;
     let writer = Writer::open(&account).await?;
     let put = writer
