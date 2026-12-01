@@ -52,6 +52,7 @@ pub(crate) async fn fetch(env: &Env, req: &mut Request) -> Result<Response> {
                 data["coverage"]["backfill"] = crate::browse_backfill::status(env)
                     .await
                     .unwrap_or_else(|_| json!({"state":"not_available"}));
+                data["database_sizes"] = crate::store::database_sizes(env).await;
                 Response::from_json(&data)
             }
             Err(error) => Err(error),
@@ -61,11 +62,9 @@ pub(crate) async fn fetch(env: &Env, req: &mut Request) -> Result<Response> {
             .and_then(|data| Response::from_json(&data)),
         Op::RunEntries => browse_run::entries(env, arguments).await,
     };
-    let Ok(mut response) = answer else {
-        return json_answer(
-            422,
-            json!({"error":"The browse projection is unavailable or the query is invalid. Check the parameters and current Data Worker plan."}),
-        );
+    let mut response = match answer {
+        Ok(response) => response,
+        Err(error) => return json_answer(422, json!({"error":error.to_string()})),
     };
     let status = response.status_code();
     if !(200..300).contains(&status) {

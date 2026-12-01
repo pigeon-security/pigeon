@@ -17,6 +17,8 @@ pub const TIER_LITE: &str = "lite";
 pub const TIERS: &[&str] = &[TIER_LITE];
 /// The path of the signed read ops on the data Worker.
 pub const CALL_PATH: &str = "/data/call";
+/// Start pausing derived writes at 9 GB, below Cloudflare's 10 GB ceiling.
+pub const DATABASE_WATERMARK_BYTES: u64 = 9_000_000_000;
 /// The mailbox of every address the record does not list.
 pub const CATCH_ALL: &str = "catch-all";
 /// The header every forward carries, naming the instance, so a message that comes back is never
@@ -566,6 +568,8 @@ pub struct ListQuery {
 pub enum DataCall {
     /// Counts and the newest message.
     Status,
+    /// The physical sizes of the main and catalog D1 databases.
+    DatabaseSizes,
     /// Each mailbox with its count and newest time.
     Mailboxes,
     /// A page of messages.

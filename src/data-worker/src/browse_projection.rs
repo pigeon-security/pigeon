@@ -23,7 +23,10 @@ struct Input {
 }
 
 async fn row(env: &Env, statement: pigeon_ingest::index::Statement) -> Result<Option<Value>> {
-    Ok(store::rows(env, &statement).await?.into_iter().next())
+    Ok(store::catalog_rows(env, &statement)
+        .await?
+        .into_iter()
+        .next())
 }
 
 /// The queue retries failed writes. The R2 manifest remains the replay source if delivery
@@ -51,12 +54,12 @@ pub(crate) async fn live_part(
                 if batch.is_empty() {
                     break;
                 }
-                store::batch(env, batch).await?;
+                store::catalog_batch(env, batch).await?;
             }
             omitted += skipped;
         }
     }
-    store::batch(env, vec![browse::mark_part(key, omitted)]).await
+    store::catalog_batch(env, vec![browse::mark_part(key, omitted)]).await
 }
 
 fn valid_id(value: &str) -> bool {
@@ -168,7 +171,8 @@ pub(crate) async fn tree(env: &Env, body: Value) -> Result<Value> {
     let after = after
         .as_ref()
         .map(|(name, id)| (name.as_str(), id.as_str()));
-    let mut entries = store::rows(env, &browse::tree_query(&scope, after, limit + 1)).await?;
+    let mut entries =
+        store::catalog_rows(env, &browse::tree_query(&scope, after, limit + 1)).await?;
     decode_chains(&mut entries);
     let next_cursor = if response_page(&mut entries, limit as usize) {
         entries.last().map(|entry| entry["id"].clone())
@@ -191,10 +195,11 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
         return Err(fail("Browse statistics do not accept a cursor"));
     }
     let limit = input.limit.unwrap_or(STATS_LIMIT);
-    let mut mime = store::rows(env, &browse::facets_query(&scope, "mime", limit + 1)).await?;
+    let mut mime =
+        store::catalog_rows(env, &browse::facets_query(&scope, "mime", limit + 1)).await?;
     let mime_truncated = response_page(&mut mime, limit as usize);
-    let kinds = store::rows(env, &browse::facets_query(&scope, "kind", 8)).await?;
-    let bands = store::rows(
+    let kinds = store::catalog_rows(env, &browse::facets_query(&scope, "kind", 8)).await?;
+    let bands = store::catalog_rows(
         env,
         &browse::facets_query(&scope, "size", browse::BANDS.len() as u32),
     )
@@ -213,7 +218,7 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
             })
         })
         .collect();
-    let mut largest = store::rows(env, &browse::largest_query(&scope, limit + 1)).await?;
+    let mut largest = store::catalog_rows(env, &browse::largest_query(&scope, limit + 1)).await?;
     decode_chains(&mut largest);
     let largest_truncated = response_page(&mut largest, limit as usize);
     let folders_query = match kind {
@@ -225,11 +230,13 @@ pub(crate) async fn stats(env: &Env, body: Value) -> Result<Value> {
         ),
         _ => browse::top_query(&scope, "folder", limit + 1),
     };
-    let mut top_folders = store::rows(env, &folders_query).await?;
+    let mut top_folders = store::catalog_rows(env, &folders_query).await?;
     let top_folders_truncated = response_page(&mut top_folders, limit as usize);
     let mut sources = match kind {
-        "root" => store::rows(env, &browse::global_top_query("bucket", limit + 1)).await?,
-        "account" => store::rows(env, &browse::top_query(&scope, "bucket", limit + 1)).await?,
+        "root" => store::catalog_rows(env, &browse::global_top_query("bucket", limit + 1)).await?,
+        "account" => {
+            store::catalog_rows(env, &browse::top_query(&scope, "bucket", limit + 1)).await?
+        }
         _ => vec![],
     };
     let sources_truncated = response_page(&mut sources, limit as usize);

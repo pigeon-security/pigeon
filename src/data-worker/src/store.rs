@@ -7,9 +7,12 @@ use futures_util::StreamExt;
 use pigeon_ingest::datastore::{self, CallRequest, DataCall, EmailConfig};
 use pigeon_ingest::index::Statement;
 use serde_json::{Value, json};
-use worker::wasm_bindgen::JsValue;
+use worker::js_sys::Reflect;
+use worker::wasm_bindgen::{JsCast, JsValue};
+use worker::wasm_bindgen_futures::JsFuture;
 use worker::{
-    D1PreparedStatement, Env, ForwardableEmailMessage, Headers, Response, Result, console_log,
+    D1Database, D1PreparedStatement, Env, ForwardableEmailMessage, Headers, Response, Result,
+    console_log,
 };
 
 use crate::mail::{self, Bindings, Verdict};
@@ -18,6 +21,7 @@ use crate::mail::{self, Bindings, Verdict};
 const DATA: &str = "DATA";
 /// The data D1 database, `{instance}-data`.
 const DB: &str = "DB";
+const CATALOG: &str = "CATALOG";
 
 fn fail(reason: impl Into<String>) -> worker::Error {
     worker::Error::RustError(reason.into())
@@ -47,7 +51,33 @@ fn unhex(s: &str) -> Vec<u8> {
 
 /// Runs `statements` as one D1 batch.
 pub(crate) async fn batch(env: &Env, statements: Vec<Statement>) -> Result<()> {
-    let db = env.d1(DB)?;
+    batch_in(env.d1(DB)?, statements).await
+}
+
+pub(crate) fn catalog_db(env: &Env) -> Result<D1Database> {
+    // Existing single-database deployments can keep reading their old projections.
+    match catalog_binding(env)? {
+        Some(db) => Ok(db),
+        None => env.d1(DB),
+    }
+}
+
+fn catalog_binding(env: &Env) -> Result<Option<D1Database>> {
+    if Reflect::get(env, &JsValue::from_str(CATALOG))?.is_undefined() {
+        return Ok(None);
+    }
+    env.d1(CATALOG).map(Some)
+}
+
+pub(crate) fn has_catalog(env: &Env) -> bool {
+    env.d1(CATALOG).is_ok()
+}
+
+pub(crate) async fn catalog_batch(env: &Env, statements: Vec<Statement>) -> Result<()> {
+    batch_in(catalog_db(env)?, statements).await
+}
+
+async fn batch_in(db: D1Database, statements: Vec<Statement>) -> Result<()> {
     let mut prepared: Vec<D1PreparedStatement> = Vec::new();
     for s in statements {
         let params: Vec<JsValue> = s.params.iter().map(js).collect();
@@ -63,9 +93,69 @@ pub(crate) async fn batch(env: &Env, statements: Vec<Statement>) -> Result<()> {
 
 /// The rows of one query.
 pub(crate) async fn rows(env: &Env, s: &Statement) -> Result<Vec<Value>> {
+    rows_in(env.d1(DB)?, s).await
+}
+
+pub(crate) async fn catalog_rows(env: &Env, s: &Statement) -> Result<Vec<Value>> {
+    rows_in(catalog_db(env)?, s).await
+}
+
+async fn rows_in(db: D1Database, s: &Statement) -> Result<Vec<Value>> {
     let params: Vec<JsValue> = s.params.iter().map(js).collect();
-    let result = env.d1(DB)?.prepare(&s.sql).bind(&params)?.all().await?;
+    let result = db.prepare(&s.sql).bind(&params)?.all().await?;
+    if let Some(error) = result.error() {
+        return Err(fail(format!("D1: {error}")));
+    }
     result.results::<Value>()
+}
+
+async fn database_size(db: D1Database) -> Result<u64> {
+    // The Workers SDK uses usize for D1 metadata, which only holds 4 GiB in WASM.
+    // Read Cloudflare's result metadata directly so a 10 GB file can be represented.
+    use worker::worker_sys::types::{D1Database as RawDatabase, D1Result as RawResult};
+    let db: RawDatabase = JsValue::from(db).unchecked_into();
+    let result: RawResult = JsFuture::from(db.prepare("SELECT 1")?.all()?)
+        .await?
+        .unchecked_into();
+    if let Some(error) = result.error()? {
+        return Err(fail(format!("D1: {error}")));
+    }
+    let meta = result.meta()?;
+    let bytes = Reflect::get(meta.as_ref(), &JsValue::from_str("size_after"))?
+        .as_f64()
+        .filter(|bytes| (0.0..=9_007_199_254_740_991.0).contains(bytes) && bytes.fract() == 0.0)
+        .ok_or_else(|| fail("D1 did not return its database size"))?;
+    Ok(bytes as u64)
+}
+
+async fn binding_size(db: Result<D1Database>) -> Value {
+    let result = match db {
+        Ok(db) => database_size(db).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(bytes) => json!({"bytes":bytes}),
+        Err(error) => json!({"error":error.to_string()}),
+    }
+}
+
+pub(crate) async fn database_sizes(env: &Env) -> Value {
+    let main = binding_size(env.d1(DB)).await;
+    let catalog = match catalog_binding(env) {
+        Ok(None) => Value::Null,
+        Ok(Some(db)) => binding_size(Ok(db)).await,
+        Err(error) => json!({"error":error.to_string()}),
+    };
+    json!({"main":main,"catalog":catalog,"watermark_bytes":datastore::DATABASE_WATERMARK_BYTES})
+}
+
+/// Size at the start of a bounded write. Leave the replay checkpoint untouched when paused.
+pub(crate) async fn catalog_capacity_issue(env: &Env) -> Result<Option<String>> {
+    let watermark = datastore::DATABASE_WATERMARK_BYTES;
+    let bytes = database_size(catalog_db(env)?).await?;
+    Ok((bytes >= watermark).then(|| {
+        format!("Catalog writes paused: D1 is {bytes} bytes, at or above the {watermark}-byte watermark.")
+    }))
 }
 
 /// The handler's bindings in the Workers runtime.
@@ -206,6 +296,7 @@ async fn small_text(env: &Env, key: &str, max: u64) -> Result<Option<String>> {
 /// Answers one checked read op.
 pub async fn answer(env: &Env, call: &DataCall) -> Result<Value> {
     match call {
+        DataCall::DatabaseSizes => Ok(database_sizes(env).await),
         DataCall::Status => {
             let q = datastore::status_queries();
             let counts = rows(env, &q[0]).await?;

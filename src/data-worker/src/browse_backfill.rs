@@ -9,12 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use worker::{Bucket, Conditional, Env, Range, Request, Response, Result, Storage};
 
-use crate::{browse_run, fail, json_answer};
+use crate::{browse_run, fail, json_answer, store};
 
 /// Reserved DO identity outside the valid ingest run ID alphabet.
 pub(crate) const JOB: &str = "_browse-history-v1";
 pub(crate) const INTERNAL_PATH: &str = "/browse-backfill";
 const STORAGE_KEY: &str = "browse-history-v1";
+const CATALOG_STORAGE_KEY: &str = "browse-catalog-history-v1";
 const PREFIX: &str = "ingest/runs/";
 const RANGE_BYTES: u64 = 2 * 1024 * 1024;
 const TICK_MS: i64 = 2_000;
@@ -40,6 +41,8 @@ struct Replay {
     ticks: u32,
     failures: u32,
     complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -71,7 +74,17 @@ fn progress(replay: &Replay) -> Value {
         "running"
     };
     json!({"state":state,"parts":replay.parts,"lines":replay.lines,"invalid_lines":replay.invalid,
-           "projection_omissions":replay.omitted,"skipped_parts":replay.skipped_parts})
+           "projection_omissions":replay.omitted,"skipped_parts":replay.skipped_parts,
+           "error":replay.error})
+}
+
+fn storage_key(env: &Env) -> &'static str {
+    // A checkpoint against the old main DB must never skip parts in a fresh catalog.
+    if store::has_catalog(env) {
+        CATALOG_STORAGE_KEY
+    } else {
+        STORAGE_KEY
+    }
 }
 
 pub(crate) async fn status(env: &Env) -> Result<Value> {
@@ -82,6 +95,7 @@ pub(crate) async fn status(env: &Env) -> Result<Value> {
 }
 
 pub(crate) async fn command(env: &Env, storage: Storage, req: &mut Request) -> Result<Response> {
+    let storage_key = storage_key(env);
     let Ok(command) = req.json::<Command>().await else {
         return json_answer(400, json!({"error":"invalid backfill command"}));
     };
@@ -89,7 +103,7 @@ pub(crate) async fn command(env: &Env, storage: Storage, req: &mut Request) -> R
         return json_answer(403, json!({"error":"backfill instance mismatch"}));
     }
     if command.action == "status" {
-        let replay: Option<Replay> = storage.get(STORAGE_KEY).await?;
+        let replay: Option<Replay> = storage.get(storage_key).await?;
         return json_answer(
             200,
             replay
@@ -100,15 +114,21 @@ pub(crate) async fn command(env: &Env, storage: Storage, req: &mut Request) -> R
     if command.action != "start" {
         return json_answer(400, json!({"error":"invalid backfill action"}));
     }
-    if !browse_run::ready(env).await
-        || super::store::rows(env, &browse::ready_query())
+    let ready = async {
+        Ok(!store::catalog_rows(env, &browse::ready_query())
             .await?
             .is_empty()
-    {
-        return json_answer(409, json!({"error":"Data browse migrations are not ready"}));
+            && browse_run::ready(env).await?)
+    };
+    match ready.await {
+        Ok(true) => (),
+        Ok(false) => {
+            return json_answer(409, json!({"error":"Data browse migrations are not ready"}));
+        }
+        Err(error) => return json_answer(502, json!({"error":error.to_string()})),
     }
     env.bucket("DATA")?;
-    let existing: Option<Replay> = storage.get(STORAGE_KEY).await?;
+    let existing: Option<Replay> = storage.get(storage_key).await?;
     let new = existing.is_none();
     let mut replay = existing.unwrap_or_default();
     if !replay.complete && replay.ticks < MAX_TICKS {
@@ -116,7 +136,8 @@ pub(crate) async fn command(env: &Env, storage: Storage, req: &mut Request) -> R
         // re-arm it, but must never overwrite an in-flight checkpoint.
         if new || replay.failures >= MAX_RETRIES {
             replay.failures = 0;
-            storage.put(STORAGE_KEY, &replay).await?;
+            replay.error = None;
+            storage.put(storage_key, &replay).await?;
         }
         storage.set_alarm(TICK_MS).await?;
     }
@@ -124,7 +145,8 @@ pub(crate) async fn command(env: &Env, storage: Storage, req: &mut Request) -> R
 }
 
 pub(crate) async fn alarm(env: &Env, storage: Storage) -> Result<bool> {
-    let Some(mut replay) = storage.get::<Replay>(STORAGE_KEY).await? else {
+    let storage_key = storage_key(env);
+    let Some(mut replay) = storage.get::<Replay>(storage_key).await? else {
         return Ok(false);
     };
     if replay.complete || replay.ticks >= MAX_TICKS || replay.failures >= MAX_RETRIES {
@@ -132,14 +154,30 @@ pub(crate) async fn alarm(env: &Env, storage: Storage) -> Result<bool> {
     }
     // Persist progress before scheduling again. Re-delivery from an interrupted attempt
     // uses the same cursor and writes the same idempotent projection rows.
-    replay.ticks += 1;
-    if step(env, &mut replay).await.is_ok() {
-        replay.failures = 0;
-    } else {
-        replay.failures += 1;
-        worker::console_log!("Data browse history replay step failed");
+    let attempt = match store::catalog_capacity_issue(env).await {
+        Ok(Some(reason)) => {
+            replay.failures = MAX_RETRIES;
+            replay.error = Some(reason);
+            storage.put(storage_key, &replay).await?;
+            return Ok(true);
+        }
+        Ok(None) => {
+            replay.ticks += 1;
+            step(env, &mut replay).await
+        }
+        Err(error) => Err(error),
+    };
+    match attempt {
+        Ok(()) => {
+            replay.failures = 0;
+            replay.error = None;
+        }
+        Err(error) => {
+            replay.failures += 1;
+            replay.error = Some(error.to_string());
+        }
     }
-    storage.put(STORAGE_KEY, &replay).await?;
+    storage.put(storage_key, &replay).await?;
     if !replay.complete && replay.ticks < MAX_TICKS && replay.failures < MAX_RETRIES {
         storage.set_alarm(TICK_MS << replay.failures).await?;
     }

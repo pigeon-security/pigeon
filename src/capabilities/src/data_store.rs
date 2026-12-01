@@ -478,6 +478,11 @@ pub async fn call(env: &Env, record: &Instance, call: DataCall) -> Result<Value>
     serde_json::from_str(&text).map_err(|_| bad("the data Worker's answer was not JSON"))
 }
 
+/// Sizes observed through the deployed Data Worker's database bindings.
+pub(crate) async fn database_sizes(env: &Env, record: &Instance) -> Result<Value> {
+    call(env, record, DataCall::DatabaseSizes).await
+}
+
 /// The data store's own settings in its options: where it runs.
 const SETTINGS: &[crate::console::options::Setting] = &[crate::console::options::placement(
     "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",

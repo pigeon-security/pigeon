@@ -1,12 +1,13 @@
+use std::collections::HashMap;
+
 use pigeon_ingest::{browse_call, container_job, index::Statement};
 use serde_json::{Value, json};
 use worker::{Env, Result};
 
-use crate::store::rows;
+use crate::store::{catalog_rows, rows};
 
 const PATH_COLUMNS: &str = "s.rowid AS position, s.id AS sighting, s.account, s.bucket, s.key, s.parent_sha256, \
-    s.member_path, s.member_index, s.depth, s.size, s.decision, s.reason, s.run, s.seen_ms, \
-    n.member_chain, n.parent AS browse_parent";
+    s.member_path, s.member_index, s.depth, s.size, s.decision, s.reason, s.run, s.seen_ms";
 
 fn invalid(message: &str) -> worker::Error {
     worker::Error::RustError(message.into())
@@ -34,12 +35,45 @@ fn path_statement(field: &str, id: &str, cursor: i64, limit: usize) -> Statement
     select(
         format!(
             "SELECT {PATH_COLUMNS} FROM index_sightings s \
-             LEFT JOIN browse_entries e ON e.sighting_id=s.id \
-             LEFT JOIN browse_nodes n ON n.id=e.id \
              WHERE s.{field}=? AND s.rowid>? ORDER BY s.rowid LIMIT ?"
         ),
         vec![json!(id), json!(cursor), json!(limit)],
     )
+}
+
+fn sighting_keys(items: &[Value]) -> Value {
+    // D1 accepts a JSON array as a single bound parameter. Only page-sized batches reach here.
+    let ids = items
+        .iter()
+        .filter_map(|item| item["sighting"].as_str())
+        .collect::<Vec<_>>();
+    Value::String(json!(ids).to_string())
+}
+
+async fn enrich_indexed_paths(env: &Env, items: &mut [Value]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let projected = catalog_rows(
+        env,
+        &select(
+            "SELECT e.sighting_id AS sighting, n.member_chain, n.parent AS browse_parent
+         FROM browse_entries e LEFT JOIN browse_nodes n ON n.id=e.id
+         WHERE e.sighting_id IN (SELECT value FROM json_each(?))",
+            vec![sighting_keys(items)],
+        ),
+    )
+    .await?;
+    let projected: HashMap<_, _> = projected
+        .iter()
+        .filter_map(|row| row["sighting"].as_str().map(|id| (id, row)))
+        .collect();
+    for item in items {
+        let found = item["sighting"].as_str().and_then(|id| projected.get(id));
+        item["member_chain"] = found.map_or(Value::Null, |row| row["member_chain"].clone());
+        item["browse_parent"] = found.map_or(Value::Null, |row| row["browse_parent"].clone());
+    }
+    Ok(())
 }
 
 async fn projected_paths(
@@ -54,22 +88,54 @@ async fn projected_paths(
     } else {
         ("sha256", hash)
     };
-    rows(
+    let mut items = catalog_rows(
         env,
         &select(
             format!(
                 "SELECT e.sighting_id AS sighting, n.account, n.bucket, n.key, n.member_path,
-                        e.size, n.member_chain, n.parent AS browse_parent,
-                        s.id AS indexed_sighting,
+                        e.size, n.member_chain, n.parent AS browse_parent, e.sha256,
                         'projected_manifest' AS evidence
                  FROM browse_entries e JOIN browse_nodes n ON n.id=e.id
-                 LEFT JOIN index_sightings s ON s.id=e.sighting_id AND s.sha256=e.sha256
                  WHERE e.{column}=? AND e.sighting_id>? ORDER BY e.sighting_id LIMIT ?"
             ),
             vec![json!(value), json!(cursor), json!(limit)],
         ),
     )
-    .await
+    .await?;
+    if items.is_empty() {
+        return Ok(items);
+    }
+    let indexed = rows(
+        env,
+        &select(
+            "SELECT id, sha256 FROM index_sightings WHERE id IN (SELECT value FROM json_each(?))",
+            vec![sighting_keys(&items)],
+        ),
+    )
+    .await?;
+    let indexed: HashMap<_, _> = indexed
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row["sha256"].as_str()?)))
+        .collect();
+    for item in &mut items {
+        if let Some(object) = item.as_object_mut() {
+            let same_hash = object
+                .get("sighting")
+                .and_then(Value::as_str)
+                .and_then(|id| indexed.get(id))
+                .is_some_and(|hash| object.get("sha256").and_then(Value::as_str) == Some(*hash));
+            object.remove("sha256");
+            object.insert(
+                "indexed_sighting".into(),
+                if same_hash {
+                    object["sighting"].clone()
+                } else {
+                    Value::Null
+                },
+            );
+        }
+    }
+    Ok(items)
 }
 
 fn transform_cursor(text: &str) -> Option<(&str, &str)> {
@@ -114,7 +180,7 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         .next()
     };
     if !by_sha && sighting.is_none() {
-        sighting = rows(
+        sighting = catalog_rows(
             env,
             &select(
                 "SELECT sha256 FROM browse_entries WHERE sighting_id=?",
@@ -145,7 +211,7 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         )).await?.into_iter().next()
     };
     if metadata.is_none() && !hash.is_empty() {
-        metadata = rows(
+        metadata = catalog_rows(
             env,
             &select(
                 "SELECT sha256,size,mime,kind,'projected_manifest' AS evidence
@@ -251,6 +317,7 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
         }
     };
     let mut items = match query {
+        Some(query) if view == "runs" => catalog_rows(env, &query).await?,
         Some(query) => rows(env, &query).await?,
         None => {
             projected_paths(
@@ -266,6 +333,9 @@ pub(crate) async fn file(env: &Env, body: Value) -> Result<Value> {
     if cursor_field == "position" && items.is_empty() {
         items = projected_paths(env, hash, id, "", limit + 1).await?;
         cursor_field = "sighting";
+    }
+    if cursor_field == "position" {
+        enrich_indexed_paths(env, &mut items).await?;
     }
     let mut page_bytes = 0;
     let take = items

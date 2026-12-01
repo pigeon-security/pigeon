@@ -1643,6 +1643,19 @@ impl Ingest {
 
     /// `data_ingest_status`: the instance's runs, or one run's status and host state.
     async fn status(&self, cx: &Context<'_>, args: &Value) -> Result<Value> {
+        let mut status = self.run_status(cx, args).await?;
+        let instance = arg(args, "instance")?;
+        if let Some(record) = instances::one(cx.env, instance).await?.filter(data_enabled) {
+            status["database_sizes"] =
+                match crate::data_store::database_sizes(cx.env, &record).await {
+                    Ok(sizes) => sizes,
+                    Err(error) => json!({"error": error.to_string()}),
+                };
+        }
+        Ok(status)
+    }
+
+    async fn run_status(&self, cx: &Context<'_>, args: &Value) -> Result<Value> {
         let env = cx.env;
         let instance = arg(args, "instance")?;
         let Some(run) = args["run"].as_str() else {

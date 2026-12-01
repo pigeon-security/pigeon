@@ -35,8 +35,8 @@ pub(super) async fn object_json<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&body.bytes().await?).ok())
 }
 
-pub(super) async fn ready(env: &Env) -> bool {
-    super::store::rows(
+pub(super) async fn ready(env: &Env) -> Result<bool> {
+    super::store::catalog_rows(
         env,
         &statement(
             "SELECT 1 FROM migrations WHERE id = ?",
@@ -44,7 +44,7 @@ pub(super) async fn ready(env: &Env) -> bool {
         ),
     )
     .await
-    .is_ok_and(|rows| !rows.is_empty())
+    .map(|rows| !rows.is_empty())
 }
 
 /// A best-effort outcome projection independent of the dedupe index. The original JSONL
@@ -53,32 +53,15 @@ pub(crate) async fn live_part(env: &Env, key: &str, text: &str, dry_run: bool) -
     let Some((run, part)) = history::part_of(key) else {
         return Ok(());
     };
-    if !ready(env).await {
+    if !ready(env).await.unwrap_or(false) {
         return Ok(());
     }
     apply_statements(env, history::indexed_part(run, part, text, dry_run)).await
 }
 
 pub(super) async fn apply_statements(env: &Env, statements: Vec<Statement>) -> Result<()> {
-    let db = env.d1("DB")?;
     for statements in statements.chunks(50) {
-        let prepared = statements
-            .iter()
-            .map(|statement| {
-                db.prepare(&statement.sql).bind(
-                    &statement
-                        .params
-                        .iter()
-                        .map(super::store::js)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for result in db.batch(prepared).await? {
-            if result.error().is_some() {
-                return Err(super::fail("run history index write failed"));
-            }
-        }
+        super::store::catalog_batch(env, statements.to_vec()).await?;
     }
     Ok(())
 }
@@ -101,8 +84,8 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
     else {
         return super::json_answer(404, json!({"error":"run history was not found"}));
     };
-    let indexed = if ready(env).await {
-        super::store::rows(env, &statement(
+    let indexed = if ready(env).await.unwrap_or(false) {
+        super::store::catalog_rows(env, &statement(
             "SELECT COUNT(*) AS parts, COALESCE(SUM(lines),0) AS lines, COALESCE(SUM(invalid),0) AS invalid_lines FROM browse_run_parts WHERE run = ?",
             vec![json!(run)],
         )).await?.into_iter().next()
@@ -168,7 +151,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
         };
         let mut projected = None;
         if query.replay == Some(false) && indexed.is_some() {
-            projected = super::store::rows(
+            projected = super::store::catalog_rows(
                 env,
                 &statement(
                     "SELECT lines,invalid FROM browse_run_parts WHERE run=? AND part=?",
@@ -185,7 +168,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
                 resume = false;
                 break;
             };
-            let candidates = super::store::rows(env, &statement(
+            let candidates = super::store::catalog_rows(env, &statement(
                 "SELECT line, entry FROM browse_run_entries WHERE run=? AND part=? AND line>=? ORDER BY line LIMIT ?",
                 vec![json!(run),json!(cursor.part),json!(cursor.line),json!(SCAN_LINES + 1)],
             )).await?;
