@@ -1494,6 +1494,7 @@ fn shared_tenant_scaleway_ingest_claims_only_its_own_compute_namespace() {
         (Kind::Bucket, "dawn-data".into()),
         (Kind::Bucket, "dawn-jobs-audit".into()),
         (Kind::Database, "dawn-data".into()),
+        (Kind::Database, "dawn-data-catalog".into()),
         (Kind::SecretsStore, STORE.into()),
         (Kind::Secret, source.clone()),
         (Kind::SecretPrefix, data_publisher::slot_prefix("dawn")),
