@@ -134,7 +134,105 @@ pub fn release_key(id: &str) -> String {
 /// The sidecar [`activate`] writes beside a release: when it was last made live and by whom.
 /// Kept out of the provenance, which [`release_id`] hashes, so release ids never depend on it.
 pub fn live_key(id: &str) -> String {
-    format!("release-live/{id}.json")
+    format!("{LIVE_PREFIX}{id}.json")
+}
+
+/// Where the sidecars live.
+pub const LIVE_PREFIX: &str = "release-live/";
+
+/// One object holding every sidecar's facts, `{"releases": {id: {"at_ms", "by"}}}`, kept by
+/// [`activate`] beside them so [`releases`] reads one object instead of one per release. Its
+/// name is not a release id, so no listing of sidecars mistakes it for one.
+pub const LIVE_INDEX: &str = "release-live/index.json";
+
+/// The most releases the [`LIVE_INDEX`] keeps, newest published first.
+pub const MAX_INDEXED: usize = 2_000;
+
+/// When each release was published and by whom, as [`read_live`] answers them, by release id.
+pub type Index = std::collections::BTreeMap<String, (Value, Value)>;
+
+/// The [`LIVE_INDEX`] body read back; `None` when it is absent or unreadable. Entries whose id
+/// is not a release id are dropped. Pure.
+pub fn read_index(body: Option<&[u8]>) -> Option<Index> {
+    let v: Value = serde_json::from_slice(body?).ok()?;
+    let entries = v["releases"].as_object()?;
+    Some(
+        entries
+            .iter()
+            .filter(|(id, _)| is_release_id(id))
+            .map(|(id, e)| {
+                let at = e["at_ms"].as_i64().map_or(Value::Null, Value::from);
+                let by = e["by"].as_str().map_or(Value::Null, Value::from);
+                (id.clone(), (at, by))
+            })
+            .collect(),
+    )
+}
+
+/// `index` with `release` published as `published` (replacing what it held for it), keeping
+/// the [`MAX_INDEXED`] newest published. Pure.
+pub fn index_with(mut index: Index, release: &str, published: &Published<'_>) -> Index {
+    index.insert(release.to_string(), read_live(Some(&live_body(published))));
+    if index.len() > MAX_INDEXED {
+        let mut by_age: Vec<(Option<i64>, String)> = index
+            .iter()
+            .map(|(id, (at, _))| (at.as_i64(), id.clone()))
+            .collect();
+        by_age.sort();
+        let drop = by_age.len() - MAX_INDEXED;
+        for (_, id) in by_age.into_iter().take(drop) {
+            index.remove(&id);
+        }
+    }
+    index
+}
+
+/// The [`LIVE_INDEX`] body for `index`. Pure.
+pub fn index_body(index: &Index) -> Vec<u8> {
+    let releases: serde_json::Map<String, Value> = index
+        .iter()
+        .map(|(id, (at, by))| (id.clone(), json!({ "at_ms": at, "by": by })))
+        .collect();
+    json!({ "releases": releases }).to_string().into_bytes()
+}
+
+/// The release ids of a listing of [`LIVE_PREFIX`] (the index itself is not one). Pure.
+pub fn sidecar_ids(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .filter_map(|k| {
+            k.strip_prefix(LIVE_PREFIX)?
+                .strip_suffix(".json")
+                .filter(|id| is_release_id(id))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// The sidecars still to read: those of `sidecars` the index lacks, at most
+/// [`MAX_SIDECAR_READS`]. Ids are content hashes, so which are newest is not known before
+/// reading; the bound is by id. Pure.
+pub fn unindexed(sidecars: &[String], index: &Index) -> Vec<String> {
+    let mut out: Vec<String> = sidecars
+        .iter()
+        .filter(|id| !index.contains_key(*id))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_SIDECAR_READS);
+    out
+}
+
+/// Reads the sidecars of `ids`, a few at a time ([`crate::fanout::READS`]).
+async fn read_sidecars<S: Store>(store: &S, ids: Vec<String>) -> Index {
+    crate::fanout::bounded(ids, crate::fanout::READS, |id| async move {
+        let body = store.get(&live_key(&id)).await.ok().flatten();
+        let facts = read_live(body.as_deref());
+        (id, facts)
+    })
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// Who made a release live, and when: what [`activate`] records in its [`live_key`] sidecar.
@@ -293,7 +391,8 @@ pub async fn stage<S: Store>(
 }
 
 /// Makes `release` live: the one write that moves `live`. With `published`, then records when
-/// and by whom in the release's [`live_key`] sidecar (a rollback records it again); that write is
+/// and by whom in the release's [`live_key`] sidecar (a rollback records it again) and in the
+/// bucket's [`LIVE_INDEX`], which [`releases`] reads instead of every sidecar; those writes are
 /// best effort, since `live` has already moved. A rehearsal passes `None` and records nothing.
 pub async fn activate<S: Store>(
     store: &S,
@@ -307,8 +406,28 @@ pub async fn activate<S: Store>(
         let _ = store
             .put(&live_key(release), "application/json", live_body(published))
             .await;
+        let _ = record_published(store, release, published).await;
     }
     Ok(())
+}
+
+/// Adds `release` to the [`LIVE_INDEX`]; a bucket with none yet is seeded from its sidecars
+/// first (at most [`MAX_SIDECAR_READS`], a few at a time). An index that cannot be read is left
+/// alone, never replaced.
+async fn record_published<S: Store>(
+    store: &S,
+    release: &str,
+    published: &Published<'_>,
+) -> Result<()> {
+    let index = match store.get(LIVE_INDEX).await? {
+        Some(body) => read_index(Some(&body)).ok_or_else(|| bad("unreadable release index"))?,
+        None => {
+            let ids = sidecar_ids(&store.list(LIVE_PREFIX).await?);
+            read_sidecars(store, unindexed(&ids, &Index::new())).await
+        }
+    };
+    let body = index_body(&index_with(index, release, published));
+    store.put(LIVE_INDEX, "application/json", body).await
 }
 
 /// The publishing target a release must belong to: what its provenance names.
@@ -349,26 +468,30 @@ pub async fn staged<S: Store>(store: &S, release: &str, owner: &Owner<'_>) -> Re
 /// The most releases [`releases`] answers.
 pub const MAX_RELEASES: usize = 50;
 
-/// The most [`live_key`] sidecars [`releases`] reads to order releases by publish time.
+/// The most [`live_key`] sidecars [`releases`] reads, for releases the [`LIVE_INDEX`] lacks.
 pub const MAX_SIDECAR_READS: usize = 100;
 
 /// The immutable releases in `store` and the one `live` points at: each release's provenance
-/// (commit, template, base URL) and, where its sidecar says, when it was published and by whom
-/// (`published_at`, `published_by`, else null): live first, then newest published first, then
-/// by id, at most `limit` (1 to [`MAX_RELEASES`]). Reads only.
+/// (commit, template, base URL) and, where the [`LIVE_INDEX`] or its sidecar says, when it was
+/// published and by whom (`published_at`, `published_by`, else null): live first, then newest
+/// published first, then by id, at most `limit` (1 to [`MAX_RELEASES`]). Reads only: `live`,
+/// the two listings and the index together; then only the sidecars the index lacks; then the
+/// provenance of the releases answered, a few at a time.
 pub async fn releases<S: Store>(
     store: &S,
     instance: &str,
     site: &str,
     limit: usize,
 ) -> Result<Value> {
-    let live = store
-        .get(r2::LIVE)
-        .await?
-        .map(|b| String::from_utf8_lossy(&b).trim().to_string());
-    let mut ids: Vec<String> = store
-        .list("release-meta/")
-        .await?
+    let (live, metas, sidecars, index) = futures_util::future::join4(
+        store.get(r2::LIVE),
+        store.list("release-meta/"),
+        store.list(LIVE_PREFIX),
+        store.get(LIVE_INDEX),
+    )
+    .await;
+    let live = live?.map(|b| String::from_utf8_lossy(&b).trim().to_string());
+    let mut ids: Vec<String> = metas?
         .iter()
         .filter_map(|k| {
             k.strip_prefix("release-meta/")?
@@ -378,42 +501,34 @@ pub async fn releases<S: Store>(
         })
         .collect();
     let total = ids.len();
-    let mut sidecars: Vec<String> = store
-        .list("release-live/")
-        .await?
-        .iter()
-        .filter_map(|k| {
-            k.strip_prefix("release-live/")?
-                .strip_suffix(".json")
-                .filter(|id| is_release_id(id))
-                .map(str::to_string)
-        })
-        .collect();
-    // Ids are content hashes, so the newest sidecars are not known before reading; read at most
-    // a bounded number of them.
-    sidecars.sort();
-    sidecars.truncate(MAX_SIDECAR_READS);
-    let mut published: std::collections::BTreeMap<String, (Value, Value)> = Default::default();
-    for id in sidecars {
-        let body = store.get(&live_key(&id)).await.ok().flatten();
-        published.insert(id, read_live(body.as_deref()));
-    }
+    // The index only saves reads: when it is missing or unreadable, the sidecars answer.
+    let mut published = index
+        .ok()
+        .flatten()
+        .and_then(|b| read_index(Some(&b)))
+        .unwrap_or_default();
+    let missing = unindexed(&sidecar_ids(&sidecars?), &published);
+    published.extend(read_sidecars(store, missing).await);
     ids.sort_by_key(|id| {
         let at = published.get(id).and_then(|(at, _)| at.as_i64());
         (Some(id) != live.as_ref(), std::cmp::Reverse(at), id.clone())
     });
     ids.truncate(limit.clamp(1, MAX_RELEASES));
+    let provenances = crate::fanout::bounded(&ids, crate::fanout::READS, |id| async move {
+        store.get(&release_key(id)).await
+    })
+    .await;
     let mut out = Vec::new();
-    for id in ids {
-        let provenance: Value = match store.get(&release_key(&id)).await? {
+    for (id, provenance) in ids.iter().zip(provenances) {
+        let provenance: Value = match provenance? {
             Some(b) => serde_json::from_slice(&b).unwrap_or(Value::Null),
             None => Value::Null,
         };
         let (published_at, published_by) =
-            published.remove(&id).unwrap_or((Value::Null, Value::Null));
+            published.remove(id).unwrap_or((Value::Null, Value::Null));
         out.push(json!({
             "release": id,
-            "live": Some(&id) == live.as_ref(),
+            "live": Some(id) == live.as_ref(),
             "commit": provenance["commit"],
             "template": provenance["template"],
             "template_version": provenance["template_version"],

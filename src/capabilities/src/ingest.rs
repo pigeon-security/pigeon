@@ -334,11 +334,17 @@ async fn runs_of(env: &Env, instance: &str) -> Result<Vec<String>> {
 }
 
 /// The records of `instance`'s runs, oldest first. It only reads: unlike `data_ingest_status` for
-/// one run, it never deletes a VM, so the console lists runs with it (`app_ingest_runs`).
+/// one run, it never deletes a VM, so the console lists runs with it (`app_ingest_runs`). The
+/// records are read a few at a time, not one after another (one Directory round trip each).
 pub async fn runs(env: &Env, instance: &str) -> Result<Vec<RunRecord>> {
+    let ids = runs_of(env, instance).await?;
+    let texts = pigeon_core::fanout::bounded(ids, pigeon_core::fanout::READS, |id| async move {
+        setting(env, &run_key(&id)).await
+    })
+    .await;
     let mut out = Vec::new();
-    for id in runs_of(env, instance).await? {
-        if let Some(text) = setting(env, &run_key(&id)).await? {
+    for text in texts {
+        if let Some(text) = text? {
             let record: RunRecord = serde_json::from_str(&text)?;
             if record.instance == instance {
                 out.push(record);
@@ -1953,6 +1959,7 @@ impl Capability for Ingest {
                     "kind": { "type": "string", "description": "copy (with continuations), dry_run, continuation, pickup, too_large_pickup, failed_pickup or runner_check." },
                     "provider": { "type": "string", "enum": ["cloudflare", "digitalocean", "scaleway"] },
                     "state": { "type": "string", "description": "queued, running, cleaning_up, done, failed, stopped, gone, active or ended." },
+                    "since": { "type": "integer", "description": "Only jobs that may have run at or after this time (ms since the epoch): those started at most two days before it, or later." },
                 }),
                 &["instance"],
             ),

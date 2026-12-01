@@ -40,7 +40,7 @@ pub const TOOLS: [Registration; 2] = [
     Registration {
         name: LIST,
         description: None,
-        arguments: &["kind", "provider", "state"],
+        arguments: &["kind", "provider", "state", "since"],
     },
     Registration {
         name: GET,
@@ -558,6 +558,28 @@ impl Filter {
     }
 }
 
+/// The longest a job can have run, in milliseconds: every producer caps a run at a day; the
+/// second day covers cleanup and a late status.
+pub const LONGEST_MS: i64 = 2 * 86_400_000;
+
+/// `jobs_list`'s `since`: a time in ms since the epoch, or absent. Pure.
+pub fn since_arg(args: &Value) -> std::result::Result<Option<i64>, String> {
+    match args.get("since") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|ms| *ms >= 0)
+            .map(Some)
+            .ok_or_else(|| "`since` is a time in ms since the epoch".to_string()),
+    }
+}
+
+/// Whether a job started at `started_ms` may have run at or after `since`: it started at most
+/// [`LONGEST_MS`] before it. Every job without `since`. Pure.
+pub fn reaches(started_ms: i64, since: Option<i64>) -> bool {
+    since.is_none_or(|s| started_ms >= s.saturating_sub(LONGEST_MS))
+}
+
 /// Every row, newest first, sharded runs folded, then filtered. Pure.
 pub fn assemble(
     health: &[Value],
@@ -771,20 +793,36 @@ fn bucket_of(rec: &RunRecord) -> Option<Bucket> {
     })
 }
 
-/// The instance's ingest runs with their facts; the run documents read for `wanted` (all the
-/// newest [`ENRICHED`] when `None`) and their shards.
+/// The instance's ingest runs that reach `since` ([`reaches`]) with their facts; the run
+/// documents read for `wanted` (all the newest [`ENRICHED`] when `None`) and their shards.
+///
+/// The run records, the DigitalOcean runs and the linked account are read together; each
+/// record's managed facts, then the run documents, a few at a time
+/// ([`pigeon_core::fanout::READS`]): one Directory or R2 round trip each, which one after
+/// another took longer than the console waits for an instance with tens of runs.
 async fn ingest_runs(
     cap: &Ingest,
     env: &Env,
     record: &Instance,
     wanted: Option<&str>,
+    since: Option<i64>,
 ) -> Result<(Vec<(RunRecord, IngestFacts)>, Option<pigeon_core::Account>)> {
+    use pigeon_core::fanout::{READS, bounded};
     if !record.capabilities.contains_key(ingest::NAME) {
         return Ok((Vec::new(), None));
     }
     let id = record.id.as_str();
-    let mut runs: Vec<(RunRecord, IngestFacts)> = Vec::new();
-    for rec in ingest::runs(env, id).await? {
+    let (records, droplets, account) = futures_util::future::join3(
+        ingest::runs(env, id),
+        ingest::digitalocean::facts(env, id),
+        cap.linked_account(env, record),
+    )
+    .await;
+    let records: Vec<RunRecord> = records?
+        .into_iter()
+        .filter(|r| reaches(r.started_ms, since))
+        .collect();
+    let with_facts = bounded(records, READS, |rec| async move {
         let mut f = IngestFacts::default();
         if rec.host == "cloudflare" {
             ingest::backblaze::facts(env, id, &rec.run, &mut f).await?;
@@ -792,11 +830,20 @@ async fn ingest_runs(
         if let Some(lifecycle) = &rec.scaleway {
             lifecycle.facts(&mut f);
         }
-        runs.push((rec, f));
+        Ok::<_, Error>((rec, f))
+    })
+    .await;
+    let mut runs: Vec<(RunRecord, IngestFacts)> = Vec::new();
+    for run in with_facts {
+        runs.push(run?);
     }
-    runs.extend(ingest::digitalocean::facts(env, id).await?);
+    runs.extend(
+        droplets?
+            .into_iter()
+            .filter(|(r, _)| reaches(r.started_ms, since)),
+    );
     let mut runs = dedupe(runs);
-    let account = cap.linked_account(env, record).await.ok();
+    let account = account.ok();
     let Some(link) = account.as_ref() else {
         return Ok((runs, None));
     };
@@ -817,20 +864,27 @@ async fn ingest_runs(
         .flat_map(|(_, f)| f.shards.clone())
         .collect();
     chosen.extend(shards);
-    let reads = runs
+    let reads: Vec<(String, bool, Bucket)> = runs
         .iter()
         .filter(|(r, _)| chosen.contains(&r.run))
         .filter_map(|(r, f)| bucket_of(r).map(|b| (r.run.clone(), f.job.is_none(), b)))
-        .map(|(run, need_job, bucket)| async move {
-            let job: Option<Value> = if need_job {
-                document(link, &bucket, &manifest::job_key(&run)).await
+        .collect();
+    // A run's two documents are read together; runs a few at a time.
+    let read = bounded(reads, READS / 2, |(run, need_job, bucket)| async move {
+        let job = async {
+            if need_job {
+                document::<Value>(link, &bucket, &manifest::job_key(&run)).await
             } else {
                 None
-            };
-            let status: Option<Status> = document(link, &bucket, &manifest::status_key(&run)).await;
-            (run, job, status)
-        });
-    for (run, job, status) in futures_util::future::join_all(reads).await {
+            }
+        };
+        let status_key = manifest::status_key(&run);
+        let status = document::<Status>(link, &bucket, &status_key);
+        let (job, status) = futures_util::future::join(job, status).await;
+        (run, job, status)
+    })
+    .await;
+    for (run, job, status) in read {
         if let Some((_, f)) = runs.iter_mut().find(|(r, _)| r.run == run) {
             if job.is_some() {
                 f.job = job;
@@ -853,12 +907,20 @@ async fn approved(env: &Env, tool: &str, args: &Value) -> Result<Instance> {
     record.ok_or_else(|| bad("there is no approved instance"))
 }
 
-/// `jobs_list`: every job of the instance, newest first, filtered.
+/// `jobs_list`: every job of the instance (with `since`, those that reach it), newest first,
+/// filtered. The runner checks and the ingest runs are read together.
 pub(crate) async fn list(cap: &Ingest, env: &Env, args: &Value) -> Result<Value> {
     let record = approved(env, LIST, args).await?;
     let filter = Filter::from_args(args).map_err(bad)?;
-    let health = health_rows(env, &record).await?;
-    let (runs, _) = ingest_runs(cap, env, &record, None).await?;
+    let since = since_arg(args).map_err(bad)?;
+    let (health, runs) = futures_util::future::join(
+        health_rows(env, &record),
+        ingest_runs(cap, env, &record, None, since),
+    )
+    .await;
+    let mut health = health?;
+    health.retain(|h| reaches(h["started_ms"].as_i64().unwrap_or_default(), since));
+    let (runs, _) = runs?;
     let jobs = assemble(&health, &runs, &filter, now_ms());
     Ok(json!({ "instance": record.id, "jobs": jobs }))
 }
@@ -874,7 +936,7 @@ pub(crate) async fn get(cap: &Ingest, env: &Env, args: &Value) -> Result<Value> 
     if let Some(row) = health.iter().find(|r| r["id"] == id) {
         return health_detail(row).ok_or_else(|| bad("the runner check could not be read"));
     }
-    let (runs, account) = ingest_runs(cap, env, &record, Some(id)).await?;
+    let (runs, account) = ingest_runs(cap, env, &record, Some(id), None).await?;
     let now = now_ms();
     let Some((rec, f)) = runs.iter().find(|(r, _)| r.run == id) else {
         return Err(bad(format!("no job `{id}` on this instance")));

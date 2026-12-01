@@ -201,6 +201,257 @@ fn producers_site_release_sidecar_keeps_ids() {
     );
 }
 
+/// A site bucket that counts the objects read through it.
+struct Counted<'a>(&'a Bucket, std::cell::RefCell<Vec<String>>);
+
+impl pigeon_core::site_publish::Store for Counted<'_> {
+    async fn list(&self, prefix: &str) -> worker::Result<Vec<String>> {
+        self.0.list(prefix).await
+    }
+    async fn get(&self, key: &str) -> worker::Result<Option<Vec<u8>>> {
+        self.1.borrow_mut().push(key.to_string());
+        self.0.get(key).await
+    }
+    async fn put(&self, key: &str, ctype: &str, body: Vec<u8>) -> worker::Result<()> {
+        self.0.put(key, ctype, body).await
+    }
+    async fn put_objects(&self, objects: Vec<pigeon_core::r2::ObjectWrite>) -> worker::Result<()> {
+        self.0.put_objects(objects).await
+    }
+}
+
+/// `activate` keeps one index of every release's publish time and publisher beside the
+/// sidecars, seeded from them when it has none; `releases` reads it instead of one sidecar per
+/// release, and reads sidecars only for the releases it lacks. The answer is the same either way.
+#[test]
+fn producers_site_release_index() {
+    use super::core::token_block_on as run;
+    use pigeon_core::site_publish::{
+        self, Index, LIVE_INDEX, MAX_INDEXED, MAX_SIDECAR_READS, Published, index_body, index_with,
+        live_key, read_index, sidecar_ids, unindexed,
+    };
+
+    let id = |c: char| format!("release-{}", c.to_string().repeat(43));
+    let at = |ms| Published {
+        at_ms: ms,
+        by: Some("Pat Example"),
+    };
+    // Pure: the index's body reads back; a newer publish replaces an entry; ids that are not
+    // release ids (the index's own name among them) are never taken for one.
+    let index = index_with(Index::new(), &id('a'), &at(1_000));
+    let index = index_with(index, &id('b'), &at(2_000));
+    let index = index_with(index, &id('a'), &at(3_000));
+    assert_eq!(read_index(Some(&index_body(&index))), Some(index.clone()));
+    assert_eq!(index[&id('a')], (json!(3_000), json!("Pat Example")));
+    assert_eq!(read_index(None), None);
+    assert_eq!(read_index(Some(b"[]")), None);
+    assert_eq!(
+        read_index(Some(br#"{"releases":{"index":{"at_ms":1},"x":{}}}"#)),
+        Some(Index::new())
+    );
+    assert_eq!(
+        sidecar_ids(&[
+            live_key(&id('a')),
+            LIVE_INDEX.to_string(),
+            "release-live/other.json".into()
+        ]),
+        [id('a')]
+    );
+    assert_eq!(
+        unindexed(&[id('c'), id('a'), id('c')], &index),
+        [id('c')],
+        "only what the index lacks, once"
+    );
+    let many: Vec<String> = (0..MAX_SIDECAR_READS + 5)
+        .map(|i| format!("release-{i:043}"))
+        .collect();
+    assert_eq!(unindexed(&many, &Index::new()).len(), MAX_SIDECAR_READS);
+    // The index keeps the newest published.
+    let mut full = Index::new();
+    for i in 0..MAX_INDEXED {
+        full.insert(
+            format!("release-{i:043}"),
+            (json!(10_000 + i as i64), Value::Null),
+        );
+    }
+    let full = index_with(full, &id('z'), &at(1));
+    assert_eq!(full.len(), MAX_INDEXED);
+    assert!(!full.contains_key(&id('z')), "the oldest goes");
+    let full = index_with(full, &id('y'), &at(1_000_000));
+    assert!(full.contains_key(&id('y')));
+    assert!(!full.contains_key(&format!("release-{:043}", 0)));
+
+    // A bucket published before the index: two sidecars, no index.
+    let files = || {
+        vec![(
+            "index.html".to_string(),
+            b"<h1>Made-up page</h1>".to_vec(),
+            "text/html; charset=utf-8".to_string(),
+        )]
+    };
+    let provenance = |commit: char| {
+        json!({
+            "instance": "example-org/demo", "site": "demo",
+            "base_url": "https://demo.example.test",
+            "commit": commit.to_string().repeat(40), "template": "landing@1",
+        })
+    };
+    let bucket = Bucket::default();
+    let stage = |c: char| {
+        run(site_publish::stage(
+            &bucket,
+            &provenance(c),
+            files(),
+            &mut |_| {},
+        ))
+        .unwrap()
+        .release
+    };
+    let (a, b, c) = (stage('a'), stage('b'), stage('c'));
+    for (r, ms) in [(&a, 1_000), (&b, 2_000)] {
+        bucket.0.borrow_mut().insert(
+            live_key(r),
+            site_publish::live_body(&Published {
+                at_ms: ms,
+                by: Some("Pat Example"),
+            }),
+        );
+    }
+    let list = |store: &Counted<'_>| {
+        run(site_publish::releases(
+            store,
+            "example-org/demo",
+            "demo",
+            10,
+        ))
+        .unwrap()
+    };
+    let counted = Counted(&bucket, Default::default());
+    let before = list(&counted);
+    assert!(
+        counted.1.borrow().contains(&live_key(&a)),
+        "no index: the sidecars answer"
+    );
+    // Publishing `c` seeds the index from the sidecars, then adds `c`.
+    run(site_publish::activate(&bucket, &c, Some(&at(3_000)))).unwrap();
+    let index = read_index(bucket.0.borrow().get(LIVE_INDEX).map(Vec::as_slice)).unwrap();
+    let keys: Vec<&String> = index.keys().collect();
+    let mut want = vec![&a, &b, &c];
+    want.sort();
+    assert_eq!(keys, want);
+    // With the index, no sidecar is read; the order and the facts are the sidecars'.
+    let counted = Counted(&bucket, Default::default());
+    let after = list(&counted);
+    assert!(
+        counted
+            .1
+            .borrow()
+            .iter()
+            .all(|k| !k.starts_with(site_publish::LIVE_PREFIX) || k == LIVE_INDEX),
+        "{:?}",
+        counted.1.borrow()
+    );
+    let ids = |v: &Value| -> Vec<String> {
+        v["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["release"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&after), [c.clone(), b.clone(), a.clone()]);
+    assert_eq!(ids(&before), [b.clone(), a.clone(), c.clone()]);
+    assert_eq!(after["releases"][1], before["releases"][0]);
+    assert_eq!(after["releases"][2]["published_at"], 1_000);
+    assert_eq!(after["releases"][0]["published_at"], 3_000);
+    assert_eq!(after["total"], 3);
+    // A sidecar the index lacks (an index write that failed) is still read, and only it.
+    let d = stage('d');
+    bucket.0.borrow_mut().insert(
+        live_key(&d),
+        site_publish::live_body(&Published {
+            at_ms: 4_000,
+            by: None,
+        }),
+    );
+    let counted = Counted(&bucket, Default::default());
+    let out = list(&counted);
+    let sidecars: Vec<String> = counted
+        .1
+        .borrow()
+        .iter()
+        .filter(|k| k.starts_with(site_publish::LIVE_PREFIX) && *k != LIVE_INDEX)
+        .cloned()
+        .collect();
+    assert_eq!(sidecars, [live_key(&d)]);
+    assert_eq!(ids(&out)[0], c, "live first");
+    assert_eq!(ids(&out)[1], d);
+    assert_eq!(out["releases"][1]["published_at"], 4_000);
+    // An unreadable index is never replaced by a publish; the sidecars still answer.
+    bucket
+        .0
+        .borrow_mut()
+        .insert(LIVE_INDEX.to_string(), b"not json".to_vec());
+    run(site_publish::activate(&bucket, &a, Some(&at(5_000)))).unwrap();
+    assert_eq!(bucket.0.borrow()[LIVE_INDEX], b"not json");
+    let out = list(&Counted(&bucket, Default::default()));
+    assert_eq!(ids(&out)[0], a);
+    assert_eq!(out["releases"][0]["published_at"], 5_000);
+}
+
+/// The bounded fan-out answers every item in the order asked, with never more than its limit in
+/// flight (at least one).
+#[test]
+fn producers_bounded_fan_out() {
+    use super::core::token_block_on as run;
+    use pigeon_core::fanout::bounded;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Waits `polls` polls, counting itself in flight meanwhile.
+    struct Slow {
+        n: usize,
+        polls: usize,
+        started: bool,
+        live: Rc<Cell<usize>>,
+        most: Rc<Cell<usize>>,
+    }
+    impl std::future::Future for Slow {
+        type Output = usize;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<usize> {
+            if !self.started {
+                self.started = true;
+                self.live.set(self.live.get() + 1);
+                self.most.set(self.most.get().max(self.live.get()));
+            }
+            if self.polls == 0 {
+                self.live.set(self.live.get() - 1);
+                return std::task::Poll::Ready(self.n * 10);
+            }
+            self.polls -= 1;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+    for limit in [0, 1, 3, 6, 50] {
+        let live = Rc::new(Cell::new(0));
+        let most = Rc::new(Cell::new(0));
+        let out = run(bounded(0..20usize, limit, |n| Slow {
+            n,
+            polls: 20 - n,
+            started: false,
+            live: live.clone(),
+            most: most.clone(),
+        }));
+        assert_eq!(out, (0..20).map(|n| n * 10).collect::<Vec<_>>(), "{limit}");
+        assert_eq!(most.get(), limit.clamp(1, 20), "{limit}");
+        assert_eq!(live.get(), 0);
+    }
+}
+
 /// Decided approvals (approved, used, denied, expired) are kept 31 days after they expired, and
 /// `decided` answers them newest first, in the contract's shape; pending ones are not decided.
 #[test]
