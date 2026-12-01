@@ -7063,8 +7063,12 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
     );
 
     // A sighting published after the catalog review still blocks the main D1 fence.
-    use pigeon_ingest::archive_delete::{Evidence, Store, begin};
-    let evidence: Evidence = serde_json::from_value(e["evidence"].clone()).unwrap();
+    use pigeon_ingest::archive_delete::{Store, begin, blob_facts, judge, judge_run};
+    let evidence = judge(
+        &judge_run(&facts).unwrap(),
+        &block(blob_facts(&store, "re", &z)).unwrap(),
+    )
+    .unwrap();
     let late = archive_case_line(
         "new.zip",
         &[],
