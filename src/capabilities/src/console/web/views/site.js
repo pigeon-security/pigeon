@@ -128,7 +128,7 @@
         diff: [{ op: "del", text: `visitor ${v.name} and their passkeys` }],
         effect: `${v.name} can no longer sign in to ${address}. To let them back, invite them again.`,
         action: "visitor-revoke", id: target, change: { user: v.id }, danger: true,
-        confirmLabel: "Remove with passkey", onDone: after,
+        onDone: after,
       });
     }
     function inviteDialog() {
@@ -149,7 +149,7 @@
           diff: [{ op: "add", text: `visitor ${who}, invited` }],
           effect: "Makes a one-time link for them to register a passkey for this hostname. It is shown once, next.",
           action: "visitor-invite", id: target, change: { name: who },
-          confirmLabel: "Create invite with passkey", onDone: after,
+          onDone: after,
         });
       }
     }

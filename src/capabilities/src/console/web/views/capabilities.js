@@ -456,7 +456,7 @@
         if (invalid) { invalid.control.focus(); return d.say(`Enter a valid ${invalid.f.label}.`, true); }
         putRecord(ctx, {
           record: r, next: withCap(r, c, values), title: `${verb} ${c.cap} on ${inst.title}`,
-          target: [["Capability", code(c.cap)]], confirmLabel: `${verb} with passkey`,
+          target: [["Capability", code(c.cap)]],
           effect: c.effect ? c.effect : editing ? `Changes how ${c.cap} is scoped. The console sections stay the same.`
             : `Adds ${c.adds.join(", ")} to this instance’s console, and ${c.cap}’s tools to its MCP endpoint.`,
         });
@@ -481,7 +481,7 @@
       const work = (step.work || []).map((w) => `${w.version}: ${w.summary}${w.migration ? ` Migration: ${w.migration}` : ""}`);
       const view = gated.get(c.cap);
       putRecord(ctx, {
-        record: r, next, title: `Upgrade ${c.cap} on ${inst.title}`, confirmLabel: "Upgrade with passkey",
+        record: r, next, title: `Upgrade ${c.cap} on ${inst.title}`,
         target: [["Capability", code(c.cap)], ["Version", `${step.from || "held"} → ${step.to}`],
           work.length && ["Breaking on the way", el("ol", { class: "steps" }, work.map((w) => el("li", { text: w })))]].filter(Boolean),
         effect: `Moves the pin on ${c.component} to ${step.suggested}, which selects ${step.to}.${view ? ` It unlocks ${view.title}.` : ""}`,
@@ -495,7 +495,7 @@
         ? answer.danger.also_removes.map((cap, i) => capNamed(cap) || { cap, field: answer.danger.also_remove_fields[i], adds: [] })
         : dependents(r, c);
       putRecord(ctx, {
-        record: r, next: withoutCap(r, c, also), title: `Disable ${c.cap} on ${inst.title}`, danger: true, confirmLabel: "Disable with passkey",
+        record: r, next: withoutCap(r, c, also), title: `Disable ${c.cap} on ${inst.title}`, danger: true,
         target: [["Capability", code(c.cap)], also.length && ["Also disables", also.map((d) => d.cap).join(", ")]].filter(Boolean),
         effect: answer?.danger.effect || c.disableEffect || `Removes ${[c, ...also].flatMap((d) => d.adds).join(", ")} from this instance’s console and ${[c, ...also].map((d) => d.cap).join(" and ")} from its MCP tools. Nothing in the account is deleted.`,
       });
@@ -576,7 +576,7 @@
       let to;
       try { to = next(); } catch (err) { problem.textContent = err.message; return; }
       putRecord(ctx, {
-        record: r, next: to, title: `Save ${r.title || r.id}`, confirmLabel: "Save with passkey",
+        record: r, next: to, title: `Save ${r.title || r.id}`,
         effect: "Saves the record a version on. Capabilities and pins stay as they are.",
       });
     }, { variant: "primary" });
@@ -630,7 +630,7 @@
       target: [["Instance", code(inst.id)], l.account_name && ["Account", l.account_name], l.account_id && ["Account id", code(l.account_id)]].filter(Boolean),
       diff: [{ op: "del", text: `link: ${l.account_name || "account"} ${l.account_id || ""}`.trim() }],
       effect: "This instance loses access until you link it again. The platform keeps grants on shared accounts or when exclusive use is uncertain. Cloudflare resources and sites stay available.",
-      action: "linked-unlink", id: inst.id, danger: true, confirmLabel: "Unlink with passkey",
+      action: "linked-unlink", id: inst.id, danger: true,
       onDone: () => setTimeout(ctx.refresh, 0),
     }), { variant: "danger" }) : null;
     const admit = record.shared_sites && linked ? button("Review shared Sites admission", async () => {
@@ -642,7 +642,7 @@
           title: "Admit a shared Sites tenant",
           target: [["Instance", code(inst.id)], ["Cloudflare account", code(review.target.account)]],
           effect: "Confirms administrator membership and admits this instance to the account's Sites inventory.",
-          action: "shared-sites-admit", id: review.target, confirmLabel: "Admit with passkey",
+          action: "shared-sites-admit", id: review.target,
           onDone: () => setTimeout(ctx.refresh, 0),
         });
       } catch (err) { status.textContent = err.message || String(err); }
@@ -670,7 +670,7 @@
           target: [["Incumbent", code(inst.id)], ["Cloudflare account", code(review.target.account)], ...verified],
           diff: [{ op: "add", text: "Reserve the verified Worker, buckets, hostnames, and zones for the incumbent" }],
           effect: "Records existing ownership in Pigeon. The site, storage, DNS and Email Routing stay live on this account.",
-          action: "shared-sites-convert", id: review.target, confirmLabel: "Convert with passkey",
+          action: "shared-sites-convert", id: review.target,
           onDone: () => setTimeout(ctx.refresh, 0),
         });
       } catch (err) {

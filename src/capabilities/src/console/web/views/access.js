@@ -53,7 +53,7 @@
   function appleSection(ctx) {
     const run = (a) => compose({
       title: a.title, target: [["App", code(BUNDLE)], ["Effect", a.what]],
-      action: a.action, id: BUNDLE, confirmLabel: "Run with passkey",
+      action: a.action, id: BUNDLE,
       onDone: refresh(ctx),
     });
     return el("section", { class: "section" },
@@ -150,7 +150,7 @@
         field({ label: "Label", control: label, hint: "Names the cloud session or machine that will hold it." }),
         field({ label: "Lifetime in days", control: days, hint: "1 to 90 days." })),
       effect: "The token is shown once, after your passkey. Put it in the cloud session’s environment then.",
-      action: "token-issue", confirmLabel: "Issue with passkey",
+      action: "token-issue",
       prepare: () => {
         const text = label.value.trim();
         const n = Number(days.value);
@@ -167,7 +167,7 @@
       title: "Revoke proxy token", danger: true,
       target: [["Token", [el("strong", { text: t.label }), " ", code(t.id)]], ["Issued by", t.person || "someone removed"], ["Expires", day(t.expires_at)]],
       effect: "Sessions using it lose proxy access at once.",
-      action: "token-revoke", id: t.id, confirmLabel: "Revoke with passkey",
+      action: "token-revoke", id: t.id,
       onDone: refresh(ctx),
     });
   }
@@ -214,7 +214,7 @@
     compose({
       title: "Invite person",
       form: field({ label: "Name", control: name, hint: "They register their own passkey from the link, which works once, within 15 minutes." }),
-      action: "invite", confirmLabel: "Create invite with passkey",
+      action: "invite",
       prepare: () => {
         const text = name.value.trim();
         if (!text) throw new Error("Give them a name first.");
@@ -229,7 +229,7 @@
       title: "Remove passkey", danger: true,
       target: [["Person", person.name], ["Passkey", key.name || "Unnamed passkey"], ["Added", day(key.created_at)]],
       effect: "That device can no longer sign in or approve.",
-      action: "passkey-remove", id: key.id, confirmLabel: "Remove with passkey",
+      action: "passkey-remove", id: key.id,
       onDone: refresh(ctx),
     });
   }
@@ -243,7 +243,6 @@
         ? "They can invite and remove people, remove anyone's passkeys, disconnect apps and make other admins."
         : "They keep their own passkeys and apps, and can no longer manage other people's.",
       action: "person-admin", id: person.id, change: { admin: make },
-      confirmLabel: make ? "Make admin with passkey" : "Make member with passkey",
       onDone: refresh(ctx),
     });
   }
@@ -269,7 +268,6 @@
         if (select.value === (now || "none")) throw new Error("Pick another role first.");
         return { change: { person: person.id, role: select.value } };
       },
-      confirmLabel: "Change with passkey",
       onDone: refresh(ctx),
     });
   }
@@ -282,7 +280,7 @@
       target: [["Person", el("strong", { text: person.name })], ["Role", person.admin ? "Admin" : "Member"],
         ["Passkeys", String(person.passkeys.length)], ["Apps", String(person.apps.length)]],
       effect: "Deletes their passkeys, console sessions and instance roles, and disconnects the apps acting for them. This cannot be undone.",
-      action: "user-remove", id: person.id, confirmLabel: "Remove with passkey",
+      action: "user-remove", id: person.id,
       onDone: refresh(ctx),
     });
   }
@@ -300,7 +298,6 @@
         ["Clients", String(a.clients ?? 0)], ["Live tokens", String(a.tokens ?? 0)]],
       effect: "Revokes the tokens of each client listed and their link, so they act for no one. Signing in again with a passkey reconnects one. Proxy tokens a person issued stay.",
       action: "app-group-disconnect", id: a.members[0].id, change: { members: ids(a) },
-      confirmLabel: "Disconnect with passkey",
       onDone: refresh(ctx),
     });
   }
@@ -312,7 +309,7 @@
       target: [["App", el("strong", { text: a.label })], ["Client", m.name], ["Id", code(m.id)], ["Acting for", personName || "No one"],
         ["Live tokens", String(m.tokens ?? 0)]],
       effect: "Revokes its tokens and its link, so it acts for no one. The app's other clients stay connected.",
-      action: "app-disconnect", id: m.id, confirmLabel: "Disconnect with passkey",
+      action: "app-disconnect", id: m.id,
       onDone: refresh(ctx),
     });
   }

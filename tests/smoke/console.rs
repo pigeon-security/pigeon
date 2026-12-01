@@ -727,13 +727,14 @@ fn console_user_remove() {
         ]
     );
 
-    // Access › People: Remove for an admin, never on one's own row nor for the last admin, in
-    // a danger dialog confirmed with the passkey, and the list read again after.
+    // Access › People: Remove for an admin, never on one's own row nor for the last admin,
+    // proposed as a card on Home (docs/plans/console-approvals-home.md), approved there with the
+    // passkey.
     let view = include_str!("../../src/capabilities/src/console/web/views/access.js");
     for needle in [
         "action: \"user-remove\"",
         "title: \"Remove person\", danger: true",
-        "confirmLabel: \"Remove with passkey\"",
+        "const compose = shell.cards.compose;",
         "This cannot be undone.",
         "meAdmin && !p.me",
         "p.admin && admins <= 1",
@@ -2964,21 +2965,33 @@ fn console_shell_contract() {
         );
     }
 
-    // Writes: every action the views name is declared, and is an action of the write path.
+    // Writes: every action the views name is declared, either one the write path sends
+    // (WRITES: the one-click actions and card-approve) or one a card holds (CARD_WRITES), and is
+    // an action of the write path (docs/plans/console-approvals-home.md).
     let writes = js_array(shell, "const WRITES");
+    let card_writes = js_array(shell, "const CARD_WRITES");
     for at in all
         .match_indices("action: ")
         .map(|(at, _)| at + "action: ".len())
     {
         let segment = all[at..].split([',', '}', '\n']).next().unwrap();
         for (name, _) in js_literals(segment) {
-            assert!(writes.contains(&name), "write {name} is not in WRITES");
+            assert!(
+                writes.contains(&name) || card_writes.contains(&name),
+                "write {name} is in neither WRITES nor CARD_WRITES"
+            );
         }
     }
-    for name in &writes {
+    for name in writes.iter().chain(&card_writes) {
         assert!(
             action(name).is_some(),
             "{name} is not a /console/write action"
+        );
+    }
+    for name in &writes {
+        assert!(
+            !card_writes.contains(name),
+            "{name} is both one click and a card's"
         );
     }
 
@@ -3148,8 +3161,14 @@ fn console_timeline_home_routes_reads_and_tokens() {
     assert!(views.contains("shell.lib.inboxItems = inboxItems;"));
     assert!(views.contains("shell.lib.planLines = planLines;"));
 
-    // The home's reads: exactly these, each in the shell's READS and on /app/op.
-    const HOME_READS: &[&str] = &["timeline_list", "timeline_summary", "app_inbox"];
+    // The home's reads: exactly these, each in the shell's READS and on /app/op. A card's
+    // record input reads the record it changes (instances_list).
+    const HOME_READS: &[&str] = &[
+        "timeline_list",
+        "timeline_summary",
+        "app_inbox",
+        "instances_list",
+    ];
     let reads = js_array(shell, "const READS");
     let used: std::collections::BTreeSet<String> = js_calls(timeline, "op")
         .into_iter()
@@ -3663,6 +3682,18 @@ fn console_decommissioned() {
                 assert!(!text.contains(gone), "{} names {gone}", file.display());
             }
         }
+    }
+    // What cards replaced (docs/plans/console-approvals-home.md, phase 5): no view sets a
+    // credential, saves a drawer or a group with the passkey, or stages an offer by itself.
+    for gone in [
+        "setCredential",
+        "Save with passkey",
+        "Review and approve",
+        "Verify and save with passkey",
+        "offer.toggle(",
+        "/linked/begin\", { instance: inst.id })",
+    ] {
+        assert!(!views.contains(gone), "{gone} is back");
     }
     let shell = read("shell.js");
     for (area, view) in RETIRED {
@@ -5608,4 +5639,159 @@ fn owned_source_grant_limits_reference_prefix_object_and_duration() {
     assert_eq!(grant.get_lifetime(10_000), Some(60));
     assert_eq!(grant.get_lifetime(128_500), Some(1));
     assert_eq!(grant.get_lifetime(129_900), None);
+}
+
+/// Approval cards on Home (docs/plans/console-approvals-home.md): the console calls only the card
+/// routes the plan lists, reads `app_cards`, and its card renderer approves only through
+/// `card-approve`.
+#[test]
+fn console_cards_routes_and_approve() {
+    use pigeon_capabilities::console::page;
+    let asset = |name: &str| {
+        page::ASSETS
+            .iter()
+            .find(|(path, ..)| path.ends_with(name))
+            .unwrap_or_else(|| panic!("the shell loads {name}"))
+            .2
+    };
+    let shell = asset("/shell.js");
+    let plan = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/plans/console-approvals-home.md"
+    ))
+    .unwrap();
+    // Every card route the shell may call is one the plan's contract lists, and the shell calls
+    // no other path under /console/card/.
+    let routes = js_array(shell, "const CARD_ROUTES");
+    assert_eq!(routes, ["propose", "update", "check", "discard"]);
+    for r in &routes {
+        assert!(
+            plan.contains(&format!("`/console/card/{r}`")),
+            "/console/card/{r} is not in the plan"
+        );
+    }
+    let scripts: String = page::ASSETS
+        .iter()
+        .filter(|(path, ..)| path.ends_with(".js"))
+        .map(|(_, _, body)| *body)
+        .collect();
+    assert_eq!(
+        scripts.matches("/console/card/").count(),
+        1,
+        "one card call, in the shell's cardPost"
+    );
+    assert!(shell.contains("fetch(`/console/card/${route}`"));
+    // The open cards are read with app_cards, which is on the shell's list.
+    assert!(
+        js_array(shell, "const READS")
+            .iter()
+            .any(|r| r == "app_cards")
+    );
+    assert!(shell.contains("op(\"app_cards\""));
+    // card-approve is a write the shell sends; the card actions are never sent alone.
+    let writes = js_array(shell, "const WRITES");
+    assert!(writes.iter().any(|w| w == "card-approve"));
+    let card_writes = js_array(shell, "const CARD_WRITES");
+    for name in [
+        "instance-put",
+        "linked-relink",
+        "data-ingest-connection-key-set",
+        "secret-set",
+        "token-issue",
+    ] {
+        assert!(
+            card_writes.iter().any(|w| w == name),
+            "{name} is a card's write"
+        );
+        assert!(!writes.iter().any(|w| w == name), "{name} is sent alone");
+    }
+    // The card renderer in Needs you makes no write but card-approve (in the shell) and the
+    // one-click Deny; it proposes nothing of its own.
+    let timeline = asset("/views/timeline.js");
+    let renderer = &timeline[timeline
+        .find("// ---- Cards (docs/plans/console-approvals-home.md)")
+        .expect("the card renderer")
+        ..timeline
+            .find("// ---- Actions: the one confirm dialog")
+            .unwrap()];
+    let named: Vec<String> = renderer
+        .match_indices("action: ")
+        .flat_map(|(at, _)| {
+            let segment = renderer[at + 8..].split([',', '}', '\n']).next().unwrap();
+            js_literals(segment).into_iter().map(|(n, _)| n)
+        })
+        .collect();
+    assert_eq!(named, ["approval-deny"], "the renderer's own writes");
+    assert!(renderer.contains("cards.approve(r.card"));
+    assert!(!renderer.contains("cards.propose("));
+    let approve = &shell[shell.find("approve(card, { onDone } = {}) {").unwrap()..];
+    let approve = &approve[..approve.find("relink(card)").unwrap()];
+    assert!(approve.contains("action: \"card-approve\", id: card.id"));
+    // A secret typed into a card stays in the page's memory: never in storage or the URL.
+    let cards = &shell[shell
+        .find("// ---- Cards (docs/plans/console-approvals-home.md)")
+        .unwrap()..];
+    let cards = &cards[..cards.find("// ---- Cards in fixture mode").unwrap()];
+    for banned in ["localStorage", "sessionStorage", "pushState", "console.log"] {
+        assert!(!cards.contains(banned), "cards use {banned}");
+    }
+    assert!(!renderer.contains("localStorage") && !renderer.contains("sessionStorage"));
+    // The fixture Home draws cards in every state from the recorded app_cards answer.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/console/web/fixtures");
+    let list: Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{dir}/timeline_list.json")).unwrap(),
+    )
+    .unwrap();
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}/app_cards.json")).unwrap())
+            .unwrap();
+    let pinned: Vec<&Value> = list["pinned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["card"].is_object())
+        .collect();
+    for card in recorded.as_array().unwrap() {
+        assert!(
+            pinned
+                .iter()
+                .any(|r| r["card"] == *card && r["instance"] == card["space"]),
+            "{} is pinned on the fixture Home",
+            card["id"]
+        );
+    }
+}
+
+/// Settings and the capability pages only read (docs/plans/console-approvals-home.md, A8): none
+/// calls the write path or the confirm dialog; each change is a card proposed through the
+/// shell's cards.
+#[test]
+fn settings_views_make_no_writes() {
+    let web = concat!(env!("CARGO_MANIFEST_DIR"), "/src/console/web");
+    for file in [
+        "views/settings.js",
+        "views/options.js",
+        "views/capabilities.js",
+        "views/access.js",
+        "views/data.js",
+        "views/platform.js",
+    ] {
+        let body = std::fs::read_to_string(format!("{web}/{file}")).unwrap();
+        for banned in [
+            "confirm(",
+            "confirm,",
+            "write(",
+            "/console/write/",
+            "pigeonPasskey",
+            "\"card-approve\"",
+            "sha256",
+        ] {
+            assert!(!body.contains(banned), "{file} uses {banned}");
+        }
+    }
+    // Site keeps its one-click publish (site-deploy); its visitor changes are cards.
+    let site = std::fs::read_to_string(format!("{web}/views/site.js")).unwrap();
+    assert_eq!(site.matches("confirm({").count(), 1, "site-deploy alone");
+    assert!(site.contains("action: \"site-deploy\""));
+    assert_eq!(site.matches("shell.cards.compose({").count(), 2);
 }

@@ -604,7 +604,7 @@
 
   // ---- Cards (docs/plans/console-approvals-home.md): every change that is not one click is a
   // card on Home. propose, update, check and discard are same-origin JSON POSTs to
-  // /console/card/<route>, each answering the card as it now stands; approving is the write
+  // the card routes (CARD_ROUTES), each answering the card as it now stands; approving is the write
   // card-approve, through ConfirmDialog and the passkey. A secret the person types is kept only
   // in this page's memory, by card and write index, sent to check and again at approve, and
   // forgotten once approved or discarded: never in storage, the URL or a log.
@@ -652,7 +652,7 @@
   };
   // A write a card may hold, as the console names it: { action, target, change|null }.
   function cardWrite(w) {
-    if (!CARD_WRITES.includes(w?.action)) throw new Error(`The console cannot propose the write ${w?.action}.`);
+    if (!CARD_WRITES.some((name) => name === w?.action)) throw new Error(`The console cannot propose the write ${w?.action}.`);
     return { action: w.action, target: w.target, change: w.change ?? null };
   }
   const sameTarget = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);

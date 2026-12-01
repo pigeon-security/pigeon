@@ -282,7 +282,7 @@
       edits.setAt(next, answer.field, { ...(edits.getAt(r, answer.field) || {}), ...(answer.enable || {}) });
       edits.put({
         record: r, next, title: `Enable ${answer.title || answer.capability} on ${title()}`,
-        target: [["Capability", code(answer.capability)]], confirmLabel: "Enable with passkey",
+        target: [["Capability", code(answer.capability)]],
         effect: "Turns this part on with its defaults.", onDone: () => setTimeout(reload, 0),
       });
     }
@@ -294,7 +294,7 @@
       edits.put({
         record: r, next, title: `Disable ${answer.title || answer.capability} on ${title()}`, danger: true,
         target: [["Capability", code(answer.capability)], answer.danger?.also_removes?.length && ["Also disables", answer.danger.also_removes.join(", ")]].filter(Boolean),
-        confirmLabel: "Disable with passkey", effect: answer.danger?.effect, onDone: () => setTimeout(reload, 0),
+        effect: answer.danger?.effect, onDone: () => setTimeout(reload, 0),
       });
     }
 

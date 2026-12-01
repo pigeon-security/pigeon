@@ -14,7 +14,7 @@
  *   of a set of choices, modes: one choice whose options each write several fields, which the
  *   drawer writes all of from the chosen option's `writes`).
  * - rowsField(setting, ...): a `rows` setting, a list of rows or a map keyed by its key column.
- * - diffBar(...): the pending record diff, with Discard and Review and approve, which sends the
+ * - diffBar(...): the pending record diff, with Discard and Propose on Home, which proposes the
  *   drawer's `save` (instance-put) with {record} and any chosen ChoiceAnswer.change.
  * - credentialRow(credential, ...): a credential's state, never its value; Set… or Replace…
  *   proposes its declared `set` write as a card on Home, where the value is typed, checked and
@@ -385,9 +385,9 @@
     }
     const refresh = button("Refresh", null, { size: "sm" });
     refresh.addEventListener("click", run(check.status, refresh));
-    const write = (w, label) => () => shell.cards.compose({ space: instance,
+    const propose = (w, label) => () => shell.cards.compose({ space: instance,
       title: w.title, target: [["Instance", code(instance)], ["Check", check.label], ...check.facts],
-      action: w.action, id: w.target, change: w.change, danger: w.destructive, confirmLabel: `${label} with passkey`,
+      action: w.action, id: w.target, change: w.change, danger: w.destructive,
       onDone: () => setTimeout(onDone, 0),
     });
     return el("div", { class: "item item-top" },
@@ -396,8 +396,8 @@
         check.facts.length ? facts(check.facts) : null, out),
       pill(check.state.replace(/^./, (c) => c.toUpperCase()), CHECK_STATES[check.state] || "plain"),
       el("div", { class: "item-acts" }, refresh,
-        check.cancel ? button("Cancel run…", write(check.cancel, "Cancel"), { size: "sm" }) : null,
-        check.start ? button("Start…", write(check.start, "Start"), { size: "sm" }) : null));
+        check.cancel ? button("Cancel run…", propose(check.cancel, "Cancel"), { size: "sm" }) : null,
+        check.start ? button("Start…", propose(check.start, "Start"), { size: "sm" }) : null));
   }
 
   // ---- 9. savedGroup: settings saved by their own write, not the record.
@@ -447,7 +447,7 @@
         space: instance, kind: "setting",
         title: g.save.title,
         target: [["Instance", code(instance)], ...picked.map(([s, f]) => [s.label, [code(shown(s, s.value ?? "—")), " → ", code(shown(s, f.value()))]])],
-        action: g.save.action, id, change, danger: g.save.destructive, confirmLabel: "Save with passkey",
+        action: g.save.action, id, change, danger: g.save.destructive,
         onDone: () => setTimeout(onDone, 0),
       });
     }
@@ -458,7 +458,7 @@
 
   // ---- 2. drawer: one capability's options for one instance.
   // `edits`: { load() → the record, getAt, setAt, delAt, changes(from, to), diffLines(record,
-  // list), put({record, next, title, target, effect, write, extra, confirmLabel, onDone}) }.
+  // list), put({record, next, title, target, effect, write, extra, onDone}) }.
   // `onDisable(answer)` and `onEnable(answer)` run the Capabilities view's own Disable (with its
   // dependents) and Enable; `onChanged()` runs after any write.
   let open = null;
@@ -657,7 +657,7 @@
           edits.put({
             record, next: target, title: `Configure ${answer.title || answer.capability} on ${answer.instance}`,
             target: [["Capability", code(answer.capability)]], write: answer.save, extra: extras(),
-            confirmLabel: "Approve with passkey", onDone: () => { staged.clear(); after(); },
+            onDone: () => { staged.clear(); after(); },
             effect: answer.on ? "Changes how this capability is set up for the instance." : "Turns this capability on for the instance with these settings.",
           });
         },
