@@ -24,6 +24,10 @@ pub struct Grant {
     pub app: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all_apps: bool,
+    /// At least one of [`READS`]. Missing parses as none, so the record's validation names the
+    /// field ("Pick at least one tool.", [`grant_problems`]) rather than serde refusing the
+    /// whole record.
+    #[serde(default)]
     pub tools: Vec<String>,
 }
 
@@ -308,17 +312,40 @@ fn opaque_id(value: &str) -> bool {
     opaque(value)
 }
 
-/// The grants on `record` that are not distinct or not valid ([`valid_grants`]).
-fn grant_problems(record: &Instance) -> Vec<crate::console::options::Problem> {
-    if valid_grants(record, NAME, grants(record)) {
-        return Vec::new();
+/// What a grant with no read tools is told, on its `tools` field.
+pub const NO_TOOLS: &str = "Pick at least one tool.";
+
+/// The grants on `record` that share no tool, each on its own `federation.<row>.tools` field
+/// ([`NO_TOOLS`]); then, of the others, any not distinct or not valid ([`valid_grants`]), on
+/// the grants as a whole.
+pub fn grant_problems(record: &Instance) -> Vec<crate::console::options::Problem> {
+    use crate::console::options::Problem;
+    let all = grants(record);
+    let mut out: Vec<Problem> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.tools.is_empty())
+        .map(|(i, _)| Problem {
+            capability: NAME.into(),
+            path: format!("federation.{i}.tools"),
+            message: NO_TOOLS.into(),
+        })
+        .collect();
+    let rest: Vec<Grant> = all
+        .iter()
+        .filter(|g| !g.tools.is_empty())
+        .cloned()
+        .collect();
+    if !valid_grants(record, NAME, &rest) {
+        out.push(Problem {
+            capability: NAME.into(),
+            path: "federation".into(),
+            message:
+                "MCP Federation requires distinct peers, people, apps and approved read tools."
+                    .into(),
+        });
     }
-    vec![crate::console::options::Problem {
-        capability: NAME.into(),
-        path: "federation".into(),
-        message: "MCP Federation requires distinct peers, people, apps and approved read tools."
-            .into(),
-    }]
+    out
 }
 
 /// MCP Federation's options (docs/plans/capability-options.md): its grants, each a peer
@@ -362,10 +389,16 @@ pub const OPTIONS: crate::console::options::Options = {
                         toggle("all_apps", "All OAuth apps"),
                         "All current and future OAuth apps connected to this person.",
                     ),
-                    hint(
-                        multi_from("tools", "Read tools", Source::FederationTools),
-                        "The read tools this grant shares; the peer's owner approves each.",
-                    ),
+                    // Required, but by the rule's own words on the field (`grant_problems`):
+                    // ticking none is "Pick at least one tool.", not a generic "required".
+                    Setting {
+                        optional: true,
+                        ..hint(
+                            multi_from("tools", "Read tools", Source::FederationTools),
+                            "The read tools this grant shares, at least one; the peer's owner \
+                             approves each.",
+                        )
+                    },
                 ],
             },
             optional: true,

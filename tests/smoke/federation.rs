@@ -113,3 +113,39 @@ fn platform_federation_all_apps_expands_only_with_current_bilateral_oauth_trust(
     linked.capabilities.remove(NAME);
     assert!(!can_read(&home, &linked, "new-app", true));
 }
+
+/// A grant with no read tools, ticked none or sent with `tools` missing, is a field problem
+/// ("Pick at least one tool." on `federation.<row>.tools`), never a parse error that refuses the
+/// whole record; the other grants are still checked as a whole. Pure.
+#[test]
+fn federation_grant_with_no_tools_is_a_field_problem() {
+    use pigeon_capabilities::console::options::problems;
+    use pigeon_capabilities::federation::{NO_TOOLS, grant_problems};
+
+    let with = |grants: serde_json::Value| -> Instance {
+        serde_json::from_value(json!({
+            "id": "willowgraysen", "title": "w", "account": {"kind": "linked"}, "version": 1,
+            "capabilities": { NAME: { "federation": grants } },
+        }))
+        .expect("a grant without tools still parses")
+    };
+    let good = json!({"peer": "pigeon.dev", "person": "willow", "app": "chatgpt", "tools": [JOBS]});
+    let missing = json!({"peer": "pigeon.dev", "person": "willow", "app": "claude"});
+    let empty = json!({"peer": "pigeon.dev", "person": "willow", "all_apps": true, "tools": []});
+
+    assert!(grant_problems(&with(json!([good.clone()]))).is_empty());
+    for (row, bad) in [(1, missing), (1, empty)] {
+        let record = with(json!([good.clone(), bad]));
+        let found = problems(&record);
+        let ours: Vec<_> = found.iter().filter(|p| p.capability == NAME).collect();
+        assert_eq!(ours.len(), 1, "{found:?}");
+        assert_eq!(ours[0].path, format!("federation.{row}.tools"));
+        assert_eq!(ours[0].message, NO_TOOLS);
+    }
+
+    // A duplicate among the grants that do share tools is still the grants' problem.
+    let twice =
+        with(json!([good.clone(), good, {"peer": "pigeon.dev", "person": "x", "app": "y"}]));
+    let paths: Vec<String> = grant_problems(&twice).into_iter().map(|p| p.path).collect();
+    assert_eq!(paths, ["federation.2.tools", "federation"]);
+}
