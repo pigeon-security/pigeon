@@ -82,7 +82,8 @@ is proven the same way).
 
 The catalog D1 contains the evidence projection:
 
-- `archive_delete_parts (run, part, lines, invalid)`: coverage.
+- `archive_delete_parts`: manifest line counts, invalid lines, and discovery and member
+  coverage per part.
 - `archive_delete_archives (run, sighting, sha256, depth, verdict, reason, kind, flags, members,
   member_bytes, reopened, part, line)`: every archive line of the run.
 - `archive_delete_members (run, parent_sha256, sighting, sha256, class, size, part, line)`: direct
@@ -97,8 +98,11 @@ The main D1 holds the durable deletion state alongside the index:
 The Data Worker writes them after indexing each part of a live run that does not keep
 archives, from the queue or the managed destination. Rows are keyed by sighting, so a part
 applied twice, out of order, or repeated by a run that resumed inside an object keeps one row
-per sighting, its latest line. A run indexed before the migration is projected with
-`rebuild_evidence`.
+per sighting, its latest line. A live part projects member evidence for archives already
+discovered or marked in that part. Rebuild a completed run when a marker appears after
+its members or when it was indexed before the migration. The rebuild discovers archives
+first, then projects member rows. Pass the returned `next_part` back as `part` until it
+is null.
 
 ## Approval and apply
 
