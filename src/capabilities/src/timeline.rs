@@ -1165,24 +1165,21 @@ pub fn cost_summary(
             );
         }
     }
-    match groups.filter(|_| scope.data_from_cost) {
-        Some(g) => add_days(
-            by.entry("data").or_default(),
-            std::slice::from_ref(&g["data"]),
-        ),
-        None => {
-            let data = by.entry("data").or_default();
-            let mut runs: Vec<&Row> = Vec::new();
-            for r in rows.iter().filter(|r| r.kind == "ingest") {
-                runs.push(r);
-                runs.extend(r.children.iter());
-            }
-            for r in runs {
-                if let Some(usd) = r.usd {
-                    *data.entry(day_of(r.started_ms)).or_default() += usd;
-                }
+    let mut estimated: BTreeMap<String, f64> = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.kind == "ingest") {
+        for run in std::iter::once(r).chain(r.children.iter()) {
+            if let Some(usd) = run.usd {
+                *estimated.entry(day_of(run.started_ms)).or_default() += usd;
             }
         }
+    }
+    let data = by.entry("data").or_default();
+    if let Some(g) = groups.filter(|_| scope.data_from_cost) {
+        add_days(data, std::slice::from_ref(&g["data"]));
+        data.retain(|_, v| *v != 0.0);
+    }
+    for (day, usd) in estimated {
+        data.entry(day).or_insert(usd);
     }
     let mut by_group = Map::new();
     let mut total = 0.0;
@@ -1337,7 +1334,17 @@ async fn gather(
         Some(within(SOURCE_MS, crate::dispatch(cx, "ai_agents_status", &a)).await)
     };
     let none = json!({});
-    let approvals = within(SOURCE_MS, crate::dispatch(cx, "approvals_list", &none));
+    let decided_since = args["from_ms"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(now_ms() - 31 * DAY_MS);
+    let approvals = futures_util::future::join(
+        within(SOURCE_MS, crate::dispatch(cx, "approvals_list", &none)),
+        within(
+            SOURCE_MS,
+            crate::approvals::decided_for(cx.env, &person, decided_since),
+        ),
+    );
     let (jobs, sites, landings, agents, approvals) = futures_util::future::join5(
         per_space(crate::jobs::LIST, jobs_calls),
         per_space("site_releases", site_calls),
@@ -1387,17 +1394,24 @@ async fn gather(
         }
     }
     let fallback_home = access.home.clone().unwrap_or_default();
-    match approvals {
-        Ok(listing) => {
-            rows.extend(pending_rows(&listing, &fallback_home));
-            // Decided approvals: `approvals::decided_for` (31 days) once it is there; until
-            // then what ran on approval in the last day.
-            let decided = decided_from_recent(&listing);
-            let mut decided = decided_rows(&decided, &fallback_home);
-            decided.retain(|(_, r)| instances.contains(&r.instance));
-            attach(&mut rows, decided);
-        }
+    let (listing, decided) = approvals;
+    match &listing {
+        Ok(listing) => rows.extend(pending_rows(listing, &fallback_home)),
         Err(e) => unavailable.push(missing("approvals_list", e)),
+    }
+    // Decided approvals: `approvals::decided_for` (kept 31 days); when it can't be read, what
+    // ran on approval in the last day, from `approvals_list`.
+    let decided = match decided {
+        Ok(d) => Some(d),
+        Err(e) => {
+            unavailable.push(missing("approvals (decided)", e));
+            listing.as_ref().ok().map(decided_from_recent)
+        }
+    };
+    if let Some(decided) = decided {
+        let mut decided = decided_rows(&decided, &fallback_home);
+        decided.retain(|(_, r)| instances.contains(&r.instance));
+        attach(&mut rows, decided);
     }
     rows.retain(|r| instances.contains(&r.instance));
     if let Some(g) = groups {
