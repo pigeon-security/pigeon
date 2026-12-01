@@ -2169,8 +2169,15 @@ fn instance_plans_touch_only_what_pigeon_made() {
     let d = plan(&with_domain, &o, &l, None);
     assert!(matches!(d.last(), Some(Step::AttachDomain { zone_id, .. }) if zone_id == "z1"));
     o.domains[0].service = Some("noisypigeon".into());
+    // Served by pigeon's Worker but missing from the ledger: adopted, then unchanged.
     assert!(matches!(
         plan(&with_domain, &o, &l, None).last(),
+        Some(Step::AdoptDomain { hostname, .. }) if hostname == "noisypigeon.com"
+    ));
+    let mut recorded = l.clone();
+    recorded.domains = vec!["noisypigeon.com".into()];
+    assert!(matches!(
+        plan(&with_domain, &o, &recorded, None).last(),
         Some(Step::Ok { .. })
     ));
     o.domains[0].service = Some("someone-else".into());
