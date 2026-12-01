@@ -140,6 +140,36 @@ pub async fn zone_id(token: &str, account_id: &str, domain: &str) -> Result<Opti
 /// apply stays well inside a request's time: 400 × [`datastore::LEGACY_CLEAR_BATCH`] rows.
 const LEGACY_CLEAR_BATCHES: usize = 400;
 
+/// The pause after each cleanup delete, so a run of deletes stays under D1's per-database
+/// resource window (7429 "overloaded … within a 10 second window").
+const LEGACY_CLEAR_PAUSE_MS: u64 = 750;
+
+/// How many times one cleanup delete waits and tries again after D1 answers that it is
+/// overloaded or reset (7429), with a growing pause (2 s, 4 s, … 30 s at most).
+const LEGACY_CLEAR_RETRIES: u32 = 6;
+
+/// One cleanup delete, paced: it pauses after succeeding, and waits and tries again while D1
+/// says the database is overloaded or was reset. The delete is safe to repeat.
+async fn legacy_delete(token: &str, account_id: &str, db: &str, s: &Statement) -> Result<()> {
+    let pause = |ms: u64| worker::Delay::from(std::time::Duration::from_millis(ms));
+    let mut tries = 0;
+    loop {
+        match d1(token, account_id, db, s).await {
+            Ok(_) => {
+                pause(LEGACY_CLEAR_PAUSE_MS).await;
+                return Ok(());
+            }
+            Err(error)
+                if tries < LEGACY_CLEAR_RETRIES && datastore::d1_busy(&error.to_string()) =>
+            {
+                tries += 1;
+                pause((1_000u64 << tries).min(30_000)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn d1(token: &str, account_id: &str, db: &str, s: &Statement) -> Result<Vec<Value>> {
     let out = call(
         token,
@@ -607,7 +637,9 @@ pub async fn run(
                                  to continue with {table}"
                             )));
                         }
-                        d1(t, acc, db, &clear.delete).await.map_err(failed)?;
+                        legacy_delete(t, acc, db, &clear.delete)
+                            .await
+                            .map_err(failed)?;
                         batches += 1;
                     }
                     d1(t, acc, db, &clear.drop).await.map_err(failed)?;

@@ -7464,3 +7464,19 @@ fn legacy_catalog_tables_clear_in_batches_then_drop() {
     assert!(legacy_clear("index_blobs", &[]).is_none());
     assert!(legacy_clear("browse_entries", &["id; DROP TABLE index_blobs".into()]).is_none());
 }
+
+/// The cleanup waits and retries only when D1 says the database is busy, never on a statement
+/// error.
+#[test]
+fn legacy_catalog_cleanup_retries_only_a_busy_d1() {
+    use pigeon_ingest::datastore::d1_busy;
+    assert!(d1_busy(
+        r#"/accounts/a/d1/database/d/query: 429: [{"code":7429,"message":"D1 DB is overloaded. Too many resources consumed within a 10 second window."}]"#
+    ));
+    assert!(d1_busy(
+        r#"query: 429: [{"code":7429,"message":"D1 DB storage operation exceeded timeout which caused object to be reset."}]"#
+    ));
+    assert!(!d1_busy(
+        r#"query: 400: [{"code":7500,"message":"no such table: browse_nodes"}]"#
+    ));
+}

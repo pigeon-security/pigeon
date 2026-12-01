@@ -338,7 +338,7 @@ pub const LEGACY_CATALOG_TABLES: &[&str] = &[
 
 /// Rows one statement of the legacy catalog cleanup deletes: small enough that each stays well
 /// inside D1's per-statement limit even on a multi-GB table, where one `DROP TABLE` times out.
-pub const LEGACY_CLEAR_BATCH: usize = 10_000;
+pub const LEGACY_CLEAR_BATCH: usize = 5_000;
 
 /// The statements that empty a legacy catalog table in bounded batches and then drop it, for
 /// `table` (one of [`LEGACY_CATALOG_TABLES`]) whose primary key columns are `pk` (empty for a
@@ -385,6 +385,12 @@ pub fn legacy_clear(table: &str, pk: &[String]) -> Option<LegacyClear> {
         )),
         drop: plain(format!("DROP TABLE IF EXISTS {table}")),
     })
+}
+
+/// Whether a D1 query error is D1 saying the database is busy (7429: overloaded, or a storage
+/// operation timed out and reset the object), not a problem with the statement.
+pub fn d1_busy(error: &str) -> bool {
+    error.contains("\"code\":7429") || error.contains(": 429:")
 }
 
 /// The query for a table's primary key columns, in key order (`name` per row).
