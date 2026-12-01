@@ -529,6 +529,16 @@ pub const ACTIONS: &[Action] = &[
         Target::Id,
         Change::Extend,
     )),
+    // The timeline's landing card (docs/plans/console-timeline.md): cancel a landing, through
+    // the same policy gate as MCP's `land_cancel`.
+    app(act(
+        "land-cancel",
+        "Cancel a landing",
+        Tool("land_cancel"),
+        true,
+        Target::Id,
+        Change::Nothing,
+    )),
 ];
 
 /// The action named `id`.
@@ -1040,6 +1050,9 @@ impl Action {
             }
             Handler::Tool("ai_agents_stop" | "ai_agents_note" | "ai_agents_extend") => {
                 args.insert("run".into(), target.clone());
+            }
+            Handler::Tool("land_cancel") => {
+                args.insert("id".into(), target.clone());
             }
             _ => {}
         }

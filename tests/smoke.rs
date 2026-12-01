@@ -143,6 +143,9 @@ mod policy;
 /// The proxy Worker: contracts, dispatch, deploy allowlist, mirror, webhooks, OIDC and tokens.
 #[path = "smoke/proxy.rs"]
 mod proxy;
+/// The console's settings sheet: its reads and its view (docs/plans/console-timeline.md).
+#[path = "smoke/settings.rs"]
+mod settings;
 /// Sites and blogs: the apex, rendering, auth and deploys.
 #[path = "smoke/sites.rs"]
 mod sites;
@@ -156,6 +159,9 @@ mod tenancy;
 /// Exact provider identity and mail evidence before an in-place tenancy conversion.
 #[path = "smoke/tenancy_evidence.rs"]
 mod tenancy_evidence;
+/// The console timeline: `timeline_list` and `timeline_summary` (docs/plans/console-timeline.md).
+#[path = "smoke/timeline.rs"]
+mod timeline;
 
 /// A number in `v`, or NaN when it is none.
 fn num_of(v: &Value) -> f64 {

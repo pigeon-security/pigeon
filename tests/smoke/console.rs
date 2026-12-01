@@ -132,6 +132,7 @@ fn console_write_actions_each_have_a_handler_and_policy() {
         "app-group-disconnect",
         "user-remove",
         "run-stop",
+        "land-cancel",
     ] {
         assert!(destructive.contains(&id), "{id} is destructive");
     }
@@ -175,6 +176,7 @@ const APP_WRITES: &[&str] = &[
     "run-stop",
     "run-note",
     "run-extend",
+    "land-cancel",
 ];
 
 /// The iOS app's `secret-set` by bearer: `/console/write/secret-set/{begin,finish}` with
@@ -294,6 +296,7 @@ fn console_app_bearer_parity() {
         ("run-stop", json!("r1"), same(json!({}))),
         ("run-note", json!("r1"), same(json!({ "text": "hi" }))),
         ("run-extend", json!("r1"), same(json!({ "turns": 5 }))),
+        ("land-cancel", json!("l1"), same(json!({}))),
     ];
     let ids: Vec<&str> = samples.iter().map(|(id, ..)| *id).collect();
     assert_eq!(ids, APP_WRITES);

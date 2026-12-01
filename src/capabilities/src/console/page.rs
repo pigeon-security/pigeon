@@ -67,6 +67,16 @@ pub const ASSETS: &[(&str, &str, &str)] = &[
         "text/javascript; charset=utf-8",
         include_str!("web/views/platform.js"),
     ),
+    (
+        "/app/views/timeline.js",
+        "text/javascript; charset=utf-8",
+        include_str!("web/views/timeline.js"),
+    ),
+    (
+        "/app/views/settings.js",
+        "text/javascript; charset=utf-8",
+        include_str!("web/views/settings.js"),
+    ),
 ];
 
 /// Where the pigeon.dev mark's artwork is served, for the sign-in card. The policy loads images

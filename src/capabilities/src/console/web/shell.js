@@ -46,13 +46,15 @@
     "capability_options", "capabilities_options",
     // Access and Platform.
     "secrets_list", "credentials_expiry", "app_proxy_tokens", "app_people", "architecture_describe", "architecture_draw",
-    "ai_agents_models", "ai_agents_config"]);
+    "ai_agents_models", "ai_agents_config",
+    // The timeline and the settings sheet (docs/plans/console-timeline.md).
+    "timeline_list", "timeline_summary", "app_area_plan", "app_email_forward_plan", "app_site_footer"]);
   const WRITES = Object.freeze(["approval-approve", "approval-deny", "land-approve", "run-stop", "run-note", "run-extend",
     "instance-put", "shared-sites-admit", "shared-sites-convert", "linked-unlink", "site-deploy", "site-rollback", "visitor-invite", "visitor-revoke",
     // Access and Platform.
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",
     "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set", "digitalocean-droplet-start", "digitalocean-droplet-cancel",
-    "data-ingest-plan"]);
+    "data-ingest-plan", "land-cancel"]);
 
   // The open drawer's declared names: only from an answer op("capability_options") returned.
   const served = new WeakSet();

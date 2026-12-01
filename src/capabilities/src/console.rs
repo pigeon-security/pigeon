@@ -10,6 +10,7 @@
 //! made exactly as that person's session would make it, with the same allowlist, binding and
 //! passkey ([`app_person`], [`Post::takes_bearer`], [`session::admitted`]).
 
+pub mod areas;
 #[path = "console/web/ops.rs"]
 pub mod ops;
 pub mod options;
@@ -458,12 +459,20 @@ impl Capability for Console {
         )]
     }
 
+    /// The timeline's reads (docs/plans/console-timeline.md), which the console serves.
     fn tools(&self) -> Vec<Tool> {
-        Vec::new()
+        crate::timeline::tools()
     }
 
-    fn call<'a>(&'a self, _cx: &'a Context<'a>, tool: &'a str, _args: &'a Value) -> Call<'a> {
-        Box::pin(async move { Err(unknown(tool)) })
+    fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
+        Box::pin(async move {
+            match tool {
+                crate::timeline::LIST | crate::timeline::SUMMARY => {
+                    crate::timeline::call(cx, tool, args).await
+                }
+                _ => Err(unknown(tool)),
+            }
+        })
     }
 
     /// The console's own paths and its old bookmarks' ([`page::BOOKMARKS`]); `/` itself is

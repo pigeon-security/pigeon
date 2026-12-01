@@ -48,6 +48,7 @@ pub mod site_passkeys;
 pub mod sites_scope;
 pub mod source;
 pub mod split;
+pub mod timeline;
 pub mod users;
 pub mod versioning;
 

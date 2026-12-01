@@ -229,6 +229,8 @@ pub const OWN_RULES: &[&str] = &["users", "passkeys", "oauth", "approvals", "dis
 pub const OWN_TOOLS: &[&str] = &[
     "instances_list",
     "console_manifest",
+    crate::timeline::LIST,
+    crate::timeline::SUMMARY,
     "apns_register",
     "apns_unregister",
 ];

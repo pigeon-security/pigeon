@@ -1,0 +1,466 @@
+{
+  "_recorded_ms": 1796126400000,
+  "from_ms": 1795521600000,
+  "to_ms": 1796126400000,
+  "instances": [
+    "home",
+    "docs",
+    "notes",
+    "blog"
+  ],
+  "pinned": [
+    {
+      "id": "approval:apr-c0de",
+      "group": "appr",
+      "kind": "approval",
+      "instance": "docs",
+      "title": "Approve instance draft for docs",
+      "subtitle": "Turn on redirects",
+      "state": "pending",
+      "tone": "warn",
+      "started_ms": 1796126040000,
+      "ended_ms": null,
+      "at_ms": 1796126040000,
+      "usd": null,
+      "by": "Sam Sample",
+      "facts": [
+        [
+          "Waiting",
+          "6 min"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [
+        {
+          "action": "approval-approve",
+          "target": "apr-c0de",
+          "change": null,
+          "label": "Approve with passkey"
+        },
+        {
+          "action": "approval-deny",
+          "target": "apr-c0de",
+          "change": null,
+          "label": "Deny"
+        }
+      ],
+      "links": {
+        "approval": "apr-c0de"
+      }
+    },
+    {
+      "id": "landing:land-89",
+      "group": "platform",
+      "kind": "landing",
+      "instance": "home",
+      "title": "Land claude/live-branch",
+      "subtitle": "Rename the sample field",
+      "state": "testing",
+      "tone": "run",
+      "started_ms": 1796126160000,
+      "ended_ms": null,
+      "at_ms": 1796126340000,
+      "usd": null,
+      "by": "Robin Example",
+      "facts": [
+        [
+          "Tests",
+          "running"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [
+        {
+          "action": "land-cancel",
+          "target": "land-89",
+          "change": {},
+          "label": "Cancel landing"
+        }
+      ],
+      "links": {
+        "landing": "land-89"
+      }
+    },
+    {
+      "id": "agent_run:r-502",
+      "group": "platform",
+      "kind": "agent_run",
+      "instance": "home",
+      "title": "Review the example plan",
+      "subtitle": null,
+      "state": "running",
+      "tone": "run",
+      "started_ms": 1796125200000,
+      "ended_ms": null,
+      "at_ms": 1796126280000,
+      "usd": 0.48,
+      "by": "Robin Example",
+      "facts": [
+        [
+          "Turns",
+          "7"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [
+        {
+          "action": "run-stop",
+          "target": "r-502",
+          "change": {},
+          "label": "Stop run"
+        }
+      ],
+      "links": {
+        "run": "r-502"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "id": "landing:land-88",
+      "group": "platform",
+      "kind": "landing",
+      "instance": "home",
+      "title": "Land claude/example-branch",
+      "subtitle": "Tidy the example view",
+      "state": "landed",
+      "tone": "ok",
+      "started_ms": 1796115540000,
+      "ended_ms": 1796116260000,
+      "at_ms": 1796116260000,
+      "usd": 0.02,
+      "by": "Robin Example",
+      "facts": [
+        [
+          "Commit",
+          "3f9c2ab"
+        ],
+        [
+          "Tests",
+          "passed"
+        ]
+      ],
+      "children": [
+        {
+          "id": "ci_job:job-31",
+          "group": "platform",
+          "kind": "ci_job",
+          "instance": "home",
+          "title": "test",
+          "subtitle": "ci/runner/test.sh",
+          "state": "passed",
+          "tone": "ok",
+          "started_ms": 1796115600000,
+          "ended_ms": 1796116140000,
+          "at_ms": 1796116140000,
+          "usd": 0.02,
+          "by": null,
+          "facts": [
+            [
+              "Took",
+              "9 min"
+            ]
+          ],
+          "children": [],
+          "approved_by": null,
+          "actions": [],
+          "links": {
+            "commit": "3f9c2ab"
+          }
+        }
+      ],
+      "approved_by": null,
+      "actions": [],
+      "links": {
+        "landing": "land-88",
+        "commit": "3f9c2ab"
+      }
+    },
+    {
+      "id": "release:release-aaaa",
+      "group": "sites",
+      "kind": "release",
+      "instance": "docs",
+      "title": "Published docs",
+      "subtitle": "docs.example.org",
+      "state": "live",
+      "tone": "ok",
+      "started_ms": 1796108400000,
+      "ended_ms": 1796108400000,
+      "at_ms": 1796108400000,
+      "usd": null,
+      "by": "Sam Sample",
+      "facts": [
+        [
+          "Files",
+          "312"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [],
+      "links": {
+        "release": "release-aaaa"
+      }
+    },
+    {
+      "id": "agent_run:r-501",
+      "group": "platform",
+      "kind": "agent_run",
+      "instance": "home",
+      "title": "Plan the example migration",
+      "subtitle": null,
+      "state": "finished",
+      "tone": "ok",
+      "started_ms": 1796097600000,
+      "ended_ms": 1796104800000,
+      "at_ms": 1796104800000,
+      "usd": 3.12,
+      "by": "Robin Example",
+      "facts": [
+        [
+          "Turns",
+          "42"
+        ],
+        [
+          "Model",
+          "example-model"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [],
+      "links": {
+        "run": "r-501"
+      }
+    },
+    {
+      "id": "ingest:run-a1b",
+      "group": "data",
+      "kind": "ingest",
+      "instance": "notes",
+      "title": "Ingest archive-2026",
+      "subtitle": "archive-2026 → notes data store",
+      "state": "succeeded",
+      "tone": "ok",
+      "started_ms": 1796032800000,
+      "ended_ms": 1796040000000,
+      "at_ms": 1796061600000,
+      "usd": 1.87,
+      "by": null,
+      "facts": [
+        [
+          "Objects",
+          "48,310"
+        ],
+        [
+          "Bytes",
+          "62.4 GB"
+        ],
+        [
+          "Compute",
+          "DigitalOcean s-4vcpu-8gb"
+        ]
+      ],
+      "children": [
+        {
+          "id": "ingest:run-b2c",
+          "group": "data",
+          "kind": "ingest",
+          "instance": "notes",
+          "title": "Ingest continuation",
+          "subtitle": "Picked up where run-a1b stopped",
+          "state": "succeeded",
+          "tone": "ok",
+          "started_ms": 1796054400000,
+          "ended_ms": 1796061600000,
+          "at_ms": 1796061600000,
+          "usd": 0.41,
+          "by": null,
+          "facts": [
+            [
+              "Objects",
+              "1,204"
+            ],
+            [
+              "Bytes",
+              "3.1 GB"
+            ]
+          ],
+          "children": [],
+          "approved_by": null,
+          "actions": [],
+          "links": {
+            "run": "run-b2c"
+          }
+        }
+      ],
+      "approved_by": {
+        "id": "approval:apr-7d2f",
+        "group": "appr",
+        "kind": "approval",
+        "instance": "home",
+        "title": "Approved data_ingest_start",
+        "subtitle": "Start ingest of archive-2026 into notes",
+        "state": "used",
+        "tone": "ok",
+        "started_ms": 1796032800000,
+        "ended_ms": 1796032920000,
+        "at_ms": 1796032920000,
+        "usd": null,
+        "by": "Robin Example",
+        "facts": [
+          [
+            "Tool",
+            "data_ingest_start"
+          ],
+          [
+            "Decided",
+            "with passkey"
+          ]
+        ],
+        "children": [],
+        "approved_by": null,
+        "actions": [],
+        "links": {
+          "approval": "apr-7d2f"
+        }
+      },
+      "actions": [
+        {
+          "action": "data-ingest-plan",
+          "target": "notes",
+          "change": {
+            "run": "run-a1b"
+          },
+          "label": "Plan what follows"
+        }
+      ],
+      "links": {
+        "run": "run-a1b"
+      }
+    },
+    {
+      "id": "landing:land-87",
+      "group": "platform",
+      "kind": "landing",
+      "instance": "home",
+      "title": "Land claude/other-branch",
+      "subtitle": "Add the sample panel",
+      "state": "failed",
+      "tone": "bad",
+      "started_ms": 1796018400000,
+      "ended_ms": 1796022000000,
+      "at_ms": 1796022000000,
+      "usd": 0.03,
+      "by": "Sam Sample",
+      "facts": [
+        [
+          "Tests",
+          "failed"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [],
+      "links": {
+        "landing": "land-87"
+      }
+    },
+    {
+      "id": "approval:apr-91aa",
+      "group": "appr",
+      "kind": "approval",
+      "instance": "home",
+      "title": "Denied secrets_request",
+      "subtitle": "Ask for EXAMPLE_TOKEN",
+      "state": "denied",
+      "tone": "stop",
+      "started_ms": 1795982400000,
+      "ended_ms": 1795982460000,
+      "at_ms": 1795982460000,
+      "usd": null,
+      "by": "Robin Example",
+      "facts": [
+        [
+          "Tool",
+          "secrets_request"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [],
+      "links": {
+        "approval": "apr-91aa"
+      }
+    },
+    {
+      "id": "release:release-bbbb",
+      "group": "sites",
+      "kind": "release",
+      "instance": "docs",
+      "title": "Published docs",
+      "subtitle": "docs.example.org",
+      "state": "superseded",
+      "tone": "stop",
+      "started_ms": 1795946400000,
+      "ended_ms": 1795946400000,
+      "at_ms": 1795946400000,
+      "usd": null,
+      "by": "Robin Example",
+      "facts": [
+        [
+          "Files",
+          "309"
+        ]
+      ],
+      "children": [],
+      "approved_by": null,
+      "actions": [
+        {
+          "action": "site-rollback",
+          "target": "docs",
+          "change": {
+            "release": "release-bbbb"
+          },
+          "label": "Roll back to this release"
+        }
+      ],
+      "links": {
+        "release": "release-bbbb"
+      }
+    },
+    {
+      "id": "release:release-cccc",
+      "group": "sites",
+      "kind": "release",
+      "instance": "blog",
+      "title": "Published blog",
+      "subtitle": "blog.example.org",
+      "state": "live",
+      "tone": "ok",
+      "started_ms": 1795874400000,
+      "ended_ms": 1795874400000,
+      "at_ms": 1795874400000,
+      "usd": null,
+      "by": "Robin Example",
+      "facts": [],
+      "children": [],
+      "approved_by": null,
+      "actions": [],
+      "links": {
+        "release": "release-cccc"
+      }
+    }
+  ],
+  "cursor": null,
+  "unavailable": [
+    {
+      "source": "ai_agents_status",
+      "why": "the AI Agents Worker did not answer within 5 seconds (made up)"
+    }
+  ]
+}

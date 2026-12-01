@@ -1,0 +1,152 @@
+{
+  "_recorded_ms": 1796126400000,
+  "range": "7d",
+  "from_ms": 1795521600000,
+  "to_ms": 1796126400000,
+  "days": [
+    "2026-11-25",
+    "2026-11-26",
+    "2026-11-27",
+    "2026-11-28",
+    "2026-11-29",
+    "2026-11-30",
+    "2026-12-01"
+  ],
+  "groups": {
+    "sites": {
+      "count": 3,
+      "spans": [],
+      "events": [
+        {
+          "id": "release:release-aaaa",
+          "at_ms": 1796108400000,
+          "tone": "ok"
+        },
+        {
+          "id": "release:release-bbbb",
+          "at_ms": 1795946400000,
+          "tone": "stop"
+        },
+        {
+          "id": "release:release-cccc",
+          "at_ms": 1795874400000,
+          "tone": "ok"
+        }
+      ]
+    },
+    "data": {
+      "count": 1,
+      "spans": [
+        {
+          "id": "ingest:run-a1b",
+          "start_ms": 1796032800000,
+          "end_ms": 1796061600000,
+          "tone": "ok"
+        }
+      ],
+      "events": []
+    },
+    "platform": {
+      "count": 5,
+      "spans": [
+        {
+          "id": "landing:land-88",
+          "start_ms": 1796115540000,
+          "end_ms": 1796116260000,
+          "tone": "ok"
+        },
+        {
+          "id": "landing:land-87",
+          "start_ms": 1796018400000,
+          "end_ms": 1796022000000,
+          "tone": "bad"
+        },
+        {
+          "id": "agent_run:r-501",
+          "start_ms": 1796097600000,
+          "end_ms": 1796104800000,
+          "tone": "ok"
+        },
+        {
+          "id": "landing:land-89",
+          "start_ms": 1796126160000,
+          "end_ms": null,
+          "tone": "run"
+        },
+        {
+          "id": "agent_run:r-502",
+          "start_ms": 1796125200000,
+          "end_ms": null,
+          "tone": "run"
+        }
+      ],
+      "events": []
+    },
+    "appr": {
+      "count": 2,
+      "spans": [],
+      "events": [
+        {
+          "id": "approval:apr-7d2f",
+          "at_ms": 1796032920000,
+          "tone": "ok"
+        },
+        {
+          "id": "approval:apr-91aa",
+          "at_ms": 1795982460000,
+          "tone": "stop"
+        }
+      ]
+    }
+  },
+  "cost": {
+    "total": 19.74,
+    "stored_from": "2026-11-02",
+    "by_group": {
+      "sites": {
+        "total": 1.05,
+        "by_day": {
+          "2026-11-25": 0.15,
+          "2026-11-26": 0.15,
+          "2026-11-27": 0.14,
+          "2026-11-28": 0.15,
+          "2026-11-29": 0.16,
+          "2026-11-30": 0.15,
+          "2026-12-01": 0.15
+        }
+      },
+      "data": {
+        "total": 2.28,
+        "by_day": {
+          "2026-11-25": 0,
+          "2026-11-26": 0,
+          "2026-11-27": 0,
+          "2026-11-28": 0,
+          "2026-11-29": 0,
+          "2026-11-30": 2.28,
+          "2026-12-01": 0
+        }
+      },
+      "platform": {
+        "total": 16.41,
+        "by_day": {
+          "2026-11-25": 2.1,
+          "2026-11-26": 1.9,
+          "2026-11-27": 2.4,
+          "2026-11-28": 2.2,
+          "2026-11-29": 2.6,
+          "2026-11-30": 3.05,
+          "2026-12-01": 2.16
+        }
+      }
+    },
+    "model_cost": "excluded",
+    "per_space": false
+  },
+  "unavailable": [
+    {
+      "source": "model cost",
+      "why": "ANTHROPIC_ADMIN_KEY is not set (made up)"
+    }
+  ]
+}

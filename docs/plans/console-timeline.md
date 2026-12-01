@@ -127,3 +127,156 @@ console-redesign.md and jobs-unified.md.
 - 2026-12-01: planned from the mock-up's 19 revisions with the person. Decided: spine only,
   threads and compact cards, All spaces by default, areas Site, Data, Code and Platform, Email
   under Data, Platform as one area with **Keys & tokens**, audit always on, cost history stored.
+
+## Contracts
+
+Fixed in phase 0 so that the slices below build in parallel without editing the same files.
+Field names are exact. The made-up answers in `console/web/fixtures/timeline_list.json` and
+`timeline_summary.json` follow them.
+
+### `timeline_list`
+
+Arguments: `{instance?, from_ms, to_ms, groups?, q?, cursor?, limit?}`; `groups` is a list of
+`"sites" | "data" | "platform" | "appr"`; `limit` is 1..100, 50 by default.
+
+```text
+{
+  from_ms, to_ms,
+  instances: [id],
+  pinned: [Row],          // only when `cursor` is absent: live work and pending approvals
+  rows: [Row],
+  cursor: string | null,
+  unavailable: [{source, why}]
+}
+
+Row = {
+  id: "<kind>:<source id>",
+  group: "sites" | "data" | "platform" | "appr",
+  kind: "release" | "ingest" | "landing" | "ci_job" | "agent_run" | "approval",
+  instance,
+  title,
+  subtitle: string | null,
+  state,                  // the source's state, verbatim
+  tone: "ok" | "bad" | "warn" | "run" | "stop",
+  started_ms,
+  ended_ms: int | null,
+  at_ms,                  // the newest time in the thread; the sort key, descending
+  usd: number | null,
+  by: string | null,
+  facts: [[label, value]],
+  children: [Row],        // the folded thread, oldest first
+  approved_by: Row | null,
+  actions: [{action, target, change | null, label}],
+                          // action: "approval-approve" | "approval-deny" | "run-stop" |
+                          //   "land-cancel" | "site-rollback" | "data-ingest-plan"
+  links: {release?, run?, landing?, approval?, commit?}
+}
+```
+
+### `timeline_summary`
+
+Arguments: `{instance?, range}`; `range` is `"1d" | "7d" | "31d" | "all"`.
+
+```text
+{
+  range, from_ms, to_ms,
+  days: ["YYYY-MM-DD"],
+  groups: {
+    sites | data | platform | appr: {
+      count,
+      spans: [{id, start_ms, end_ms | null, tone}],
+      events: [{id, at_ms, tone}]
+    }
+  },
+  cost: {
+    total,
+    stored_from: "YYYY-MM-DD" | null,
+    by_group: { sites | data | platform: { total, by_day: {day: usd} } },
+    model_cost: "included" | "excluded",
+    per_space: bool
+  },
+  unavailable: [{source, why}]
+}
+```
+
+### `console_manifest`: `capability_areas`
+
+A new top-level key; the existing `areas` array is unchanged.
+
+```text
+capability_areas: [{
+  id: "site" | "data" | "code" | "platform",
+  title,
+  home_only: bool,
+  switchable: bool,
+  state: "on" | "off" | "partial",
+  sections: [{
+    title: string | null,
+    parts: [{name, title, on: bool, can_enable: bool}]   // name: a capability_options name
+  }]
+}]
+```
+
+| Area | Parts |
+| --- | --- |
+| Site | `publishing`, `site_passkeys`, `redirects` |
+| Data | `data`, `data-ingest`, `data-email`, `digitalocean` |
+| Code | `source`, `ci` |
+| Platform (home only, `switchable: false`) | **Keys & tokens**: `secrets`, `proxy`, `mcp-federation`; **Agents**: `models`, `ai-agents`; **Spaces**: `instances`, `cloud` |
+
+`jobs` and `observability` are not parts (T13). Checked against `catalogue.rs` at phase 0: every
+name above is a real capability name, so none was corrected. Two catalogue entries are in no
+area yet: `data-read` (reading external storage, under Data's store) and `data-ingest-email`
+(historical mail import, requires `data`); slice D decides whether they become Data parts. The
+platform entry `multi-instance` is the hosted side of `instances` and is not a separate part.
+
+### New reads and a write
+
+- `app_area_plan {instance, area, on: bool}` →
+  `{instance, version, record: "<json text>", digest, diff: [{op, text}]}`. The client then
+  writes `instance-put` with target `"<instance>"` and change `{record, digest}`.
+- `app_email_forward_plan {instance, changes: [{local?, to: string | null, scope?: "listed" |
+  "all", remove?: bool, add?: bool}]}` → the same shape as `app_area_plan`.
+- `app_site_footer {instance}` → `{text, alternate | null, link: {title, url} | null}`, or null.
+- `data_email_status` gains `forward.destinations: [{email, verified: bool}]`.
+- Write `land-cancel`: target `"<landing id>"`, change `{}`; runs the tool `land_cancel {id}`
+  through MCP's policy gate; destructive; the iOS app may make it by bearer.
+
+### Producer fields (slice A adds, slice B reads)
+
+- `land_list` rows gain `created_at`, `finished_at`, `by`, `test_job`, and the tool an optional
+  `since` argument.
+- `ci_jobs` rows gain `landing: string | null`, parsed from a task `land <id> …`.
+- `site_releases` rows gain `published_at: int | null` and `published_by: string | null`, from a
+  sidecar `activate` writes, not from the provenance, so release ids do not change.
+- `approvals::decided_for(env, person, since_ms)` →
+  `[{id, kind, subject, instance, state: "approved" | "used" | "denied" | "expired", tool,
+  status, summary, error, decided_ms, run: string | null}]`, kept 31 days.
+- `cost_daily` accepts `"31d"` and adds `groups: {sites | data | platform: {total, by_day}}`;
+  stored day records gain `runs: {instance: usd}`. Cost groups: CI Containers, the model
+  gateway, Workers AI and the other platform lines → Platform; Workers and R2 serving sites →
+  Sites; run estimates → Data.
+
+### Routes (slice C)
+
+- `/app`: the All spaces timeline. `/app/<id>`: that space's timeline.
+- `/app/<id>/settings/<tab>`: the settings sheet, rendered through a `shell.page("settings", …)`
+  hook that slice D's `views/settings.js` registers.
+- No new `AREAS` ids. Old area URLs keep working in this change; nothing in `BOOKMARKS` or
+  `OLD_TABS` changes.
+
+### Slice ownership
+
+| Slice | Owns |
+| --- | --- |
+| A | `cost.rs`, `src/platform/src/lib.rs`, `users.rs`, `approvals.rs`, `land.rs`, `land/digest.rs`, `src/ci/src/scheduler.rs`, `core/src/site_publish.rs` and the `activate` call sites, `observability.rs` |
+| B | `timeline.rs`, the details of `land-cancel` in `write.rs`, `tests/smoke/timeline.rs`, the `timeline_*` fixtures |
+| C | `shell.js`, `shell.css`, `views.js`, `views/timeline.js`, `page.rs`, wording in `data.js`, `sessions.js`, `site.js` and `platform.js`, `tests/smoke/console.rs` (but B's one ops test) |
+| D | `console/areas.rs`, `instances/manifest.rs`, `email.rs`, `jobs_audit.rs`, `instances/data_plan.rs`, `catalogue.rs`, `views/settings.js`, `views/capabilities.js`, `views/options.js`, `views/access.js`, the `console_manifest.*` and `capability_options.*` fixtures, `tests/smoke/settings.rs`, `tests/smoke/options.rs` |
+| E | `ios/**` |
+
+Phase 0's scaffold (one commit) puts the stubs and list entries in place: the two tools in
+`timeline.rs`, registered by the console capability and in `membership::OWN_TOOLS`; the five
+reads on `/app/op` and in the shell's `READS`; `land-cancel` built; `views/timeline.js` and
+`views/settings.js` loaded and empty; `console/areas.rs` answering "not built yet"; the two
+fixtures; and one test each in `tests/smoke/timeline.rs` and `tests/smoke/settings.rs`.

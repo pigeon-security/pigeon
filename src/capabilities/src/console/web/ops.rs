@@ -20,6 +20,25 @@ use crate::{Context, approvals, dispatch, dispatch_checked};
 /// tools still check their own types and ranges.
 pub const READS: &[(&str, &[&str])] = &[
     ("shared_sites_status", &["instance"]),
+    // The timeline (docs/plans/console-timeline.md): one space's, or every space's.
+    (
+        crate::timeline::LIST,
+        &[
+            "instance", "from_ms", "to_ms", "groups", "q", "cursor", "limit",
+        ],
+    ),
+    (crate::timeline::SUMMARY, &["instance", "range"]),
+    // The settings sheet: an area's Enable or Disable and email forwarding, each planned as one
+    // record change; the space's site footer.
+    (
+        crate::console::areas::AREA_PLAN,
+        &["instance", "area", "on"],
+    ),
+    (
+        crate::console::areas::EMAIL_FORWARD_PLAN,
+        &["instance", "changes"],
+    ),
+    (crate::console::areas::SITE_FOOTER, &["instance"]),
     (crate::instances::tenancy::conversion::TOOL, &["instance"]),
     // Inbox (P5): what waits, filtered by instance, and landings.
     ("app_inbox", &["instance"]),
@@ -503,6 +522,15 @@ pub(super) async fn serve(
             "app_site_hosts" => site_access::site_hosts(host, cx.env, args).await,
             "app_site_visitors" => site_access::visitors(host, cx.env, args).await,
             "app_ingest_runs" => ingest_runs(&person_cx, args).await,
+            crate::console::areas::AREA_PLAN => {
+                crate::console::areas::area_plan(&person_cx, args).await
+            }
+            crate::console::areas::EMAIL_FORWARD_PLAN => {
+                crate::console::areas::email_forward_plan(&person_cx, args).await
+            }
+            crate::console::areas::SITE_FOOTER => {
+                crate::console::areas::site_footer(&person_cx, args).await
+            }
             LAND_APPROVAL => crate::land::approval(cx.env).await,
             crate::digitalocean::STATUS
             | crate::digitalocean::VERIFY
