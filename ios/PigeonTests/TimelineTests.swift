@@ -60,8 +60,10 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(ingest.actions.first?.action, "data-ingest-plan")
         XCTAssertFalse(ingest.actions.first?.isInApp ?? true)
 
-        let rollback = try XCTUnwrap(list.rows.first { $0.id == "release:release-bbbb" })
-        XCTAssertEqual(rollback.actions.first?.change["release"], .string("release-bbbb"))
+        // Release ids are the real form: `release-` and 43 characters.
+        let release = "release-" + String(repeating: "b", count: 43)
+        let rollback = try XCTUnwrap(list.rows.first { $0.id == "release:" + release })
+        XCTAssertEqual(rollback.actions.first?.change["release"], .string(release))
 
         // Newest first.
         XCTAssertEqual(list.rows.map(\.atMs), list.rows.map(\.atMs).sorted(by: >))
