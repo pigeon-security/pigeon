@@ -427,13 +427,15 @@ impl Capability for Land {
             Tool {
                 name: "land_list",
                 description: "Recent landings, newest first, as compact rows (id, branch, \
-                              commit, state, workers, incident, detail, updated_at). Call \
-                              land_status with an id for more.",
+                              commit, state, workers, incident, detail, by, test_job, \
+                              created_at, updated_at, finished_at). Call land_status with an \
+                              id for more.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10." },
-                        "state": { "type": "string", "description": "A state name, `live` or `ended`." }
+                        "state": { "type": "string", "description": "A state name, `live` or `ended`." },
+                        "since": { "type": "integer", "description": "Only landings updated at or after this time, in milliseconds since the epoch." }
                     }
                 }),
             },
@@ -536,6 +538,7 @@ impl Capability for Land {
                         json!({
                             "limit": args["limit"].as_i64().unwrap_or(10).clamp(1, 50),
                             "state": args["state"].as_str(), "compact": true,
+                            "since": args["since"].as_i64(),
                         }),
                     )
                     .await
@@ -1076,24 +1079,16 @@ impl Lander {
             "list" => {
                 let limit = a["limit"].as_i64().unwrap_or(10).clamp(1, 50);
                 let states = digest::state_filter(a["state"].as_str()).map_err(|e| bad(&e))?;
-                let rows: Vec<Row> = match states {
-                    // The state names are fixed words, so they are written into the query.
-                    Some(states) => {
-                        let names: Vec<String> =
-                            states.iter().map(|s| format!("'{}'", s.name())).collect();
-                        self.db.rows(
-                            &format!(
-                                "SELECT * FROM landings WHERE state IN ({}) ORDER BY created_at DESC LIMIT ?",
-                                names.join(", ")
-                            ),
-                            vec![limit.into()],
-                        )?
-                    }
-                    None => self.db.rows(
-                        "SELECT * FROM landings ORDER BY created_at DESC LIMIT ?",
-                        vec![limit.into()],
-                    )?,
-                };
+                let since = a["since"].as_i64();
+                let mut params: Vec<SqlStorageValue> = Vec::new();
+                if let Some(since) = since {
+                    params.push(since.into());
+                }
+                params.push(limit.into());
+                let rows: Vec<Row> = self.db.rows(
+                    &digest::list_sql(states.as_deref(), since.is_some()),
+                    params,
+                )?;
                 if a["compact"] == true {
                     let mut out = Vec::new();
                     for r in &rows {

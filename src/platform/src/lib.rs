@@ -273,7 +273,45 @@ async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::Sched
     {
         console_error!("DigitalOcean ingest maintenance tick failed");
     }
+    store_cost_days(&env).await;
     pigeon_capabilities::ledger::flush_calls(&env, true).await;
+}
+
+/// Once a UTC day, stores the closed days of `cost_daily` (the first time, the last 31). The
+/// check is one Directory read; when it is due, a Context is built as `queue` builds one. Any
+/// failure is logged and never stops the rest of the scheduled work.
+async fn store_cost_days(env: &Env) {
+    use pigeon_capabilities::cost;
+    let (today, window) = match cost::daily_check(env).await {
+        Ok(Some(due)) => due,
+        Ok(None) => return,
+        Err(e) => {
+            console_error!("cost daily store: check failed: {e}");
+            return;
+        }
+    };
+    let account = match account(env).await {
+        Ok(a) => a,
+        Err(e) => {
+            console_error!("cost daily store: no account: {e}");
+            return;
+        }
+    };
+    let caps = split::all(env, settings::capabilities(), settings::BINDINGS).await;
+    let hosted = hosted(&caps);
+    let cx = Context {
+        account: &account,
+        env,
+        hosted: &hosted,
+        caller: None,
+        caller_note: None,
+        instance: None,
+        worker: None,
+    };
+    match cost::store_daily(&cx, &today, window).await {
+        Ok(v) => console_log!("cost daily store: {v}"),
+        Err(e) => console_error!("cost daily store failed: {e}"),
+    }
 }
 
 /// Reconciles pending/released leases and expired tokens in the account ledger.

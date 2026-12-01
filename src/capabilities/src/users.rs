@@ -146,6 +146,14 @@ pub const FIRST_ADMIN: &str = "UPDATE users SET role = 'admin' WHERE id = (SELEC
 
 /// A day, in milliseconds: how long an ended approval is kept.
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// How long an ended approval (used, denied, expired) is kept after it expired: 31 days, the
+/// longest range the console's timeline shows.
+pub const DECIDED_KEPT_MS: i64 = 31 * DAY_MS;
+
+/// The `expires_ms` before which the approvals sweep forgets an ended approval. Pure.
+pub fn approvals_forget_before(now_ms: i64) -> i64 {
+    now_ms.saturating_sub(DECIDED_KEPT_MS)
+}
 
 // These reserved setting keys are ordered between the two prefix bounds.
 const DELIVERY_PREFIX: &str = "github:delivery:";
@@ -857,7 +865,8 @@ impl Directory {
     }
 
     /// Expires the open approvals past their time, answering them so each expiry is recorded
-    /// once, and forgets ended ones a day after they expired.
+    /// once, and forgets ended ones [`DECIDED_KEPT_MS`] (31 days) after they expired, so the
+    /// console's timeline can show a month of decided approvals.
     fn approvals_sweep(&self, now_ms: i64) -> Result<Vec<approval::Record>> {
         let mut stale = self.approvals_where(
             "SELECT record FROM approvals WHERE state IN ('pending', 'approved') AND expires_ms <= ?",
@@ -869,7 +878,7 @@ impl Directory {
         }
         self.db.exec(
             "DELETE FROM approvals WHERE state NOT IN ('pending', 'approved') AND expires_ms <= ?",
-            vec![(now_ms - DAY_MS).into()],
+            vec![approvals_forget_before(now_ms).into()],
         )?;
         Ok(stale)
     }
@@ -2796,6 +2805,17 @@ impl Directory {
                     self.approval_put(&r)?;
                 }
                 json!({ "record": r, "changed": changed })
+            }
+            // The decided records (approved, used, denied, expired) that could have been decided
+            // at or after `since_ms`: a decision is never after its expiry, so those expiring
+            // since. `approvals::decided` narrows them by their decision time. Newest first.
+            "approval.decided" => {
+                let since = a["since_ms"].as_i64().unwrap_or(0);
+                let decided: Vec<approval::Record> = self.approvals_where(
+                    "SELECT record FROM approvals WHERE state IN ('approved', 'used', 'denied', 'expired') AND expires_ms >= ? ORDER BY expires_ms DESC LIMIT 1000",
+                    vec![since.into()],
+                )?;
+                json!({ "decided": decided })
             }
             // The records the platform ran in the last day, newest first.
             "approval.recent" => {

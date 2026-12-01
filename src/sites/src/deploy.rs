@@ -298,7 +298,12 @@ pub async fn rollback(
     {
         r2::require_private_bucket(&account, &target.bucket).await?;
     }
-    site_publish::activate(&store, release).await?;
+    let by = site_publish::by_of(&caller.caller);
+    let published = site_publish::Published {
+        at_ms: worker::Date::now().as_millis() as i64,
+        by: by.as_deref(),
+    };
+    site_publish::activate(&store, release, Some(&published)).await?;
     Ok(
         json!({"instance": instance, "release": release, "commit": provenance["commit"], "deployed": true}),
     )
@@ -503,7 +508,12 @@ async fn publish(
     .await?;
     let (files, uploaded, release) = (staged.files, staged.uploaded, staged.release);
     ensure_current(env, keys, caller, instance, record).await?;
-    site_publish::activate(&store, &release).await?;
+    let by = site_publish::by_of(&caller.caller);
+    let published = site_publish::Published {
+        at_ms: worker::Date::now().as_millis() as i64,
+        by: by.as_deref(),
+    };
+    site_publish::activate(&store, &release, Some(&published)).await?;
     publish_stage(&mut started, "activated");
     Ok(json!({
         "instance": instance,

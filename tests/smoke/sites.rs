@@ -217,7 +217,7 @@ fn apex_serves_the_home_release() {
         None,
         "staged is not live"
     );
-    run(site_publish::activate(&bucket, &staged.release)).unwrap();
+    run(site_publish::activate(&bucket, &staged.release, None)).unwrap();
     let l = run(live(&bucket, None)).unwrap().expect("a live release");
     assert_eq!(l.release, staged.release);
     assert_eq!(l.commit.as_deref(), Some(commit.as_str()));
@@ -4371,7 +4371,7 @@ fn sites_migration_copies_exact_releases_and_verifies_private_preview() {
     assert_eq!(&*source.0.borrow(), &complete_source);
     assert!(!destination.0.borrow().contains_key(&legacy_key));
     assert!(!destination.0.borrow().contains_key(&orphan));
-    run(site_publish::activate(&source, legacy)).unwrap();
+    run(site_publish::activate(&source, legacy, None)).unwrap();
     assert!(run(snapshot(&source, &owner)).is_err());
     run(source.put(r2::LIVE, "text/plain", complete_source[r2::LIVE].clone())).unwrap();
     let replay = run(copy(&source, &destination, &owner, &reviewed)).unwrap();
@@ -4443,7 +4443,7 @@ fn sites_migration_refuses_stale_source_corrupt_blobs_and_conflicting_destinatio
     ))
     .unwrap()
     .release;
-    run(site_publish::activate(&source, &active)).unwrap();
+    run(site_publish::activate(&source, &active, None)).unwrap();
     let reviewed = run(snapshot(&source, &owner)).unwrap();
     let untouched = MemBucket::default();
     let release_key = site_publish::release_key(&active);

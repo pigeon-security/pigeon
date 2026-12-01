@@ -1100,3 +1100,65 @@ pub fn recent_item(r: &Record, open: &[Record]) -> Option<Value> {
     }
     Some(view)
 }
+
+/// The most decided approvals [`decided`] answers.
+pub const DECIDED_MAX: usize = 500;
+
+/// When an approval was decided: by a person, else when it was used, else (an approval that
+/// expired undecided) when it expired. Pure.
+pub fn decided_at(r: &Record) -> i64 {
+    r.decided_ms.or(r.used_ms).unwrap_or(r.expires_ms)
+}
+
+/// One decided approval as the console's timeline reads it. Pure.
+pub fn decided_item(r: &Record) -> Value {
+    let o = r.outcome.as_ref();
+    json!({
+        "id": r.id,
+        "kind": r.kind.name(),
+        "subject": r.subject,
+        "instance": crate::instances::manifest::approval_instance(r),
+        "state": r.state.name(),
+        // What ran, else the tool a tool call asked for; null for a draft or plan not run.
+        "tool": o.map(|o| o.tool.clone()).or_else(|| {
+            (r.kind == ApprovalKind::ToolCall).then(|| r.subject.clone())
+        }),
+        "status": o.map(|o| o.status.name()),
+        "summary": o.and_then(|o| o.summary.clone()),
+        "error": o.and_then(|o| o.error.clone()),
+        "decided_ms": decided_at(r),
+        "run": run_of(r),
+    })
+}
+
+/// The decided approvals (approved, used, denied, expired) among `records` decided at or after
+/// `since_ms`, newest first, at most [`DECIDED_MAX`], as [`decided_item`]s. Pure.
+pub fn decided(records: &[Record], since_ms: i64) -> Vec<Value> {
+    let mut kept: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.state != State::Pending && decided_at(r) >= since_ms)
+        .collect();
+    kept.sort_by_key(|r| std::cmp::Reverse(decided_at(r)));
+    kept.truncate(DECIDED_MAX);
+    kept.into_iter().map(decided_item).collect()
+}
+
+/// The approvals `person` may see that were decided at or after `since_ms` (kept 31 days): theirs
+/// to approve, about an instance they are an operator or owner of, newest first. Each is
+/// `{id, kind, subject, instance, state, tool, status, summary, error, decided_ms, run}`.
+pub async fn decided_for(env: &Env, person: &User, since_ms: i64) -> Result<Vec<Value>> {
+    let got = directory(env, "approval.decided", json!({ "since_ms": since_ms })).await?;
+    let all: Vec<Record> = serde_json::from_value(got["decided"].clone()).unwrap_or_default();
+    let access = crate::membership::access(env, &person.id).await?;
+    let mine: Vec<Record> = all
+        .into_iter()
+        .filter(|r| r.approver_id.as_deref().is_none_or(|p| p == person.id))
+        .filter(|r| {
+            let instance = crate::instances::manifest::approval_instance(r);
+            access
+                .check(instance, crate::membership::Role::Operator)
+                .is_ok()
+        })
+        .collect();
+    Ok(decided(&mine, since_ms))
+}

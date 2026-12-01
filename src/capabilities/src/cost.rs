@@ -1,7 +1,12 @@
-//! `cost_daily`: read-only daily cost buckets for the iOS app's Cost screen. It joins Cloudflare's
-//! billable usage, the AI Gateway's cost per model family and run (`models_daily`), and the AI
-//! agent runs' roles. Closed days are kept in the Directory's settings, one key per month, so the
-//! `all` range reaches back past the gateway's 31-day window. A closed day's gateway logs do not
+//! `cost_daily`: read-only daily cost buckets for the iOS app's Cost screen and the console's
+//! timeline. It joins Cloudflare's billable usage, the AI Gateway's cost per model family and run
+//! (`models_daily`), the AI agent runs' roles, and each space's run estimates (`jobs_list`), and
+//! splits the cost into the timeline's groups ([`group_of`]). Closed days are kept in the
+//! Directory's settings, one key per month, kept for good ([`KEPT_MS`]), so the `31d` and `all`
+//! ranges reach back past the gateway's 31-day window. They are written once a UTC day by the
+//! platform's scheduled handler ([`daily_due`], [`store_daily`]), not on reads: reads only read
+//! them. Until then nothing was kept, because the months were written without a lifetime and the
+//! Directory's default (a day) expired each of them. A closed day's gateway logs do not
 //! change once its UTC day has ended, so a stored day that holds the gateway's reading
 //! ([`gateway_settled`]) is not listed again: a read lists the gateway's logs only from the oldest
 //! day of its range that is not stored yet ([`live_window`]), usually today alone. Listing every
@@ -40,6 +45,37 @@ const INDEX_KEY: &str = "cost.daily.months";
 /// The day record key that says the gateway's logs were read for that day, also when they held
 /// no cost.
 pub const GATEWAY_READ: &str = "gateway_read";
+/// The day record key of each space's run estimates on that day: `{instance: usd}`.
+pub const RUNS: &str = "runs";
+/// How long a stored month (and the index, and the daily marker) is kept: for good, as
+/// `apple.rs` keeps what pigeon made. Without it the Directory's one-day default expires them.
+pub const KEPT_MS: i64 = 100 * 365 * 24 * 3_600_000;
+/// The settings key of the daily store's marker: `{tried, stored}`, the UTC days it last ran
+/// and last succeeded.
+pub const DAILY_KEY: &str = "cost.daily.stored";
+/// The days the first daily store covers, and the most any covers.
+pub const BACKFILL_DAYS: usize = 31;
+/// The days of run estimates each daily store reads again, so a run that ended late is counted.
+pub const RUN_DAYS: usize = 7;
+
+/// The timeline's cost groups, in order.
+pub const GROUPS: [&str; 3] = ["sites", "data", "platform"];
+
+/// The timeline group a Cloudflare line's cost goes to: Workers and R2, which serve the sites,
+/// to `sites`; CI Containers, Workers AI, D1 and the other platform lines to `platform`.
+/// Billing does not split Workers or R2 by script or bucket, so all of each goes to `sites`.
+/// Model cost (the gateway) is `platform`, and run estimates are `data`. Pure.
+pub fn group_of(line: &str) -> &'static str {
+    match line {
+        "Workers" | "R2" => "sites",
+        _ => "platform",
+    }
+}
+
+/// The Directory `setting.put` arguments that keep `value` at `key` for [`KEPT_MS`]. Pure.
+pub fn put_args(key: &str, value: &str) -> Value {
+    json!({ "key": key, "value": value, "ttl_ms": KEPT_MS })
+}
 
 /// The settings key of a month's rollup, such as `cost.daily.2026-03`.
 fn month_key(month: &str) -> String {
@@ -409,6 +445,19 @@ fn gateway_details_for_day(models: &Value, day: &str) -> Map<String, Value> {
 pub fn merge_day(old: &Value, new: &Value, truncated: bool) -> Value {
     let mut out = old.as_object().cloned().unwrap_or_default();
     for (key, value) in new.as_object().into_iter().flatten() {
+        // Run estimates merge by space: a space whose runs were not read keeps its figure.
+        if key == RUNS {
+            if let Some(fresh) = value.as_object() {
+                let mut runs = out
+                    .get(key)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                runs.extend(fresh.iter().map(|(k, v)| (k.clone(), v.clone())));
+                out.insert(key.clone(), Value::Object(runs));
+            }
+            continue;
+        }
         if key == "gateway_details" {
             if let Some(fresh) = value.as_object() {
                 let mut details = out
@@ -759,9 +808,11 @@ fn promotional_summary(config: &str, days: &BTreeSet<&str>) -> Option<(Vec<Value
     Some((grants, period))
 }
 
-/// The answer for `range` (`today`, `7d` or `all`; anything else is `7d`) on `today`: the
+/// The answer for `range` (`today`, `7d`, `31d` or `all`; anything else is `7d`) on `today`: the
 /// `stored` months (month to `{day: record}`) with the `live` days laid over them, the live
-/// ones winning (see [`merge_day`] for a `truncated` listing). Pure.
+/// ones winning (see [`merge_day`] for a `truncated` listing). `groups` splits the cost by the
+/// timeline's groups ([`group_of`]): `sites` and `platform` add up to `total`; `data` (the
+/// spaces' run estimates) is on top of it. Pure.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble(
     range: &str,
@@ -789,6 +840,7 @@ pub fn assemble(
     let week = days_ending(today, 7);
     let days = match range {
         "today" => days_ending(today, 1),
+        "31d" => days_ending(today, 31),
         "all" => {
             let first = match (&stored_from, week.first()) {
                 (Some(s), Some(w)) if s < w => s.clone(),
@@ -929,6 +981,7 @@ pub fn assemble(
     let mut a_models: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
     let mut gateway_models = Map::new();
     let mut swap = 0.0;
+    let mut swap_by_day: BTreeMap<String, f64> = BTreeMap::new();
     for day in &days {
         let Some(rec) = merged.get(day) else { continue };
         for (model, e) in rec["gateway_anthropic"].as_object().into_iter().flatten() {
@@ -946,7 +999,9 @@ pub fn assemble(
         if !a.is_object() {
             continue;
         }
-        swap += num(&a["cost_usd"]) - gateway_anthropic.get(day).copied().unwrap_or(0.0);
+        let swapped = num(&a["cost_usd"]) - gateway_anthropic.get(day).copied().unwrap_or(0.0);
+        swap += swapped;
+        swap_by_day.insert(day.clone(), swapped);
         a_days.insert(
             day.clone(),
             json!({ "cost_usd": num(&a["cost_usd"]), "tokens": a["tokens"] }),
@@ -995,8 +1050,16 @@ pub fn assemble(
                 .then_some(entry)
         })
         .collect();
+    let groups = cost_groups(
+        &days,
+        &merged,
+        &cloudflare,
+        &ai_by_day,
+        &swap_by_day,
+        &credits_by_day,
+    );
     let mut answer = json!({
-        "range": match range { "today" | "all" => range, _ => "7d" },
+        "range": match range { "today" | "31d" | "all" => range, _ => "7d" },
         "days": days,
         "total": round6(cf_total + ai_total + swap + fee_usd),
         "cloudflare": { "total": cf_total, "lines": lines },
@@ -1007,9 +1070,130 @@ pub fn assemble(
         "unavailable": unavailable,
         "truncated": truncated,
         "stored_from": stored_from,
+        "groups": groups,
     });
     apply_promotional_grants(&mut answer, PROMOTIONAL_GRANTS);
     answer
+}
+
+/// The answer's `groups`: `{sites, data, platform}`, each `{total, by_day}` over `days`, from the
+/// Cloudflare lines (after Workers AI is counted once), the gateway's model cost with Anthropic's
+/// own figures and the credits fee in place, and the stored run estimates. `platform` also says
+/// how much of it is model cost, as `model: {total, by_day}`. Pure.
+fn cost_groups(
+    days: &[String],
+    merged: &BTreeMap<String, Value>,
+    cloudflare: &BTreeMap<String, BTreeMap<String, f64>>,
+    ai_by_day: &BTreeMap<String, f64>,
+    swap_by_day: &BTreeMap<String, f64>,
+    credits_by_day: &BTreeMap<String, f64>,
+) -> Value {
+    let mut by: BTreeMap<&str, DayCosts> = BTreeMap::new();
+    let mut model = DayCosts::new();
+    for (line, by_day) in cloudflare {
+        for (day, usd) in by_day {
+            *by.entry(group_of(line))
+                .or_default()
+                .entry(day.clone())
+                .or_default() += usd;
+        }
+    }
+    for day in days {
+        let m = ai_by_day.get(day).copied().unwrap_or(0.0)
+            + swap_by_day.get(day).copied().unwrap_or(0.0)
+            + credits_by_day.get(day).copied().unwrap_or(0.0) * CREDITS_FEE;
+        model.insert(day.clone(), m);
+        *by.entry("platform")
+            .or_default()
+            .entry(day.clone())
+            .or_default() += m;
+        let runs: f64 = merged
+            .get(day)
+            .and_then(|r| r[RUNS].as_object())
+            .into_iter()
+            .flatten()
+            .map(|(_, usd)| num(usd))
+            .sum();
+        *by.entry("data")
+            .or_default()
+            .entry(day.clone())
+            .or_default() += runs;
+    }
+    let shape = |costs: Option<&DayCosts>| {
+        let (e, _) = entry("", costs);
+        json!({ "total": e["total"], "by_day": e["by_day"] })
+    };
+    let mut out = Map::new();
+    for g in GROUPS {
+        out.insert(g.to_string(), shape(by.get(g)));
+    }
+    out["platform"]["model"] = shape(Some(&model));
+    Value::Object(out)
+}
+
+/// One space's run estimates (a `jobs_list` answer's `jobs`) by the UTC day each run started,
+/// on the `days` given: `{day: usd}`, leaving out days with none. Pure.
+pub fn runs_by_day(jobs: &Value, days: &[String]) -> BTreeMap<String, f64> {
+    let mut out: BTreeMap<String, f64> = BTreeMap::new();
+    for job in jobs["jobs"].as_array().into_iter().flatten() {
+        let usd = num(&job["estimated_usd"]);
+        let Some(started) = job["started_ms"].as_i64() else {
+            continue;
+        };
+        if usd == 0.0 {
+            continue;
+        }
+        let day = day_of_ms(started);
+        if days.contains(&day) {
+            *out.entry(day).or_default() += usd;
+        }
+    }
+    out.into_iter().map(|(d, v)| (d, round6(v))).collect()
+}
+
+/// The UTC day (`YYYY-MM-DD`) of a time in milliseconds since the epoch. Pure.
+pub fn day_of_ms(ms: i64) -> String {
+    // Days since 1970-01-01, then the civil date (Howard Hinnant's algorithm).
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Per-space run estimates laid into day records: `{day: {"runs": {instance: usd}}}`. Pure.
+pub fn runs_days(by_space: &BTreeMap<String, BTreeMap<String, f64>>) -> BTreeMap<String, Value> {
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    for (instance, days) in by_space {
+        for (day, usd) in days {
+            let rec = out
+                .entry(day.clone())
+                .or_insert_with(|| Value::Object(Map::from_iter([(RUNS.to_string(), json!({}))])));
+            rec[RUNS][instance.as_str()] = json!(usd);
+        }
+    }
+    out
+}
+
+/// Whether the daily store is due on `today`, given its `marker` (`{tried, stored}`, or null):
+/// not when it already tried today; else the window of days to store, ending today: back to
+/// the day after its last success, at least 2 (yesterday and today) and at most
+/// [`BACKFILL_DAYS`], which is also the first run's. Pure.
+pub fn daily_due(marker: &Value, today: &str) -> Option<usize> {
+    if marker["tried"].as_str() == Some(today) {
+        return None;
+    }
+    let days = days_ending(today, BACKFILL_DAYS);
+    let window = marker["stored"]
+        .as_str()
+        .and_then(|d| days.iter().position(|x| x == d))
+        .map_or(BACKFILL_DAYS, |i| days.len() - i);
+    Some(window.clamp(2, BACKFILL_DAYS))
 }
 
 /// The settings value at `key` as JSON; null when none is kept or it does not parse.
@@ -1061,8 +1245,7 @@ async fn store(
         let key = month_key(month);
         let merged = merge_month(&read_setting(cx, &key).await?, days, truncated);
         let value = merged.to_string();
-        crate::users::directory(cx.env, "setting.put", json!({ "key": key, "value": value }))
-            .await?;
+        crate::users::directory(cx.env, "setting.put", put_args(&key, &value)).await?;
     }
     let before = read_index(cx).await?;
     let mut all: BTreeSet<String> = before.iter().cloned().collect();
@@ -1070,12 +1253,7 @@ async fn store(
     let after: Vec<String> = all.into_iter().collect();
     if after != before {
         let value = json!(after).to_string();
-        crate::users::directory(
-            cx.env,
-            "setting.put",
-            json!({ "key": INDEX_KEY, "value": value }),
-        )
-        .await?;
+        crate::users::directory(cx.env, "setting.put", put_args(INDEX_KEY, &value)).await?;
     }
     Ok(())
 }
@@ -1085,23 +1263,30 @@ fn missing(source: &str, why: &str) -> Value {
     json!({ "source": source, "why": why })
 }
 
-/// `cost_daily`: the answer for `args.range` (`today`, `7d` or `all`; `7d` when absent). The
-/// sources run together, each within its limit; the gateway's logs are listed once the stored
-/// months are read, only for the days they do not settle ([`live_window`]). One that fails goes
-/// to `unavailable` and the rest still answers. Closed days it computed are stored; a failure to
-/// store is logged and noted, never fatal.
-pub async fn cost_daily(cx: &Context<'_>, args: &Value) -> Result<Value> {
-    let range = args["range"].as_str().unwrap_or("7d");
-    if !matches!(range, "today" | "7d" | "all") {
-        return Err(Error::RustError("`range` is today, 7d or all".into()));
-    }
+/// What one gathering of the sources came to: the live days, the stored months, and what failed.
+struct Gathered {
+    today: String,
+    live: BTreeMap<String, Value>,
+    stored: BTreeMap<String, Value>,
+    truncated: bool,
+    anthropic_missing: bool,
+    unavailable: Vec<Value>,
+    cf_why: Option<String>,
+    ai_why: Option<String>,
+}
+
+/// The UTC day it is now.
+fn utc_today() -> String {
     let now = String::from(Date::new_0().to_iso_string());
-    let today = now.get(..10).unwrap_or_default().to_string();
-    let window = match range {
-        "today" => 1,
-        "7d" => 7,
-        _ => 31,
-    };
+    now.get(..10).unwrap_or_default().to_string()
+}
+
+/// Reads the sources for `range` over `window` days ending today. The sources run together,
+/// each within its limit; the gateway's logs are listed once the stored months are read, only for
+/// the days they do not settle ([`live_window`]). One that fails goes to `unavailable` and the
+/// rest still answers.
+async fn gather(cx: &Context<'_>, range: &str, window: usize) -> Gathered {
+    let today = utc_today();
     let id = cx.account.id.as_str();
     let billing_work = with_token(cx, BILLING_PERMISSION, |t| async move {
         let path = format!("/accounts/{id}/billable-usage");
@@ -1194,27 +1379,123 @@ pub async fn cost_daily(cx: &Context<'_>, args: &Value) -> Result<Value> {
             BTreeMap::new()
         }
     };
-
-    let fresh = closed_by_month(&live, &today);
-    if let Err(e) = within(store(cx, &fresh, truncated)).await {
-        worker::console_error!("cost_daily: storing the rollups: {e}");
-        unavailable.push(missing("rollup store", &hide(e)));
+    Gathered {
+        today,
+        live,
+        stored,
+        truncated,
+        anthropic_missing: anthropic.is_none(),
+        unavailable,
+        cf_why,
+        ai_why,
     }
+}
+
+/// `cost_daily`: the answer for `args.range` (`today`, `7d`, `31d` or `all`; `7d` when absent),
+/// from the stored closed days and the sources read live ([`gather`]). Reads only: the closed
+/// days are stored once a day by [`store_daily`].
+pub async fn cost_daily(cx: &Context<'_>, args: &Value) -> Result<Value> {
+    let range = args["range"].as_str().unwrap_or("7d");
+    if !matches!(range, "today" | "7d" | "31d" | "all") {
+        return Err(Error::RustError("`range` is today, 7d, 31d or all".into()));
+    }
+    let window = match range {
+        "today" => 1,
+        "7d" => 7,
+        _ => 31,
+    };
+    let g = gather(cx, range, window).await;
     let mut answer = assemble(
         range,
-        &today,
-        &stored,
-        &live,
-        truncated,
-        anthropic.is_none(),
+        &g.today,
+        &g.stored,
+        &g.live,
+        g.truncated,
+        g.anthropic_missing,
         Vec::new(),
-        unavailable,
+        g.unavailable,
     );
     // A stored day read from a cut-short listing keeps the answer's warning.
     let days: Vec<String> = serde_json::from_value(answer["days"].clone()).unwrap_or_default();
-    if stored_truncated(&days, &stored) {
+    if stored_truncated(&days, &g.stored) {
         answer["truncated"] = json!(true);
     }
-    with_status(&mut answer, cf_why.as_deref(), ai_why.as_deref());
+    with_status(&mut answer, g.cf_why.as_deref(), g.ai_why.as_deref());
     Ok(answer)
+}
+
+/// The daily store's marker, and whether it is due now ([`daily_due`]): the UTC day and the
+/// window to store. One Directory read; the platform's scheduled handler asks every minute.
+pub async fn daily_check(env: &worker::Env) -> Result<Option<(String, usize)>> {
+    let today = utc_today();
+    let kept = crate::users::directory(env, "setting.get", json!({ "key": DAILY_KEY })).await?;
+    let marker: Value = kept
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    Ok(daily_due(&marker, &today).map(|w| (today, w)))
+}
+
+/// Each space's run estimates on the `days` given, by `jobs_list`. A space whose runs cannot be
+/// read (no Data, not approved) is left out; its stored figures stay.
+async fn run_estimates(
+    cx: &Context<'_>,
+    days: &[String],
+) -> Result<BTreeMap<String, BTreeMap<String, f64>>> {
+    let mut out = BTreeMap::new();
+    for record in crate::instances::all(cx.env).await? {
+        let args = json!({ "instance": record.id });
+        if let Ok(jobs) = within(dispatch(cx, crate::jobs::LIST, &args)).await {
+            out.insert(record.id.clone(), runs_by_day(&jobs, days));
+        }
+    }
+    Ok(out)
+}
+
+/// The daily store: marks `today` tried, gathers the sources over `window` days and each
+/// space's run estimates, and stores the closed days (before `today`); then, when the gateway's
+/// logs answered, marks `today` stored. Called by the platform's scheduled handler when [`daily_check`] says it is due. Answers
+/// what it stored, for the log.
+pub async fn store_daily(cx: &Context<'_>, today: &str, window: usize) -> Result<Value> {
+    let before =
+        crate::users::directory(cx.env, "setting.get", json!({ "key": DAILY_KEY })).await?;
+    let before: Value = before
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let mark = |stored: &Value| json!({ "tried": today, "stored": stored }).to_string();
+    // Marked tried first, so a slow or failing store runs at most once a day.
+    crate::users::directory(
+        cx.env,
+        "setting.put",
+        put_args(DAILY_KEY, &mark(&before["stored"])),
+    )
+    .await?;
+    let window = window.clamp(2, BACKFILL_DAYS);
+    let g = gather(cx, "31d", window).await;
+    let run_days = days_ending(today, window.max(RUN_DAYS));
+    let mut live = g.live;
+    match run_estimates(cx, &run_days).await {
+        Ok(by_space) => {
+            for (day, rec) in runs_days(&by_space) {
+                let old = live.get(&day).cloned().unwrap_or(Value::Null);
+                live.insert(day, merge_day(&old, &rec, false));
+            }
+        }
+        Err(e) => worker::console_error!("cost daily store: run estimates: {e}"),
+    }
+    let fresh = closed_by_month(&live, today);
+    store(cx, &fresh, g.truncated).await?;
+    // Stored only once the gateway's logs were read: else tomorrow's window reaches back to the
+    // last day that had them.
+    if g.ai_why.is_none() {
+        crate::users::directory(
+            cx.env,
+            "setting.put",
+            put_args(DAILY_KEY, &mark(&json!(today))),
+        )
+        .await?;
+    }
+    let days: usize = fresh.values().map(BTreeMap::len).sum();
+    Ok(json!({ "days": days, "window": window, "unavailable": g.unavailable }))
 }

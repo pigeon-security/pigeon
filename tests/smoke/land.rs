@@ -1622,6 +1622,12 @@ fn core_land_compact_rows_and_events() {
     assert_eq!(c["incident"], true);
     let detail = c["detail"].as_str().unwrap();
     assert_eq!(detail, "first line");
+    // The timeline's fields: who, the test job, and the times (null when absent).
+    for key in ["by", "test_job", "created_at", "finished_at"] {
+        assert!(c.get(key).is_some(), "{key}");
+    }
+    assert_eq!(c["updated_at"], 5);
+    assert_eq!(c["finished_at"], Value::Null);
     let long = digest::compact(&json!({ "detail": "y".repeat(500) }), false);
     assert_eq!(long["detail"].as_str().unwrap().chars().count(), 160);
 
