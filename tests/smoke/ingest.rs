@@ -7538,7 +7538,11 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
     assert_eq!(scope.bucket.as_deref(), Some("custodial-archive"));
     assert_eq!(checks[0].id, "authorize");
     assert_eq!(checks[0].status, Status::Ok);
-    assert!(checks[0].text.contains("region ca-east-006"), "{}", checks[0].text);
+    assert!(
+        checks[0].text.contains("region ca-east-006"),
+        "{}",
+        checks[0].text
+    );
     assert_eq!(checks[1].id, "scope");
     assert_eq!(checks[1].status, Status::Fail);
     assert!(checks[1].text.contains("custodial-archive"));
@@ -7604,14 +7608,20 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
     };
     let (ok, _) = probe::b2_authorize(
         200,
-        &exact(serde_json::json!(prefix), serde_json::json!(["listFiles", "readFiles"])),
+        &exact(
+            serde_json::json!(prefix),
+            serde_json::json!(["listFiles", "readFiles"]),
+        ),
         endpoint,
         bucket,
         prefix,
         true,
     );
     assert_eq!(ok[1].status, Status::Ok, "{:?}", ok[1]);
-    let wide = exact(serde_json::Value::Null, serde_json::json!(["listFiles", "readFiles", "writeFiles"]));
+    let wide = exact(
+        serde_json::Value::Null,
+        serde_json::json!(["listFiles", "readFiles", "writeFiles"]),
+    );
     let (warned, _) = probe::b2_authorize(200, &wide, endpoint, bucket, prefix, false);
     assert_eq!(warned[1].status, Status::Warn, "{:?}", warned[1]);
     let (failed, _) = probe::b2_authorize(200, &wide, endpoint, bucket, prefix, true);
@@ -7660,7 +7670,11 @@ fn ingest_digitalocean_token_probe_keeps_digitalocean_answer() {
     let ok = probe::digitalocean_account(200, &body(team), team);
     assert_eq!(ok.status, Status::Ok, "{ok:?}");
     assert!(ok.text.contains("dawna-data") && ok.text.contains("Droplet limit 25"));
-    assert!(!serde_json::to_string(&ok).unwrap().contains("x@example.com"));
+    assert!(
+        !serde_json::to_string(&ok)
+            .unwrap()
+            .contains("x@example.com")
+    );
     let other = probe::digitalocean_account(200, &body("someone-else"), team);
     assert_eq!(other.status, Status::Fail);
     assert!(other.code.unwrap().contains("team: someone-else"));
