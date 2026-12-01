@@ -827,7 +827,10 @@ CREATE TABLE applied (          -- manifest parts already applied: applying is i
 );
 ```
 
-Size: about 8 million sightings at ~350 bytes is under 3 GB, inside D1's 10 GB. Every write is
+Size estimate for the dedupe index: about 8 million sightings at ~350 bytes is under 3 GB.
+A standalone linked store keeps browse and archive evidence in its own catalog database.
+The main D1 shares its 10 GB limit with the store's other operational tables, including
+archive-delete tombstones. Track actual database bytes and leave headroom for ingest. Every write is
 `INSERT … ON CONFLICT DO NOTHING` (blobs, sightings, hints) or an upsert (runs), so a part
 applied twice changes nothing. The rows also feed decision 3's `items` and `sightings` Iceberg
 tables when Basin Pipelines exist; D1 stays the operational index.

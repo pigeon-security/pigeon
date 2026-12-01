@@ -24,6 +24,11 @@ the instance's own Worker, such as `noisypigeon`) or `own_worker` (a Worker of i
 | noisypigeon | `inline` | `noisypigeon` (its site Worker) | `noisypigeon-data` |
 | willowgraysen | `own_worker` | `willowgraysen-data` | `willowgraysen-data` |
 
+On linked standalone stores, the Worker also binds `{store}-catalog` as
+`CATALOG` for browse and archive deletion evidence. Inline placement keeps
+its existing Data surface. Shared-account Data tenants claim the catalog
+database as part of their own footprint.
+
 pigeon.dev keeps working exactly as before: its plan, token (`data_home`), steps and digests do
 not change.
 

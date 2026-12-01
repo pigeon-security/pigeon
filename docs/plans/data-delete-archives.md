@@ -80,13 +80,16 @@ is proven the same way).
 
 ## The projection
 
-Migration `0010_archive_delete` adds, beside the index:
+The catalog D1 contains the evidence projection:
 
 - `archive_delete_parts (run, part, lines, invalid)`: coverage.
 - `archive_delete_archives (run, sighting, sha256, depth, verdict, reason, kind, flags, members,
   member_bytes, reopened, part, line)`: every archive line of the run.
 - `archive_delete_members (run, parent_sha256, sighting, sha256, class, size, part, line)`: direct
-  members of an archive the index holds as a blob, or of one the run did not keep.
+  members of archives selected for evidence, including required nested chains.
+
+The main D1 holds the durable deletion state alongside the index:
+
 - `archive_deletions (sha256, approval, run, r2_key, size, evidence, state, started_ms,
   finished_ms)`: the tombstones; `archive_delete_jobs` (each approval's list) and
   `archive_delete_audit` (one line per step).
@@ -128,13 +131,17 @@ per sighting, its latest line. A run indexed before the migration is projected w
 
 ## Rollout
 
-1. Land this branch. The Core tools deploy with it; nothing happens on an instance yet.
-2. **Willow needs a Data Worker plan:** `instance_plan {"instance":"willowgraysen"}` shows
-   migration `0010_archive_delete` and the new Worker upload; the owner approves it with their
-   passkey. Until then the tools answer that the migration is not applied.
-3. Run the re-open (`reopen_kept_archives`, from the other branch) with `keep_archives: false` after step 2, so its
-   parts are projected live; otherwise call `rebuild_evidence` until `next_part` is null.
-4. Review with `data_archive_delete_plan`, page by page; the owner approves each plan.
+1. Land the code and inspect the instance plan for the catalog database, its migrations,
+   and the Worker upload. The owner approves the cutover with their passkey while ingest
+   is quiesced.
+2. Verify the Worker uses the new catalog, reconcile any pending deletes, and confirm
+   retained manifests cover the projection. The owner separately approves cleanup of
+   the legacy derived tables after reviewing the table list. Verify writable headroom.
+3. Run `rebuild_evidence` from part 0 until `next_part` is null. A catalog capacity
+   pause preserves rebuild progress. The evidence still checks the recorded member
+   counts and bytes against the projected member rows.
+4. Review with `data_archive_delete_plan`, page by page. Actual archive deletion
+   requires its own owner approval.
 
 ## Risks and open questions
 

@@ -25,8 +25,9 @@ paths contributes one path per indexed sighting.
 
 ## Coverage and rollout
 
-The Data Worker keeps tree counts and scoped summaries in a projection and
-uses the existing blob, sighting, and hint tables for file details.
+The Data Worker keeps tree counts, scoped summaries, and run history in
+`{store}-catalog` (binding `CATALOG`). File details also read the blob,
+sighting, and hint tables in `{store}` (binding `DB`).
 Logical file counts and bytes count original occurrences, including
 duplicate paths and extracted members. Historical archive sightings can
 identify their parent SHA, member path, index, and depth. An exact member
@@ -44,17 +45,20 @@ and provider details. Catalog rows and names are omitted from logs.
 
 The repository landing deploys the Core tool surface. The owner must
 review and approve the Willow instance's current Data Worker plan to
-apply the browse migrations and upload the matching Worker. Catalog
-migrations create indexes only on new projection tables. An existing
-instance may already have supplemental indexes from an earlier apply. To include
-retained history, request `instance_plan` with
+create and migrate the catalog database and bind it to the Worker. Check
+the new binding and reconcile pending archive deletes before requesting a
+separate owner-approved cleanup with `data_catalog_cleanup: true`. The
+cleanup plan lists the legacy projection tables it drops from the main
+database. Keep ingest quiesced through cutover and check writable headroom
+after cleanup. To include retained history, request `instance_plan` with
 `{"instance":"willowgraysen","data_browse_backfill":true}`. The explicit
 instance owner approves the plan. The replay stores checkpoints on the
 existing ingest Durable Object and applies bounded, idempotent parts to
 the projection. Each alarm reads at most 2 MiB or processes 256 lines
 from one part, with at least two seconds between advances and a hard
 12,000-tick cap. `data_browse_stats` reports replay progress, pauses,
-omissions, and budget exhaustion in coverage. Approve a new plan to resume
+omissions, and budget exhaustion in coverage. It also reports database sizes.
+The replay pauses before writing when the catalog reaches its size threshold. Approve a new plan to resume
 a transient pause. Browse calls read data without starting a replay.
 Review the pinned ingest runtime and the existing Data and Jobs bindings
 in the plan. Finish this rollout before reserving a shared Sites migration
