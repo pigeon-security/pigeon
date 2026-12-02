@@ -15,11 +15,19 @@
   const short = (s, n = 12) => String(s || "").slice(0, n);
   const branch = (b) => String(b || "").replace(/^refs\/heads\//, "");
   const show = (v) => (v === undefined || v === null ? "none" : JSON.stringify(v));
+  // A time ahead, as the clock shows it and how far off: "14:05 UTC (in 3 h 20 min)".
+  function clockAhead(ms) {
+    if (!ms) return "—";
+    const m = Math.round((ms - Date.now()) / 60000);
+    const off = m < 1 ? "passed" : m < 60 ? `in ${m} min` : m < 2880 ? `in ${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`
+      : `in ${Math.round(m / 1440)} d`;
+    return `${when(ms).slice(11)} (${off})`;
+  }
 
   // ---- What waits (P5, M6): every request that waits for this person's passkey, as items the
-  // timeline's Needs you draws. app_inbox answers approvals_list's calls, drafts, plans, other
-  // and landings, filtered to an instance when it names one (landings only on home); a landing
-  // has no deny.
+  // timeline's Needs you draws. app_inbox answers approvals_list's calls, drafts, plans, other,
+  // grants and landings, filtered to an instance when it names one (landings only on home); a
+  // landing has no deny.
   // A linked plan's lines (docs/plans/plan-changes-only.md): what is in the way, what changes,
   // what waits on the person, and the steps already in place folded under their count. The
   // digest covers every step; an approval asked before `steps` lists its `plan` in full.
@@ -87,6 +95,30 @@
             el("ol", { class: "steps" }, steps.map((s) => el("li", { text: s })))),
         };
       }),
+      // A delegation to grant (docs/plans/approval-delegation.md): the person lets one agent
+      // approve requests that match these lines exactly, a few times, until it expires. The
+      // lines are the grant's own; the objects are folded under their count and SHA-256.
+      ...(data.grants || []).map((g) => {
+        const grantee = g.grantee || "the agent";
+        const tool = "data_ingest_plan";
+        const uses = Number.isInteger(g.uses) ? g.uses : Number.isInteger(g.summary?.uses) ? g.summary.uses : null;
+        const objects = Array.isArray(g.summary?.objects) ? g.summary.objects.map(String) : [];
+        const sha = String(g.summary?.objects_sha256 || "");
+        const diff = [...follows(g), ...(Array.isArray(g.summary?.lines) ? g.summary.lines : []).map((t) => ({ op: "add", text: String(t) })),
+          ...(objects.length ? [{ op: "fold", text: `${objects.length} object${objects.length === 1 ? "" : "s"}, SHA-256 ${short(sha)}…`,
+            lines: objects.map((o) => ({ op: "note", text: o })) }] : []),
+          { op: "note", text: `expires ${clockAhead(g.expires_ms)}` }];
+        const plain = `Let ${grantee} approve ${tool} on ${g.instance}`;
+        return {
+          id: g.id, kind: "Delegation", instance: g.instance || home, headline: plain,
+          title: [el("span", { text: `Let ${grantee} approve ` }), code(tool), el("span", { text: " on " }), el("strong", { text: g.instance })],
+          plain, by: by(g.caller || grantee, g.acting_for), since: g.created_ms, expires: g.expires_ms,
+          action: "approval-approve", deny: true, diff,
+          effect: `Approving lets ${grantee} approve, without you, at most ${uses ?? "the number of"} request${uses === 1 ? "" : "s"}${uses == null ? " the lines above name" : ""} that match exactly, until ${clockAhead(g.expires_ms)}. Anything else still waits for you. Revoke any time.`,
+          detail: () => el("div", { class: "section" }, facts([["Agent", grantee], ["Expires", clockAhead(g.expires_ms)],
+            ["Objects SHA-256", code(sha || "—")]]), diffBlock(diff)),
+        };
+      }),
       ...(data.landings || []).map((l) => ({
         id: l.id, kind: "Landing", instance: home, title: [el("span", { text: "Land " }), code(branch(l.branch))],
         plain: branch(l.branch), by: l.by || "—", since: l.awaiting_since || l.created_at, expires: null,
@@ -133,6 +165,7 @@
   // The timeline's Needs you draws a pending approval's change from the same lines.
   shell.lib.inboxItems = inboxItems;
   shell.lib.planLines = planLines;
+  shell.lib.clockAhead = clockAhead;
 
   register("instances", "list", instancesList);
 })();

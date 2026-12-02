@@ -457,6 +457,7 @@ impl Console {
             "approval-approve" => crate::approvals::decide(env, target, true, person).await?,
             crate::cards::APPROVE => crate::cards::approve(cx, w).await?,
             "approval-deny" => crate::approvals::decide(env, target, false, person).await?,
+            "grant-revoke" => crate::grants::revoke(env, target, person).await?,
             "visitor-invite" => {
                 let name = w.change["name"].as_str().unwrap_or_default();
                 site_access::invite(&self.host, env, &w.target, name).await?

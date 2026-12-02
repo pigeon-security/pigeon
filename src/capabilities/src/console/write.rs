@@ -569,6 +569,17 @@ pub const ACTIONS: &[Action] = &[
         Target::Id,
         Change::Nothing,
     )),
+    // Console only: the person revokes a delegation they granted
+    // (docs/plans/approval-delegation.md). Its own passkey, not a card; the agent can never make
+    // it, and the app does not draw delegations.
+    act(
+        "grant-revoke",
+        "Revoke a delegation",
+        Cap("console"),
+        true,
+        Target::Id,
+        Change::Nothing,
+    ),
     // An approval card's one passkey (A4): bound to the card's digest, which covers its writes
     // (a secret by its SHA-256) and its checks; the writes are made in this request (A11).
     app(Action {

@@ -137,6 +137,7 @@ fn console_write_actions_each_have_a_handler_and_policy() {
         "user-remove",
         "run-stop",
         "land-cancel",
+        "grant-revoke",
     ] {
         assert!(destructive.contains(&id), "{id} is destructive");
     }
@@ -149,6 +150,18 @@ fn console_write_actions_each_have_a_handler_and_policy() {
     ] {
         assert!(!destructive.contains(&id), "{id} is not destructive");
     }
+    // Revoking a delegation (docs/plans/approval-delegation.md): the console's own write, made
+    // with the person's passkey bound to the grant's id; never by an app's bearer, never a card.
+    let revoke = action("grant-revoke").unwrap();
+    assert_eq!(revoke.handler, Handler::Capability("console"));
+    assert_eq!(revoke.policy, Policy::Passkey);
+    assert!(!revoke.by_bearer, "an app never revokes a delegation");
+    assert!(revoke.card.is_none(), "a one-click write, not a card's");
+    assert!(
+        bound_purpose("grant-revoke", "u1", json!("g1"), Value::Null, Step::Begin).unwrap()
+            != bound_purpose("grant-revoke", "u1", json!("g2"), Value::Null, Step::Begin).unwrap(),
+        "the passkey is bound to the grant"
+    );
     // Exactly what the iOS app makes may come from it by bearer (bearer parity).
     let bearer: Vec<&str> = ACTIONS
         .iter()
@@ -2205,6 +2218,20 @@ fn console_ops_allow_the_reads_the_console_needs_and_nothing_else() {
     assert_eq!(ids(&blog, "other"), ["o1"]);
     assert!(ids(&blog, "landings").is_empty());
     assert_eq!(ids(&inbox_for(listing, "home", true), "landings"), ["l1"]);
+    // Delegations (docs/plans/approval-delegation.md): the grants waiting for the passkey and
+    // those in force, by instance like the rest; an answer without them is left without them.
+    let listing = json!({
+        "grants": [
+            { "id": "g1", "instance": "blog", "summary": { "instance": "blog" } },
+            { "id": "g2", "instance": "docs", "summary": { "instance": "docs" } },
+        ],
+        "delegations": [{ "id": "g0", "instance": "docs" }, { "id": "g3", "instance": "blog" }],
+    });
+    let blog = inbox_for(listing, "blog", false);
+    assert_eq!(ids(&blog, "grants"), ["g1"]);
+    assert_eq!(ids(&blog, "delegations"), ["g3"]);
+    let bare = inbox_for(json!({ "calls": [] }), "blog", false);
+    assert!(bare["grants"].is_null() && bare["delegations"].is_null());
 }
 
 // ---- P15: the new console shell's contract (`console/web/shell.js`, `views.js`) ----

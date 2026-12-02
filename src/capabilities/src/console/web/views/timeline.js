@@ -7,7 +7,9 @@
  *   lines pigeonShell.lib.inboxItems draws from app_inbox) with Deny and Approve with passkey;
  *   live work is a card that opens in place with its actions. A landing that waits for the
  *   person (app_inbox's landings) also offers Approve landing, the land-approve write: the
- *   Inbox that did so was retired in phase 8.
+ *   Inbox that did so was retired in phase 8. Below them, the delegations in force
+ *   (docs/plans/approval-delegation.md): what each lets an agent approve without the person,
+ *   its uses left and expiry, and Revoke, the grant-revoke write.
  * - Summary (T5, T9): the range switch (1 day, 7 days, 31 days, All time; 7 days at first,
  *   remembered in this browser), the cost chart (total, a legend per group, stacked daily bars)
  *   and the activity chart (a row per group from timeline_summary's spans and events, a now
@@ -82,7 +84,7 @@
   const open = new Set();
 
   function timeline(ctx) {
-    const st = { ...remembered(), q: "", rows: [], pinned: [], cursor: null, summary: null, list: null, inbox: new Map(), loading: false, err: null };
+    const st = { ...remembered(), q: "", rows: [], pinned: [], cursor: null, summary: null, list: null, inbox: new Map(), delegations: [], loading: false, err: null };
     const scope = ctx.instance;
     const spaceTitle = (id) => ctx.spaces.find((r) => r.id === id)?.title || id;
     const on = () => GROUPS.filter((g) => !st.off[g.id]).map((g) => g.id);
@@ -106,10 +108,11 @@
     const needsCount = el("small");
     const cardBox = el("div", { class: "needs" });
     const asks = el("div", { class: "needs" });
+    const delegBox = el("div", { class: "needs", "aria-label": "Active delegations" });
     const live = el("div", { class: "needs" });
     const ended = el("div", { class: "needs" });
     const needs = el("section", { class: "section", "aria-labelledby": "h-needs" },
-      el("h2", { id: "h-needs" }, "Needs you ", needsCount), cardBox, asks, live, ended);
+      el("h2", { id: "h-needs" }, "Needs you ", needsCount), cardBox, asks, delegBox, live, ended);
     const sumSub = el("small");
     const range = segmented({ label: "Date range", options: RANGES, value: st.range, onChange: (id) => {
       st.range = id;
@@ -225,14 +228,19 @@
       drawKeys();
       drawUnavailable();
     }
-    // A pending approval's change, and whether a pinned landing waits for the person.
+    // A pending approval's change, whether a pinned landing waits for the person, and the
+    // delegations in force, which pin nothing and so are always read.
     async function loadInbox() {
       const items = shell.lib.inboxItems;
-      if (!items || !st.pinned.some((r) => r.kind === "approval" || r.kind === "landing")) return;
+      if (!items) return;
       try {
         const data = await ctx.op("app_inbox", scope ? { instance: scope } : {});
         if (ctx.signal.aborted) return;
         st.inbox = new Map(items(data || {}, scope || ctx.home).map((i) => [i.id, i]));
+        const now = Date.now();
+        st.delegations = (Array.isArray(data?.delegations) ? data.delegations : [])
+          .filter((d) => d && d.id && !d.revoked_ms && (d.expires_ms || 0) > now && (d.uses_left ?? 1) > 0
+            && (!scope || d.instance === scope));
         drawNeeds();
       } catch { /* The approval shows its own facts instead. */ }
     }
@@ -263,6 +271,7 @@
       asks.replaceChildren(...waiting.map(ask));
       live.replaceChildren(...running.map((r) => card(r, { live: true })));
       ended.replaceChildren(...endedCards.map(cardNode));
+      drawDelegations();
       cardBox.hidden = !openCards.length;
       asks.hidden = !waiting.length;
       live.hidden = !running.length;
@@ -279,6 +288,7 @@
       needsCount.textContent = [mine ? `${mine} waiting for your passkey` : "nothing waits for your passkey",
         failed ? `${failed} check${failed === 1 ? "" : "s"} failed` : null,
         drafts ? `${drafts} draft${drafts === 1 ? "" : "s"}` : null,
+        st.delegations.length ? `${plural(st.delegations.length, ["delegation", "delegations"])} in force` : null,
         running ? `${running} running` : null].filter(Boolean).join(" · ");
     }
 
@@ -290,11 +300,40 @@
       const sub = [r.subtitle, scope ? null : `space ${spaceTitle(r.instance)}`, r.by && `asked by ${r.by}`,
         r.started_ms && `asked ${hm(r.started_ms)} UTC`].filter(Boolean).join(" · ");
       return el("div", { class: "ask", "data-id": r.id },
-        el("div", {}, el("div", { class: "ask-t", text: r.title }), el("div", { class: "ask-s", text: sub })),
+        el("div", {}, el("div", { class: "ask-t", text: item?.headline || r.title }), el("div", { class: "ask-s", text: sub })),
         el("div", { class: "ask-acts" },
           deny ? button(deny.label || "Deny", () => act(r, deny, item)) : null,
           approve ? button(approve.label || "Approve with passkey", () => act(r, approve, item), { variant: "primary", icon: "key" }) : null),
         lines.length ? el("details", {}, el("summary", { text: "What changes" }), diffBlock(lines)) : null);
+    }
+
+    // ---- Active delegations (docs/plans/approval-delegation.md): each lets one agent approve,
+    // without the person, a few requests that match its grant exactly, until it expires. The
+    // person can revoke one any time, with their passkey; a use already taken stays taken.
+    const ahead = (ms) => shell.lib.clockAhead?.(ms) || (ms ? `${hm(ms)} UTC` : "—");
+    function drawDelegations() {
+      delegBox.replaceChildren(...(st.delegations.length
+        ? [el("div", { class: "label", text: "Active delegations" }), ...st.delegations.map(delegation)] : []));
+      delegBox.hidden = !st.delegations.length;
+    }
+    function delegation(d) {
+      const left = Number.isInteger(d.uses_left) ? `${plural(d.uses_left, ["use", "uses"])} left` : "uses left unknown";
+      const sub = [scope ? null : `space ${spaceTitle(d.instance)}`, left, `expires ${ahead(d.expires_ms)}`, `grant ${d.id}`]
+        .filter(Boolean).join(" · ");
+      return el("div", { class: "ask", "data-id": `grant:${d.id}` },
+        el("div", {}, el("div", { class: "ask-t" }, `${d.grantee || "An agent"} may approve `, code("data_ingest_plan"), ` on ${d.instance}`),
+          el("div", { class: "ask-s", text: sub })),
+        el("div", { class: "ask-acts" }, button("Revoke…", () => revoke(d), { variant: "danger" })));
+    }
+    function revoke(d) {
+      confirm({
+        title: `Revoke: ${d.grantee || "an agent"} approving data_ingest_plan on ${d.instance}`,
+        target: [["Delegation", code(d.id)], ["Space", code(d.instance)], ["Agent", d.grantee || "—"],
+          ["Left", Number.isInteger(d.uses_left) ? plural(d.uses_left, ["use", "uses"]) : "—"], ["Expires", ahead(d.expires_ms)]],
+        effect: EFFECT["grant-revoke"],
+        action: "grant-revoke", id: d.id, change: null, danger: true, confirmLabel: "Revoke with passkey",
+        onDone: () => setTimeout(() => { if (!ctx.signal.aborted) loadInbox(); }, 0),
+      });
     }
 
     // ---- Cards (docs/plans/console-approvals-home.md): a pinned row that carries `card` is one
@@ -702,7 +741,7 @@
     }
 
     // ---- Actions: the one confirm dialog, then the one write path.
-    const DANGER = new Set(["approval-deny", "run-stop", "land-cancel", "site-rollback"]);
+    const DANGER = new Set(["approval-deny", "run-stop", "land-cancel", "site-rollback", "grant-revoke"]);
     const EFFECT = {
       "approval-approve": "Approving runs exactly this once, now, as the caller that asked, if it still holds.",
       "approval-deny": "The caller is told it was denied. Nothing runs.",
@@ -711,6 +750,7 @@
       "land-cancel": "The landing stops here. Nothing from it lands on main.",
       "site-rollback": "The site serves this release again, now. The newer release is kept.",
       "data-ingest-plan": "Plans the next run. It waits for your approval before anything runs.",
+      "grant-revoke": "The agent can no longer approve anything under this delegation. What it already approved stays approved; anything new waits for you.",
     };
     // The one-click actions (A7); any other row action is proposed as a card.
     const ONE_CLICK = new Set(["approval-approve", "approval-deny", "land-approve", "run-stop", "land-cancel", "site-rollback", "site-deploy"]);
@@ -728,7 +768,7 @@
       const approving = a.action === "approval-approve" || a.action === "land-approve";
       const label = a.label || stateWord(a.action);
       confirm({
-        title: approving ? `Approve: ${r.title}` : `${label}: ${r.title}`,
+        title: approving ? `Approve: ${item?.headline || r.title}` : `${label}: ${r.title}`,
         target: [[KIND[r.kind] || "What", r.title], ["Space", code(r.instance)], ["Id", code(target)]],
         // The change the row's action carries, line by line (a rollback's release, an ingest
         // plan's continue, connection and sizes).
@@ -800,7 +840,11 @@
       for (const [k, v] of Object.entries(r.links || {})) if (LINKS[k] && v && !named.has(LINKS[k].toLowerCase())) facts.push([LINKS[k], v]);
       const label = kids.length ? (COUNTED[kids[0].kind]?.[1] || "steps").replace(/^./, (c) => c.toUpperCase()) : null;
       const by = r.approved_by;
+      // An approval an agent made under a delegation, not the person (approval-delegation.md).
+      const grant = r.delegated_by_grant || r.links?.grant || by?.delegated_by_grant;
+      const agent = r.delegated_by_grant || r.links?.grant ? r.decided_by || r.by : by?.decided_by || by?.by;
       return el("div", { class: "det", id },
+        grant ? el("p", { class: "note", text: `approved by ${agent || "an agent"} under grant ${grant}, not by you` }) : null,
         kids.length ? el("div", { class: "section" }, el("div", { class: "label", text: label }), el("div", { class: "thread" }, kids.map(srow))) : null,
         by ? el("p", { class: "note" }, `Started on your approval${by.at_ms ? ` at ${hm(by.at_ms)} UTC` : ""}: `, el("span", { text: by.title || "" })) : null,
         el("dl", { class: "tl-facts" }, facts.map(([k, v]) =>

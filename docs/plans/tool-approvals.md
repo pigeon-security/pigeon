@@ -331,3 +331,9 @@ that flow. For the others the call's arguments are now kept in the approval's `p
 platform can run them), checked against the signed digest before the run and again by `take`,
 and cleared once it has run. The run is the original caller's, with its role and the policy asked
 again at run time; its outcome is kept on the approval and answered to a caller that calls again.
+
+## Later: delegated approvals (2 December)
+
+[approval-delegation.md](approval-delegation.md): the person can let one agent approve, without them, a few ingest runs
+that match a grant exactly, until it expires. The grant itself is an approval the person makes with
+their passkey; nothing here changes, and a call this policy gates still waits for the person.
