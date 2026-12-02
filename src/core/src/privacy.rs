@@ -192,6 +192,23 @@ impl Rules {
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
     }
+
+    /// How many times a deny-list term occurs in `text`, matched as [`scan_line`] matches it
+    /// (ignoring ASCII case, on word boundaries, not as a `github.com/` owner or repo): the
+    /// deny-list alone, without the generic patterns. Never which term.
+    pub fn deny_count(&self, text: &str) -> usize {
+        let lower = text.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        self.terms
+            .iter()
+            .map(|t| {
+                lower
+                    .match_indices(t.as_str())
+                    .filter(|(at, _)| bounded(bytes, *at, t.len()) && !in_github_url(&lower, *at))
+                    .count()
+            })
+            .sum()
+    }
 }
 
 fn alnum(b: u8) -> bool {

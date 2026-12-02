@@ -121,6 +121,9 @@ mod core;
 /// suite compiles the one file natively against stand-in bindings (tests/smoke/console.rs, `email`).
 #[path = "../src/data-worker/src/mail.rs"]
 mod data_worker_mail;
+/// The history rewrite: plan, proofs, apply refusals, never delegated.
+#[path = "smoke/history.rs"]
+mod history;
 /// Ingest throughput: run time from the file count, the parallel engine and live runs
 /// (docs/plans/ingest-throughput.md).
 #[path = "smoke/ingest.rs"]

@@ -29,6 +29,10 @@ pub struct Mirror {
     pub token_binding: String,
     /// The tool that runs it on demand, such as `source_mirror`.
     pub tool: &'static str,
+    /// Rewriting the source's history with the owner's passkey, and mirroring the rewrite
+    /// (`source_history_rewrite_plan` and `_apply`, docs/plans/history-rewrite.md); `None`
+    /// offers neither tool.
+    pub history: Option<crate::history_rewrite::Settings>,
 }
 
 impl Mirror {
@@ -62,11 +66,15 @@ impl Capability for Mirror {
     }
 
     fn tools(&self) -> Vec<Tool> {
-        vec![Tool::bare(
+        let mut tools = vec![Tool::bare(
             self.tool,
             "Bring the read-only copy up to the Artifacts repository now; it also runs on every \
              push.",
-        )]
+        )];
+        if self.history.is_some() {
+            tools.extend(crate::history_rewrite::tools());
+        }
+        tools
     }
 
     fn secrets(&self) -> Vec<Slot> {
@@ -140,12 +148,27 @@ impl Capability for Mirror {
         })
     }
 
-    fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, _args: &'a Value) -> Call<'a> {
+    fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
         Box::pin(async move {
-            if tool != self.tool {
-                return Err(unknown(tool));
+            use pigeon_core::history::{APPLY_TOOL, PLAN_TOOL};
+            match (tool, &self.history) {
+                (t, _) if t == self.tool => Ok(to_value(self.run(cx).await?)),
+                (PLAN_TOOL, Some(h)) => {
+                    crate::history_rewrite::plan(cx, &self.source, h, args).await
+                }
+                (APPLY_TOOL, Some(h)) => {
+                    crate::history_rewrite::apply(
+                        cx,
+                        &self.source,
+                        h,
+                        &self.url,
+                        &self.token_binding,
+                        args,
+                    )
+                    .await
+                }
+                _ => Err(unknown(tool)),
             }
-            Ok(to_value(self.run(cx).await?))
         })
     }
 

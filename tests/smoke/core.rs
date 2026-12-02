@@ -2809,6 +2809,10 @@ fn arch_home_capabilities() -> Vec<Box<dyn pigeon_capabilities::Capability>> {
             url: "https://github.com/pigeon-security/pigeon.git".into(),
             token_binding: "GITHUB_MIRROR_TOKEN".into(),
             tool: "source_mirror",
+            history: Some(pigeon_capabilities::history_rewrite::Settings {
+                branch: "main".into(),
+                bucket: "pigeon-history-rewrite".into(),
+            }),
         }),
         Box::new(apple::Apple),
         Box::new(data_read::DataRead {

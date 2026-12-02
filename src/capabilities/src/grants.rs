@@ -311,6 +311,12 @@ pub fn delegation_refusal(
             g.id
         ));
     }
+    if ag::never_kind(target.kind.name()) {
+        return Err(format!(
+            "approval {} is of a kind that is never delegated; it waits for the person's passkey",
+            target.id
+        ));
+    }
     if target.kind.name() != ag::TARGET_KIND {
         return Err(format!(
             "approval {} is not an ingest plan; only those may be approved under a grant",

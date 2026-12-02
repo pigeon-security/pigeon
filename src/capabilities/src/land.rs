@@ -170,6 +170,17 @@ pub async fn set_approval(env: &Env, on: bool, person: &str) -> Result<Value> {
     lander(env, "approval_set", json!({ "on": on, "person": person })).await
 }
 
+/// Pauses landings for `reason`, for `by`: `{paused, live}`. Not paused while a landing other
+/// than a deploy is live; `live` lists them. Calling it again while paused keeps the pause.
+pub async fn pause(env: &Env, reason: &str, by: &str) -> Result<Value> {
+    lander(env, "pause", json!({ "reason": reason, "by": by })).await
+}
+
+/// Ends a pause; safe to call when not paused.
+pub async fn resume(env: &Env) -> Result<Value> {
+    lander(env, "resume", json!({})).await
+}
+
 /// Whether `caller` may land: a person, or an agent acting for one.
 pub fn may_land(caller: &Caller) -> bool {
     caller.user.kind == "standard" || caller.acting_for.is_some()
@@ -951,6 +962,11 @@ impl Lander {
         let s = |k: &str| a[k].as_str().unwrap_or_default();
         match op {
             "create" => {
+                if let Some(why) = self.paused()? {
+                    return Err(bad(&format!(
+                        "landings are paused ({why}); land again once they resume"
+                    )));
+                }
                 let same: Option<Row> = self.db.row(
                     &format!("SELECT * FROM landings WHERE state IN {LIVE} AND branch = ? LIMIT 1"),
                     vec![s("branch").into()],
@@ -1168,6 +1184,38 @@ impl Lander {
                     "Landings no longer wait for approval, except those that change what the gate runs."
                 } }))
             }
+            // A pause for a history rewrite (docs/plans/history-rewrite.md): taken only when no
+            // landing is live but for deploys, so nothing based on the old history merges; new
+            // landings are refused and the merge lock is not given while it holds.
+            "pause" => {
+                let live: Vec<Row> = self.db.rows(
+                    &format!(
+                        "SELECT * FROM landings WHERE state IN {LIVE} AND state != 'deploying' ORDER BY created_at"
+                    ),
+                    vec![],
+                )?;
+                if !live.is_empty() && self.paused()?.is_none() {
+                    return Ok(json!({
+                        "paused": false,
+                        "live": live
+                            .iter()
+                            .map(|r| json!({ "id": r.id, "branch": r.branch, "state": r.state }))
+                            .collect::<Vec<_>>(),
+                    }));
+                }
+                self.db.exec(
+                    "INSERT INTO settings (key, value, by_name, at) VALUES ('paused', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, by_name = excluded.by_name, at = excluded.at",
+                    vec![s("reason").into(), s("by").into(), now().into()],
+                )?;
+                Ok(json!({ "paused": true, "live": [] }))
+            }
+            "resume" => {
+                self.db
+                    .exec("DELETE FROM settings WHERE key = 'paused'", vec![])?;
+                self.state.storage().set_alarm(0).await?;
+                Ok(json!({ "paused": false }))
+            }
+            "paused_get" => Ok(json!({ "paused": self.paused()? })),
             "deploy_grant" => {
                 if s("job").is_empty() {
                     return Ok(Value::Null);
@@ -1221,6 +1269,18 @@ impl Lander {
         Ok(v.is_some_and(|v| v.value == "on"))
     }
 
+    /// Why landings are paused, when they are.
+    fn paused(&self) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct V {
+            value: String,
+        }
+        let v: Option<V> = self
+            .db
+            .row("SELECT value FROM settings WHERE key = 'paused'", vec![])?;
+        Ok(v.map(|v| v.value))
+    }
+
     /// The `merged_at` covered by the first core deploy this Lander saw pass: a core build at or
     /// after it holds this Lander, so core may be rolled back to it. `None` until one passed.
     fn core_lander_since(&self) -> Result<Option<i64>> {
@@ -1269,6 +1329,9 @@ impl Lander {
     /// The merge lock for the oldest `ready` landing, when no landing holds it: that landing,
     /// now `merging`.
     fn take_merge_lock(&self) -> Result<Option<Row>> {
+        if self.paused()?.is_some() {
+            return Ok(None);
+        }
         let held: Option<Row> = self.db.row(
             "SELECT * FROM landings WHERE state = 'merging' LIMIT 1",
             vec![],

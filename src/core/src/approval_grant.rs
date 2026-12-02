@@ -39,7 +39,18 @@ pub const NEVER: &[&str] = &[
     "approvals_grant",
     "approvals_approve_delegated",
     "card",
+    // Rewriting the source repository's whole history (docs/plans/history-rewrite.md): only
+    // the owner's own passkey, ever.
+    "source_history_rewrite_",
 ];
+/// Approval kinds no grant ever approves, whatever its tool: checked on the target itself, so
+/// a grant that names an allowed tool still cannot approve one of these.
+pub const NEVER_KINDS: &[&str] = &[crate::history::KIND];
+
+/// Whether an approval of `kind` is one that is never delegated.
+pub fn never_kind(kind: &str) -> bool {
+    NEVER_KINDS.contains(&kind)
+}
 
 /// What a grant lets the agent approve: one tool, on one instance, within its constraints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

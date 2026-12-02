@@ -747,3 +747,77 @@ pub async fn list(account: &Account, bucket: &Bucket, prefix: &str) -> Result<Ve
     let result = list_with(token.value(), &account.id, bucket, prefix).await;
     token.finish(result).await
 }
+
+/// `rules` (a bucket's lifecycle rules, as the API answers them) with rule `id` set to delete
+/// objects under `prefix` once they are `max_age_secs` old; every other rule kept. Pure.
+pub fn with_expiry_rule(
+    rules: &serde_json::Value,
+    id: &str,
+    prefix: &str,
+    max_age_secs: u64,
+) -> serde_json::Value {
+    let mut out: Vec<serde_json::Value> = rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["id"].as_str() != Some(id))
+        .cloned()
+        .collect();
+    out.push(serde_json::json!({
+        "id": id,
+        "enabled": true,
+        "conditions": { "prefix": prefix },
+        "deleteObjectsTransition": {
+            "condition": { "type": "Age", "maxAge": max_age_secs },
+        },
+    }));
+    serde_json::json!({ "rules": out })
+}
+
+/// Whether `rules` already hold rule `id` deleting objects under `prefix` at `max_age_secs`.
+pub fn has_expiry_rule(
+    rules: &serde_json::Value,
+    id: &str,
+    prefix: &str,
+    max_age_secs: u64,
+) -> bool {
+    rules.as_array().into_iter().flatten().any(|r| {
+        r["id"].as_str() == Some(id)
+            && r["enabled"].as_bool() == Some(true)
+            && r["conditions"]["prefix"].as_str() == Some(prefix)
+            && r["deleteObjectsTransition"]["condition"]["type"] == "Age"
+            && r["deleteObjectsTransition"]["condition"]["maxAge"].as_u64() == Some(max_age_secs)
+    })
+}
+
+/// Makes sure the bucket deletes objects under `prefix` once `max_age_secs` old (lifecycle rule
+/// `id`), keeping its other rules. Safe to run twice.
+pub async fn ensure_expiry(
+    account: &Account,
+    bucket: &Bucket,
+    id: &str,
+    prefix: &str,
+    max_age_secs: u64,
+) -> Result<()> {
+    let token = open(account, "r2 lifecycle").await?;
+    let headers = bucket_headers(bucket);
+    let path = format!("{}/lifecycle", bucket_path(&account.id, bucket));
+    let work = async {
+        let now = call_with(token.value(), Method::Get, &path, &headers, None).await?;
+        if has_expiry_rule(&now["rules"], id, prefix, max_age_secs) {
+            return Ok(());
+        }
+        let body = with_expiry_rule(&now["rules"], id, prefix, max_age_secs);
+        call_with(
+            token.value(),
+            Method::Put,
+            &path,
+            &headers,
+            Some(("application/json", body.to_string().into_bytes())),
+        )
+        .await
+        .map(|_| ())
+    }
+    .await;
+    token.finish(work).await
+}

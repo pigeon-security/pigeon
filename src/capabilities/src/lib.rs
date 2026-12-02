@@ -23,6 +23,7 @@ pub mod expiry;
 pub mod federation;
 pub mod github;
 pub mod grants;
+pub mod history_rewrite;
 pub mod ingest;
 pub mod instances;
 pub mod jobs;

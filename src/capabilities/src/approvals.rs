@@ -1073,6 +1073,9 @@ pub fn follow_up(r: &Record) -> std::result::Result<Option<FollowUp>, String> {
             "cloud_change" => plan("cloud_apply"),
             // A card's writes are made in its approve request itself, never queued (A11).
             crate::cards::KIND => Ok(None),
+            // A history rewrite never runs on approval: the owner disables the mirror's
+            // rulesets first, then calls source_history_rewrite_apply themselves.
+            pigeon_core::history::KIND => Ok(None),
             _ => Ok(None),
         },
     }

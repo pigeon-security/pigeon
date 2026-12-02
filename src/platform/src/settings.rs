@@ -256,6 +256,12 @@ pub fn capabilities() -> Vec<Box<dyn Capability>> {
             url: "https://github.com/pigeon-security/pigeon.git".into(),
             token_binding: "GITHUB_MIRROR_TOKEN".into(),
             tool: "source_mirror",
+            // The owner's passkey-gated history rewrite (docs/plans/history-rewrite.md); its
+            // plan's pack and the old history's backup are kept 30 days in a private bucket.
+            history: Some(pigeon_capabilities::history_rewrite::Settings {
+                branch: BRANCH.into(),
+                bucket: "pigeon-history-rewrite".into(),
+            }),
         }),
         // App Store Connect (docs/plans/ios.md): slots, a read-only status, and the console's
         // passkey-bound writes that adopt the bundle id and make pigeon's signing identity.
