@@ -8414,6 +8414,83 @@ fn ingest_digitalocean_exact_key_scope_and_estimate() {
     assert!(sample_size(&page, &json!({"size_bytes":72}), Some(2)).is_err());
 }
 
+/// The multipart canary's `start` on an instance whose D1 database is past 4 GiB. D1 answers
+/// every statement's metadata with `size_after`, the database's size in bytes; the Workers SDK's
+/// `D1ResultMeta` reads it into `usize`, 32 bits on the wasm32 Data Worker, so once the database
+/// passed 4 GiB every `D1Result::meta()` failed ("invalid value: integer `8957358080`, expected
+/// usize"), even the `INSERT OR IGNORE` that only wanted `changes`, and ingest skipped every
+/// object over 16 MiB. The Data Worker now reads D1's metadata as `datastore::D1Meta` only.
+///
+/// This suite runs natively, where `usize` is 64 bits, so decoding into the SDK's type would
+/// pass here and still fail in WASM. The scenario decodes `D1Meta` instead, whose counts are
+/// `u64` on every target, and checks that the Data Worker reads D1 metadata no other way.
+#[test]
+fn d1_metadata_holds_a_database_past_four_gib() {
+    use pigeon_ingest::datastore::D1Meta;
+    use serde_json::json;
+    let size = 8_957_358_080_u64;
+    assert!(size > u64::from(u32::MAX));
+    // A `run()` as D1 answers it, with the fields D1 adds that the Worker ignores.
+    let meta: D1Meta = serde_json::from_value(json!({
+        "served_by": "v3-prod",
+        "served_by_region": "WEUR",
+        "served_by_primary": true,
+        "timings": {"sql_duration_ms": 0.21},
+        "duration": 0.21,
+        "changes": 1,
+        "last_row_id": 5_000_000_001_i64,
+        "changed_db": true,
+        "size_after": size,
+        "rows_read": 0,
+        "rows_written": 5_000_000_000_u64,
+        "total_attempts": 1,
+    }))
+    .unwrap();
+    assert_eq!(
+        meta,
+        D1Meta {
+            changes: Some(1),
+            rows_read: Some(0),
+            rows_written: Some(5_000_000_000),
+            size_after: Some(size),
+        }
+    );
+    // The `SELECT 1` behind `database_sizes` and the catalog watermark: the same type.
+    let meta: D1Meta = serde_json::from_value(json!({"size_after": 10_000_000_000_u64})).unwrap();
+    assert_eq!(meta.size_after, Some(10_000_000_000));
+    assert_eq!(meta.changes, None);
+    // A negative or fractional count is no count.
+    assert!(serde_json::from_value::<D1Meta>(json!({"size_after": -1})).is_err());
+    assert!(serde_json::from_value::<D1Meta>(json!({"changes": 1.5})).is_err());
+
+    // The Data Worker never calls the SDK's `D1Result::meta()`: only `store::meta_of` reads
+    // D1's metadata, from the raw result.
+    let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    while !root.join("src/data-worker/src").exists() {
+        assert!(root.pop(), "src/data-worker is above the checkout");
+    }
+    let mut dirs = vec![root.join("src/data-worker/src")];
+    let mut readers = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let calls = text.matches(".meta()").count();
+                if calls > 0 || text.contains("D1ResultMeta") {
+                    readers.push((
+                        path.file_name().unwrap().to_string_lossy().into_owned(),
+                        calls,
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(readers, vec![("store.rs".to_string(), 1)]);
+}
+
 /// A live exact-key DigitalOcean plan shaped like a real one: 14 keys on a named connection,
 /// the default s-4vcpu-8gb Droplet with a 256 GiB volume for 652 minutes, archives not kept and
 /// every stored ZIP reopened, inflation limited to 96 GiB a tree and 64 GiB a member, objects

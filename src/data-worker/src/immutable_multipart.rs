@@ -174,16 +174,17 @@ async fn replace(db: &D1Database, slot: &str, previous: &str, next: &Saved) -> R
 }
 
 async fn replace_raw(db: &D1Database, slot: &str, previous: &str, next: &str) -> Result<bool> {
-    let result = db
-        .prepare("UPDATE ingest_multipart SET body = ?1 WHERE id = ?2 AND body = ?3")
-        .bind(&[
+    let changed = crate::store::run_changes(
+        db,
+        "UPDATE ingest_multipart SET body = ?1 WHERE id = ?2 AND body = ?3",
+        &[
             crate::store::js(&json!(next)),
             crate::store::js(&json!(slot)),
             crate::store::js(&json!(previous)),
-        ])?
-        .run()
-        .await?;
-    Ok(result.meta()?.and_then(|meta| meta.changes) == Some(1))
+        ],
+    )
+    .await?;
+    Ok(changed == 1)
 }
 
 async fn head(bucket: &Bucket, write: &Write) -> Result<Reconciliation> {
@@ -216,16 +217,16 @@ impl multipart::Slot for D1Slot<'_> {
     }
 
     async fn insert(&self, body: &str) -> Result<bool> {
-        let result = self
-            .db
-            .prepare("INSERT OR IGNORE INTO ingest_multipart (id, body) VALUES (?1, ?2)")
-            .bind(&[
+        let changed = crate::store::run_changes(
+            self.db,
+            "INSERT OR IGNORE INTO ingest_multipart (id, body) VALUES (?1, ?2)",
+            &[
                 crate::store::js(&json!(self.slot)),
                 crate::store::js(&json!(body)),
-            ])?
-            .run()
-            .await?;
-        Ok(result.meta()?.and_then(|meta| meta.changes) == Some(1))
+            ],
+        )
+        .await?;
+        Ok(changed == 1)
     }
 
     async fn replace(&self, previous: &str, next: &str) -> Result<bool> {

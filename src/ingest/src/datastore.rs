@@ -19,6 +19,29 @@ pub const TIERS: &[&str] = &[TIER_LITE];
 pub const CALL_PATH: &str = "/data/call";
 /// Start pausing derived writes at 9 GB, below Cloudflare's 10 GB ceiling.
 pub const DATABASE_WATERMARK_BYTES: u64 = 9_000_000_000;
+/// A D1 statement's result metadata (`meta`), as the Data Worker reads it.
+///
+/// Every count is `u64`, never `usize`: the Data Worker is wasm32, where `usize` holds at most
+/// 4 GiB, and D1 reports `size_after` (the database's size in bytes) on every statement. The
+/// Workers SDK's own `D1ResultMeta` reads it into `usize`, so once a database passes 4 GiB every
+/// `D1Result::meta()` failed with "invalid value: integer `8957358080`, expected usize", even
+/// where only `changes` was wanted (the multipart canary's `start`). Fields D1 adds are ignored.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+pub struct D1Meta {
+    /// Rows the statement changed.
+    #[serde(default)]
+    pub changes: Option<u64>,
+    /// Rows the statement read.
+    #[serde(default)]
+    pub rows_read: Option<u64>,
+    /// Rows the statement wrote.
+    #[serde(default)]
+    pub rows_written: Option<u64>,
+    /// The database's size in bytes after the statement; up to 10 GB.
+    #[serde(default)]
+    pub size_after: Option<u64>,
+}
+
 /// The mailbox of every address the record does not list.
 pub const CATCH_ALL: &str = "catch-all";
 /// The header every forward carries, naming the instance, so a message that comes back is never

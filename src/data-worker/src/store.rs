@@ -109,6 +109,39 @@ async fn rows_in(db: D1Database, s: &Statement) -> Result<Vec<Value>> {
     result.results::<Value>()
 }
 
+/// A raw D1 result's metadata as [`datastore::D1Meta`], whose counts are `u64`.
+fn meta_of(result: &worker::worker_sys::types::D1Result) -> Result<datastore::D1Meta> {
+    if let Some(error) = result.error()? {
+        return Err(fail(format!("D1: {error}")));
+    }
+    let meta = result.meta()?;
+    worker::serde_wasm_bindgen::from_value(meta.into())
+        .map_err(|error| fail(format!("D1 result metadata: {error}")))
+}
+
+/// Run one statement and answer its metadata. Use this, never `worker::D1Result::meta()`: the
+/// Workers SDK reads D1's metadata into `usize`, which only holds 4 GiB in WASM, and D1 reports
+/// the database's size (`size_after`) on every statement, so past 4 GiB that call fails on any
+/// statement, whatever field it was for.
+pub(crate) async fn run_meta(
+    db: &D1Database,
+    sql: &str,
+    params: &[JsValue],
+) -> Result<datastore::D1Meta> {
+    use worker::worker_sys::types::{D1Database as RawDatabase, D1Result as RawResult};
+    let db: &RawDatabase = db.as_ref().unchecked_ref();
+    let params: worker::js_sys::Array = params.iter().collect();
+    let result: RawResult = JsFuture::from(db.prepare(sql)?.bind(params)?.run()?)
+        .await?
+        .unchecked_into();
+    meta_of(&result)
+}
+
+/// Rows changed by one statement, from [`run_meta`].
+pub(crate) async fn run_changes(db: &D1Database, sql: &str, params: &[JsValue]) -> Result<u64> {
+    Ok(run_meta(db, sql, params).await?.changes.unwrap_or(0))
+}
+
 async fn database_size(db: D1Database) -> Result<u64> {
     // The Workers SDK uses usize for D1 metadata, which only holds 4 GiB in WASM.
     // Read Cloudflare's result metadata directly so a 10 GB file can be represented.
@@ -117,15 +150,9 @@ async fn database_size(db: D1Database) -> Result<u64> {
     let result: RawResult = JsFuture::from(db.prepare("SELECT 1")?.all()?)
         .await?
         .unchecked_into();
-    if let Some(error) = result.error()? {
-        return Err(fail(format!("D1: {error}")));
-    }
-    let meta = result.meta()?;
-    let bytes = Reflect::get(meta.as_ref(), &JsValue::from_str("size_after"))?
-        .as_f64()
-        .filter(|bytes| (0.0..=9_007_199_254_740_991.0).contains(bytes) && bytes.fract() == 0.0)
-        .ok_or_else(|| fail("D1 did not return its database size"))?;
-    Ok(bytes as u64)
+    meta_of(&result)?
+        .size_after
+        .ok_or_else(|| fail("D1 did not return its database size"))
 }
 
 async fn binding_size(db: Result<D1Database>) -> Value {

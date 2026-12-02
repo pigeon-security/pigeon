@@ -91,17 +91,18 @@ fn encode(progress: &Progress) -> Result<String> {
 
 async fn claim(db: &D1Database, id: &str, owner: &str) -> Result<bool> {
     let now = now();
-    let result = db
-        .prepare(CLAIM_PROGRESS)
-        .bind(&[
+    let changed = crate::store::run_changes(
+        db,
+        CLAIM_PROGRESS,
+        &[
             crate::store::js(&json!(owner)),
             crate::store::js(&json!(now + LEASE_MS)),
             crate::store::js(&json!(id)),
             crate::store::js(&json!(now)),
-        ])?
-        .run()
-        .await?;
-    Ok(result.meta()?.and_then(|m| m.changes) == Some(1))
+        ],
+    )
+    .await?;
+    Ok(changed == 1)
 }
 
 /// Persist before queueing continuation. If enqueue fails, redelivery reloads this checkpoint.
@@ -112,17 +113,18 @@ async fn save(
     progress: &Progress,
     release: bool,
 ) -> Result<()> {
-    let result = db
-        .prepare(SAVE_PROGRESS)
-        .bind(&[
+    let changed = crate::store::run_changes(
+        db,
+        SAVE_PROGRESS,
+        &[
             crate::store::js(&json!(encode(progress)?)),
             crate::store::js(&json!(id)),
             crate::store::js(&json!(owner)),
             crate::store::js(&json!(u8::from(release))),
-        ])?
-        .run()
-        .await?;
-    if result.meta()?.and_then(|m| m.changes) != Some(1) {
+        ],
+    )
+    .await?;
+    if changed != 1 {
         return Err(fail("the backup checkpoint lease changed"));
     }
     Ok(())
