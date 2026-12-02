@@ -137,13 +137,13 @@ struct GroupPill: View {
         HStack(spacing: 0) {
             Button(action: onToggle) {
                 HStack(spacing: 6) {
-                    Circle().fill(group.color).frame(width: 8, height: 8)
+                    GroupMarker(group: group, incomplete: incomplete)
                         .opacity(isOn ? 1 : 0.45)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(group.title).font(Theme.Fonts.meta.weight(.semibold))
                             .foregroundStyle(isOn ? Theme.ink : Theme.muted)
                         if incomplete {
-                            Text("Incomplete").font(Theme.Fonts.caption).foregroundStyle(Theme.muted)
+                            Text("didn't answer").font(Theme.Fonts.caption).foregroundStyle(Theme.muted)
                         } else if let count {
                             Text(String(count)).font(Theme.Fonts.monoCaption).foregroundStyle(Theme.muted)
                         }
@@ -173,8 +173,26 @@ struct GroupPill: View {
 
     private var accessibilityState: String {
         let state = isOn ? "Shown" : "Hidden"
-        if incomplete { return "\(state), incomplete" }
+        if incomplete { return "\(state), didn't answer" }
         if let count { return "\(state), \(count)" }
         return state
+    }
+}
+
+/// A filled group key or a hollow key when the source did not answer.
+private struct GroupMarker: View {
+    let group: TimelineGroup
+    let incomplete: Bool
+
+    var body: some View {
+        Group {
+            if incomplete {
+                Circle().strokeBorder(group.color, lineWidth: 1.5)
+            } else {
+                Circle().fill(group.color)
+            }
+        }
+        .frame(width: 8, height: 8)
+        .accessibilityHidden(true)
     }
 }
