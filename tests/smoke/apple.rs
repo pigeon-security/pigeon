@@ -468,36 +468,3 @@ fn apple_apns_send_token_and_actions() {
         assert!(wrangler.contains(&format!("secret_name = \"{name}\"")));
     }
 }
-
-#[test]
-fn platform_design_tokens_for_ios() {
-    use pigeon_core::design::swift;
-
-    // The committed Swift file is what the generator writes now.
-    let out = swift::generated().unwrap();
-    assert!(
-        include_str!("../../ios/Pigeon/Design/Tokens.swift") == out,
-        "ios/Pigeon/Design/Tokens.swift drifted from tokens.css: run the design_swift example"
-    );
-
-    // Spot values.
-    assert!(out.ends_with("}\n") && !out.ends_with("\n\n"));
-    assert!(out.contains(
-        "static let background = dynamic(light: (0xF4, 0xEE, 0xE3, 1.0), dark: (0x14, 0x12, 0x1A, 1.0))"
-    ));
-    assert!(out.contains("static let accentSoft = dynamic("));
-    assert!(out.contains("static let radiusCard: CGFloat = 14"));
-    assert!(out.contains(
-        "static let typeEyebrow = TypeToken(weight: 600, size: 12, lineHeight: 1.3, mono: true)"
-    ));
-
-    // Errors name the token.
-    let css = |dark: &str, light: &str| {
-        format!(":root {{ {dark} }}\n:root[data-theme=\"light\"] {{ {light} }}\n")
-    };
-    let e = swift::tokens(&css("--a: #000000; --b: #111111;", "--a: #FFFFFF;")).unwrap_err();
-    assert!(e.contains("--b"), "{e}");
-    let e = swift::tokens(&css("--blur: 4em;", "")).unwrap_err();
-    assert!(e.contains("--blur"), "{e}");
-    assert!(swift::tokens(&css("--a: #000000;", "--a: #FFFFFF;")).is_ok());
-}

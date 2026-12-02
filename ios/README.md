@@ -22,9 +22,7 @@ through `Theme`).
 ## Not built on Linux
 
 This code cannot be compiled on Linux. It is outside the Rust gate: `sh ci/runner/test.sh` never
-compiles Swift. The gate checks one thing only: that `Pigeon/Design/Tokens.swift` has not drifted
-from the web design tokens (the smoke scenario `platform_design_tokens_for_ios`). The redesigned
-screens use `Theme` instead; `Tokens.swift` goes with its check at the redesign's release phase.
+compiles Swift. Use the macOS `ios-check` job for an unsigned build and the simulator suite.
 
 ## Tests
 
@@ -49,17 +47,6 @@ cd ios && xcodegen generate && open Pigeon.xcodeproj
 
 Or, for an unsigned simulator build: `sh ci/check.sh`. Set your own development team in Xcode to
 run on a device. No team id is kept in this repository.
-
-## Regenerate the design tokens
-
-`Pigeon/Design/Tokens.swift` is generated from `src/core/src/design/tokens.css`. After a change
-to that file, from the repository root:
-
-```sh
-cargo run -q -p pigeon-capabilities --example design_swift --target x86_64-unknown-linux-gnu
-```
-
-Add `-- --check` to only test for drift. Commit the result.
 
 ## Push notifications
 

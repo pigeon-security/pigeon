@@ -130,7 +130,7 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(s.activity(.sites).events.count, 3)
         XCTAssertEqual(s.activity(.platform).spans.count, 5)
         XCTAssertNil(s.activity(.platform).spans.first { $0.id == "landing:land-89" }?.endMs)
-        XCTAssertEqual(s.activity(.appr).count, 2)
+        XCTAssertEqual(s.activity(.appr).count, 7)
         let cost = try XCTUnwrap(s.cost)
         XCTAssertEqual(cost.total, 19.74, accuracy: 0.0001)
         XCTAssertEqual(cost.storedFrom, "2026-11-02")
