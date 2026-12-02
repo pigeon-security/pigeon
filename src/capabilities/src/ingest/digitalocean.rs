@@ -8,6 +8,7 @@ use pigeon_cloud::{
 };
 use pigeon_core::{
     approval::{Kind, payload_digest},
+    approval_grant::IngestFacts,
     oauth, r2, s3,
     sign::hex,
     webauthn,
@@ -310,6 +311,10 @@ struct Planned {
     /// Where scratch lives; a volume in plans made before local scratch.
     #[serde(default, skip_serializing_if = "Scratch::is_volume")]
     scratch: Scratch,
+    /// The live cap a live run was planned under (`max_live_bytes`, default 10 GB); None for a
+    /// dry run and for plans made before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_live_bytes: Option<u64>,
 }
 
 impl Planned {
@@ -620,6 +625,101 @@ fn bound(record: &Instance, plan: &Planned) -> bool {
                 && spaces::allows_prefix(&binding.prefix, prefix))
 }
 
+/// What a DigitalOcean `ingest_run` approval's payload commits to, for a delegation grant's
+/// closed-world match (docs/plans/approval-delegation.md). The payload must be exactly what
+/// this version plans: unknown fields anywhere in it are refused, as is any payload that does
+/// not serialize back to itself.
+///
+/// `usd_bound` is what the plan's estimate calls `compute_and_volume_at_deadline_usd`: the
+/// Droplet's hourly rate for `max_minutes`, and the volume's for as long when scratch is a
+/// volume. `extras` is set when the plan reaches outside the delegable shape:
+/// - no exact key list (a prefix listing);
+/// - `only_over` or `only_keys` (a pick-up of only large objects or of failed keys);
+/// - `shard` (one shard of a sharded run);
+/// - `revalidate` (rereads unchanged objects);
+/// - `transform_links` (named or kept from a continued run);
+/// - `skip_over` (large objects skipped as `too_large`: no multipart publisher);
+/// - `fingerprints`;
+/// - archive limits other than those a plan makes by default for its scratch (an
+///   `archive_depth`, `archive_inflated_gib` or `archive_member_gib` override);
+/// - a Droplet size other than the default, or scratch on the Droplet's own disk;
+/// - no named connection, or no managed destination grant bounding the writes.
+pub fn delegation_facts(payload: &Value) -> std::result::Result<IngestFacts, String> {
+    let planned: Planned = serde_json::from_value(payload.clone())
+        .map_err(|error| format!("not a DigitalOcean ingest plan: {error}"))?;
+    if serde_json::to_value(&planned).ok().as_ref() != Some(payload) {
+        return Err("the ingest plan holds fields this version does not plan".into());
+    }
+    if planned.adapter != ADAPTER {
+        return Err(format!(
+            "the plan's adapter is {}, not {ADAPTER}",
+            planned.adapter
+        ));
+    }
+    let job = &planned.job;
+    let minutes_ms = u64::from(planned.max_minutes) * MINUTE_MS;
+    let volume_ms = if planned.scratch.is_volume() {
+        minutes_ms
+    } else {
+        0
+    };
+    let usd_bound = estimated_cost(
+        planned.usd_hourly(),
+        minutes_ms,
+        volume_ms,
+        planned.volume_gib,
+    );
+    // The limits `plan` makes when no archive argument is given (see `plan`).
+    let maximum_inflated = (planned.spool_bytes / (2 << 30)) as u16;
+    let inflated_gib = maximum_inflated.min(32);
+    let default_limits = Limits {
+        max_total_bytes: u64::from(inflated_gib) << 30,
+        max_member_bytes: u64::from(inflated_gib.min(8)) << 30,
+        ..Limits::default()
+    };
+    let keys = job.keys.clone().map(|mut keys| {
+        keys.sort();
+        keys.dedup();
+        keys
+    });
+    let extras = keys.is_none()
+        || job.only_over.is_some()
+        || job.only_keys.is_some()
+        || job.shard.is_some()
+        || job.revalidate
+        || job.transform_links.is_some()
+        || job.skip_over.is_some()
+        || job.fingerprints
+        || job.limits != default_limits
+        || planned.size.is_some()
+        || !planned.scratch.is_volume()
+        || planned.connection.is_none()
+        || planned.destination.is_none();
+    let reopen_kept_archives = match job.reopen_kept_archives {
+        ReopenKeptArchives::Off => None,
+        ReopenKeptArchives::Incomplete => Some("true".to_owned()),
+        ReopenKeptArchives::All => Some("all".to_owned()),
+    };
+    Ok(IngestFacts {
+        adapter: planned.adapter.clone(),
+        instance: job.instance.clone(),
+        connection: planned
+            .connection
+            .as_ref()
+            .map(|pin| pin.name.clone())
+            .unwrap_or_default(),
+        keys,
+        dry_run: job.dry_run,
+        keep_archives: job.keep_archives,
+        reopen_kept_archives,
+        max_live_bytes: planned.max_live_bytes,
+        usd_bound,
+        max_minutes: Some(planned.max_minutes),
+        continuation: job.resume.is_some(),
+        extras,
+    })
+}
+
 fn volume_bytes(gib: u16) -> u64 {
     // Reserve 20% of the provisioned GiB for filesystem overhead.
     u64::from(gib) * (1 << 30) * 4 / 5
@@ -758,6 +858,11 @@ pub(super) async fn plan(
         }
         (Some((job, _)), _) => job.dry_run,
         (None, given) => given.unwrap_or(true),
+    };
+    let max_live_bytes = if dry_run {
+        None
+    } else {
+        Some(throughput::live_cap(args)?)
     };
     let mut max_minutes = max_minutes_arg.unwrap_or(30);
     let (sample, connection, source_origin) = if let Some(name) = name {
@@ -1076,6 +1181,7 @@ pub(super) async fn plan(
         compute,
         size: chosen,
         scratch: sizing.scratch,
+        max_live_bytes,
     };
     let size_line = match &approval.size {
         Some(chosen) => format!(
@@ -1167,6 +1273,9 @@ pub(super) async fn plan(
         }
         if let Some(line) = reopen_line(approval.job.reopen_kept_archives) {
             plan.push(json!(line));
+        }
+        if let Some(cap) = approval.max_live_bytes {
+            plan.push(json!(format!("Live cap: {cap} bytes")));
         }
     }
     if let Some(reviewed) = &approval.destination {
