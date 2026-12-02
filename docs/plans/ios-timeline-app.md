@@ -1,6 +1,6 @@
 # The iOS app as the timeline, with approval cards
 
-Status: **planned** (2026-12-02). Nothing built yet.
+Status: **phase 1 (server) is on main** (2026-12-02). The iOS work proceeds separately.
 
 Design: the mock-up made in a session, "Pigeon iOS — spine redesign"
 (https://claude.ai/artifact/42DcGQAFQ5egPpWx8kN3Y8): Home (the timeline), an approval card with a
@@ -178,3 +178,16 @@ files); 6 and 7 follow 4.
 
 - 2026-12-02: planned from the mock-up with the person: the Needs you headline removed for two
   hero tiles; "spine" renamed Timeline in the app; Activity shown full length.
+- 2026-12-02: phase 1 landed. `733aa150` folds the visible `next` chain but leaves a waiting
+  successor pinned. `b1c01801` accepts bearer `card-approve` with the same person- and
+  card-bound passkey assertion as the web. `app_cards` already accepted the bearer.
+- `ce5bf9fb` keeps the decision in `state` and uses the execution outcome for the tone. A
+  provider failure shows the HTTP status and recognized codes, not the path or message. Other
+  unrecognized execution errors point to the approval rather than repeating unchecked text.
+  Landing detail is shortened before it leaves `land_list`, at a word boundary.
+- For Activity, read `incomplete` alongside `unavailable`. Each `groups.<group>.breakdown` has
+  `by_outcome`, `by_space`, `by_tool` (tool, else row kind), and `failure_reasons`. Each is a
+  list of `{key, count}`, most frequent first, at most eight. These count individual records,
+  including folded children; the existing `count`, `events`, and `spans` still describe threads.
+  The [summary fixture](../../src/capabilities/src/console/web/fixtures/timeline_summary.json)
+  shows the wire format. Server CI passed all 665 smoke tests.
