@@ -6784,6 +6784,100 @@ fn core_tenant_mail_plans_literal_rules_without_touching_the_apex() {
     assert!(literal_rules(&steps).is_empty(), "{steps:?}");
 }
 
+/// Cloudflare's subdomain Email Routing adds MX and SPF on the hostname but no DKIM key there;
+/// it signs with the zone apex's `cfYYYY-N._domainkey` key. Either key counts, a key on any
+/// other name does not, and MX and SPF stay required on the hostname itself.
+#[test]
+fn core_tenant_mail_accepts_the_zone_apex_cloudflare_dkim() {
+    use pigeon_capabilities::instances::{data_apply::subdomain_mail_dns, data_plan::DnsRecord};
+
+    const ZONE: &str = "pigeon.pizza";
+    const DOMAIN: &str = "dawnajones.pigeon.pizza";
+    let record = |id: &str, kind: &str, name: &str, content: &str| DnsRecord {
+        id: id.into(),
+        name: name.into(),
+        kind: kind.into(),
+        content: content.into(),
+    };
+    let key = "\"v=DKIM1; h=sha256; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+/=\"";
+    let routed = vec![
+        record("a1", "MX", DOMAIN, "route1.mx.cloudflare.net"),
+        record("a2", "MX", DOMAIN, "route2.mx.cloudflare.net"),
+        record("a3", "MX", DOMAIN, "route3.mx.cloudflare.net"),
+        record(
+            "a4",
+            "TXT",
+            DOMAIN,
+            "\"v=spf1 include:_spf.mx.cloudflare.net ~all\"",
+        ),
+    ];
+    let with =
+        |extra: &[DnsRecord]| -> Vec<DnsRecord> { routed.iter().chain(extra).cloned().collect() };
+
+    // The subdomain's own key.
+    let own = record(
+        "b1",
+        "TXT",
+        "cf2024-1._domainkey.dawnajones.pigeon.pizza",
+        key,
+    );
+    assert!(subdomain_mail_dns(DOMAIN, ZONE, &with(&[own])));
+
+    // Only the apex key, as Cloudflare leaves it.
+    let apex = record("b2", "TXT", "cf2024-1._domainkey.pigeon.pizza", key);
+    assert!(subdomain_mail_dns(
+        DOMAIN,
+        ZONE,
+        &with(std::slice::from_ref(&apex))
+    ));
+
+    // No DKIM anywhere: still blocked.
+    assert!(!subdomain_mail_dns(DOMAIN, ZONE, &routed));
+
+    // Only Cloudflare's selector with a DKIM1 key, and only at the listed zone's apex.
+    for wrong in [
+        record("c1", "TXT", "fm1._domainkey.pigeon.pizza", key),
+        record(
+            "c2",
+            "TXT",
+            "cf2024-1._domainkey.pigeon.pizza",
+            "\"v=spf1 -all\"",
+        ),
+        record("c3", "TXT", "cf2024-1._domainkey.other.pigeon.pizza", key),
+        record("c4", "TXT", "cf2024-1._domainkey.pizza", key),
+        record(
+            "c5",
+            "CNAME",
+            "cf2024-1._domainkey.pigeon.pizza",
+            "elsewhere.example",
+        ),
+    ] {
+        assert!(
+            !subdomain_mail_dns(DOMAIN, ZONE, &with(std::slice::from_ref(&wrong))),
+            "{wrong:?}"
+        );
+    }
+    // A zone the hostname is not under lends it nothing.
+    let foreign = record("c6", "TXT", "cf2024-1._domainkey.example.com", key);
+    assert!(!subdomain_mail_dns(
+        DOMAIN,
+        "example.com",
+        &with(&[foreign])
+    ));
+
+    // The apex key does not stand in for the hostname's MX or SPF.
+    let no_spf: Vec<_> = with(std::slice::from_ref(&apex))
+        .into_iter()
+        .filter(|r| r.kind != "TXT" || r.name != DOMAIN)
+        .collect();
+    assert!(!subdomain_mail_dns(DOMAIN, ZONE, &no_spf));
+    let no_mx: Vec<_> = with(&[apex])
+        .into_iter()
+        .filter(|r| r.kind != "MX")
+        .collect();
+    assert!(!subdomain_mail_dns(DOMAIN, ZONE, &no_mx));
+}
+
 /// A Data store's saved address (`data_url:{instance}`) follows the account's workers.dev
 /// subdomain: when the owner renames the subdomain, the plan uploads the store's Worker again,
 /// which saves the new address; while it matches, or the subdomain could not be read, the

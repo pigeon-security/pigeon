@@ -200,7 +200,12 @@ forwarding. A zone catch-all cannot express “all mail for just this tenant”.
    providers there. Leave the apex DNS and catch-all alone.
 3. Follow Cloudflare's [subdomain onboarding](https://developers.cloudflare.com/email-service/configuration/subdomains/):
    open the zone's **Email Routing → Settings → Subdomains** and add the tenant hostname.
-   Cloudflare adds its mail DNS records on that name. The documented routing-enable API is
+   Cloudflare adds its mail DNS records on that name: three `route{1,2,3}.mx.cloudflare.net`
+   MX and an SPF with `include:_spf.mx.cloudflare.net`. It adds no DKIM key on the hostname;
+   it signs with the zone apex's `cfYYYY-N._domainkey.<zone>` key. The plan counts the
+   subdomain as enabled once its MX and SPF are there and a Cloudflare `v=DKIM1` key is at
+   `cfYYYY-N._domainkey` on the hostname or, failing that, on the listed zone's apex (and no
+   other parent). The documented routing-enable API is
    zone-wide; pigeon does not call it with an undocumented subdomain parameter. If Cloudflare
    requires an apex migration, stop and have the zone owner review it separately.
 4. After DNS propagates, review and approve the plan. Each listed address gets a literal

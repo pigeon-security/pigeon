@@ -54,7 +54,9 @@ object at `data.email`, substituting the person's real forwarding address:
 ```
 
 Only `backblaze@dawnajones.pigeon.pizza` gets a rule, to `dawnajones-data`. There is no tenant
-catch-all. See [Email: shared tenant subdomains](email.md#shared-tenant-subdomains) for the
+catch-all. The plan waits until Cloudflare's MX and SPF are on `dawnajones.pigeon.pizza`;
+Cloudflare puts no DKIM key on a routed subdomain, so its apex key
+`cf2024-1._domainkey.pigeon.pizza` counts for it. See [Email: shared tenant subdomains](email.md#shared-tenant-subdomains) for the
 link grants and Cloudflare onboarding steps.
 
 ## Not yet

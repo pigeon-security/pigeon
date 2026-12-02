@@ -399,7 +399,9 @@ fn subdomain_mail_steps(
         steps.push(Step::Blocked {
             why: format!(
                 "In the Cloudflare dashboard for {zone}, go to Email Routing → Settings → \
-                 Subdomains and add {domain}. Wait for DNS to propagate, then plan again. \
+                 Subdomains and add {domain}. Wait for DNS to propagate, then plan again: \
+                 pigeon waits for Cloudflare's three MX and SPF on {domain} and its \
+                 cfYYYY-N._domainkey DKIM key on {domain} or {zone}. \
                  Do not change the apex catch-all."
             ),
         });

@@ -577,7 +577,43 @@ async fn observe_subdomain_mail(
             )));
         }
     }
-    seen.subdomain_routing_enabled = dns_usable && subdomain_mail_dns(domain, &suffix, &seen.dns);
+    // Cloudflare publishes no DKIM key for a routed subdomain; it signs with the zone apex's
+    // `cfYYYY-N._domainkey.<zone>` key. Read those apex selectors as evidence only: they are
+    // not the tenant's records, so they stay out of `seen.dns` and its review.
+    let zone_lower = zone.trim_end_matches('.').to_ascii_lowercase();
+    let apex_suffix = format!("._domainkey.{zone_lower}");
+    let path = format!("/zones/{id}/dns_records?type=TXT&name.endswith={apex_suffix}");
+    let mut apex_dkim = Vec::new();
+    for record in mail_list(token, &path).await.map_err(|e| {
+        bad(format!(
+            "Could not review DKIM for {zone}; check the linked account has DNS Read: {e}"
+        ))
+    })? {
+        let Some(name) = record["name"].as_str() else {
+            continue;
+        };
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if record["type"] != "TXT"
+            || !name
+                .strip_suffix(&apex_suffix)
+                .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+        {
+            continue;
+        }
+        let (Some(record_id), Some(content)) = (mail_id(&record["id"]), record["content"].as_str())
+        else {
+            continue;
+        };
+        apex_dkim.push(DnsRecord {
+            id: record_id.into(),
+            name,
+            kind: "TXT".into(),
+            content: content.into(),
+        });
+    }
+    let evidence: Vec<_> = seen.dns.iter().chain(&apex_dkim).cloned().collect();
+    seen.subdomain_routing_enabled =
+        dns_usable && subdomain_mail_dns(domain, &zone_lower, &evidence);
     if seen.subdomain_routing_enabled {
         seen.email_rules = Some(literal_rules(token, &id).await.map_err(|e| {
             bad(format!("Could not review all Email Routing rules in {zone}; check Email Routing Rules Read or Write on the linked zone: {e}"))
@@ -605,10 +641,11 @@ fn mail_txt(raw: &str) -> Option<String> {
     Some(value)
 }
 
-/// Require Cloudflare's three MX hosts, its SPF include, and its routing DKIM on
-/// this exact subdomain, as described in Cloudflare's Email Service domain docs.
+/// Require Cloudflare's three MX hosts and its SPF include on this exact subdomain, and
+/// Cloudflare's routing DKIM (`cfYYYY-N._domainkey`, `v=DKIM1`) on the subdomain or, since
+/// Cloudflare creates none for a routed subdomain, on the apex of its governing `zone`.
 /// This is DNS evidence, not an apex status check or a mail delivery probe.
-fn subdomain_mail_dns(domain: &str, suffix: &str, dns: &[DnsRecord]) -> bool {
+pub fn subdomain_mail_dns(domain: &str, zone: &str, dns: &[DnsRecord]) -> bool {
     let mut mx: Vec<_> = dns
         .iter()
         .filter(|r| r.name == domain && r.kind == "MX")
@@ -664,6 +701,16 @@ fn subdomain_mail_dns(domain: &str, suffix: &str, dns: &[DnsRecord]) -> bool {
     {
         return false;
     }
+    cloudflare_dkim(&format!("._domainkey.{domain}"), dns)
+        || (domain
+            .strip_suffix(zone)
+            .is_some_and(|label| label.len() > 1 && label.ends_with('.'))
+            && cloudflare_dkim(&format!("._domainkey.{zone}"), dns))
+}
+
+/// One Cloudflare routing DKIM key, `cfYYYY-N<suffix>` with `v=DKIM1` and a base64 key, alone
+/// at its name.
+fn cloudflare_dkim(suffix: &str, dns: &[DnsRecord]) -> bool {
     dns.iter().any(|r| {
         let Some(txt) = mail_txt(&r.content) else {
             return false;
