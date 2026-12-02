@@ -211,7 +211,9 @@ pub fn read_keys(name: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The pending items of an `approvals_list` answer that concern `instance`; landings only when
-/// `home` (the instance the platform runs in), since only it lands.
+/// `home` (the instance the platform runs in), since only it lands. The delegations waiting for
+/// the person's passkey (`grants`) and those in force (`delegations`) are filtered the same way
+/// (docs/plans/approval-delegation.md); an answer without them stays without them.
 pub fn inbox_for(mut listing: Value, instance: &str, home: bool) -> Value {
     let of = |v: &Value| {
         [
@@ -223,7 +225,16 @@ pub fn inbox_for(mut listing: Value, instance: &str, home: bool) -> Value {
         .into_iter()
         .any(|i| i.as_str() == Some(instance))
     };
-    for list in ["calls", "drafts", "plans", "other", "recent", "cards"] {
+    for list in [
+        "calls",
+        "drafts",
+        "plans",
+        "other",
+        "recent",
+        "cards",
+        "grants",
+        "delegations",
+    ] {
         if let Some(items) = listing[list].as_array_mut() {
             items.retain(of);
         }

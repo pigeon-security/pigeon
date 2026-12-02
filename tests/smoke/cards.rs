@@ -503,6 +503,8 @@ fn cards_actions_kinds_and_who_approves() {
         "approval-approve",
         "approval-deny",
         "land-approve",
+        // Revoking a delegation (docs/plans/approval-delegation.md): only ever takes away.
+        "grant-revoke",
         cards::APPROVE,
     ];
     for a in console_write::ACTIONS {

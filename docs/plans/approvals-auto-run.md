@@ -27,6 +27,7 @@ tool call, run through the same `dispatch` as `/mcp`, as the approval's original
 | `observability_monitors` | `observability_monitors_plan` | `observability_monitors_apply {plan}` | |
 | `ingest_run` | `data_ingest_plan` | `data_ingest_start {plan}` | |
 | `cloud_change` | the cloud gateway's plan tools | `cloud_apply {plan}` | a capability Worker's tool, reached through its binding |
+| `approval_grant` | `approvals_grant_propose` | nothing runs: the Directory stores the grant the person approved, after checking its spec again | a delegation (`approval-delegation.md`); approving one needs the instance's owner. An `ingest_run` approved under it by the agent (`delegated_by_grant`) then runs as any approved plan |
 
 A kind not in this table (a newer one) does not run on approval: it keeps the old flow, and the
 console says so.

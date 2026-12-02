@@ -69,7 +69,9 @@
   // The write path sends only the one-click actions (A7 of docs/plans/console-approvals-home.md)
   // and the approval of a card.
   const WRITES = Object.freeze(["approval-approve", "approval-deny", "land-approve", "card-approve", "run-stop",
-    "land-cancel", "site-deploy", "site-rollback", "digitalocean-droplet-start", "digitalocean-droplet-cancel"]);
+    "land-cancel", "site-deploy", "site-rollback", "digitalocean-droplet-start", "digitalocean-droplet-cancel",
+    // Revoking a delegation (docs/plans/approval-delegation.md), from the timeline's Needs you.
+    "grant-revoke"]);
   // Every other change is a card's write (A1): proposed with cards.propose, checked on the server
   // and approved once, on Home. The write path never sends one of these alone.
   const CARD_WRITES = Object.freeze(["instance-put", "linked-relink", "shared-sites-admit", "shared-sites-convert", "shared-sites-incumbent-review", "linked-unlink",
