@@ -69,19 +69,26 @@ impl Kind {
     }
 
     /// Pending lifetime: 10 min, 7 days, 30 min; an approval card's (`card`) is a draft's 7
-    /// days (docs/plans/console-approvals-home.md); any other kind's is a tool call's.
+    /// days (docs/plans/console-approvals-home.md); a delegation grant's is a linked plan's;
+    /// any other kind's is a tool call's.
     pub fn ttl_ms(&self) -> i64 {
         match self {
             Kind::Other(k) if k == CARD => INSTANCE_DRAFT_TTL_MS,
+            Kind::Other(k) if k == crate::approval_grant::KIND => LINKED_PLAN_TTL_MS,
             Kind::ToolCall | Kind::Other(_) => TOOL_CALL_TTL_MS,
             Kind::InstanceDraft => INSTANCE_DRAFT_TTL_MS,
             Kind::LinkedPlan => LINKED_PLAN_TTL_MS,
         }
     }
 
-    /// Whether approval applies it at once (a draft), rather than leaving it to be used.
+    /// Whether approval applies it at once (a draft, or a delegation grant), rather than
+    /// leaving it to be used.
     pub fn applies_on_approve(&self) -> bool {
-        matches!(self, Kind::InstanceDraft)
+        match self {
+            Kind::InstanceDraft => true,
+            Kind::Other(k) => k == crate::approval_grant::KIND,
+            _ => false,
+        }
     }
 }
 
@@ -142,6 +149,10 @@ pub struct Record {
     /// The approval whose run asked for this one, when one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// The delegation grant it was approved under, by its agent rather than the person
+    /// (docs/plans/approval-delegation.md); None when the person decided it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by_grant: Option<String>,
 }
 
 /// Where the run of an approved operation stands.
@@ -315,6 +326,7 @@ pub fn new(
         note: None,
         outcome: None,
         after: None,
+        delegated_by_grant: None,
     }
 }
 
@@ -418,6 +430,31 @@ pub fn decide(
     } else {
         r.state = State::Denied;
     }
+    Ok(())
+}
+
+/// The agent `caller_id` approves pending record `r` under delegation grant `grant_id`, at
+/// `now_ms`, for the person: only the grant's agent, and only a pending record. Whether the
+/// grant covers `r` is checked first (`approval_grant::matches`); this only changes the record.
+pub fn delegate(
+    r: &mut Record,
+    caller_id: &str,
+    grantee_id: &str,
+    grant_id: &str,
+    now_ms: i64,
+) -> Result<(), Refusal> {
+    open(r, now_ms)?;
+    if r.state != State::Pending {
+        return Err(Refusal::Used(r.id.clone()));
+    }
+    if caller_id != grantee_id {
+        return Err(Refusal::OtherCaller(r.id.clone()));
+    }
+    r.state = State::Approved;
+    r.decided_by = Some(grantee_id.to_string());
+    r.decided_ms = Some(now_ms);
+    r.delegated_by_grant = Some(grant_id.to_string());
+    r.expires_ms = now_ms.saturating_add(USE_TTL_MS);
     Ok(())
 }
 

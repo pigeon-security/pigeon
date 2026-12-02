@@ -2090,3 +2090,519 @@ fn approvals_auto_run() {
     let long = json!({ "lines": vec!["x".repeat(100); 200] });
     assert_eq!(approval::kept_result(&long)["truncated"], json!(true));
 }
+
+/// Tonight's real plan on willowgraysen: 14 exact keys, live, archives not kept, every stored
+/// ZIP reopened (docs/plans/approval-delegation.md).
+fn delegation_keys() -> Vec<String> {
+    (0..14)
+        .map(|n| format!("vault/q3/part-{n:02}.zip"))
+        .collect()
+}
+
+fn delegation_args(keys: &[String]) -> Value {
+    json!({
+        "tool": "data_ingest_plan", "instance": "willowgraysen",
+        "connection": "do-pvault-q3p1zt-b2-import", "keys": keys,
+        "dry_run": false, "keep_archives": false, "reopen_kept_archives": "all",
+        "max_live_bytes": 752_000_000_000_u64, "max_usd": 1.5, "max_minutes": 652,
+        "archive_inflated_gib": 96, "archive_member_gib": 64, "skip_over": 16_777_216,
+        "scratch_gib": 256,
+        "expires_in_minutes": 720, "uses": 2,
+    })
+}
+
+fn delegation_facts(keys: &[String]) -> pigeon_core::approval_grant::IngestFacts {
+    pigeon_core::approval_grant::IngestFacts {
+        adapter: "digitalocean".into(),
+        instance: "willowgraysen".into(),
+        connection: "do-pvault-q3p1zt-b2-import".into(),
+        // In the plan's own order, which need not be sorted.
+        keys: Some(keys.iter().rev().cloned().collect()),
+        dry_run: false,
+        keep_archives: false,
+        reopen_kept_archives: Some("all".into()),
+        max_live_bytes: Some(752_000_000_000),
+        usd_bound: 1.1526,
+        max_minutes: Some(652),
+        continuation: false,
+        extras: false,
+        archive_inflated_gib: Some(96),
+        archive_member_gib: Some(64),
+        skip_over: Some(16_777_216),
+        scratch_gib: Some(256),
+    }
+}
+
+#[test]
+fn approval_delegation() {
+    use pigeon_capabilities::approvals;
+    use pigeon_capabilities::grants;
+    use pigeon_capabilities::users::{MIGRATIONS, TAKE_SQL};
+    use pigeon_core::approval::{self, Kind, Refusal, State};
+    use pigeon_core::approval_grant::{self as ag, Grant, IngestFacts};
+
+    let t0: i64 = 1_764_700_000_000;
+    let keys = delegation_keys();
+
+    // The agent's proposal: keys sorted and distinct, "all" kept as a closed-world field, one
+    // to three uses (two here), at most a day.
+    let spec = grants::spec_of(&delegation_args(&keys), "claude", t0).unwrap();
+    assert_eq!(spec.tool, "data_ingest_plan");
+    assert_eq!(spec.grantee_id, "claude");
+    assert_eq!(spec.constraints.keys.len(), 14);
+    assert_eq!(spec.constraints.keys, ag::normalize_keys(&keys));
+    assert_eq!(
+        spec.constraints.reopen_kept_archives.as_deref(),
+        Some("all")
+    );
+    assert!(!spec.constraints.allow_continuation);
+    assert_eq!((spec.uses, spec.expires_ms), (2, t0 + 720 * 60_000));
+    let mut scrambled = keys.clone();
+    scrambled.reverse();
+    scrambled.push(keys[0].clone());
+    assert_eq!(
+        grants::spec_of(&delegation_args(&scrambled), "claude", t0).unwrap(),
+        spec,
+        "the same set in another order, with a repeat, is the same grant"
+    );
+    let mut one = delegation_args(&keys);
+    one.as_object_mut().unwrap().remove("uses");
+    assert_eq!(
+        grants::spec_of(&one, "claude", t0).unwrap().uses,
+        1,
+        "one use by default"
+    );
+
+    // What the proposal may not ask for.
+    let refused = |change: Value| {
+        let mut args = delegation_args(&keys);
+        for (k, v) in change.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        grants::spec_of(&args, "claude", t0).unwrap_err()
+    };
+    for tool in [
+        "data_archive_delete_apply",
+        "instance_retire_apply",
+        "deploy_token",
+        "source_token",
+        "passkeys_remove",
+        "users_admin",
+        "policy_check",
+        "approvals_grant_propose",
+        "approvals_approve_delegated",
+        "card_propose",
+    ] {
+        assert!(ag::never(tool), "{tool}");
+        assert!(
+            refused(json!({ "tool": tool })).contains("never delegated"),
+            "{tool}"
+        );
+    }
+    assert!(!ag::never("data_ingest_plan"));
+    assert!(refused(json!({ "tool": "data_ingest_start" })).contains("only approvals of"));
+    assert!(refused(json!({ "expires_in_minutes": 1441 })).contains("1 to 1440"));
+    assert!(refused(json!({ "uses": 4 })).contains("1 to 3"));
+    assert!(refused(json!({ "uses": 0 })).contains("1 to 3"));
+    assert!(refused(json!({ "keys": [] })).contains("exact keys"));
+    assert!(refused(json!({ "keys": "vault/q3/" })).contains("exact keys"));
+    assert!(refused(json!({ "max_usd": 1000.0 })).contains("max_usd"));
+    assert!(refused(json!({ "max_live_bytes": 0 })).contains("max_live_bytes"));
+    assert!(refused(json!({ "skip_over": 0 })).contains("more than 0"));
+    assert!(refused(json!({ "scratch_gib": "lots" })).contains("whole number"));
+    assert!(refused(json!({ "instance": "" })).contains("one instance"));
+    assert!(refused(json!({ "connection": "" })).contains("one connection"));
+    assert!(refused(json!({ "keep_archives": true })).contains("keep_archives false"));
+    assert!(refused(json!({ "reopen_kept_archives": "some" })).contains("reopen_kept_archives"));
+    let mut late = spec.clone();
+    late.expires_ms = t0 + ag::MAX_TTL_MS + 1;
+    assert!(
+        ag::validate_spec(&late, t0)
+            .unwrap_err()
+            .contains("24 hours")
+    );
+    assert!(
+        ag::validate_spec(&spec, spec.expires_ms)
+            .unwrap_err()
+            .contains("passed")
+    );
+    let mut unsorted = spec.clone();
+    unsorted.constraints.keys.swap(0, 1);
+    assert!(
+        ag::validate_spec(&unsorted, t0)
+            .unwrap_err()
+            .contains("sorted")
+    );
+
+    // What the person sees: every limit, the keys by count and digest; the key list itself is
+    // kept as `objects`, which redaction leaves (a field named for keys would be hidden).
+    let summary = grants::summary_of(&spec, "Claude", "Willow");
+    let lines = ag::lines(&spec);
+    assert_eq!(summary["lines"], json!(lines));
+    let text = lines.join("\n");
+    for needle in [
+        "willowgraysen",
+        "do-pvault-q3p1zt-b2-import",
+        "14 objects",
+        &ag::keys_digest(&spec.constraints.keys),
+        "Live run, writing at most 752000000000 bytes",
+        "exactly 96 GiB per archive tree and 64 GiB per member",
+        "Skip objects over exactly 16777216 bytes",
+        "Exactly 256 GiB of scratch",
+        "Do not keep archive containers",
+        "reopen_kept_archives \"all\"",
+        "$1.50",
+        "652 minutes",
+        "No continuation",
+        "At most 2 approval(s), until 2025-12-03 06:26 UTC",
+        "Revoke any time",
+    ] {
+        assert!(text.contains(needle), "{needle} in {text}");
+    }
+    let payload = serde_json::to_value(&spec).unwrap();
+    let kind = Kind::Other(ag::KIND.into());
+    let digest = approval::payload_digest(&kind, "willowgraysen", &payload);
+    let proposal = approval::new(
+        "grant1".into(),
+        kind.clone(),
+        "willowgraysen".into(),
+        digest.clone(),
+        summary,
+        payload.clone(),
+        "claude".into(),
+        Some("willow".into()),
+        t0,
+    );
+    assert_eq!(proposal.summary["objects"], json!(spec.constraints.keys));
+    assert_eq!(
+        proposal.summary["objects_sha256"],
+        json!(ag::keys_digest(&spec.constraints.keys))
+    );
+    assert_eq!(proposal.expires_ms, t0 + approval::LINKED_PLAN_TTL_MS);
+    assert!(kind.applies_on_approve());
+    assert_eq!(
+        approvals::follow_up(&proposal).unwrap(),
+        None,
+        "a grant runs nothing"
+    );
+    // The person approves it on the Approvals tab, under `grants`, never `other`.
+    let listed = approvals::listing(std::slice::from_ref(&proposal));
+    assert_eq!(listed["other"], json!([]));
+    assert_eq!(listed["grants"][0]["id"], "grant1");
+    assert_eq!(listed["grants"][0]["instance"], "willowgraysen");
+    assert_eq!(listed["grants"][0]["grantee"], "Claude");
+    assert_eq!(listed["grants"][0]["uses"], 2);
+    assert_eq!(listed["grants"][0]["summary"]["lines"], json!(lines));
+    assert_eq!(
+        listed["grants"][0]["plain"],
+        "Let Claude approve data_ingest_plan on willowgraysen"
+    );
+    let mut granted = proposal.clone();
+    approval::decide(&mut granted, true, &digest, "willow", t0 + 1).unwrap();
+    assert_eq!(granted.state, State::Approved);
+    granted.state = State::Used; // as the Directory's apply_grant leaves it
+    assert!(
+        approvals::grant_message(&granted).starts_with("Granted: Claude may approve"),
+        "{}",
+        approvals::grant_message(&granted)
+    );
+
+    // Tonight's plan matches; each single difference does not.
+    let c = &spec.constraints;
+    let facts = delegation_facts(&keys);
+    assert_eq!(ag::matches(c, "willowgraysen", &facts), Ok(()));
+    let mut cheaper = facts.clone();
+    cheaper.usd_bound = 1.0;
+    cheaper.max_live_bytes = Some(1);
+    cheaper.max_minutes = Some(60);
+    assert_eq!(
+        ag::matches(c, "willowgraysen", &cheaper),
+        Ok(()),
+        "within the limits"
+    );
+    type Change = Box<dyn Fn(&mut IngestFacts)>;
+    let changes: Vec<(&str, Change)> = vec![
+        ("extras", Box::new(|f| f.extras = true)),
+        ("adapter", Box::new(|f| f.adapter = "backblaze".into())),
+        ("instance", Box::new(|f| f.instance = "noisypigeon".into())),
+        ("connection", Box::new(|f| f.connection = "other".into())),
+        ("prefix", Box::new(|f| f.keys = None)),
+        (
+            "a key fewer",
+            Box::new(|f| {
+                f.keys.as_mut().unwrap().pop();
+            }),
+        ),
+        (
+            "a key more",
+            Box::new(|f| f.keys.as_mut().unwrap().push("vault/q3/other.zip".into())),
+        ),
+        (
+            "a key changed",
+            Box::new(|f| f.keys.as_mut().unwrap()[3].push('x')),
+        ),
+        ("dry_run", Box::new(|f| f.dry_run = true)),
+        ("keep_archives", Box::new(|f| f.keep_archives = true)),
+        ("reopen off", Box::new(|f| f.reopen_kept_archives = None)),
+        (
+            "reopen true",
+            Box::new(|f| f.reopen_kept_archives = Some("true".into())),
+        ),
+        ("continuation", Box::new(|f| f.continuation = true)),
+        (
+            "live cap over",
+            Box::new(|f| f.max_live_bytes = Some(752_000_000_001)),
+        ),
+        ("no live cap", Box::new(|f| f.max_live_bytes = None)),
+        ("minutes over", Box::new(|f| f.max_minutes = Some(653))),
+        ("no minutes", Box::new(|f| f.max_minutes = None)),
+        ("cost over", Box::new(|f| f.usd_bound = 1.51)),
+        (
+            "archive tree limit",
+            Box::new(|f| f.archive_inflated_gib = Some(128)),
+        ),
+        (
+            "archive tree default",
+            Box::new(|f| f.archive_inflated_gib = None),
+        ),
+        (
+            "member limit",
+            Box::new(|f| f.archive_member_gib = Some(32)),
+        ),
+        ("member default", Box::new(|f| f.archive_member_gib = None)),
+        ("skip_over", Box::new(|f| f.skip_over = Some(16_777_217))),
+        ("no skip_over", Box::new(|f| f.skip_over = None)),
+        ("scratch", Box::new(|f| f.scratch_gib = Some(512))),
+        ("no scratch", Box::new(|f| f.scratch_gib = None)),
+        ("cost not a number", Box::new(|f| f.usd_bound = f64::NAN)),
+    ];
+    for (what, change) in &changes {
+        let mut f = facts.clone();
+        change(&mut f);
+        assert!(ag::matches(c, "willowgraysen", &f).is_err(), "{what}");
+    }
+    assert!(
+        ag::matches(c, "noisypigeon", &facts).is_err(),
+        "another instance's grant"
+    );
+
+    // A grant in use: only its agent, not revoked, not expired, not used up.
+    let grant = Grant {
+        id: "grant1".into(),
+        person_id: "willow".into(),
+        grantee_id: "claude".into(),
+        grantee_name: "Claude".into(),
+        spec: spec.clone(),
+        uses_left: 2,
+        created_ms: t0 + 1,
+        revoked_ms: None,
+        revoked_by: None,
+        used: vec![],
+    };
+    assert_eq!(ag::usable(&grant, "claude", t0 + 2), Ok(()));
+    assert!(
+        ag::usable(&grant, "codex", t0 + 2)
+            .unwrap_err()
+            .contains("another agent")
+    );
+    assert!(
+        ag::usable(&grant, "claude", spec.expires_ms)
+            .unwrap_err()
+            .contains("expired")
+    );
+    let mut g = grant.clone();
+    g.uses_left = 0;
+    assert!(
+        ag::usable(&g, "claude", t0 + 2)
+            .unwrap_err()
+            .contains("used up")
+    );
+    g = grant.clone();
+    g.revoked_ms = Some(t0 + 3);
+    assert!(
+        ag::usable(&g, "claude", t0 + 4)
+            .unwrap_err()
+            .contains("revoked")
+    );
+    assert!(!grants::active(&g, t0 + 4) && grants::active(&grant, t0 + 4));
+    let item = grants::delegation_item(&grant);
+    for field in [
+        "id",
+        "instance",
+        "grantee",
+        "uses_left",
+        "expires_ms",
+        "revoked_ms",
+    ] {
+        assert!(item.get(field).is_some(), "{field}");
+    }
+    assert_eq!(item["uses_left"], 2);
+
+    // The plan the agent asks to approve under it: its own, for the same person, untouched.
+    let plan_payload = json!({ "adapter": "digitalocean", "job": { "instance": "willowgraysen" } });
+    let plan_kind = Kind::Other("ingest_run".into());
+    let plan = approval::new(
+        "plan1".into(),
+        plan_kind.clone(),
+        "run1".into(),
+        approval::payload_digest(&plan_kind, "run1", &plan_payload),
+        json!({ "instance": "willowgraysen" }),
+        plan_payload,
+        "claude".into(),
+        Some("willow".into()),
+        t0 + 10,
+    );
+    let ok = |_: &Value| Ok(delegation_facts(&keys));
+    let check = |r: &approval::Record, g: &Grant, caller: &str| {
+        grants::delegation_refusal(r, g, caller, t0 + 20, ok)
+    };
+    assert_eq!(check(&plan, &grant, "claude"), Ok(()));
+    assert!(
+        check(&plan, &grant, "codex")
+            .unwrap_err()
+            .contains("another agent")
+    );
+    let mut other = plan.clone();
+    other.kind = Kind::Other(pigeon_ingest::archive_delete::KIND.into());
+    assert!(
+        check(&other, &grant, "claude")
+            .unwrap_err()
+            .contains("not an ingest plan")
+    );
+    other = plan.clone();
+    other.approver_id = Some("sam".into());
+    assert!(
+        check(&other, &grant, "claude")
+            .unwrap_err()
+            .contains("not for the person")
+    );
+    other = plan.clone();
+    other.caller_id = "codex".into();
+    assert!(
+        check(&other, &grant, "claude")
+            .unwrap_err()
+            .contains("another caller")
+    );
+    other = plan.clone();
+    other.payload["job"]["instance"] = json!("noisypigeon");
+    assert!(
+        check(&other, &grant, "claude")
+            .unwrap_err()
+            .contains("not the one")
+    );
+    let wider = grants::delegation_refusal(&plan, &grant, "claude", t0 + 20, |_| {
+        let mut f = delegation_facts(&keys);
+        f.dry_run = true;
+        Ok(f)
+    });
+    assert!(wider.unwrap_err().contains("does not match grant grant1"));
+    let unread = grants::delegation_refusal(&plan, &grant, "claude", t0 + 20, |_| {
+        Err("unknown field".into())
+    });
+    assert_eq!(unread, Err("unknown field".into()));
+    let mut forged = grant.clone();
+    forged.spec.tool = "data_archive_delete_apply".into();
+    assert!(
+        check(&plan, &forged, "claude")
+            .unwrap_err()
+            .contains("never delegated")
+    );
+
+    // Approving it: by the agent, under the grant, not by the person; once.
+    let mut r = plan.clone();
+    approval::delegate(&mut r, "claude", "claude", "grant1", t0 + 20).unwrap();
+    assert_eq!(r.state, State::Approved);
+    assert_eq!(r.decided_by.as_deref(), Some("claude"));
+    assert_eq!(r.decided_ms, Some(t0 + 20));
+    assert_eq!(r.delegated_by_grant.as_deref(), Some("grant1"));
+    assert_eq!(r.expires_ms, t0 + 20 + approval::USE_TTL_MS);
+    assert_eq!(
+        approval::delegate(&mut r.clone(), "claude", "claude", "grant1", t0 + 21),
+        Err(Refusal::Used("plan1".into()))
+    );
+    assert_eq!(
+        approval::delegate(&mut plan.clone(), "codex", "claude", "grant1", t0 + 21),
+        Err(Refusal::OtherCaller("plan1".into()))
+    );
+    let mut stale = plan.clone();
+    assert_eq!(
+        approval::delegate(&mut stale, "claude", "claude", "grant1", plan.expires_ms),
+        Err(Refusal::Expired("plan1".into()))
+    );
+    assert_eq!(stale.state, State::Expired);
+    let mut denied = plan.clone();
+    approval::decide(&mut denied, false, &plan.digest, "willow", t0 + 11).unwrap();
+    assert_eq!(
+        approval::delegate(&mut denied, "claude", "claude", "grant1", t0 + 12),
+        Err(Refusal::Denied("plan1".into()))
+    );
+    // It runs on approval as the person's would, and the timeline says who approved.
+    assert!(matches!(approvals::follow_up(&r), Ok(Some(f)) if f.tool == "data_ingest_start"));
+    assert_eq!(approval::runnable(&r, t0 + 21), Ok(()));
+    let item = approvals::decided_item(&r);
+    assert_eq!(item["delegated_by_grant"], "grant1");
+    assert_eq!(
+        approvals::decided_item(&denied).get("delegated_by_grant"),
+        None
+    );
+    assert_eq!(item["decided_by"], "claude");
+    let rows = pigeon_capabilities::timeline::decided_rows(std::slice::from_ref(&item), "home");
+    assert_eq!(
+        rows[0].1.links.get("grant").map(String::as_str),
+        Some("grant1")
+    );
+    assert_eq!(rows[0].1.by.as_deref(), Some("claude"));
+    let rows =
+        pigeon_capabilities::timeline::decided_rows(&[approvals::decided_item(&denied)], "home");
+    assert!(!rows[0].1.links.contains_key("grant") && rows[0].1.by.is_none());
+    let kept: approval::Record =
+        serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+    assert_eq!(
+        kept.delegated_by_grant, None,
+        "older records read as the person's"
+    );
+    assert!(
+        serde_json::to_value(&plan)
+            .unwrap()
+            .get("delegated_by_grant")
+            .is_none()
+    );
+
+    // Taking a use on the Directory's real schema: one row each time, never past the last use,
+    // never once revoked or expired.
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    for m in MIGRATIONS {
+        db.execute_batch(m).unwrap();
+    }
+    let put = |id: &str, uses: i64, expires: i64, revoked: Option<i64>| {
+        db.execute(
+            "INSERT INTO approval_grants (id, person_id, grantee_id, tool, instance, expires_ms, uses_left, revoked_ms, record) VALUES (?1, 'willow', 'claude', 'data_ingest_plan', 'willowgraysen', ?2, ?3, ?4, '{}')",
+            rusqlite::params![id, expires, uses, revoked],
+        )
+        .unwrap();
+    };
+    let take = |id: &str, at: i64| -> Vec<i64> {
+        let mut q = db.prepare(TAKE_SQL).unwrap();
+        q.query_map(rusqlite::params![id, at], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    put("g2", 2, 1_000, None);
+    assert_eq!(take("g2", 10), vec![1]);
+    assert_eq!(take("g2", 11), vec![0]);
+    assert_eq!(take("g2", 12), Vec::<i64>::new(), "used up");
+    put("g1", 1, 1_000, None);
+    assert_eq!(take("g1", 10), vec![0]);
+    assert_eq!(
+        take("g1", 11),
+        Vec::<i64>::new(),
+        "a second take of a single use"
+    );
+    put("gr", 3, 1_000, Some(5));
+    assert_eq!(take("gr", 10), Vec::<i64>::new(), "revoked");
+    put("ge", 3, 1_000, None);
+    assert_eq!(take("ge", 1_000), Vec::<i64>::new(), "expired");
+    assert_eq!(take("nope", 10), Vec::<i64>::new(), "no such grant");
+    assert_eq!(take("ge", 999), vec![2], "just before expiry");
+}

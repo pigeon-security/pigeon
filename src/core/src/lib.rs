@@ -8,6 +8,7 @@ pub mod api_calls;
 pub mod apns;
 pub mod apple;
 pub mod approval;
+pub mod approval_grant;
 pub mod artifacts;
 pub mod attribution;
 pub mod buildkite;

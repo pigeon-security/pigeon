@@ -198,6 +198,13 @@ use crate::passkeys::Passkeys;
 use crate::users::directory;
 use crate::{Call, Capability, Context, Slot, arg, to_value, unknown};
 
+// STUB (delegation Package A): Package B replaces this with the real reader of a plan's payload.
+pub fn delegation_facts(
+    _: &Value,
+) -> std::result::Result<pigeon_core::approval_grant::IngestFacts, String> {
+    Err("not yet".into())
+}
+
 /// The approval kind of a run.
 pub const KIND: &str = "ingest_run";
 /// How long a plan waits for approval: 24 hours.
