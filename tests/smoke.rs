@@ -92,6 +92,9 @@ fn blob_id(dir: &Path) -> String {
         .to_string()
 }
 
+/// Moving an instance to another linked account, and its zone move.
+#[path = "smoke/account_move.rs"]
+mod account_move;
 /// Accounts: secrets, expiry, storage, and linked Cloudflare and GitHub accounts.
 #[path = "smoke/accounts.rs"]
 mod accounts;

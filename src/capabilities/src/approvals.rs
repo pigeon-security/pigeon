@@ -1084,6 +1084,16 @@ pub fn follow_up(r: &Record) -> std::result::Result<Option<FollowUp>, String> {
             pigeon_core::history::KIND => Ok(None),
             // A privacy list change runs once the owner approves it with their passkey.
             pigeon_core::privacy::LIST_KIND => plan(pigeon_core::privacy::APPLY_TOOL),
+            // An account move and each zone-move step run by their own tool, never delegated.
+            pigeon_core::approval_grant::ACCOUNT_MOVE_KIND => {
+                if r.payload["intent"] == crate::instances::account_move::INTENT {
+                    plan(crate::instances::account_move::APPLY)
+                } else if r.payload["intent"] == crate::instances::zone_move::INTENT {
+                    plan(crate::instances::zone_move::APPLY)
+                } else {
+                    Ok(None)
+                }
+            }
             _ => Ok(None),
         },
     }

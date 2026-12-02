@@ -94,6 +94,34 @@ async fn verify_admin(account: &Account) -> Result<&str> {
     Ok(token)
 }
 
+/// Whether zone `name` is active in `account` now: absent, or added and still pending (as it
+/// is while a Registrar move waits), is `false`; anything ambiguous or in another account fails
+/// the review.
+pub(crate) async fn zone_present(account: &Account, name: &str) -> Result<bool> {
+    let token = account
+        .bearer
+        .as_deref()
+        .ok_or_else(|| bad("The linked grant is unavailable."))?;
+    let found = pigeon_core::cloudflare::call(
+        token,
+        Method::Get,
+        &format!("/zones?account.id={}&name={name}", account.id),
+        None,
+    )
+    .await?;
+    if found.as_array().is_some_and(Vec::is_empty) {
+        return Ok(false);
+    }
+    if let Some([zone]) = found.as_array().map(Vec::as_slice)
+        && zone["name"] == name
+        && zone["account"]["id"] == account.id.as_str()
+        && zone["status"] != "active"
+    {
+        return Ok(false);
+    }
+    evidence::exact_zone(&account.id, name, &found).map(|_| true)
+}
+
 async fn observe(
     cx: &Context<'_>,
     host: &str,
@@ -333,9 +361,7 @@ async fn observe_review(
         .await?
         .ok_or_else(|| bad("This account has no incumbent ownership inventory."))?;
     let incumbent = current
-        .incumbent
-        .as_ref()
-        .filter(|owner| owner.instance == instance)
+        .entry(instance)
         .ok_or_else(|| bad("This instance is not the incumbent of its linked account."))?;
     if incumbent.reviewed_at(record.version) {
         return Ok(None);
@@ -371,7 +397,16 @@ async fn observe_review(
         .as_str()
         .ok_or_else(|| bad("An existing provisioning ledger is required."))?;
     let ledger: plan::Ledger = serde_json::from_str(raw)?;
-    let provider = evidence::reinspect(&account, &record, &ledger, &incumbent.zones).await?;
+    // A moved resident's zones that have not arrived yet are left out of the evidence, and
+    // stay arriving (docs/plans/instance-account-move.md).
+    let mut observed_record = record.clone();
+    for name in &incumbent.arriving {
+        if !zone_present(&account, name).await? {
+            observed_record.zones.retain(|zone| zone != name);
+        }
+    }
+    let provider =
+        evidence::reinspect(&account, &observed_record, &ledger, &incumbent.zones).await?;
     if data_ingest_runtime::configured(&record).is_some() {
         current
             .observe_container_apps(&record, &ledger, token)
@@ -531,8 +566,8 @@ impl Group {
         }
         group.check_incumbent_record(record)?;
         let incumbent = group
-            .incumbent
-            .as_ref()
+            .entry(&record.id)
+            .cloned()
             .ok_or("Missing incumbent ownership.")?;
         if incumbent.record_version > record.version || incumbent.reviewed_at(record.version) {
             return Err("This record was already reviewed.".into());
@@ -645,8 +680,7 @@ impl Group {
             }
         }
         let incumbent = group
-            .incumbent
-            .as_mut()
+            .entry_mut(&record.id)
             .ok_or("Missing incumbent ownership.")?;
         incumbent.record_version = record.version;
         incumbent.publisher_mint = super::super::data_mint::mints(record);
@@ -655,6 +689,10 @@ impl Group {
             .iter()
             .map(|zone| zone.name.clone())
             .collect();
+        // A moved resident's zone stays arriving until it is active here; only zones that were
+        // arriving can stay so.
+        let arrived = incumbent.zone_names.clone();
+        incumbent.arriving.retain(|name| !arrived.contains(name));
         incumbent.zones = zones;
         incumbent.review = Some(stamp);
         group.advance()?;

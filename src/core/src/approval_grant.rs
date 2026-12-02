@@ -46,10 +46,22 @@ pub const NEVER: &[&str] = &[
     "privacy_exempt_",
     "privacy_terms_",
     "privacy_lists_apply",
+    // Moving an instance to another Cloudflare account and each provider write of its zone
+    // move (docs/plans/instance-account-move.md).
+    "instance_account_move_",
+    "zone_move_",
 ];
+/// The approval kind of moving an instance between linked Cloudflare accounts, and of each
+/// provider write of its zone move (docs/plans/instance-account-move.md): approved only by the
+/// owner's own passkey, never under a grant.
+pub const ACCOUNT_MOVE_KIND: &str = "account_move";
 /// Approval kinds no grant ever approves, whatever its tool: checked on the target itself, so
 /// a grant that names an allowed tool still cannot approve one of these.
-pub const NEVER_KINDS: &[&str] = &[crate::history::KIND, crate::privacy::LIST_KIND];
+pub const NEVER_KINDS: &[&str] = &[
+    crate::history::KIND,
+    crate::privacy::LIST_KIND,
+    ACCOUNT_MOVE_KIND,
+];
 
 /// Whether an approval of `kind` is one that is never delegated.
 pub fn never_kind(kind: &str) -> bool {

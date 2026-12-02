@@ -410,8 +410,33 @@ pub async fn plan(
     }))
 }
 
-fn key(approval: &str) -> String {
+/// The Directory key of a completed stage's receipt.
+pub fn stage_key(approval: &str) -> String {
     format!("sites-account-stage:{approval}")
+}
+
+fn key(approval: &str) -> String {
+    stage_key(approval)
+}
+
+/// What an instance account move needs from a completed stage receipt
+/// (docs/plans/instance-account-move.md): who was staged where, and the verified live release.
+/// Pure: the Directory reads it from the same receipt.
+pub fn stage_facts(raw: &str) -> std::result::Result<super::account_move::StageFacts, String> {
+    let staged: Staged = serde_json::from_str(raw)
+        .map_err(|_| "The stage receipt is missing or unreadable.".to_string())?;
+    let review = staged.review;
+    Ok(super::account_move::StageFacts {
+        source: review.source.instance,
+        source_account: review.source.account,
+        destination: review.destination.instance,
+        destination_account: review.destination.account,
+        worker: review.request.worker,
+        bucket: review.request.bucket,
+        site: review.site,
+        live_release: review.snapshot.live_release,
+        receipt_digest: pigeon_core::oauth::hash(raw),
+    })
 }
 
 #[derive(Deserialize, Serialize)]

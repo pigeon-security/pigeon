@@ -15,6 +15,7 @@ use crate::users::directory;
 
 pub(crate) mod conversion;
 pub mod evidence;
+mod moving;
 pub(crate) mod secret_write;
 
 pub const ADMIT: &str = "shared-sites-admit";
@@ -285,6 +286,11 @@ pub fn secret_resources(record: &Instance) -> Vec<Resource> {
     }
 }
 
+/// Whether `record` keeps keys in its linked account's Secrets Store.
+pub fn needs_secrets(record: &Instance) -> bool {
+    !linked_secret_resources(record).is_empty()
+}
+
 fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     let mut out = Vec::new();
     if !crate::data_store::enabled(record) {
@@ -457,6 +463,11 @@ pub struct Incumbent {
     /// Retained zone names, so a tenant cannot reserve mail in them even on a no-op plan.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub zone_names: BTreeSet<String>,
+    /// A moved resident's zones not yet active in this account
+    /// (docs/plans/instance-account-move.md): their names stay reserved, and a re-review is due
+    /// until each has arrived.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub arriving: BTreeSet<String>,
 }
 
 impl Incumbent {
@@ -466,7 +477,20 @@ impl Incumbent {
         self.review.is_some()
             && self.record_version == version
             && (self.zones.is_empty() || !self.zone_names.is_empty())
+            && self.arriving.is_empty()
     }
+}
+
+/// An instance moved out of this account to another (docs/plans/instance-account-move.md). Its
+/// claims stay where they are, and its implied names and zone names stay reserved here, until a
+/// separate cleanup approval removes what it left behind.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Departed {
+    pub owner: Incumbent,
+    /// The account it moved to.
+    pub account: String,
+    pub moved_ms: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -479,6 +503,14 @@ pub struct Group {
     pub active: Option<Active>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incumbent: Option<Incumbent>,
+    /// Dedicated-style instances moved in from another account, each kept with an incumbent's
+    /// footprint and maintenance rules beside the account's own incumbent
+    /// (docs/plans/instance-account-move.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residents: Vec<Incumbent>,
+    /// Instances moved out of this account, whose names stay reserved until cleanup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub departed: Vec<Departed>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -584,7 +616,39 @@ impl Group {
             claims: Vec::new(),
             active: None,
             incumbent: None,
+            residents: Vec::new(),
+            departed: Vec::new(),
         }
+    }
+
+    /// The incumbent-style footprint of `instance`: the account's incumbent, or a resident moved
+    /// in from another account.
+    pub fn entry(&self, instance: &str) -> Option<&Incumbent> {
+        self.incumbent
+            .iter()
+            .chain(&self.residents)
+            .find(|owner| owner.instance == instance)
+    }
+
+    pub(crate) fn entry_mut(&mut self, instance: &str) -> Option<&mut Incumbent> {
+        self.incumbent
+            .iter_mut()
+            .chain(self.residents.iter_mut())
+            .find(|owner| owner.instance == instance)
+    }
+
+    /// Every footprint whose zones and implied names stay reserved from tenants: the incumbent,
+    /// the residents, and the instances that moved away.
+    pub fn reserved(&self) -> impl Iterator<Item = &Incumbent> {
+        self.incumbent
+            .iter()
+            .chain(&self.residents)
+            .chain(self.departed.iter().map(|gone| &gone.owner))
+    }
+
+    /// Whether `zone_id` is one of an incumbent-style footprint's reviewed zones.
+    fn reserved_zone(&self, zone_id: &str) -> bool {
+        self.reserved().any(|owner| owner.zones.contains(zone_id))
     }
 
     /// Capture the destination's existing ledger without adopting any new resources.
@@ -723,14 +787,14 @@ impl Group {
                 .chain(&ledger.email_zones)
                 .cloned()
                 .collect(),
+            arriving: BTreeSet::new(),
         });
         Ok(group)
     }
 
+    /// Whether `instance` keeps an incumbent's footprint here: the incumbent, or a resident.
     pub fn is_incumbent(&self, instance: &str) -> bool {
-        self.incumbent
-            .as_ref()
-            .is_some_and(|incumbent| incumbent.instance == instance)
+        self.entry(instance).is_some()
     }
 
     /// Check a normal incumbent edit while preserving the account and conversion identity.
@@ -776,9 +840,8 @@ impl Group {
     }
 
     pub fn is_adopted(&self, instance: &str) -> bool {
-        self.incumbent
-            .as_ref()
-            .is_some_and(|owner| owner.instance == instance && owner.adoption.is_some())
+        self.entry(instance)
+            .is_some_and(|owner| owner.adoption.is_some())
     }
 
     pub fn accepts_incumbent_sibling(&self, record: &Instance) -> bool {
@@ -876,23 +939,22 @@ impl Group {
     /// minted publisher's slots and its applied ingest Container application. A tenant's names
     /// never overlap them.
     fn implied(&self) -> Vec<Claim> {
-        let Some(incumbent) = &self.incumbent else {
-            return Vec::new();
-        };
-        let claim = |kind, id: &str| Claim {
-            resource: Resource::new(kind, id),
-            owner: incumbent.instance.clone(),
-            provider_id: None,
-        };
         let mut out = Vec::new();
-        if incumbent.publisher_mint {
-            out.push(claim(
-                Kind::SecretPrefix,
-                &super::data_publisher::slot_prefix(&incumbent.instance),
-            ));
-        }
-        if let Some(runtime) = &incumbent.runtime {
-            out.push(claim(Kind::ContainerApp, &runtime.application));
+        for incumbent in self.reserved() {
+            let claim = |kind, id: &str| Claim {
+                resource: Resource::new(kind, id),
+                owner: incumbent.instance.clone(),
+                provider_id: None,
+            };
+            if incumbent.publisher_mint {
+                out.push(claim(
+                    Kind::SecretPrefix,
+                    &super::data_publisher::slot_prefix(&incumbent.instance),
+                ));
+            }
+            if let Some(runtime) = &incumbent.runtime {
+                out.push(claim(Kind::ContainerApp, &runtime.application));
+            }
         }
         out
     }
@@ -921,11 +983,7 @@ impl Group {
         {
             return false;
         }
-        if let Some(owner) = self
-            .incumbent
-            .as_ref()
-            .filter(|owner| owner.instance == record.id)
-        {
+        if let Some(owner) = self.entry(&record.id) {
             return !record.shared_sites
                 && owner.record_version == record.version
                 && (owner.review.is_none()
@@ -942,9 +1000,8 @@ impl Group {
     }
 
     pub fn incumbent_needs_store(&self, record: &Instance) -> bool {
-        self.incumbent
-            .as_ref()
-            .is_some_and(|owner| owner.instance == record.id && owner.review.is_some())
+        self.entry(&record.id)
+            .is_some_and(|owner| owner.review.is_some())
             && !linked_secret_resources(record).is_empty()
     }
 
@@ -1022,7 +1079,7 @@ impl Group {
                         domain == &config.domain && worker == &store && owns(Kind::Worker, worker)
                             && super::data_plan::mail_zone(domain, &record.zones) == Some(zone)
                             && domain != zone && cloudflare_id(zone_id)
-                            && !self.incumbent.as_ref().is_some_and(|i| i.zones.contains(zone_id))
+                            && !self.reserved_zone(zone_id)
                             && config.addresses.iter().any(|a| address == &format!("{}@{domain}", a.local))
                     }
                     Step::AddDestination { email } => config.destinations().contains(email),
@@ -1116,11 +1173,7 @@ impl Group {
     }
 
     fn proof(&self, record: &Instance) -> std::result::Result<Proof, String> {
-        if let Some(incumbent) = self
-            .incumbent
-            .as_ref()
-            .filter(|incumbent| incumbent.instance == record.id)
-        {
+        if let Some(incumbent) = self.entry(&record.id) {
             if record.version != incumbent.record_version {
                 return Err("This incumbent record needs re-review. Open Cloudflare link → Review incumbent changes.".into());
             }
@@ -1172,9 +1225,9 @@ impl Group {
         if self.active.is_some() {
             return Err("A shared Sites apply is already active in this account.".into());
         }
-        if let Some(host) = crate::email::domain(record)
-            && let Some(incumbent) = &self.incumbent
-        {
+        let host = crate::email::domain(record);
+        for incumbent in self.reserved().filter(|_| host.is_some()) {
+            let host = host.as_deref().unwrap_or_default();
             if !incumbent.zones.is_empty() && incumbent.zone_names.is_empty() {
                 return Err(
                     "The incumbent's retained zone names are not recorded yet. Re-review the \
@@ -1186,6 +1239,7 @@ impl Group {
             if incumbent
                 .zone_names
                 .iter()
+                .chain(&incumbent.arriving)
                 .any(|zone| host == *zone || host.ends_with(&format!(".{zone}")))
             {
                 return Err(format!(
@@ -1215,11 +1269,7 @@ impl Group {
     pub fn prepare(&self, record: &Instance, steps: &[Step]) -> std::result::Result<Proof, String> {
         let proof = self.proof(record)?;
         for step in steps.iter().filter(|step| step.changes()) {
-            if let Some(incumbent) = self
-                .incumbent
-                .as_ref()
-                .filter(|owner| owner.instance == record.id)
-            {
+            if let Some(incumbent) = self.entry(&record.id) {
                 if let Step::CreateJobsAuditBucket { name } = step {
                     self.permit_incumbent_jobs(record, &proof, name)?;
                     continue;
@@ -1246,10 +1296,7 @@ impl Group {
                 }
             } else {
                 if let Step::AttachDomain { zone_id, .. } = step
-                    && self
-                        .incumbent
-                        .as_ref()
-                        .is_some_and(|owner| owner.zones.contains(zone_id))
+                    && self.reserved_zone(zone_id)
                 {
                     return Err("This Cloudflare zone is reserved to the incumbent.".into());
                 }
@@ -1334,10 +1381,7 @@ impl Group {
         seen: &Observed,
         domains: &[(String, Option<String>)],
     ) -> std::result::Result<(), String> {
-        let incumbent = self
-            .incumbent
-            .as_ref()
-            .filter(|owner| owner.instance == record.id);
+        let incumbent = self.entry(&record.id);
         let reviewed = incumbent.filter(|owner| owner.review.is_some());
         if let Some(owner) = reviewed {
             for domain in &seen.domains {
@@ -1449,9 +1493,7 @@ impl Group {
         namespace: Option<&str>,
     ) -> std::result::Result<(), String> {
         let adopted = self
-            .incumbent
-            .as_ref()
-            .filter(|owner| owner.instance == record.id)
+            .entry(&record.id)
             .and_then(|owner| owner.runtime.as_ref());
         let Some(app) = ingest_app(record) else {
             return Ok(());
@@ -1531,11 +1573,7 @@ impl Group {
         reservation: &str,
         worker: &str,
     ) -> Result<()> {
-        let Some(owner) = self
-            .incumbent
-            .as_ref()
-            .filter(|owner| owner.instance == record.id)
-        else {
+        let Some(owner) = self.entry(&record.id) else {
             return Err(bad(
                 "The incumbent disappeared from the shared account inventory.",
             ));
@@ -2005,6 +2043,34 @@ fn permit_incumbent_step(
                     .strip_prefix(&super::data_publisher::slot_prefix(&record.id))
                     .is_some_and(|suffix| lowercase_hex(suffix, 24))
         }
+        // Its mail, only in its own reviewed zones: Email Routing, the catch-all and literal
+        // rules to its own mail Worker, stale records of an old provider, and the forward
+        // destinations its record names (docs/plans/instance-account-move.md).
+        Step::EnableEmailRouting { zone, zone_id, .. } if owner.review.is_some() => {
+            owner.zones.contains(zone_id) && owner.zone_names.contains(zone)
+        }
+        Step::SetCatchAll {
+            zone,
+            zone_id,
+            worker,
+        }
+        | Step::CreateEmailRule {
+            zone,
+            zone_id,
+            worker,
+            ..
+        } if owner.review.is_some() => {
+            owner.zones.contains(zone_id)
+                && owner.zone_names.contains(zone)
+                && owns(Kind::Worker, worker)
+                && crate::data_store::worker(record).as_deref() == Some(worker.as_str())
+        }
+        Step::RemoveStaleDns { zone_id, .. } if owner.review.is_some() => {
+            owner.zones.contains(zone_id)
+        }
+        Step::AddDestination { email } if owner.review.is_some() => {
+            crate::email::config(record).is_some_and(|config| config.destinations().contains(email))
+        }
         _ => false,
     };
     allowed.then_some(()).ok_or_else(|| {
@@ -2116,9 +2182,8 @@ impl Group {
 
     pub fn legacy_incumbent_jobs_bucket(&self, record: &Instance, bucket: &str) -> bool {
         let resource = Resource::new(Kind::Bucket, bucket);
-        self.incumbent
-            .as_ref()
-            .is_some_and(|owner| owner.instance == record.id && owner.resources.contains(&resource))
+        self.entry(&record.id)
+            .is_some_and(|owner| owner.resources.contains(&resource))
             && self
                 .owner(&resource)
                 .is_some_and(|claim| claim.owner == record.id)
@@ -2130,13 +2195,13 @@ impl Group {
         ledger: &Ledger,
         bucket: &str,
     ) -> bool {
-        self.incumbent.as_ref().is_some_and(|owner| {
-            owner.instance == record.id && owner.record_version == record.version
-        }) && (self.legacy_incumbent_jobs_bucket(record, bucket)
-            || (ledger.jobs_audit_buckets.iter().any(|name| name == bucket)
-                && self
-                    .owner(&Resource::new(Kind::Bucket, bucket))
-                    .is_some_and(|claim| claim.owner == record.id)))
+        self.entry(&record.id)
+            .is_some_and(|owner| owner.record_version == record.version)
+            && (self.legacy_incumbent_jobs_bucket(record, bucket)
+                || (ledger.jobs_audit_buckets.iter().any(|name| name == bucket)
+                    && self
+                        .owner(&Resource::new(Kind::Bucket, bucket))
+                        .is_some_and(|claim| claim.owner == record.id)))
     }
 
     fn permit_incumbent_jobs(

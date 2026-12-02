@@ -39,10 +39,12 @@ source release pointer stay active. If a stage is interrupted, its reserved
 names require reconciliation before reuse. Cloudflare administrators should
 avoid concurrent dashboard changes to the reserved names.
 
-Zone transfers, DNS changes, production routing, promotion, OAuth link
-reassignment, and source resource cleanup require subsequent decisions.
-Before moving a zone, review any mail routing, MX, or forwarding that
-currently uses it. The blog stage carries release assets and history.
+Moving the instance itself (its record and OAuth link), its zone, DNS, mail
+and Data store into the destination is described in
+[Instance account move](instance-account-move.md): it adopts a completed
+stage, and each step needs the owner's passkey. Source resource cleanup still
+requires a subsequent decision. The blog stage carries release assets and
+history.
 
 ## Keeping an incumbent in place
 

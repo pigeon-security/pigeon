@@ -24,6 +24,7 @@ use worker::{DurableObject, Env, Error, Request, Response, Result, State, durabl
 
 use crate::{Call, Capability, Context, arg, to_value, unknown};
 
+mod account_move;
 mod sites_conversion;
 mod sites_migration;
 mod tenancy_secrets;
@@ -2175,6 +2176,9 @@ impl Directory {
                 json!(true)
             }
             "cf.tenancy.reserve_stage" => self.reserve_sites_stage(a, t)?,
+            crate::instances::account_move::OP => self.move_instance(a, t)?,
+            "cf.tenancy.resident_write" => self.begin_resident_write(a, t)?,
+            "ledger.zone_move_record" => self.zone_move_record(a, t)?,
             "cf.tenancy.secret.begin" => self.begin_tenancy_secret(a, t)?,
             "cf.tenancy.secret.record" => self.record_tenancy_secret(a, t)?,
             "cf.tenancy.jobs_audit" => {

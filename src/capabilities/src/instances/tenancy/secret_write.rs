@@ -12,9 +12,8 @@ use super::{
 
 impl Group {
     pub(crate) fn checks_incumbent_secrets(&self, record: &Instance) -> bool {
-        self.incumbent
-            .as_ref()
-            .is_some_and(|owner| owner.instance == record.id && owner.review.is_some())
+        self.entry(&record.id)
+            .is_some_and(|owner| owner.review.is_some())
     }
 
     pub(crate) fn has_secret_identity(
@@ -55,11 +54,10 @@ impl Group {
             && self
                 .owner(&Resource::new(Kind::Secret, slot))
                 .is_none_or(|claim| claim.owner == record.id && claim.provider_id.is_none())
-            && self.incumbent.as_ref().is_some_and(|owner| {
-                owner.instance == record.id
-                    && owner
-                        .resources
-                        .contains(&Resource::new(Kind::Worker, worker))
+            && self.entry(&record.id).is_some_and(|owner| {
+                owner
+                    .resources
+                    .contains(&Resource::new(Kind::Worker, worker))
             })
             && settings
                 .and_then(|value| value["bindings"].as_array())

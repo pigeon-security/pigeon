@@ -313,8 +313,7 @@ async fn linked_details(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let incumbent = if let Some(account) = account_id {
         crate::instances::tenancy::group(cx.env, account)
             .await?
-            .and_then(|group| group.incumbent)
-            .filter(|owner| owner.instance == id)
+            .and_then(|group| group.entry(id).cloned())
             .map(|owner| {
                 json!({
                     "pending": owner.record_version != record.version || owner.review.is_none()

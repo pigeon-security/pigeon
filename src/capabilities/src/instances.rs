@@ -6,6 +6,7 @@
 //! person named. The console's Instances tab shows every instance and edits one; over MCP they
 //! can only be listed.
 
+pub mod account_move;
 pub mod data_apply;
 pub mod data_ingest_runtime;
 pub mod data_mint;
@@ -28,6 +29,7 @@ pub mod sites_migration;
 pub mod sites_migration_release;
 pub mod tenancy;
 pub mod tools;
+pub mod zone_move;
 
 use pigeon_core::mcp::Tool;
 
@@ -957,8 +959,8 @@ impl Instances {
         }
         let reviewed_incumbent = group
             .as_ref()
-            .and_then(|group| group.incumbent.as_ref())
-            .is_some_and(|owner| owner.instance == id && owner.review.is_some());
+            .and_then(|group| group.entry(id))
+            .is_some_and(|owner| owner.review.is_some());
         let (mut seen, domain_ids) = observe(&account, &instance, reviewed_incumbent).await?;
         for mount in site_mount::configured(&instance) {
             let key = site_mount::applied_key(&mount.hostname, &mount.segment);
@@ -2298,6 +2300,43 @@ impl Capability for Instances {
                 }),
             },
             Tool {
+                name: account_move::PLAN,
+                description: "Preview moving an instance's record and link to another linked Cloudflare account the owner controls, beside that account's incumbent, adopting a completed Sites stage there. Names what stays in the source for a later cleanup. Set propose only to request the owner's passkey.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "instance": {"type":"string", "description": "The instance to move."},
+                        "destination": {"type":"string", "description": "The incumbent instance of the destination account."},
+                        "stage": {"type":"string", "description": "The applied site_migration_stage approval."},
+                        "propose": {"type":"boolean"}
+                    },
+                    "required": ["instance","destination","stage"]
+                }),
+            },
+            Tool {
+                name: account_move::APPLY,
+                description: "Apply a passkey-approved instance account move once. The source account's resources stay in place.",
+                input_schema: json!({"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}),
+            },
+            Tool {
+                name: zone_move::PLAN,
+                description: "For a moved instance: snapshot its zone in the source account (DNS, settings, rulesets, Email Routing, destinations) and answer the ordered zone-move checklist with live status. Name step `copy` or `recreate` to preview that write; set propose to request the owner's passkey for it.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "instance": {"type":"string"},
+                        "step": {"type":"string", "enum": [zone_move::COPY, zone_move::RECREATE]},
+                        "propose": {"type":"boolean"}
+                    },
+                    "required": ["instance"]
+                }),
+            },
+            Tool {
+                name: zone_move::APPLY,
+                description: "Apply one passkey-approved zone-move step once: copy the Data store into the destination and verify it, or recreate the snapshot's DNS records there. Never overwrites.",
+                input_schema: json!({"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}),
+            },
+            Tool {
                 name: sites_migration::APPLY,
                 description: "Apply a passkey-approved Sites account stage once. Source and traffic stay in place.",
                 input_schema: json!({"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}),
@@ -2513,6 +2552,10 @@ impl Capability for Instances {
                 sites_migration::VERIFY => {
                     sites_migration::verify(cx, &self.passkeys.host, args).await
                 }
+                account_move::PLAN => account_move::plan(cx, &self.passkeys.host, args).await,
+                account_move::APPLY => account_move::apply(cx, &self.passkeys.host, args).await,
+                zone_move::PLAN => zone_move::plan(cx, &self.passkeys.host, args).await,
+                zone_move::APPLY => zone_move::apply(cx, &self.passkeys.host, args).await,
                 tenancy::conversion::TOOL => {
                     tenancy::conversion::status(cx, &self.passkeys.host, arg(args, "instance")?)
                         .await

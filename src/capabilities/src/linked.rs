@@ -474,7 +474,7 @@ pub async fn link(env: &Env, instance: &str) -> Result<Option<Link>> {
 
 async fn replace_saved_link(
     env: &Env,
-    instance: &str,
+    at: &str,
     prior: &str,
     next: &str,
     ttl_ms: i64,
@@ -482,7 +482,7 @@ async fn replace_saved_link(
     let changed = directory(
         env,
         "setting.replace",
-        json!({ "key": key(instance), "previous": prior, "value": next, "ttl_ms": ttl_ms }),
+        json!({ "key": at, "previous": prior, "value": next, "ttl_ms": ttl_ms }),
     )
     .await?;
     if changed != true {
@@ -899,8 +899,33 @@ async fn account_for_checked(
     instance: &str,
     account: Option<&str>,
 ) -> Result<Account> {
-    let prior = saved_link(env, instance)
+    account_for_key(env, host, instance, &key(instance), account).await
+}
+
+/// A moved instance's source account, through the link the move kept for it
+/// (docs/plans/instance-account-move.md): only for reading the source zone and copying its
+/// data during the zone move, and for the later cleanup.
+pub(crate) async fn moved_source_account(
+    env: &Env,
+    host: &str,
+    instance: &str,
+    account: &str,
+) -> Result<Account> {
+    let at = crate::instances::account_move::source_link_key(instance);
+    account_for_key(env, host, instance, &at, Some(account)).await
+}
+
+/// The link kept at `at` (sealed for `instance`) as an account, refreshed and kept back there.
+async fn account_for_key(
+    env: &Env,
+    host: &str,
+    instance: &str,
+    at: &str,
+    account: Option<&str>,
+) -> Result<Account> {
+    let prior = setting(env, at)
         .await?
+        .filter(|text| !text.is_empty())
         .ok_or_else(|| bad(&format!("instance {instance} is not linked")))?;
     let mut l: Link = serde_json::from_str(&prior)?;
     if account.is_some_and(|id| id != l.account_id) {
@@ -925,13 +950,11 @@ async fn account_for_checked(
                 l.expires_at_ms = tokens.expires_at_ms;
                 l.refreshed_ms = Some(now_ms() as i64);
                 l.failed = None;
-                replace_saved_link(env, instance, &prior, &serde_json::to_string(&l)?, KEPT_MS)
-                    .await?;
+                replace_saved_link(env, at, &prior, &serde_json::to_string(&l)?, KEPT_MS).await?;
             }
             Err(e) => {
                 l.failed = Some(e.to_string());
-                replace_saved_link(env, instance, &prior, &serde_json::to_string(&l)?, KEPT_MS)
-                    .await?;
+                replace_saved_link(env, at, &prior, &serde_json::to_string(&l)?, KEPT_MS).await?;
                 return Err(bad(&format!(
                     "the link to {instance} could not refresh: link it again ({e})"
                 )));
