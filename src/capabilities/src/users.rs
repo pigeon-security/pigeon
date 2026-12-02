@@ -1005,6 +1005,18 @@ impl Directory {
         {
             return refused(why);
         }
+        // The person must still own the instance (or be an admin) when the grant is used: a
+        // grant does not outlive the role that made it.
+        let still_owner = self.admins()?.contains(&g.person_id)
+            || self
+                .owners(crate::membership::key(&g.spec.instance))?
+                .contains(&g.person_id);
+        if !still_owner {
+            return refused(format!(
+                "grant {} was made by someone who no longer owns {}",
+                g.id, g.spec.instance
+            ));
+        }
         if let Err(why) = approval::delegate(&mut r, caller_id, &g.grantee_id, &g.id, t) {
             // A refusal may still have changed the record, such as expiring it.
             self.approval_put(&r)?;

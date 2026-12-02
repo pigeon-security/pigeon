@@ -8573,3 +8573,60 @@ fn ingest_digitalocean_delegation_facts() {
         p.as_object_mut().unwrap().remove("destination");
     }));
 }
+
+/// End to end (docs/plans/approval-delegation.md): tonight's real DigitalOcean plan, read by the
+/// ingest side's `delegation_facts`, matches a grant the person approved for exactly its values
+/// and $1.50; the same plan with one key changed does not, nor one with a larger live cap.
+#[test]
+fn ingest_digitalocean_delegation_grant_matches_tonights_plan() {
+    use pigeon_capabilities::ingest::delegation_facts;
+    use pigeon_core::approval_grant::{self as ag, IngestConstraints, Spec};
+    let plan = delegable_plan();
+    let keys: Vec<String> = (0..14)
+        .map(|n| format!("vault/q3/part-{n:02}.zip"))
+        .collect();
+    let constraints = IngestConstraints {
+        connection: "do-pvault-q3p1zt-b2-import".into(),
+        keys: ag::normalize_keys(&keys),
+        dry_run: false,
+        keep_archives: false,
+        reopen_kept_archives: Some("all".into()),
+        max_live_bytes: 752_000_000_000,
+        max_usd: 1.50,
+        max_minutes: Some(652),
+        allow_continuation: false,
+        archive_inflated_gib: Some(96),
+        archive_member_gib: Some(64),
+        skip_over: Some(16_777_216),
+        scratch_gib: Some(256),
+    };
+    // The grant the agent would propose for it is one the person may approve.
+    let now = 1_796_000_000_000i64;
+    let spec = Spec {
+        tool: "data_ingest_plan".into(),
+        instance: "willowgraysen".into(),
+        grantee_id: "svc-agent".into(),
+        constraints: constraints.clone(),
+        expires_ms: now + 12 * 3_600_000,
+        uses: 1,
+    };
+    assert_eq!(ag::validate_spec(&spec, now), Ok(()));
+
+    let facts = delegation_facts(&plan).unwrap();
+    assert_eq!(ag::matches(&constraints, "willowgraysen", &facts), Ok(()));
+    // Not on another instance.
+    assert!(ag::matches(&constraints, "other", &facts).is_err());
+
+    // One key changed: refused, by the keys.
+    let mut changed = plan.clone();
+    changed["job"]["keys"][3] = "vault/q3/part-99.zip".into();
+    let facts = delegation_facts(&changed).unwrap();
+    let why = ag::matches(&constraints, "willowgraysen", &facts).unwrap_err();
+    assert!(why.contains("keys"), "{why}");
+
+    // A larger live cap: refused.
+    let mut bigger = plan.clone();
+    bigger["max_live_bytes"] = 752_000_000_001u64.into();
+    let facts = delegation_facts(&bigger).unwrap();
+    assert!(ag::matches(&constraints, "willowgraysen", &facts).is_err());
+}
