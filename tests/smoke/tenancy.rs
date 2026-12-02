@@ -1229,6 +1229,87 @@ fn core_tenant_mail_permits_only_the_declared_literal_rule() {
     }
 }
 
+#[test]
+fn incumbent_review_without_zone_names_is_due_again_and_then_guards_tenant_mail() {
+    use pigeon_capabilities::instances::tenancy::{Group, IncumbentReview, evidence::Evidence};
+
+    let account = "a".repeat(32);
+    let noisy = tenant(
+        "noisy",
+        &account,
+        "noisy-app",
+        "noisy-files",
+        "noisy.shared.example",
+    );
+    let ledger = Ledger {
+        workers: vec![("noisy-app".into(), "current".into())],
+        buckets: vec!["noisy-files".into()],
+        domains: vec!["noisy.shared.example".into()],
+        ..Ledger::default()
+    };
+    let stamp = IncumbentReview {
+        linked_ms: 17,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 18,
+    };
+    // A review stored at the current record version before zone names were recorded.
+    let mut group = Group::with_incumbent(&noisy, &ledger, None).unwrap();
+    {
+        let owner = group.incumbent.as_mut().unwrap();
+        owner.review = Some(stamp.clone());
+        owner.zones = ["owned-zone".to_string()].into();
+        owner.zone_names.clear();
+        assert!(!owner.reviewed_at(noisy.version));
+    }
+    group.admit("dawnajones", group.revision).unwrap();
+    let dawn = mail_tenant("dawnajones", MAIL_DOMAIN);
+    assert!(
+        group
+            .prepare(&dawn, &[])
+            .unwrap_err()
+            .contains("zone names are not recorded")
+    );
+
+    // The re-review at the same record version records the names.
+    let evidence: Evidence = serde_json::from_value(json!({
+        "workers":[], "buckets":[],
+        "domains":[{"hostname":"noisy.shared.example","provider_id":"owned-domain","zone_id":"owned-zone"}],
+        "zones":[{
+            "name":"shared.example", "zone_id":"owned-zone", "worker_routes_digest":"routes",
+            "email_routing_enabled":false, "email_routing_digest":"mail", "email_mx_digest":null,
+        }],
+        "databases":[], "queues":[], "email_destinations_digest":null
+    }))
+    .unwrap();
+    let fresh = group
+        .clone()
+        .rereview(&noisy, &evidence, group.revision, stamp.clone())
+        .unwrap();
+    let owner = fresh.incumbent.as_ref().unwrap();
+    assert_eq!(owner.record_version, noisy.version);
+    assert!(owner.zone_names.contains("shared.example"));
+    assert!(owner.reviewed_at(noisy.version));
+    assert!(
+        fresh
+            .clone()
+            .rereview(&noisy, &evidence, fresh.revision, stamp)
+            .unwrap_err()
+            .contains("already reviewed")
+    );
+
+    // A tenant mail hostname outside the incumbent's zones plans; one inside is still refused.
+    fresh.prepare(&dawn, &[]).unwrap();
+    let mut inside = mail_tenant("dawnajones", "dawnajones.shared.example");
+    inside.zones = vec!["shared.example".into()];
+    assert!(
+        fresh
+            .prepare(&inside, &[])
+            .unwrap_err()
+            .contains("reserved to noisy")
+    );
+}
+
 /// A shared account tenant with Jobs and DigitalOcean ingest (docs/plans/shared-tenant-ingest.md):
 /// the Data store in its own Worker, a minted multipart publisher, one Spaces connection staged
 /// in the account's Secrets Store, and DigitalOcean compute, all in `team`.

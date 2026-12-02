@@ -337,7 +337,7 @@ async fn observe_review(
         .as_ref()
         .filter(|owner| owner.instance == instance)
         .ok_or_else(|| bad("This instance is not the incumbent of its linked account."))?;
-    if incumbent.review.is_some() && incumbent.record_version == record.version {
+    if incumbent.reviewed_at(record.version) {
         return Ok(None);
     }
     if current.active.is_some() {
@@ -534,9 +534,7 @@ impl Group {
             .incumbent
             .as_ref()
             .ok_or("Missing incumbent ownership.")?;
-        if incumbent.record_version > record.version
-            || incumbent.review.is_some() && incumbent.record_version == record.version
-        {
+        if incumbent.record_version > record.version || incumbent.reviewed_at(record.version) {
             return Err("This record was already reviewed.".into());
         }
         let observed = provider

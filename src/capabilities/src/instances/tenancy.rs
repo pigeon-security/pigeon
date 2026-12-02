@@ -423,6 +423,16 @@ pub struct Incumbent {
     pub zone_names: BTreeSet<String>,
 }
 
+impl Incumbent {
+    /// Whether the review covers `version` completely. A review stored before retained zone
+    /// names were recorded (zone IDs without names) is due again, so a re-review can fill them.
+    pub fn reviewed_at(&self, version: u64) -> bool {
+        self.review.is_some()
+            && self.record_version == version
+            && (self.zones.is_empty() || !self.zone_names.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
@@ -1114,7 +1124,9 @@ impl Group {
         {
             if !incumbent.zones.is_empty() && incumbent.zone_names.is_empty() {
                 return Err(
-                    "Review the incumbent's retained zones before reserving a mail hostname."
+                    "The incumbent's retained zone names are not recorded yet. Re-review the \
+                     incumbent (shared_sites_incumbent_review, or Cloudflare link → Review \
+                     incumbent changes) so they are, then plan again."
                         .into(),
                 );
             }
