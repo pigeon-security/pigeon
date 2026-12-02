@@ -1,7 +1,7 @@
 # iOS app redesign: the console on an iPhone
 
-Status: **phase 1 (foundation) built** on `claude/ios-redesign-foundation`; phases 2 to 4 next.
-Every area shows a placeholder until its screen is ported.
+Status: historical design. [The iOS timeline app](ios-timeline-app.md) replaces the area tabs
+with Timeline and Activity. Kept area screens open from Settings.
 
 Design: the approved iPhone mock-up (claude.ai artifact `Hg18r3EZA7VVurnF23s5Jt`, "pigeon iPhone
 mock-ups", batches 1 to 7; its Spec batch holds the decisions, the SwiftUI mapping, the ops per

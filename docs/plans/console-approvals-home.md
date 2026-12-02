@@ -1,7 +1,8 @@
 # Every console change is an approval card on Home
 
 Status: **built** (2026-12-01), phases 0 to 5 on `claude/approvals-home`, landed as one unit.
-Phase 6 (iOS) is out of scope for now: the bearer write routes stay for the current app.
+The app now supports cards. The [iOS timeline plan](ios-timeline-app.md) tracks the remaining
+phase 6 step: retire the old bearer write routes after testers have updated.
 
 Design: the mock-ups made in a session, "Approvals on Home"
 (https://claude.ai/artifact/1ERE78D5zdbB1rRAtp9S9u, spec and states) and "Approvals in the
@@ -108,7 +109,7 @@ contract above.
 | 3 | Relink, record changes (federation, area Enable/Disable, email forwarding) and ingest plans as cards | built |
 | 4 | Access and platform settings as cards; who approves per kind | built |
 | 5 | Settings and Capabilities read-only; web begin/finish of card actions refused | built |
-| 6 | iOS: cards in the app; the bearer aliases removed | not started (out of scope) |
+| 6 | iOS: cards in the app; the bearer aliases removed | cards in TestFlight build 54; bearer aliases retained until testers update |
 
 ## As built
 

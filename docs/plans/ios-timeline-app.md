@@ -1,6 +1,8 @@
 # The iOS app as the timeline, with approval cards
 
-Status: **phase 1 (server) is on main** (2026-12-02). The iOS work proceeds separately.
+Status (2026-12-02): **phases 1–6 are on main. TestFlight 0.2.0 (54) is valid.** The tab shell
+is gone. Keep the old server write routes for bearer clients until testers have the new build;
+Apple finishing processing does not establish that testers have updated. Phase 7 is separate.
 
 Design: the mock-up made in a session, "Pigeon iOS — spine redesign"
 (https://claude.ai/artifact/42DcGQAFQ5egPpWx8kN3Y8): Home (the timeline), an approval card with a
@@ -161,8 +163,8 @@ files); 6 and 7 follow 4.
 - `ios-check`, then `ios-release` at main's head; TestFlight.
 - Delete the tab shell: `ShellBar`, `EditTabsView`, `TabLayout` and `TabLayoutStore` (and their
   tests), `MoreScreen`, and `ConsoleAPI.write`'s use for card actions.
-- Server: once a release with phase 4 is out, card actions answer 410 to the bearer too
-  (`write::gone_for_web` for every caller), and the plan's phase 6 is done.
+- Server (deferred): once testers have the new build, make card actions answer 410 to the
+  bearer too. Until then, keep the aliases for installed clients that need them.
 - Docs: this plan's status and log; ios-app-redesign.md and console-approvals-home.md point
   here; the README row.
 
@@ -191,3 +193,12 @@ files); 6 and 7 follow 4.
   including folded children; the existing `count`, `events`, and `spans` still describe threads.
   The [summary fixture](../../src/capabilities/src/console/web/fixtures/timeline_summary.json)
   shows the wire format. Server CI passed all 665 smoke tests.
+- 2026-12-02: phases 2–6 landed. Timeline and Activity replace the old area tabs. Settings opens
+  a space’s areas and proposes changes as cards. For Cloudflare relink the app opens the web
+  card in a system authentication sheet: the console posts the card id to `/linked/begin` using
+  its own session cookie. Closing the sheet does not mark the grant ready; Check reads it again.
+- 2026-12-02: [ios-check](https://buildkite.com/pigeon-security/pigeon/builds/122) passed all 41
+  simulator tests at main’s `02ce9610db00`. [ios-release](https://buildkite.com/pigeon-security/pigeon/builds/123)
+  uploaded **0.2.0 (54)** from that commit. Apple reports `VALID`. The server aliases were not
+  retired. Confirm testers have updated before changing those routes. Notifications and Live
+  Activities (phase 7) were not part of this release.
