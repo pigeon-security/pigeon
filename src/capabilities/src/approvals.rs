@@ -1149,6 +1149,7 @@ pub fn recent_item(r: &Record, open: &[Record]) -> Option<Value> {
     view["instance"] = json!(crate::instances::manifest::approval_instance(r));
     view["next_waits"] = json!(waiting);
     view["decided_ms"] = json!(r.decided_ms);
+    view["run"] = json!(timeline_run(r));
     if let Some(m) = view.as_object_mut() {
         m.remove("result");
     }
@@ -1184,9 +1185,24 @@ pub fn decided_item(r: &Record) -> Value {
         "status": o.map(|o| o.status.name()),
         "summary": o.and_then(|o| o.summary.clone()),
         "error": o.and_then(|o| o.error.clone()),
+        "next": o.and_then(|o| o.next.as_deref()),
         "decided_ms": decided_at(r),
-        "run": run_of(r),
+        "run": timeline_run(r),
     })
+}
+
+// Ingest plans name the job in their subject. Use it once the start succeeds, even if
+// the saved result was too large to keep. Other approvals keep their originating agent run.
+fn timeline_run(r: &Record) -> Option<String> {
+    if r.kind.name() == crate::ingest::KIND
+        && r.outcome
+            .as_ref()
+            .is_some_and(|o| o.status == approval::RunStatus::Done)
+    {
+        Some(r.subject.clone())
+    } else {
+        run_of(r)
+    }
 }
 
 /// The decided approvals (approved, used, denied, expired) among `records` decided at or after
@@ -1203,7 +1219,7 @@ pub fn decided(records: &[Record], since_ms: i64) -> Vec<Value> {
 
 /// The approvals `person` may see that were decided at or after `since_ms` (kept 31 days): theirs
 /// to approve, about an instance they are an operator or owner of, newest first. Each is
-/// `{id, kind, subject, instance, state, tool, status, summary, error, decided_ms, run}`.
+/// `{id, kind, subject, instance, state, tool, status, summary, error, next, decided_ms, run}`.
 pub async fn decided_for(env: &Env, person: &User, since_ms: i64) -> Result<Vec<Value>> {
     let got = directory(env, "approval.decided", json!({ "since_ms": since_ms })).await?;
     let all: Vec<Record> = serde_json::from_value(got["decided"].clone()).unwrap_or_default();

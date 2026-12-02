@@ -257,7 +257,7 @@ fn timeline_attaches_the_approval_that_started_a_run() {
                 "instance": null, "state": "denied", "tool": "secrets_request", "status": null,
                 "summary": null, "error": null, "decided_ms": T0, "run": null }),
     ];
-    attach(&mut rows, decided_rows(&decided, "home"));
+    attach(&mut rows, decided_rows(&decided, "home"), &BTreeMap::new());
     assert_eq!(rows.len(), 2);
     let by = rows[0]
         .approved_by
@@ -290,6 +290,113 @@ fn timeline_attaches_the_approval_that_started_a_run() {
     assert!(pending.iter().all(|r| r.live && r.tone == "warn"));
     assert_eq!(pending[0].instance, "docs");
     assert_eq!(pending[0].by.as_deref(), Some("Robin Example"));
+}
+
+#[test]
+fn timeline_folds_approval_steps_without_hiding_a_pending_action() {
+    use pigeon_capabilities::approvals;
+    use pigeon_core::approval::{self, Kind, State};
+
+    let mut root = approval::new(
+        "first".into(),
+        Kind::ToolCall,
+        "data_ingest_plan".into(),
+        "digest".into(),
+        json!({}),
+        json!({ "args": { "instance": "notes" } }),
+        "caller".into(),
+        None,
+        T0,
+    );
+    root.state = State::Approved;
+    root.decided_ms = Some(T0);
+    approval::claim(&mut root, "data_ingest_plan", T0 + 1).unwrap();
+    let answer = json!({"approval": "second"});
+    assert!(approval::finish(
+        &mut root,
+        Ok(&answer),
+        None,
+        approvals::next_of(&answer),
+        T0 + 2,
+    ));
+    // The queue outcome survives both timeline input paths.
+    let first = approvals::decided_item(&root);
+    assert_eq!(first["next"], "second");
+    let recent = approvals::recent_item(&root, &[]).unwrap();
+    assert_eq!(
+        decided_from_recent(&json!({"recent": [recent]}))[0]["next"],
+        "second"
+    );
+
+    let decided = vec![
+        json!({"id": "third", "instance": "notes", "decided_ms": T0 + 2 * H,
+               "summary": "Unique step text", "next": "waiting"}),
+        json!({"id": "second", "instance": "notes", "decided_ms": T0 + H,
+               "next": "third", "run": "run-b"}),
+        first,
+    ];
+    let next = decided
+        .iter()
+        .map(|d| (d["id"].as_str().unwrap(), d["next"].as_str().unwrap()))
+        .collect();
+    let mut rows = pending_rows(
+        &json!({"calls": [
+            {"id": "waiting", "args": {"instance": "home"}, "created_ms": T0 + 3 * H}
+        ]}),
+        "home",
+    );
+    let prepared = decided_rows(&decided, "home");
+    let mut standalone = rows.clone();
+    attach(&mut standalone, prepared.clone(), &next);
+    assert_eq!(standalone[1].id, "approval:first");
+    assert_eq!(standalone[1].at_ms, T0 + 2 * H);
+    assert!(standalone[1].matches("unique step text"));
+
+    rows.extend(ingest_rows(
+        "notes",
+        &json!({"jobs": [
+            job("run-a", "copy", None, "done", T0, Some(T0 + H)),
+            job("run-b", "continuation", Some("run-a"), "done", T0 + H, Some(T0 + 2 * H)),
+        ]}),
+    ));
+    attach(&mut rows, prepared, &next);
+    for row in &mut rows {
+        add_actions(row, &access(), Some("home"));
+    }
+    let (pinned, rest) = split_pinned(rows);
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].id, "approval:waiting");
+    assert_eq!(pinned[0].actions.len(), 2);
+    assert_eq!(pinned[0].actions[0].target, "waiting");
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].links["started_by"], "second");
+    let thread = rest[0].approved_by.as_ref().unwrap();
+    assert_eq!(thread.id, "approval:first");
+    assert_eq!(thread.children[0].id, "approval:second");
+    assert_eq!(thread.children[1].id, "approval:third");
+    assert_eq!(thread.children[1].links["next"], "waiting");
+    assert_eq!(thread.at_ms, T0 + 2 * H);
+}
+
+#[test]
+fn timeline_keeps_approval_steps_with_missing_or_cyclic_hops() {
+    let decided = ["b", "a", "isolated", "self"].map(|id| json!({"id": id}));
+    let next = BTreeMap::from([
+        ("a", "b"),
+        ("b", "a"),
+        ("isolated", "absent"),
+        ("absent", "a"),
+        ("self", "self"),
+    ]);
+    let mut rows = Vec::new();
+    attach(&mut rows, decided_rows(&decided, "home"), &next);
+    assert_eq!(
+        rows.iter().map(|r| r.source.as_str()).collect::<Vec<_>>(),
+        ["a", "isolated", "self"]
+    );
+    assert_eq!(rows[0].children.len(), 1);
+    assert_eq!(rows[0].children[0].source, "b");
+    assert!(!rows[1].links.contains_key("next"));
 }
 
 #[test]

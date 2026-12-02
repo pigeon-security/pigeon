@@ -515,7 +515,7 @@ fn producers_decided_approvals_kept_31_days() {
         &json!({
             "id": "used", "kind": "tool_call", "subject": "site_deploy",
             "instance": "example-org/demo", "state": "used", "tool": "site_deploy",
-            "status": "done", "summary": "Deployed.", "error": null,
+            "status": "done", "summary": "Deployed.", "error": null, "next": null,
             "decided_ms": now - 2 * DAY, "run": "run1",
         })
     );

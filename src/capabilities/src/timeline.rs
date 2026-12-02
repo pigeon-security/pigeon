@@ -207,6 +207,8 @@ impl Row {
         has(&self.title)
             || self.subtitle.as_deref().is_some_and(has)
             || self.facts.iter().any(|(l, v)| has(l) || has(v))
+            || (self.kind == "approval" && self.children.iter().any(|r| r.matches(q)))
+            || self.approved_by.as_ref().is_some_and(|r| r.matches(q))
     }
 }
 
@@ -772,7 +774,7 @@ pub fn decided_from_recent(listing: &Value) -> Vec<Value> {
                 "instance": r["instance"], "state": "used", "tool": r["tool"],
                 "status": r["status"], "summary": r["summary"], "error": r["error"],
                 "decided_ms": r["decided_ms"].as_i64().or_else(|| r["started_ms"].as_i64()),
-                "run": r["run"],
+                "run": r["run"], "next": r["next"],
             })
         })
         .collect()
@@ -823,20 +825,112 @@ pub fn decided_rows(decided: &[Value], home: &str) -> Vec<(Option<String>, Row)>
         .collect()
 }
 
-/// Puts each decided approval that started a run (an ingest or agent run in `rows`, at the top
-/// of a thread or folded in it) on that thread as `approved_by`; the others become rows.
-pub fn attach(rows: &mut Vec<Row>, decided: Vec<(Option<String>, Row)>) {
-    for (run, approval) in decided {
-        let target = run.as_deref().and_then(|run| {
-            rows.iter_mut().find(|r| {
+/// Folds visible decided approvals into threads and attaches them to any run they started.
+/// `next` maps approval IDs to their successors. Pending successors stay pinned and actionable.
+pub fn attach(
+    rows: &mut Vec<Row>,
+    mut decided: Vec<(Option<String>, Row)>,
+    next: &BTreeMap<&str, &str>,
+) {
+    let ids: BTreeMap<_, _> = decided
+        .iter()
+        .enumerate()
+        .map(|(i, (_, r))| (r.source.as_str(), i))
+        .collect();
+    let pending: BTreeSet<_> = rows
+        .iter()
+        .filter(|r| r.live && matches!(r.kind, "approval" | "card"))
+        .map(|r| r.source.as_str())
+        .collect();
+    let mut parent = vec![None; decided.len()];
+    let mut pending_next = vec![None; decided.len()];
+    for (&from, &to) in next {
+        if let Some(&i) = ids.get(from) {
+            if let Some(&j) = ids.get(to) {
+                // When two records name the same successor, keep one edge, deterministically.
+                if i != j && parent[j].is_none() {
+                    parent[j] = Some(i);
+                }
+            } else if pending.contains(to) {
+                pending_next[i] = Some(to);
+            }
+        }
+    }
+    // Walk backward to the first available hop. In a cycle, use the smallest approval ID
+    // in the cycle as the root, regardless of which row we started from.
+    let root = |i| {
+        let mut path = Vec::new();
+        let mut seen = BTreeMap::new();
+        let mut at = i;
+        loop {
+            if let Some(repeated) = seen.insert(at, path.len()) {
+                return path[repeated..]
+                    .iter()
+                    .copied()
+                    .min_by_key(|&p: &usize| decided[p].1.source.as_str())
+                    .unwrap_or(i);
+            }
+            path.push(at);
+            match parent[at] {
+                Some(p) => at = p,
+                None => return at,
+            }
+        }
+    };
+    let mut threads: Vec<Vec<usize>> = vec![Vec::new(); decided.len()];
+    for i in 0..decided.len() {
+        threads[root(i)].push(i);
+    }
+
+    // Reserve the same attachment slots as before folding (including matches to run children).
+    let mut claimed = BTreeSet::new();
+    let targets: Vec<_> = decided
+        .iter()
+        .map(|(run, _)| {
+            let run = run.as_deref()?;
+            let i = rows.iter().enumerate().position(|(i, r)| {
                 matches!(r.kind, "ingest" | "agent_run")
                     && r.approved_by.is_none()
+                    && !claimed.contains(&i)
                     && (r.source == run || r.children.iter().any(|c| c.source == run))
-            })
-        });
-        match target {
-            Some(r) => r.approved_by = Some(Box::new(approval)),
-            None => rows.push(approval),
+            })?;
+            claimed.insert(i);
+            Some(i)
+        })
+        .collect();
+    for ((_, row), next) in decided.iter_mut().zip(pending_next) {
+        if let Some(id) = next {
+            row.links.insert("next", id.to_string());
+        }
+    }
+    for (i, steps) in threads
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| !s.is_empty())
+    {
+        let mut thread = decided[i].1.clone();
+        thread.children.extend(
+            steps
+                .iter()
+                .filter(|&&j| j != i)
+                .map(|&j| decided[j].1.clone()),
+        );
+        thread.settle();
+        let mut attachments = steps.into_iter().filter_map(|j| Some((j, targets[j]?)));
+        if let Some((starter, target)) = attachments.next() {
+            if starter != i {
+                rows[target]
+                    .links
+                    .insert("started_by", decided[starter].1.source.clone());
+            }
+            rows[target].approved_by = Some(Box::new(thread));
+            // If different steps started different runs, preserve those runs' own attribution
+            // without repeating the entire thread or adding a standalone duplicate.
+            for (j, target) in attachments {
+                rows[target].approved_by = Some(Box::new(decided[j].1.clone()));
+            }
+        } else {
+            rows.push(thread);
         }
     }
 }
@@ -1412,7 +1506,9 @@ async fn gather(
         Some(within(SOURCE_MS, crate::dispatch(cx, "ai_agents_status", &a)).await)
     };
     let none = json!({});
-    let decided_since = since.unwrap_or(0).max(now_ms() - 31 * DAY_MS);
+    // Read the retained approval window even for a short timeline range: an in-range step
+    // can belong to an older root. Paging applies the requested range after folding.
+    let decided_since = now_ms() - 31 * DAY_MS;
     let approvals = futures_util::future::join3(
         within(SOURCE_MS, crate::dispatch(cx, "approvals_list", &none)),
         within(
@@ -1489,12 +1585,16 @@ async fn gather(
             listing.as_ref().ok().map(decided_from_recent)
         }
     };
-    if let Some(decided) = decided {
-        let mut decided = decided_rows(&decided, &fallback_home);
-        decided.retain(|(_, r)| instances.contains(&r.instance));
-        attach(&mut rows, decided);
-    }
     rows.retain(|r| instances.contains(&r.instance));
+    if let Some(decided) = decided {
+        let next = decided
+            .iter()
+            .filter_map(|d| Some((d["id"].as_str()?, d["next"].as_str()?)))
+            .collect();
+        let mut approved = decided_rows(&decided, &fallback_home);
+        approved.retain(|(_, r)| instances.contains(&r.instance));
+        attach(&mut rows, approved, &next);
+    }
     if let Some(g) = groups {
         // Approvals were read for what they attach to; their own rows only when asked for.
         rows.retain(|r| g.contains(r.group) || r.live);
