@@ -323,6 +323,17 @@ pub const ACTIONS: &[Action] = &[
     card(
         CardKind::Credential,
         act(
+            crate::ingest::backup_key::SET_KEY,
+            "Check and store the Data backup's B2 key",
+            Cap(crate::ingest::NAME),
+            false,
+            Target::Instance,
+            Change::Secret,
+        ),
+    ),
+    card(
+        CardKind::Credential,
+        act(
             crate::digitalocean::SET_TOKEN,
             "Set a DigitalOcean token",
             Cap(crate::digitalocean::NAME),

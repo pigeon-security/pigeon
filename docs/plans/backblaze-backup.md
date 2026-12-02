@@ -44,6 +44,10 @@ the same linked account. The audit contains no provider credentials or object na
 object deleted from Data before it could be read is logged as missing. Existing home backups
 have no linked Jobs binding.
 
+The B2 key can also be checked and stored by the `data-backup-key-set` console write. A tenant
+of a shared account backs up only through its own queues, key slot and Jobs audit bucket: see
+[shared-tenant-backup.md](shared-tenant-backup.md).
+
 ## Existing objects
 
 The instance plan includes one inventory kickoff for the approved backup configuration. The Data

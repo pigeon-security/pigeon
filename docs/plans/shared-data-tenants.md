@@ -18,10 +18,11 @@ anything is planned.
   [shared-tenant-ingest.md](shared-tenant-ingest.md), `jobs`, `cloud`, `digitalocean` and
   `data-ingest`);
 - it names a Worker and at least one site, or neither (then no redirects either);
-- its Data store, if any, runs in its own Worker (`{instance}-data`), with no backup, hand-made
+- its Data store, if any, runs in its own Worker (`{instance}-data`), with no hand-made
   multipart publisher, external read, or unapproved ingest Container runtime
   (the minted publisher, DigitalOcean ingest and Jobs are
-  [shared-tenant-ingest.md](shared-tenant-ingest.md)).
+  [shared-tenant-ingest.md](shared-tenant-ingest.md); the B2 backup, on its own queues and key
+  slot, is [shared-tenant-backup.md](shared-tenant-backup.md)).
 
 `tenancy::resources` reserves the store's Worker, R2 bucket and D1 database, all named
 `{instance}-data`, beside any Sites resources. `tenancy::permit_step` lets a tenant's plan
@@ -67,8 +68,11 @@ Jobs, DigitalOcean ingest and the minted multipart publisher are built in
 - **Scaleway on a Container.** Scaleway on a Scaleway Instance is
   [shared-tenant-scaleway.md](shared-tenant-scaleway.md); Backblaze in a Container on the
   tenant's own Data Worker is [shared-tenant-backblaze.md](shared-tenant-backblaze.md).
-- **Backup** (queues and a B2 key slot), **whole-zone email**, historical mail
-  import, external read, a hand-made multipart publisher and the general Secrets capability.
+- **Whole-zone email**, historical mail import, external read, a hand-made multipart
+  publisher and the general Secrets capability.
+
+The B2 backup, on the tenant's own queues, key slot and Jobs audit bucket, is built in
+[shared-tenant-backup.md](shared-tenant-backup.md).
 
 ## Steps for a tenant
 

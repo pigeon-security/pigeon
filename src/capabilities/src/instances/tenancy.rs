@@ -106,18 +106,17 @@ pub const SHARED: &str = "*account";
 pub const STORE: &str = "secrets-store";
 
 /// What a shared account tenant's Data store may be (docs/plans/shared-data-tenants.md,
-/// docs/plans/shared-tenant-ingest.md, docs/plans/shared-tenant-backblaze.md): the store in its
-/// own Worker, `{instance}-data`, with its bucket and D1, a minted multipart publisher and, for
-/// Backblaze connections, one ingest Container whose runner is pinned by digest in this
-/// account's registry. No whole-zone mail, backup key or hand-made publisher
-/// credential.
+/// docs/plans/shared-tenant-ingest.md, docs/plans/shared-tenant-backblaze.md,
+/// docs/plans/shared-tenant-backup.md): the store in its own Worker, `{instance}-data`, with its
+/// bucket and D1, a minted multipart publisher, for Backblaze connections one ingest Container
+/// whose runner is pinned by digest in this account's registry, and a B2 backup audited in its
+/// own Jobs bucket. No whole-zone mail or hand-made publisher credential.
 fn data_problem(record: &Instance) -> Option<&'static str> {
     let settings = crate::data_store::settings(record)?;
     if crate::data_store::placement(record) != crate::catalogue::Placement::OwnWorker {
         return Some("A shared account tenant runs its Data store in its own Worker.");
     }
-    if settings.backup.is_some()
-        || settings.multipart_publisher.is_some()
+    if settings.multipart_publisher.is_some()
         || settings.read.is_some()
         || settings.domain.is_some()
         || !settings.addresses.is_empty()
@@ -126,8 +125,19 @@ fn data_problem(record: &Instance) -> Option<&'static str> {
         || settings.audit_bucket.is_some()
     {
         return Some(
-            "A shared account tenant's Data store has no backup, hand-made multipart \
-             publisher, external read, or mail fields outside data.email.",
+            "A shared account tenant's Data store has no hand-made multipart publisher, \
+             external read, or mail fields outside data.email.",
+        );
+    }
+    // The backup's terminal receipts go to the tenant's own Jobs audit bucket, never another's
+    // (docs/plans/shared-tenant-backup.md).
+    if settings.backup.is_some()
+        && crate::data_store::backup_audit_bucket(record)
+            != Some(crate::jobs_audit::default_bucket(&record.id).as_str())
+    {
+        return Some(
+            "A shared account tenant's Data backup needs Jobs with its own audit bucket, \
+             named for the instance.",
         );
     }
     // The runner image: one, pinned to a digest in this account's registry at a full revision
@@ -299,10 +309,36 @@ fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     for source in crate::ingest::connections::owned_bindings(record).unwrap_or_default() {
         out.push(Resource::new(Kind::Secret, &source.slot));
     }
+    // A tenant's B2 backup key, in its own `DATA_B2_{STORE}` slot
+    // (docs/plans/shared-tenant-backup.md). The incumbent's backup key stays as before.
+    if let Some(slot) = tenant_backup_slot(record) {
+        out.push(Resource::new(Kind::Secret, &slot));
+    }
     if !out.is_empty() {
         out.push(Resource::new(Kind::SecretsStore, STORE));
     }
     out
+}
+
+/// The Secrets Store slot of a tenant's B2 backup key, `DATA_B2_{STORE}` of its own
+/// `{instance}-data`, when its record has a backup (docs/plans/shared-tenant-backup.md).
+pub fn tenant_backup_slot(record: &Instance) -> Option<String> {
+    (record.shared_sites && crate::data_store::backup(record).is_some())
+        .then(|| crate::data_store::b2_slot(record))
+}
+
+/// The backup queue and its dead-letter queue of a tenant's own `{instance}-data`, when its
+/// record has a backup (docs/plans/shared-tenant-backup.md). Queue names are unique in an
+/// account, so they are claimed like a Worker; an existing queue is never adopted.
+pub fn tenant_backup_queues(record: &Instance) -> Vec<String> {
+    if !record.shared_sites || crate::data_store::backup(record).is_none() {
+        return Vec::new();
+    }
+    let data = crate::data_store::store_name(record);
+    vec![
+        pigeon_ingest::datastore::backup_queue(&data),
+        pigeon_ingest::datastore::backup_dlq(&data),
+    ]
 }
 
 /// The Container application a tenant runs its Backblaze ingest in: the one attached to its own
@@ -492,6 +528,9 @@ pub fn resources(record: &Instance) -> Vec<Resource> {
             Kind::Database,
             &pigeon_ingest::datastore::catalog_name(&data),
         ));
+    }
+    for queue in tenant_backup_queues(record) {
+        resources.insert(Resource::new(Kind::Queue, &queue));
     }
     if record.shared_sites
         && let Some(audit) = crate::jobs_audit::configured_bucket(record)
@@ -1050,6 +1089,20 @@ impl Group {
             {
                 return refused("The Data Worker's ingest Container is not this tenant's own.");
             }
+            // Its backup: exactly the B2 bucket and inventory generation its approved record
+            // names (docs/plans/shared-tenant-backup.md).
+            Step::UploadDataWorker { backup, .. }
+                if backup.as_deref()
+                    != crate::data_store::backup(record).map(|b| b.bucket.as_str()) =>
+            {
+                return refused("The Data Worker's backup is not this tenant's approved one.");
+            }
+            Step::QueueBackupInventory { generation, .. }
+                if super::data_plan::backup_generation(record).as_deref()
+                    != Some(generation.as_str()) =>
+            {
+                return refused("The backup inventory is not this tenant's approved one.");
+            }
             _ => {}
         }
         permit_step(proof, step)?;
@@ -1531,9 +1584,14 @@ fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
             publisher,
             digitalocean_compute,
             scaleway_compute,
+            backup,
             ..
         } => {
             let mut slots: Vec<String> = publisher.iter().map(|p| p.slot.clone()).collect();
+            // A tenant's backup binds its B2 key slot (docs/plans/shared-tenant-backup.md).
+            if record.shared_sites && backup.is_some() {
+                slots.push(crate::data_store::b2_slot(record));
+            }
             if let Some(compute) = scaleway_compute {
                 slots.extend(
                     compute
@@ -1576,7 +1634,40 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                 .strip_prefix(&publisher_prefix)
                 .is_some_and(|suffix| lowercase_hex(suffix, 24))
     };
+    // Its backup's queues and key slot, all named for its own Data store
+    // (docs/plans/shared-tenant-backup.md).
+    let backup_queue = pigeon_ingest::datastore::backup_queue(&data);
+    let backup_dlq = pigeon_ingest::datastore::backup_dlq(&data);
+    let backup_owned = has(Kind::Worker, &data)
+        && has(Kind::Bucket, &data)
+        && has(Kind::Queue, &backup_queue)
+        && has(Kind::Queue, &backup_dlq);
     let allowed = match step {
+        Step::CreateQueue {
+            name,
+            consumer,
+            dead_letter,
+        } => {
+            backup_owned
+                && (*name == backup_queue || *name == backup_dlq)
+                && consumer
+                    .as_ref()
+                    .is_none_or(|worker| *worker == data && *name == backup_queue)
+                && dead_letter
+                    .as_ref()
+                    .is_none_or(|queue| *queue == backup_dlq && *name == backup_queue)
+        }
+        Step::ConfigureBackupConsumer {
+            queue,
+            worker,
+            dead_letter,
+        } => {
+            backup_owned && *queue == backup_queue && *worker == data && *dead_letter == backup_dlq
+        }
+        Step::QueueBackupInventory { queue, .. } => backup_owned && *queue == backup_queue,
+        Step::AddBucketNotification { bucket, queue } => {
+            backup_owned && *bucket == data && *queue == backup_queue
+        }
         Step::CreateBucket { name, .. } => has(Kind::Bucket, name),
         Step::UploadWorker {
             name,
@@ -1636,7 +1727,13 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                 && database == &data
                 && has(Kind::Database, database)
                 && catalog_binding.as_ref().is_none_or(|bound| bound == &catalog && has(Kind::Database, bound))
-                && backup.is_none()
+                // A backup only from its own Data Worker, producing to its own queue, with its
+                // key in its own slot.
+                && backup.as_ref().is_none_or(|_| {
+                    *name == data
+                        && backup_owned
+                        && has(Kind::Secret, &crate::data_store::b2_slot_for(&data))
+                })
                 && !*mail_import
                 && mail_import_audit.is_none()
                 // An ingest Container only on its own Data Worker, in the application its proof

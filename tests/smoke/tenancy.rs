@@ -999,11 +999,11 @@ fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
         (json!({"placement": "inline"}), "own Worker"),
         (
             json!({"placement": "own_worker", "multipart_publisher": "a".repeat(64)}),
-            "no backup",
+            "no hand-made multipart publisher",
         ),
         (
             json!({"placement": "own_worker", "addresses": [{"local": "x"}]}),
-            "no backup",
+            "no hand-made multipart publisher",
         ),
     ] {
         let refused = profile_problem(&data_tenant(&account, data)).unwrap();
@@ -1696,7 +1696,7 @@ fn shared_tenant_ingest_keeps_jobs_and_providers_to_its_own() {
         (
             "/data/multipart_publisher",
             json!("a".repeat(64)),
-            "no backup",
+            "no hand-made multipart publisher",
         ),
         (
             "/capabilities/secrets",
@@ -2997,4 +2997,346 @@ fn reviewed_incumbent_adopts_only_its_workers_domain_and_retries_its_receipt() {
             .verify_observed(&record, &ledger, &seen, &observed)
             .is_err()
     );
+}
+
+/// A Data-only tenant with Jobs and a B2 backup (docs/plans/shared-tenant-backup.md).
+fn backup_tenant(id: &str, account: &str) -> Instance {
+    serde_json::from_value(json!({
+        "id": id,
+        "title": id,
+        "account": {"kind": "linked", "account_id": account},
+        "shared_sites": true,
+        "data": {
+            "placement": "own_worker",
+            "backup": {"bucket": "example-backup-bucket".to_string(),
+                "endpoint": "https://s3.ca-east-006.backblazeb2.com", "region": "ca-east-006"},
+        },
+        "jobs": {"audit_bucket": format!("{id}-jobs-audit")},
+        "version": 1
+    }))
+    .unwrap()
+}
+
+/// The backup steps a tenant's plan writes, all named for its own Data store.
+fn backup_steps(record: &Instance) -> Vec<Step> {
+    use pigeon_capabilities::instances::data_plan;
+    let data = format!("{}-data", record.id);
+    let queue = format!("{data}-backup");
+    let dlq = format!("{data}-backup-dlq");
+    vec![
+        data_step(json!({"step": "create_queue", "name": dlq})),
+        data_step(json!({"step": "create_queue", "name": queue})),
+        data_step(
+            json!({"step": "upload_data_worker", "name": data, "artifact": "a",
+            "bucket": data, "database": data, "catalog": format!("{data}-catalog"),
+            "backup": "example-backup-bucket", "module": "m",
+            "replaces": false}),
+        ),
+        data_step(json!({"step": "configure_backup_consumer", "queue": queue,
+            "worker": data, "dead_letter": dlq})),
+        data_step(json!({"step": "add_bucket_notification", "bucket": data, "queue": queue})),
+        data_step(json!({"step": "queue_backup_inventory", "queue": queue,
+            "generation": data_plan::backup_generation(record).unwrap()})),
+    ]
+}
+
+/// A shared account tenant may back up its own Data store to B2
+/// (docs/plans/shared-tenant-backup.md): its own queues, Data Worker, key slot and Jobs audit
+/// bucket, never a sibling's or the incumbent's; an existing queue it does not hold is a
+/// conflict; and the incumbent's backup path is as before.
+#[test]
+fn shared_tenant_backup_uses_only_its_own_queues_slot_and_audit() {
+    use pigeon_capabilities::data_store;
+    use pigeon_capabilities::instances::{
+        data_mint::Minted,
+        data_plan, data_publisher,
+        tenancy::{
+            Claim, Group, Kind, Resource, STORE, profile_problem, resources, secret_resources,
+            tenant_backup_slot,
+        },
+    };
+
+    let account = "4".repeat(32);
+    let a = backup_tenant("tenant-a", &account);
+    let b = backup_tenant("tenant-b", &account);
+    assert_eq!(profile_problem(&a), None);
+    let rules = pigeon_capabilities::instances::record::Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &[],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    assert_eq!(
+        pigeon_capabilities::instances::record::validate(&a, std::slice::from_ref(&b), &rules),
+        Vec::<String>::new()
+    );
+    // The backup is audited in its own Jobs bucket only.
+    for jobs in [json!(null), json!({"audit_bucket": "tenant-b-jobs-audit"})] {
+        let mut value = serde_json::to_value(&a).unwrap();
+        if jobs.is_null() {
+            value.as_object_mut().unwrap().remove("jobs");
+        } else {
+            value["jobs"] = jobs;
+        }
+        let record: Instance = serde_json::from_value(value).unwrap();
+        assert!(
+            profile_problem(&record).is_some(),
+            "{:?}",
+            record.capabilities
+        );
+    }
+
+    // Its claims: the store's names, its two queues, its key slot and the account's store.
+    let slot = data_store::b2_slot(&a);
+    assert_eq!(slot, "DATA_B2_TENANT_A_DATA");
+    assert_eq!(tenant_backup_slot(&a).as_deref(), Some(slot.as_str()));
+    let claimed: Vec<(Kind, String)> = resources(&a).into_iter().map(|r| (r.kind, r.id)).collect();
+    let mut expected = vec![
+        (Kind::Worker, "tenant-a-data".to_string()),
+        (Kind::Bucket, "tenant-a-data".into()),
+        (Kind::Bucket, "tenant-a-jobs-audit".into()),
+        (Kind::Database, "tenant-a-data".into()),
+        (Kind::Database, "tenant-a-data-catalog".into()),
+        (Kind::Queue, "tenant-a-data-backup".into()),
+        (Kind::Queue, "tenant-a-data-backup-dlq".into()),
+        (Kind::SecretsStore, STORE.into()),
+        (Kind::Secret, slot.clone()),
+    ];
+    expected.sort();
+    assert_eq!(claimed, expected);
+
+    // The incumbent has a backup of its own; its claims and steps are as before.
+    let mut value = serde_json::to_value(tenant(
+        "incumbent-a",
+        &account,
+        "incumbent-a",
+        "incumbent-a-site",
+        "incumbent-a.example.test",
+    ))
+    .unwrap();
+    value["data"] = json!({"placement": "own_worker", "multipart_mint": true,
+        "backup": {"bucket": "example-backup-bucket", "endpoint": "https://s3.ca-east-006.backblazeb2.com",
+            "region": "ca-east-006"}});
+    value["jobs"] = json!({"audit_bucket": "incumbent-a-jobs-audit"});
+    let incumbent: Instance = serde_json::from_value(value).unwrap();
+    let fingerprint = "b".repeat(64);
+    let owned = Ledger {
+        workers: vec![
+            ("incumbent-a".into(), "site".into()),
+            ("incumbent-a-data".into(), "data".into()),
+        ],
+        buckets: vec!["incumbent-a-site".into(), "incumbent-a-data".into()],
+        databases: vec!["incumbent-a-data".into()],
+        domains: vec!["incumbent-a.example.test".into()],
+        queues: vec![
+            "incumbent-a-data-backup".into(),
+            "incumbent-a-data-backup-dlq".into(),
+        ],
+        multipart: Some(Minted {
+            token: "9".repeat(32),
+            name: "incumbent-a-token".into(),
+            bucket: "incumbent-a-data".into(),
+            slot: data_publisher::slot_for("incumbent-a", &fingerprint),
+            fingerprint,
+            minted_ms: 1,
+            expires_ms: 2,
+        }),
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&incumbent, &owned, None).unwrap();
+    assert_eq!(tenant_backup_slot(&incumbent), None);
+    assert!(secret_resources(&incumbent).is_empty());
+    let incumbent_consumer = data_step(json!({"step": "configure_backup_consumer",
+        "queue": "incumbent-a-data-backup", "worker": "incumbent-a-data",
+        "dead_letter": "incumbent-a-data-backup-dlq"}));
+    assert!(
+        group
+            .prepare(&incumbent, std::slice::from_ref(&incumbent_consumer))
+            .is_ok()
+    );
+    group.admit("tenant-a", group.revision).unwrap();
+    group.admit("tenant-b", group.revision).unwrap();
+
+    // The whole backup plan passes for the tenant, and its apply reserves its own names.
+    let steps = backup_steps(&a);
+    let proof = group.prepare(&a, &steps).unwrap();
+    group.reserve(&a, &proof, "a-apply").unwrap();
+    assert!(group.finish("a-apply"));
+    assert!(
+        resources(&a)
+            .iter()
+            .filter(|r| r.kind != Kind::SecretsStore)
+            .all(|r| group.owner(r).is_some_and(|c| c.owner == "tenant-a"))
+    );
+    // Its key slot is its own to write; the sibling's and the incumbent's are not.
+    assert!(group.permits_secret(&a, &slot));
+    assert!(!group.permits_secret(&b, &slot));
+    assert!(!group.permits_secret(&a, &data_store::b2_slot(&b)));
+    assert!(!group.permits_secret(&a, &data_store::b2_slot(&incumbent)));
+    // The incumbent never reaches the tenant's queues.
+    let reach = data_step(json!({"step": "configure_backup_consumer",
+        "queue": "tenant-a-data-backup", "worker": "incumbent-a-data",
+        "dead_letter": "tenant-a-data-backup-dlq"}));
+    assert!(group.prepare(&incumbent, &[reach]).is_err());
+    assert!(group.prepare(&incumbent, &[incumbent_consumer]).is_ok());
+
+    // Every step naming a sibling's or the incumbent's resource, or outside the record, is
+    // refused.
+    let upload = serde_json::to_value(&steps[2]).unwrap();
+    for (path, field) in [
+        ("/backup", json!("example-source-bucket")),
+        ("/backup", json!(null)),
+        ("/name", json!("tenant-b-data")),
+    ] {
+        let crafted = with_field(upload.clone(), path, field);
+        assert!(group.prepare(&a, &[crafted]).is_err(), "{path}");
+    }
+    for step in [
+        json!({"step": "create_queue", "name": "tenant-b-data-backup"}),
+        json!({"step": "create_queue", "name": "incumbent-a-data-backup"}),
+        json!({"step": "create_queue", "name": "tenant-a-data-other"}),
+        json!({"step": "create_queue", "name": "tenant-a-data-backup",
+            "consumer": "tenant-b-data"}),
+        json!({"step": "create_queue", "name": "tenant-a-data-backup-dlq",
+            "consumer": "tenant-a-data"}),
+        json!({"step": "configure_backup_consumer", "queue": "tenant-b-data-backup",
+            "worker": "tenant-a-data", "dead_letter": "tenant-a-data-backup-dlq"}),
+        json!({"step": "configure_backup_consumer", "queue": "tenant-a-data-backup",
+            "worker": "tenant-b-data", "dead_letter": "tenant-a-data-backup-dlq"}),
+        json!({"step": "configure_backup_consumer", "queue": "tenant-a-data-backup",
+            "worker": "tenant-a-data", "dead_letter": "incumbent-a-data-backup-dlq"}),
+        json!({"step": "add_bucket_notification", "bucket": "incumbent-a-data",
+            "queue": "tenant-a-data-backup"}),
+        json!({"step": "add_bucket_notification", "bucket": "tenant-a-data",
+            "queue": "tenant-b-data-backup"}),
+        json!({"step": "queue_backup_inventory", "queue": "tenant-b-data-backup",
+            "generation": data_plan::backup_generation(&a).unwrap()}),
+        json!({"step": "queue_backup_inventory", "queue": "tenant-a-data-backup",
+            "generation": data_plan::backup_generation(&b).unwrap()}),
+    ] {
+        assert!(
+            group.prepare(&a, &[data_step(step.clone())]).is_err(),
+            "{step}"
+        );
+    }
+    // A tenant without a backup in its record writes none.
+    let mut plain = serde_json::to_value(&b).unwrap();
+    plain["data"].as_object_mut().unwrap().remove("backup");
+    let plain: Instance = serde_json::from_value(plain).unwrap();
+    assert!(resources(&plain).iter().all(|r| r.kind != Kind::Queue));
+    assert!(group.prepare(&plain, &backup_steps(&b)[..2]).is_err());
+    assert!(group.prepare(&plain, &backup_steps(&b)[2..3]).is_err());
+
+    // A name a sibling already holds is refused at the reservation.
+    let mut taken = group.clone();
+    taken.claims.push(Claim {
+        resource: Resource {
+            kind: Kind::Queue,
+            id: "tenant-b-data-backup".into(),
+        },
+        owner: "tenant-a".into(),
+        provider_id: None,
+    });
+    assert!(
+        taken
+            .prepare(&b, &[])
+            .unwrap_err()
+            .contains("reserved by instance tenant-a")
+    );
+    assert!(group.prepare(&b, &backup_steps(&b)).is_ok());
+
+    // An existing queue the tenant did not create is a conflict, never adopted.
+    let seen = data_plan::SeenData {
+        bucket_exists: true,
+        database: Some("db".into()),
+        artifact: Some("artifact".into()),
+        queues: vec!["tenant-b-data-backup".into()],
+        backup_key: true,
+        ..data_plan::SeenData::default()
+    };
+    let kept = Ledger {
+        buckets: vec!["tenant-b-data".into()],
+        databases: vec!["tenant-b-data".into()],
+        ..Ledger::default()
+    };
+    let parts = data_plan::data_parts(&b, &seen, &kept, None);
+    assert!(parts.store.iter().any(|step| matches!(step,
+        Step::Conflict { name, .. } if name == "tenant-b-data-backup")));
+    // A queue another Worker consumes is a conflict too.
+    let seen = data_plan::SeenData {
+        backup_consumers: vec!["tenant-a-data".into()],
+        ..seen
+    };
+    let parts = data_plan::data_parts(&b, &seen, &kept, None);
+    assert!(parts.rest.iter().any(|step| matches!(step,
+        Step::Conflict { what, .. } if what == "backup queue")));
+}
+
+/// The backup key is checked with Backblaze's own answer as the Data Worker checks it: the
+/// approved endpoint, the one bucket, and only the backup writer's capabilities.
+#[test]
+fn backup_key_checks_need_the_exact_backup_scope() {
+    use pigeon_capabilities::cards::{Check, Status};
+    use pigeon_capabilities::data_store::Backup;
+    use pigeon_capabilities::ingest::backup_key::key_checks;
+
+    let backup = Backup {
+        bucket: "example-backup-bucket".into(),
+        endpoint: "https://s3.ca-east-006.backblazeb2.com".into(),
+        region: "ca-east-006".into(),
+    };
+    let answer = |bucket: &str, url: &str, caps: &[&str]| {
+        json!({"apiInfo": {"storageApi": {"s3ApiUrl": url, "allowed": {
+            "buckets": [{"id": "x", "name": bucket}], "namePrefix": null,
+            "capabilities": caps}}}})
+        .to_string()
+    };
+    let good = [
+        "listBuckets",
+        "listFiles",
+        "readBuckets",
+        "readFiles",
+        "writeFiles",
+        "readBucketRetentions",
+        "readFileRetentions",
+    ];
+    let ok = |checks: Vec<Check>| checks.iter().all(|c| c.status == Status::Ok);
+    let endpoint = backup.endpoint.clone();
+    assert!(ok(key_checks(
+        200,
+        &answer("example-backup-bucket", &endpoint, &good),
+        &backup
+    )));
+    for extra in ["deleteFiles", "writeFileRetentions", "bypassGovernance"] {
+        let mut wider = good.to_vec();
+        wider.push(extra);
+        assert!(
+            !ok(key_checks(
+                200,
+                &answer("example-backup-bucket", &endpoint, &wider),
+                &backup
+            )),
+            "{extra}"
+        );
+    }
+    assert!(!ok(key_checks(
+        200,
+        &answer("example-source-bucket", &endpoint, &good),
+        &backup
+    )));
+    assert!(!ok(key_checks(
+        200,
+        &answer(
+            "example-backup-bucket",
+            "https://s3.us-west-004.backblazeb2.com",
+            &good
+        ),
+        &backup
+    )));
+    assert!(!ok(key_checks(
+        200,
+        &answer("example-backup-bucket", &endpoint, &good[1..]),
+        &backup
+    )));
+    assert!(!ok(key_checks(401, "{\"code\":\"unauthorized\"}", &backup)));
 }

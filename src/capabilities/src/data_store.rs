@@ -362,10 +362,12 @@ pub fn store_name(record: &Instance) -> String {
 /// The Secrets Store secret holding the B2 key of the store's backup, `KEY_ID:APPLICATION_KEY`:
 /// `DATA_B2_{STORE}`, such as `DATA_B2_PIGEON_DATA`.
 pub fn b2_slot(record: &Instance) -> String {
-    format!(
-        "DATA_B2_{}",
-        store_name(record).to_ascii_uppercase().replace('-', "_")
-    )
+    b2_slot_for(&store_name(record))
+}
+
+/// The backup key's slot for the store named `store` ([`b2_slot`]).
+pub fn b2_slot_for(store: &str) -> String {
+    format!("DATA_B2_{}", store.to_ascii_uppercase().replace('-', "_"))
 }
 
 /// The Directory keys of the store's signing key and Worker URL, as the ingest capability reads

@@ -1002,7 +1002,7 @@ pub fn data_parts(
                     }
                 } else {
                     Step::Blocked {
-                        why: format!("set {slot} in the linked account's Cloudflare Secrets Store ({expected})"),
+                        why: format!("set {slot} in the linked account's Cloudflare Secrets Store ({expected}): propose `{}` for this instance, and the person pastes the key on its card", crate::ingest::backup_key::SET_KEY),
                     }
                 });
             }
