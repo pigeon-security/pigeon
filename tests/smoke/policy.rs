@@ -53,6 +53,12 @@ fn policy_decisions() {
     allow("deploy", "claude/x", None, "land-and-deploy");
     allow("rewrite_branch", "claude/a/b", None, "session-branches");
     allow("add_test", "tests/smoke.rs", None, "smoke-suite-grows");
+    allow(
+        "add_test",
+        "tests/smoke/instances.rs",
+        None,
+        "smoke-suite-grows",
+    );
     allow("delete_branch", "claude/x", None, "session-branches");
     allow(
         "change_policy",
@@ -90,6 +96,8 @@ fn policy_decisions() {
     );
     let test = decide("add_test", "src/core/src/git.rs", None);
     assert_eq!(test.rule.as_deref(), Some("smoke-suite-fixed"));
+    let outside = decide("add_test", "tests/elsewhere.rs", None);
+    assert_eq!(outside.rule.as_deref(), Some("smoke-suite-fixed"));
     let deploy = decide("deploy", "main", None);
     assert_eq!(
         (deploy.decision, deploy.rule.as_deref()),

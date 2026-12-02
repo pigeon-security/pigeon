@@ -66,8 +66,8 @@ The loader refuses the whole file, not just the bad rule, for any of these:
 | `session-branches` | `push_branch`, `rewrite_branch`, `delete_branch` | `@session/*` | allow | none |
 | `main-forward-only` | `move_main` | any | deny | none |
 | `policy-is-yours` | `change_policy` | any | allow | passkey; without it, deny and `needs` the passkey |
-| `smoke-suite-fixed` | `add_test` | any except `tests/smoke.rs` | deny | none |
-| `smoke-suite-grows` | `add_test` | `tests/smoke.rs` | allow | none |
+| `smoke-suite-fixed` | `add_test` | any except `tests/smoke.rs` and `tests/smoke/*` | deny | none |
+| `smoke-suite-grows` | `add_test` | `tests/smoke.rs`, `tests/smoke/*` | allow | none |
 | `gate-changes` | `change_gate` | `ci/*`, `.pigeon/ci.toml`, `.cargo/*`, `rust-toolchain.toml`, `.npmrc`, `src/platform/.npmrc`, `src/platform/package.json`, `src/platform/package-lock.json` | allow | delegate |
 
 Notes on the table:
@@ -149,7 +149,7 @@ The gate fails when `.claude/settings.json` differs from what the generator writ
 
 ## The smoke suite
 
-`tests/smoke.rs` holds the only tests. It runs as the `smoke` test target of `pigeon-capabilities`.
+`tests/smoke.rs` and its area modules in `tests/smoke/` hold the only tests. They run as the `smoke` test target of `pigeon-capabilities`.
 
 It has 12 scenarios:
 

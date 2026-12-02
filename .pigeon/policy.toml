@@ -57,14 +57,14 @@ reason = "the policy is the person's: a change to it lands only with their passk
 [[rule]]
 id = "smoke-suite-fixed"
 actions = ["add_test"]
-except = ["tests/smoke.rs"]
+except = ["tests/smoke.rs", "tests/smoke/*"]
 decision = "deny"
-reason = "tests live in the smoke suite only, tests/smoke.rs"
+reason = "tests live in the smoke suite only: tests/smoke.rs and its modules in tests/smoke/"
 
 [[rule]]
 id = "smoke-suite-grows"
 actions = ["add_test"]
-targets = ["tests/smoke.rs"]
+targets = ["tests/smoke.rs", "tests/smoke/*"]
 decision = "allow"
 reason = "a scenario may be added to the smoke suite, which stays under 60 s"
 
