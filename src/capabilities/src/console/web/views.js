@@ -100,22 +100,25 @@
       // lines are the grant's own; the objects are folded under their count and SHA-256.
       ...(data.grants || []).map((g) => {
         const grantee = g.grantee || "the agent";
-        const tool = "data_ingest_plan";
+        const tool = String(g.summary?.tool || "data_ingest_plan");
         const uses = Number.isInteger(g.uses) ? g.uses : Number.isInteger(g.summary?.uses) ? g.summary.uses : null;
         const objects = Array.isArray(g.summary?.objects) ? g.summary.objects.map(String) : [];
-        const sha = String(g.summary?.objects_sha256 || "");
+        const sha = String(g.objects_sha256 || g.summary?.objects_sha256 || "");
+        // The grant's own expiry (`until_ms`), not the request's (`expires_ms`, how long it waits).
+        const until = g.until_ms ?? g.summary?.until_ms;
         const diff = [...follows(g), ...(Array.isArray(g.summary?.lines) ? g.summary.lines : []).map((t) => ({ op: "add", text: String(t) })),
           ...(objects.length ? [{ op: "fold", text: `${objects.length} object${objects.length === 1 ? "" : "s"}, SHA-256 ${short(sha)}…`,
             lines: objects.map((o) => ({ op: "note", text: o })) }] : []),
-          { op: "note", text: `expires ${clockAhead(g.expires_ms)}` }];
-        const plain = `Let ${grantee} approve ${tool} on ${g.instance}`;
+          { op: "note", text: `grant expires ${clockAhead(until)}` }];
+        const plain = g.plain || `Let ${grantee} approve ${tool} on ${g.instance}`;
         return {
           id: g.id, kind: "Delegation", instance: g.instance || home, headline: plain,
           title: [el("span", { text: `Let ${grantee} approve ` }), code(tool), el("span", { text: " on " }), el("strong", { text: g.instance })],
-          plain, by: by(g.caller || grantee, g.acting_for), since: g.created_ms, expires: g.expires_ms,
+          plain, by: by(grantee, g.summary?.acting_for), since: g.created_ms, expires: g.expires_ms,
           action: "approval-approve", deny: true, diff,
-          effect: `Approving lets ${grantee} approve, without you, at most ${uses ?? "the number of"} request${uses === 1 ? "" : "s"}${uses == null ? " the lines above name" : ""} that match exactly, until ${clockAhead(g.expires_ms)}. Anything else still waits for you. Revoke any time.`,
-          detail: () => el("div", { class: "section" }, facts([["Agent", grantee], ["Expires", clockAhead(g.expires_ms)],
+          effect: `Approving lets ${grantee} approve, without you, at most ${uses ?? "the number of"} request${uses === 1 ? "" : "s"}${uses == null ? " the lines above name" : ""} that match exactly, until ${clockAhead(until)}. Anything else still waits for you. Revoke any time.`,
+          detail: () => el("div", { class: "section" }, facts([["Agent", grantee], ["Grant expires", clockAhead(until)],
+            ["Request waits until", clockAhead(g.expires_ms)],
             ["Objects SHA-256", code(sha || "—")]]), diffBlock(diff)),
         };
       }),

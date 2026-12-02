@@ -321,7 +321,7 @@
       const sub = [scope ? null : `space ${spaceTitle(d.instance)}`, left, `expires ${ahead(d.expires_ms)}`, `grant ${d.id}`]
         .filter(Boolean).join(" · ");
       return el("div", { class: "ask", "data-id": `grant:${d.id}` },
-        el("div", {}, el("div", { class: "ask-t" }, `${d.grantee || "An agent"} may approve `, code("data_ingest_plan"), ` on ${d.instance}`),
+        el("div", {}, el("div", { class: "ask-t" }, `${d.grantee || "An agent"} may approve `, code(d.tool || "data_ingest_plan"), ` on ${d.instance}`),
           el("div", { class: "ask-s", text: sub })),
         el("div", { class: "ask-acts" }, button("Revoke…", () => revoke(d), { variant: "danger" })));
     }
@@ -841,8 +841,10 @@
       const label = kids.length ? (COUNTED[kids[0].kind]?.[1] || "steps").replace(/^./, (c) => c.toUpperCase()) : null;
       const by = r.approved_by;
       // An approval an agent made under a delegation, not the person (approval-delegation.md).
-      const grant = r.delegated_by_grant || r.links?.grant || by?.delegated_by_grant;
-      const agent = r.delegated_by_grant || r.links?.grant ? r.decided_by || r.by : by?.decided_by || by?.by;
+      // The timeline marks it with `links.grant` and the deciding agent in `by`, on the row or on
+      // the approval that started it.
+      const grant = r.links?.grant || by?.links?.grant;
+      const agent = r.links?.grant ? r.by : by?.by;
       return el("div", { class: "det", id },
         grant ? el("p", { class: "note", text: `approved by ${agent || "an agent"} under grant ${grant}, not by you` }) : null,
         kids.length ? el("div", { class: "section" }, el("div", { class: "label", text: label }), el("div", { class: "thread" }, kids.map(srow))) : null,
