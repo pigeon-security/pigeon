@@ -4562,8 +4562,8 @@ description = "An example page."
     .to_vec();
     branding[1].1 = include_bytes!("../../site/content/index.toml").to_vec();
     branding.push((
-        "static/story/photo.webp".into(),
-        include_bytes!("../../site/static/story/photo.webp").to_vec(),
+        "static/story/placeholder.webp".into(),
+        include_bytes!("../../site/static/story/placeholder.webp").to_vec(),
     ));
     let Build::Ready(b) = build_as(branding.clone(), &commit, "branding@1", None).unwrap() else {
         panic!("a branding page builds when the record names branding@1")
@@ -4831,6 +4831,295 @@ description = "An example page."
     );
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// Area: instances. The home site's content is private (docs/plans/site-private-source.md): a
+/// deploy publishes the source kept in the site's bucket and refuses while there is none, so the
+/// repository's neutral `site/` is never published by itself; `import` takes one whole commit,
+/// stores what it read there, and a later deploy of that source builds the same release the
+/// import made. The source is never part of a release, and a linked site cannot import.
+#[test]
+fn home_site_publishes_its_private_source() {
+    use super::core::{MockTokens, token_block_on};
+    use pigeon_capabilities::instances::home::PURPOSE;
+    use pigeon_capabilities::instances::home_site::{
+        Build, LIMITS, NO_SOURCE, SourceChoice, Token, build_request, built_from,
+        import_and_release, import_source, private_source, provenance, read_source, release,
+        source_digest, source_key, source_of, source_prefix, target,
+    };
+    use pigeon_capabilities::instances::record::Instance;
+    use pigeon_capabilities::split::purpose_permissions;
+    use pigeon_core::pack::read_tree;
+
+    // The arguments: no `import` is the private source (`main` is the console's default and
+    // names nothing more); `import` needs a whole commit id, never a branch.
+    let commitish = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(source_of(&json!({})), Ok(SourceChoice::Private));
+    assert_eq!(
+        source_of(&json!({"rev": "main", "import": false})),
+        Ok(SourceChoice::Private)
+    );
+    assert_eq!(
+        source_of(&json!({"rev": commitish.to_uppercase(), "import": true})),
+        Ok(SourceChoice::Import(commitish.into()))
+    );
+    for (args, why) in [
+        (
+            json!({"rev": "main", "import": true}),
+            "whole 40-character id",
+        ),
+        (json!({"import": true}), "whole 40-character id"),
+        (
+            json!({"rev": &commitish[..12], "import": true}),
+            "whole 40-character id",
+        ),
+        (json!({"rev": commitish}), "read only with `import: true`"),
+        (json!({"rev": "feature"}), "read only with `import: true`"),
+        (json!({"import": "yes"}), "true or false"),
+    ] {
+        assert!(source_of(&args).unwrap_err().contains(why), "{args}");
+    }
+    assert!(NO_SOURCE.contains("nothing was published") && NO_SOURCE.contains("\"import\": true"));
+    assert_eq!(source_key("landing"), "source/landing.json");
+    assert_eq!(
+        source_prefix("landing", commitish),
+        format!("source/landing/{commitish}/")
+    );
+    // The approval names what an import does.
+    assert_eq!(
+        pigeon_capabilities::approvals::plain_call(
+            "site_deploy",
+            &json!({"instance": "pigeon.dev", "rev": commitish, "import": true}),
+            &Value::Null
+        ),
+        format!(
+            "Store the site for pigeon.dev at commit {commitish} as its private source, and deploy it"
+        )
+    );
+    assert_eq!(
+        pigeon_capabilities::approvals::plain_call(
+            "site_deploy",
+            &json!({"instance": "pigeon.dev"}),
+            &Value::Null
+        ),
+        "Deploy the site for pigeon.dev"
+    );
+
+    let home: Instance = serde_json::from_value(json!({
+        "id": "pigeon.dev", "title": "pigeon",
+        "account": { "kind": "home" }, "zones": ["pigeon.dev"],
+        "repo": { "kind": "artifacts", "namespace": "pigeon-security", "repo": "pigeon" },
+        "worker": "pigeon-platform",
+        "platform": { "host": "platform.pigeon.dev" },
+        "sites": [{ "name": "landing", "bucket": "pigeon-platform-site", "template": "landing@1",
+            "build": "site", "targets": [{ "kind": "domain", "hostname": "pigeon.dev" }] }],
+        "publishing": { "state": "enabled", "site": "landing" },
+        "version": 5
+    }))
+    .unwrap();
+    let t = target(&home, "pigeon.dev").unwrap();
+    let (dir, commit) = home_site_repo("home-private-source", "Private.");
+    let files = read_tree(&commit_pack(&dir, &commit), &commit, Some("site"), &LIMITS).unwrap();
+    let build = |files: &[(String, Vec<u8>)], commit: &str| {
+        let request = build_request(&home.id, files, commit, "landing@1", None);
+        match built_from(
+            &super::sites_templates::site_build(&request).unwrap(),
+            "landing@1",
+        )
+        .unwrap()
+        {
+            Build::Ready(b) => b,
+            Build::Problems(p) => panic!("{p:?}"),
+        }
+    };
+
+    let permissions = purpose_permissions(PURPOSE).unwrap();
+    let tokens = MockTokens::new(10, 50);
+    let minter = HomeMinter {
+        tokens: &tokens,
+        minted: Default::default(),
+    };
+    let token = Token {
+        minter: &minter,
+        permissions: Some(permissions),
+        zone_id: "zone-1",
+        account_id: "h",
+        secrets_store: "store",
+    };
+    let state = std::cell::RefCell::new(BucketState::default());
+    let open = |account: pigeon_core::Account| MockBucket {
+        bucket: t.bucket.name.clone(),
+        bearer: account.bearer,
+        state: &state,
+    };
+    let current = || async { Ok(()) };
+    let key = |k: &str| ("pigeon-platform-site".to_string(), k.to_string());
+
+    // A bucket holding a release but no source: nothing to publish, and nothing is written.
+    let built = build(&files, &commit);
+    let first = provenance(&home.id, &t, &commit, &built);
+    let live_before =
+        token_block_on(release(&token, open, &first, built.files.clone(), current)).unwrap();
+    let before = state.borrow().objects.clone();
+    assert_eq!(
+        token_block_on(private_source(&token, open, &t.site)).unwrap(),
+        None
+    );
+    assert_eq!(state.borrow().objects, before);
+
+    // The import: the files under the commit's prefix, the pointer last, then the release, in
+    // one token. Its release is the one the repository deploy made: the live page is unchanged.
+    let imported = token_block_on(import_and_release(
+        &token,
+        open,
+        &t.site,
+        &files,
+        &first,
+        built.files.clone(),
+        current,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(imported.release, live_before.release);
+    {
+        let s = state.borrow();
+        let prefix = source_prefix(&t.site, &commit);
+        for (path, bytes) in &files {
+            assert_eq!(
+                &s.objects[&key(&format!("{prefix}{path}"))],
+                bytes,
+                "{path}"
+            );
+        }
+        let pointer: Value =
+            serde_json::from_slice(&s.objects[&key("source/landing.json")]).unwrap();
+        assert_eq!(
+            pointer,
+            json!({"commit": commit, "digest": source_digest(&files), "files": files.len()})
+        );
+        // The release's manifest names no source key: the apex never serves the source.
+        let manifest = String::from_utf8(
+            s.objects[&key(&pigeon_core::r2::manifest_key(&imported.release))].clone(),
+        )
+        .unwrap();
+        assert!(!manifest.contains("source/"), "{manifest}");
+    }
+
+    // A deploy of the private source reads exactly what was imported, named by the commit it
+    // came from, and builds the same release again.
+    let source = token_block_on(private_source(&token, open, &t.site))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (source.commit.as_str(), source.imported.as_str()),
+        (commit.as_str(), commit.as_str())
+    );
+    assert_eq!(source.files, files);
+    let again = build(&source.files, &source.commit);
+    assert_eq!(again, built);
+    let redeployed = token_block_on(release(
+        &token,
+        open,
+        &provenance(&home.id, &t, &source.commit, &again),
+        again.files.clone(),
+        current,
+    ))
+    .unwrap();
+    assert_eq!(
+        (redeployed.release, redeployed.uploaded),
+        (live_before.release.clone(), 0)
+    );
+
+    // A file edited in the bucket after the import: the source is named by its digest.
+    let about = format!("{}content/pages/about.md", source_prefix(&t.site, &commit));
+    state.borrow_mut().objects.insert(
+        key(&about),
+        b"+++\ntitle = \"About\"\n+++\n\nEdited.\n".to_vec(),
+    );
+    let edited = token_block_on(private_source(&token, open, &t.site))
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited.imported, commit);
+    assert_eq!(edited.commit, source_digest(&edited.files));
+    assert_ne!(edited.commit, commit);
+    let rebuilt = build(&edited.files, &edited.commit);
+    assert_ne!(rebuilt.files, built.files);
+
+    // Refused: an import from anything but a whole commit, a pointer naming no commit or no
+    // files, a source path that is not relative, and a source past the limits.
+    let store = || MockBucket {
+        bucket: "pigeon-platform-site".into(),
+        bearer: None,
+        state: &state,
+    };
+    assert!(
+        token_block_on(import_source(&store(), "landing", "main", &files))
+            .unwrap_err()
+            .to_string()
+            .contains("whole commit id")
+    );
+    assert!(
+        token_block_on(import_source(
+            &store(),
+            "landing",
+            commitish,
+            &[("../x".into(), vec![])]
+        ))
+        .is_err()
+    );
+    let pointer = |v: Value| {
+        state
+            .borrow_mut()
+            .objects
+            .insert(key(&source_key("landing")), serde_json::to_vec(&v).unwrap());
+    };
+    pointer(json!({"commit": "main"}));
+    assert!(
+        token_block_on(read_source(&store(), "landing", &LIMITS))
+            .unwrap_err()
+            .to_string()
+            .contains("names no commit")
+    );
+    pointer(json!({"commit": commitish}));
+    assert!(
+        token_block_on(read_source(&store(), "landing", &LIMITS))
+            .unwrap_err()
+            .to_string()
+            .contains("names no files")
+    );
+    state
+        .borrow_mut()
+        .objects
+        .insert(key(&format!("source/landing/{commitish}/a//b")), vec![1]);
+    assert!(token_block_on(read_source(&store(), "landing", &LIMITS)).is_err());
+    pointer(json!({"commit": commit}));
+    let mut tight = LIMITS;
+    tight.max_files = 2;
+    assert!(
+        token_block_on(read_source(&store(), "landing", &tight))
+            .unwrap_err()
+            .to_string()
+            .contains("more than 2 files")
+    );
+    let mut tight = LIMITS;
+    tight.max_bytes = 16;
+    assert!(
+        token_block_on(read_source(&store(), "landing", &tight))
+            .unwrap_err()
+            .to_string()
+            .contains("more than 16 bytes")
+    );
+
+    // Every mint was revoked; nothing outside the home bucket was written.
+    assert!(tokens.tokens.borrow().is_empty());
+    assert!(
+        state
+            .borrow()
+            .objects
+            .keys()
+            .all(|(b, _)| b == "pigeon-platform-site")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One approval in the R1 double: id, subject, state, whether it is a rename plan, its note.

@@ -30,7 +30,8 @@ tests that use it.
   dispatch (`templates.rs`). `ci/workers.toml` puts `src/branding/*` in the sites lane.
 - **Home publishing** accepts it: see platform-self-hosting.md, "Home publishing accepts
   `branding@1`". The record names the template; content and record must agree.
-- **`site/`** is now the pigeon.dev page as `branding@1`, with the mockup's copy. Preview:
+- **`site/`** is a neutral example of the branding template in the shape of the pigeon.dev page. The live
+  page's own content is private, in the site's bucket (site-private-source.md). Preview:
   `cargo run -p pigeon-capabilities --example branding --target x86_64-unknown-linux-gnu -- site <out> [commit]`.
 
 ## 1.1.0: reader-first blocks
@@ -55,8 +56,8 @@ so 1.0.0 content renders unchanged:
   `note` beside the bar.
 
 The blocks render in a fixed order: hero, familiar, outcomes, before, steps, features, then the
-story beside the closing. The pigeon.dev copy and the story's photo (`site/static/story/`) are
-the person's own.
+story beside the closing. The pigeon.dev story, photo and footer are the person's own and are
+kept in the private source (site-private-source.md); `site/` holds placeholders.
 
 ## No script
 
@@ -84,7 +85,7 @@ The mockup's script is replaced by:
 - Fonts are the system stack (the CSP allows no web fonts); the mark is an `<img>` of
   `/mark/head.webp`.
 
-The smoke suite (`branding_template_renders_the_pigeon_dev_page`) renders the real `site/` and
+The smoke suite (`branding_template_renders_the_pigeon_dev_page`) renders the example `site/` and
 passes every file through `site_publish::scriptless`, core's own serve-time check.
 
 ## Remaining deploy steps

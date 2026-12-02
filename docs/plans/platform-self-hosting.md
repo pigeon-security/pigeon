@@ -59,7 +59,8 @@ zones:         ["pigeon.dev"]
 worker:        pigeon-platform            (platform-owned: plan/apply never touch it)
 platform:      { host: "platform.pigeon.dev" }   (new concept: where console/MCP/OAuth live)
 sites:         [{ name: "landing", template: "landing@1", target: apex }]
-publishing:    from Artifacts (the pigeon repo's `site/` dir), bucket in the home account
+publishing:    a private source in the site's bucket, imported once from Artifacts
+               (site-private-source.md); releases in the same bucket
 source, ci, observability
 ```
 
@@ -387,3 +388,9 @@ both: script-free pages only, the apex only as a custom domain of such a site, A
 - `site/` now names `branding@1`; the former landing content is the smoke fixture
   `tests/smoke/fixtures/landing/`, which still renders the same `<main>` as `home_html`.
 
+## The content is private (2026-12-02)
+
+The repository is public, so the page's content moved out of it (site-private-source.md). A home
+`site_deploy` publishes the source kept under `source/` in the site's bucket and refuses while
+there is none. `site_deploy {rev: <commit>, import: true}` reads the repository at that commit
+under `build`, stores it as that source and publishes it. `site/` is now a neutral example.

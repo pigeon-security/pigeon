@@ -178,13 +178,15 @@ impl Service for Sites {
                                   and written to the bucket its record names, then made live. \
                                   Only adds objects and moves `live`, so the previous deploy \
                                   stays whole. Answers the commit and counts, or the content's \
-                                  problems. Served by pigeon-sites."
+                                  problems. Served by pigeon-sites; the home instance's site \
+                                  is published by core from its private source (`import`)."
                                 .into(),
                         input_schema: json!({
                             "type": "object",
                             "properties": {
                                 "instance": { "type": "string" },
-                                "rev": { "type": "string", "description": "A commit or branch; main when omitted." }
+                                "rev": { "type": "string", "description": "A commit or branch; main when omitted." },
+                                "import": { "type": "boolean", "description": "The home instance only: read its repository at `rev`, a whole commit id, store what it read as the site's private source, and publish it. Without it, the home instance publishes its private source (docs/plans/site-private-source.md)." }
                             },
                             "required": ["instance"]
                         }),
@@ -251,6 +253,16 @@ impl Service for Sites {
                     }
                     if req.args["instance"].as_str().is_none() {
                         return Answer::error(FailureKind::BadRequest, "`instance` is required");
+                    }
+                    // `import` is the home instance's private source, which core publishes
+                    // itself; a linked site is always read from its repository.
+                    if req.tool == "site_deploy"
+                        && !matches!(req.args["import"], Value::Null | Value::Bool(false))
+                    {
+                        return Answer::error(
+                            FailureKind::BadRequest,
+                            "`import` is for the home instance only; a linked site is read from its repository at `rev`",
+                        );
                     }
                     let instance = match context::require(caller, &req.args) {
                         Ok(instance) => instance,

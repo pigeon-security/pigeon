@@ -854,6 +854,11 @@ pub fn plain_call(tool: &str, args: &Value, acting_for: &Value) -> String {
     let text = |k: &str| args[k].as_str().unwrap_or("?").to_string();
     match tool {
         "source_token" => format!("Give a source token to {who}"),
+        "site_deploy" if args["import"] == true => format!(
+            "Store the site for {} at commit {} as its private source, and deploy it",
+            text("instance"),
+            text("rev")
+        ),
         "site_deploy" => args["instance"]
             .as_str()
             .filter(|s| !s.trim().is_empty())

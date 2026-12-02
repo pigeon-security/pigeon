@@ -3,9 +3,15 @@
 //! than pigeon-sites, because the bucket is written with the `instance_home` token and only core
 //! may hold it ([`super::home`]).
 //!
-//! The source is the record's Artifacts repository, read at a resolved revision under the
-//! site's `build` directory (the content root; the repository root when unset) within
-//! [`LIMITS`] (`pigeon_core::pack::read_tree`); no GitHub App and no linked account. The site is
+//! The source is private (docs/plans/site-private-source.md): the site's own bucket keeps it
+//! under `source/` ([`read_source`]), because the repository is public and the page's content is
+//! the person's own. It gets there once, by `site_deploy {rev, import: true}`, which reads the
+//! record's Artifacts repository at that commit under the site's `build` directory (the content
+//! root; the repository root when unset) within [`LIMITS`] (`pigeon_core::pack::read_tree`),
+//! stores what it read as the source ([`import_source`]) and publishes it. Every other deploy
+//! reads the private source and refuses while there is none ([`NO_SOURCE`]), so the repository's
+//! own `site/`, a neutral example, is never published by accident. No GitHub App and no linked
+//! account. The site is
 //! rendered by pigeon-sites, which carries the templates and declares their versions, with the
 //! template the record names for the site, `landing@1` or `branding@1` ([`HOME_TEMPLATES`];
 //! [`BUILD_TOOL`], a pure call holding no credential), and staged
@@ -434,12 +440,249 @@ impl Store for HomeBucket {
     }
 }
 
-/// Whether `rev` is a commit or branch as `site_deploy` takes it. Pure.
-fn revision_ok(rev: &str) -> bool {
-    !rev.is_empty()
-        && rev
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+/// Where a home `site_deploy` reads the site from ([`source_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceChoice {
+    /// The private source in the site's bucket ([`read_source`]).
+    Private,
+    /// The record's Artifacts repository at this commit, stored as the private source as it is
+    /// published ([`import_source`]).
+    Import(String),
+}
+
+/// What a deploy answers while the site's bucket holds no private source: nothing is published.
+pub const NO_SOURCE: &str = "the home site's content is private and its bucket holds none yet: \
+    import it once with site_deploy {\"rev\": \"<40-character commit>\", \"import\": true} \
+    (docs/plans/site-private-source.md); nothing was published";
+
+/// Reads `site_deploy`'s arguments for the home instance. `import: true` with `rev`, a whole
+/// 40-character commit, imports that commit: a branch would follow whatever it holds next, and
+/// `main` holds only the neutral example. Otherwise the private source is published, and `rev`
+/// may only be absent or `main` (the console's default), since the private source has no
+/// revisions. Pure.
+pub fn source_of(args: &Value) -> std::result::Result<SourceChoice, String> {
+    let import = match &args["import"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::Bool(true) => true,
+        _ => return Err("`import` is true or false".into()),
+    };
+    let rev = args["rev"].as_str();
+    if import {
+        let rev = rev.map(str::to_ascii_lowercase).unwrap_or_default();
+        if !pigeon_core::git::is_id(&rev) {
+            return Err(
+                "`import` reads one commit: give `rev` as its whole 40-character id".into(),
+            );
+        }
+        return Ok(SourceChoice::Import(rev));
+    }
+    match rev {
+        None | Some("main") => Ok(SourceChoice::Private),
+        Some(_) => Err(
+            "the home site is published from its private source, which has no revisions; \
+             `rev` is read only with `import: true`"
+                .into(),
+        ),
+    }
+}
+
+/// The key of the pointer to `site`'s private source: `{"commit", "digest", "files"}`.
+pub fn source_key(site: &str) -> String {
+    format!("source/{site}.json")
+}
+
+/// Where `site`'s private source imported from `commit` keeps its files, each at its path
+/// relative to the content root. Never served: the apex serves only what a release manifest
+/// names.
+pub fn source_prefix(site: &str, commit: &str) -> String {
+    format!("source/{site}/{commit}/")
+}
+
+/// The sha256 of `files` (each path and its bytes, in path order), in hex: what names a private
+/// source that was edited after its import. Pure.
+pub fn source_digest(files: &[(String, Vec<u8>)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Sha256::new();
+    for (path, bytes) in sorted {
+        h.update(path.as_bytes());
+        h.update([0]);
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
+    pigeon_core::sign::hex(&h.finalize())
+}
+
+/// A private source as read: the commit a release built from it names, and its files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    /// The commit it was imported from while its files are as imported, so a deploy of it builds
+    /// the same release the import did; else the files' [`source_digest`].
+    pub commit: String,
+    /// The commit it was imported from.
+    pub imported: String,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+/// Stores `files`, read from the repository at `commit`, as `site`'s private source: the files
+/// under [`source_prefix`], then the pointer ([`source_key`]) to them, so a deploy never reads a
+/// half-written import. An earlier import's files stay where they were, unread.
+pub async fn import_source<S: Store>(
+    store: &S,
+    site: &str,
+    commit: &str,
+    files: &[(String, Vec<u8>)],
+) -> Result<Value> {
+    if !pigeon_core::git::is_id(commit) {
+        return Err(bad("a private source is imported from a whole commit id"));
+    }
+    let prefix = source_prefix(site, commit);
+    let mut writes = Vec::with_capacity(files.len());
+    for (path, bytes) in files {
+        pigeon_core::repository::file_path(path).map_err(bad)?;
+        writes.push(ObjectWrite {
+            key: format!("{prefix}{path}"),
+            content_type: pigeon_core::r2::content_type(path).to_string(),
+            body: bytes.clone(),
+        });
+    }
+    store.put_objects(writes).await?;
+    let pointer = json!({
+        "commit": commit,
+        "digest": source_digest(files),
+        "files": files.len(),
+    });
+    let body = serde_json::to_vec(&pointer).map_err(|e| bad(e.to_string()))?;
+    store
+        .put(&source_key(site), "application/json", body)
+        .await?;
+    Ok(pointer)
+}
+
+/// Reads `site`'s private source within `limits`, or `None` when it has none. A path that is not
+/// relative, or a source past the limits, is refused, as a repository's would be.
+pub async fn read_source<S: Store>(
+    store: &S,
+    site: &str,
+    limits: &TreeLimits,
+) -> Result<Option<Source>> {
+    let Some(pointer) = store.get(&source_key(site)).await? else {
+        return Ok(None);
+    };
+    let pointer: Value = serde_json::from_slice(&pointer)
+        .map_err(|_| bad("the private source's pointer is not JSON"))?;
+    let imported = pointer["commit"]
+        .as_str()
+        .filter(|c| pigeon_core::git::is_id(c))
+        .ok_or_else(|| bad("the private source's pointer names no commit"))?
+        .to_string();
+    let prefix = source_prefix(site, &imported);
+    let mut keys = store.list(&prefix).await?;
+    keys.sort();
+    if keys.is_empty() {
+        return Err(bad("the private source's pointer names no files"));
+    }
+    if keys.len() > limits.max_files {
+        return Err(bad(format!(
+            "the private source holds more than {} files",
+            limits.max_files
+        )));
+    }
+    let mut files = Vec::with_capacity(keys.len());
+    let mut total = 0usize;
+    for key in keys {
+        let path = key[prefix.len()..].to_string();
+        pigeon_core::repository::file_path(&path).map_err(bad)?;
+        if path.len() > limits.max_path {
+            return Err(bad(format!(
+                "`{path}` is longer than {} bytes",
+                limits.max_path
+            )));
+        }
+        if path.matches('/').count() > limits.max_depth {
+            return Err(bad(format!(
+                "`{path}` is more than {} directories deep",
+                limits.max_depth
+            )));
+        }
+        let bytes = store
+            .get(&key)
+            .await?
+            .ok_or_else(|| bad(format!("`{path}` went missing from the private source")))?;
+        total = total.saturating_add(bytes.len());
+        if total > limits.max_bytes {
+            return Err(bad(format!(
+                "the private source holds more than {} bytes",
+                limits.max_bytes
+            )));
+        }
+        files.push((path, bytes));
+    }
+    let digest = source_digest(&files);
+    let commit = if pointer["digest"].as_str() == Some(digest.as_str()) {
+        imported.clone()
+    } else {
+        digest
+    };
+    Ok(Some(Source {
+        commit,
+        imported,
+        files,
+    }))
+}
+
+/// Reads `site`'s private source in the store `open` makes with the home token. Reads only.
+pub async fn private_source<M, S, O>(
+    token: &Token<'_, M>,
+    open: O,
+    site: &str,
+) -> Result<Option<Source>>
+where
+    M: Minter,
+    S: Store,
+    O: FnOnce(Account) -> S,
+{
+    token
+        .with(open, |store| async move {
+            read_source(&store, site, &LIMITS).await
+        })
+        .await
+}
+
+/// [`release_as`], storing `source` (the files read from the repository at the provenance's
+/// commit) as `site`'s private source first, with the same token.
+#[allow(clippy::too_many_arguments)]
+pub async fn import_and_release<M, S, O, C, CF>(
+    token: &Token<'_, M>,
+    open: O,
+    site: &str,
+    source: &[(String, Vec<u8>)],
+    provenance: &Value,
+    files: Vec<(String, Vec<u8>, String)>,
+    still_current: C,
+    published: Option<&site_publish::Published<'_>>,
+) -> Result<Staged>
+where
+    M: Minter,
+    S: Store,
+    O: FnOnce(Account) -> S,
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = Result<()>>,
+{
+    let commit = provenance["commit"]
+        .as_str()
+        .ok_or_else(|| bad("the release names no commit"))?
+        .to_string();
+    token
+        .with(open, |store| async move {
+            import_source(&store, site, &commit, source).await?;
+            let staged = site_publish::stage(&store, provenance, files, &mut |_| {}).await?;
+            still_current().await?;
+            site_publish::activate(&store, &staged.release, published).await?;
+            Ok(staged)
+        })
+        .await
 }
 
 /// Serves `tool` (one of [`TOOLS`]) for the home instance `id`, after the caller's policy gate
@@ -478,8 +721,11 @@ pub async fn call(
         account_id: &cx.account.id,
         secrets_store: &cx.account.secrets_store,
     };
-    let bucket = t.bucket.clone();
-    let open = move |account| HomeBucket { account, bucket };
+    let opener = || {
+        let bucket = t.bucket.clone();
+        move |account| HomeBucket { account, bucket }
+    };
+    let open = opener();
     let by = serde_json::to_value(cx.caller)
         .ok()
         .and_then(|c| site_publish::by_of(&c));
@@ -513,19 +759,26 @@ pub async fn call(
             )
         }
         "site_deploy" => {
-            let rev = args["rev"].as_str().unwrap_or("main");
-            if !revision_ok(rev) {
-                return Err(bad("`rev` must be a commit or branch"));
-            }
-            let (commit, files) = pigeon_core::artifacts::read_tree(
-                cx.account,
-                &t.namespace,
-                &t.repo,
-                rev,
-                t.root.as_deref(),
-                &LIMITS,
-            )
-            .await?;
+            let (commit, files, private) = match source_of(args).map_err(bad)? {
+                SourceChoice::Import(rev) => {
+                    let (commit, files) = pigeon_core::artifacts::read_tree(
+                        cx.account,
+                        &t.namespace,
+                        &t.repo,
+                        &rev,
+                        t.root.as_deref(),
+                        &LIMITS,
+                    )
+                    .await?;
+                    (commit, files, None)
+                }
+                SourceChoice::Private => {
+                    let source = private_source(&token, opener(), &t.site)
+                        .await?
+                        .ok_or_else(|| bad(NO_SOURCE))?;
+                    (source.commit, source.files, Some(source.imported))
+                }
+            };
             let request = build_request(
                 id,
                 &files,
@@ -533,7 +786,6 @@ pub async fn call(
                 &t.template,
                 record.pins.get(t.pin_key()).map(String::as_str),
             );
-            drop(files);
             let caller = serde_json::to_value(cx.caller).unwrap_or(Value::Null);
             let answer = crate::remote::call_owned_instance(
                 cx.env.clone(),
@@ -554,15 +806,30 @@ pub async fn call(
                 }
             };
             let provenance = provenance(id, &t, &commit, &built);
-            let staged = release_as(
-                &token,
-                open,
-                &provenance,
-                built.files,
-                still_current,
-                Some(&published),
-            )
-            .await?;
+            let staged = if private.is_none() {
+                import_and_release(
+                    &token,
+                    open,
+                    &t.site,
+                    &files,
+                    &provenance,
+                    built.files,
+                    still_current,
+                    Some(&published),
+                )
+                .await?
+            } else {
+                drop(files);
+                release_as(
+                    &token,
+                    open,
+                    &provenance,
+                    built.files,
+                    still_current,
+                    Some(&published),
+                )
+                .await?
+            };
             Ok(json!({
                 "instance": id,
                 "commit": commit,
@@ -570,7 +837,12 @@ pub async fn call(
                 "files": staged.files,
                 "uploaded": staged.uploaded,
                 "release": staged.release,
-                "read_with": "Artifacts",
+                "read_with": if private.is_none() {
+                    "Artifacts, stored as the private source"
+                } else {
+                    "the private source"
+                },
+                "imported_from": private,
                 "template": built.template,
                 "template_version": built.version,
                 "template_digest": built.template_digest,

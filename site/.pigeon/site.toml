@@ -1,6 +1,7 @@
-# The pigeon.dev page as a `branding@1` site (docs/plans/branding.md). The home instance publishes
-# it from this directory (docs/plans/platform-self-hosting.md); the apex serves the live release,
-# and /architecture, /architecture.json and the mark and icons stay core's own.
+# A neutral example of a site on the branding template (docs/plans/branding.md), in the shape of
+# the pigeon.dev page. It is not what pigeon.dev serves: the home instance publishes its page from a private
+# source in its own bucket (docs/plans/site-private-source.md), never from this directory. The
+# names, footer and story here are placeholders.
 template = "branding@1"
 
 [site]
@@ -8,6 +9,6 @@ title = "pigeon"
 description = "It happened. Proof is in the emails, photos and bank statements. Take back what’s yours, starting with your timeline of what happened."
 
 [footer]
-text = "© 2026 Pigeon · A sole proprietorship of Willow Graysen"
-alternate = "© 2026 Pigeon · A sole proprietorship of Kara Finch (commonly known as Willow Graysen)"
-link = { title = "noisypigeon.com", url = "https://noisypigeon.com" }
+text = "© 2026 Example Co."
+alternate = "© 2026 Example Co. · A fictional company of Person B"
+link = { title = "example.test", url = "https://example.test" }

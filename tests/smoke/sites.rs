@@ -2618,13 +2618,13 @@ fn landing_template_problems_and_pages() {
     assert_eq!(render(&paged), render(&paged), "pure");
 }
 
-/// The pigeon.dev page as `branding@1` content (the repository's own `site/`), with its one
-/// static file, the story's photo.
+/// The repository's own `site/`: a neutral branding-template example in the shape of the pigeon.dev
+/// page (whose own content is private), with its one static file, the story's placeholder photo.
 fn branding_site(commit: &str) -> pigeon_branding::Input {
     pigeon_branding::Input {
         site_toml: include_str!("../../site/.pigeon/site.toml").into(),
         index: Some(include_str!("../../site/content/index.toml").into()),
-        statics: ["story/photo.webp".to_string()].into(),
+        statics: ["story/placeholder.webp".to_string()].into(),
         commit: commit.into(),
     }
 }
@@ -2726,8 +2726,9 @@ contact = { label = "Write to us", email = "hi@example.com" }
     }
 }
 
-/// The pigeon.dev page as `branding@1` (`site/`): the mockup's parts and copy, the typed words
-/// shuffled per commit with the last word always last, the moving dots as SVG, and no script
+/// The pigeon.dev page's shape on the branding template (`site/`, a neutral example): the mockup's parts
+/// and copy, the typed words shuffled per commit with the last word always last, the moving dots
+/// as SVG, and no script
 /// anywhere: every file passes the checks core applies when it serves the apex
 /// (`site_publish::scriptless`), under a CSP that allows inline styles and no script.
 #[test]
@@ -2737,7 +2738,7 @@ fn branding_template_renders_the_pigeon_dev_page() {
     let out = pigeon_branding::render(&branding_site("abc1234")).expect("site/ renders");
     assert_eq!((out.template, out.version), ("branding@1", "1.1.0"));
     assert_eq!(out.digest, pigeon_branding::digest());
-    assert_eq!(out.statics, ["story/photo.webp"]);
+    assert_eq!(out.statics, ["story/placeholder.webp"]);
     assert_eq!(
         out.files.keys().map(String::as_str).collect::<Vec<_>>(),
         [
@@ -2781,9 +2782,8 @@ fn branding_template_renders_the_pigeon_dev_page() {
         "<text class=\"fl note\"",
         "<h3>Private to you</h3>",
         "<section class=\"endband\">",
-        "<h2 id=\"story-h\">I couldn’t see the pattern from inside it.</h2>",
-        "<p><img class=\"storyimg\" src=\"/story/photo.webp\" alt=\"",
-        " with their dog in a carrier, in a mirror selfie\" width=\"128\" height=\"160\">I’ll never forget",
+        "<h2 id=\"story-h\">A story goes here.</h2>",
+        "<p><img class=\"storyimg\" src=\"/story/placeholder.webp\" alt=\"A placeholder silhouette on a grey background\" width=\"128\" height=\"160\">A second paragraph",
         "<div class=\"byline\">",
         "<aside class=\"closer\" aria-labelledby=\"close-h\">",
         "<h2 id=\"close-h\">If this sounds like you, I’d like to hear from you</h2>",

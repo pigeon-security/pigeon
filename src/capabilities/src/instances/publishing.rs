@@ -11,7 +11,7 @@ pub const TOOLS: &[Registration] = &[
     Registration {
         name: "site_deploy",
         description: None,
-        arguments: &["rev"],
+        arguments: &["rev", "import"],
     },
     Registration {
         name: "site_releases",

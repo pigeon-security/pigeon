@@ -1,6 +1,8 @@
-# The pigeon.dev page (branding@1, 1.1.0): the hero, quotes a reader may recognise, what they
-# get, what to know before starting, how pigeon works, how it helps, and a story beside a
-# closing invitation. The blocks render in that order, whatever their order here.
+# A neutral example of a branding template (1.1.0) page in the shape of pigeon.dev's: the hero, quotes a
+# reader may recognise, what they get, what to know before starting, how pigeon works, how it
+# helps, and a story beside a closing invitation. The blocks render in that order, whatever their
+# order here. pigeon.dev is published from a private source, not from this file
+# (docs/plans/site-private-source.md).
 
 [hero]
 wordmark = "pigeon"
@@ -157,19 +159,20 @@ kind = "vault"
 title = "Your private space"
 chips = ["Passkey sign-in", "You approve changes", "Only you"]
 
+# A placeholder story: the live page's is the person's own and stays in its private source.
 [story]
-title = "I couldn’t see the pattern from inside it."
+title = "A story goes here."
 paragraphs = [
-    "I kept every record, scattered across desperate backups and a maze of accounts that each held one piece.",
-    "I’ll never forget a stranger driving me and my dog eight hours to an airport in another country, leaving everything behind once again. I’d moved dozens of times across cities and countries, always running without seeing it was from him, and always ending up back. I didn’t know this time would break the pattern.",
-    "I justified it all as my responsibility, even paying for him to live alone. Then I was debanked, and he wouldn’t front me for candy at the dépanneur. Something that small is what finally broke through.",
-    "After three years of piecing it together, I’m building what I wish I’d had, so no one has to figure it out alone.",
+    "A first paragraph: why this exists.",
+    "A second paragraph, which the photo floats in. Placeholder text stands where a real story would be told, in a few sentences.",
+    "A third paragraph: what changed.",
+    "A last paragraph: what comes next.",
 ]
-signature = "Willow Graysen"
+signature = "Person B"
 
 [story.photo]
-src = "/story/photo.webp"
-alt = "Willow Graysen with their dog in a carrier, in a mirror selfie"
+src = "/story/placeholder.webp"
+alt = "A placeholder silhouette on a grey background"
 paragraph = 2
 
 [closing]
