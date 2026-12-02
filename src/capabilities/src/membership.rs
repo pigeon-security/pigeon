@@ -209,6 +209,11 @@ pub fn write_need(action: &Action, target: &Value) -> Need {
     if matches!(action.id, "approval-approve" | "approval-deny") {
         return Need::Approval;
     }
+    // A delegation grant is revoked by its person or an owner of its instance, which
+    // `grants::revoke` checks itself.
+    if action.id == "grant-revoke" {
+        return Need::Own;
+    }
     if action.target == Target::SharedSitesIncumbentReview {
         return Need::On(
             target["ownership"]["instance"].as_str().map(str::to_owned),

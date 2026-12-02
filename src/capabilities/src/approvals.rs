@@ -450,6 +450,21 @@ pub async fn decide(env: &Env, id: &str, approve: bool, person: &User) -> Result
             "{id} is a card: approve it on Home, where its writes are made with your passkey."
         )));
     }
+    // A delegation grant lets an agent approve for the person: only an owner of its instance
+    // grants one (docs/plans/approval-delegation.md).
+    if approve && r.kind.name() == pigeon_core::approval_grant::KIND {
+        let instance = r.subject.clone();
+        let access = crate::membership::access(env, &person.id).await?;
+        if let Some(why) = crate::cards::approver_refusal(
+            &instance,
+            crate::cards::Who::Owner,
+            access.role(&instance),
+        ) {
+            return Err(Error::RustError(
+                why.replace("this card", "this delegation"),
+            ));
+        }
+    }
     let decided = directory(
         env,
         "approval.decide",
@@ -535,6 +550,9 @@ pub async fn decide(env: &Env, id: &str, approve: bool, person: &User) -> Result
     if r.kind.name() == crate::cards::KIND {
         return Ok(json!({ "message": "Denied: the card's writes are not made." }));
     }
+    if r.kind.name() == pigeon_core::approval_grant::KIND {
+        return Ok(json!({ "message": grant_message(&r) }));
+    }
     if r.kind == ApprovalKind::LinkedPlan {
         return Ok(json!({ "message": if approve {
             format!("Approved: the plan for `{}` is applied once, by the agent that asked, if the account still gives the same plan.", r.subject)
@@ -547,6 +565,28 @@ pub async fn decide(env: &Env, id: &str, approve: bool, person: &User) -> Result
     } else {
         format!("Denied: `{}` does not run.", r.subject)
     } }))
+}
+
+/// What the person is told after deciding delegation grant `r`. Pure.
+pub fn grant_message(r: &Record) -> String {
+    let spec: Option<pigeon_core::approval_grant::Spec> =
+        serde_json::from_value(r.payload.clone()).ok();
+    let grantee = r.summary["grantee"].as_str().unwrap_or("the agent");
+    match (r.state, spec) {
+        (State::Used, Some(spec)) => format!(
+            "Granted: {grantee} may approve, without you, `{}` runs on {} that match exactly, \
+             until {}, {} use(s). Revoke any time.",
+            spec.tool,
+            spec.instance,
+            clock(spec.expires_ms),
+            spec.uses
+        ),
+        (State::Expired, _) => format!(
+            "Not granted: {}.",
+            r.note.as_deref().unwrap_or("the request expired")
+        ),
+        _ => format!("Denied: {grantee} may not approve anything for you."),
+    }
 }
 
 /// The `approvals` capability: `approvals_status`, and the calls on the Approvals tab.
@@ -573,6 +613,7 @@ impl Approvals {
         };
         let open = open_for(cx.env, person).await?;
         let mut out = listing(&open);
+        out["delegations"] = Value::Array(crate::grants::active_for(cx.env, person).await?);
         out["recent"] = Value::Array(recent_for(cx.env, person, &open).await?);
         out["landings"] = Value::Array(with_plain(crate::land::awaiting(cx.env).await?));
         Ok(out)
@@ -597,7 +638,9 @@ impl Approvals {
         };
         let mut out = json!({
             "id": r.id, "tool": r.subject, "kind": r.kind.name(), "state": state.name(),
-            "expires_ms": r.expires_ms, "decided_by_person": r.decided_by.is_some(),
+            "expires_ms": r.expires_ms,
+            "decided_by_person": r.decided_by.is_some() && r.delegated_by_grant.is_none(),
+            "delegated_by_grant": r.delegated_by_grant,
             "runs_on_approval": matches!(follow_up(&r), Ok(Some(_))),
         });
         if let Some(o) = &r.outcome {
@@ -645,6 +688,8 @@ impl Capability for Approvals {
                 input_schema: json!({ "type": "object", "properties": {} }),
             },
             crate::cards::propose_tool(),
+            crate::grants::propose_tool(),
+            crate::grants::approve_tool(),
             Tool {
                 name: "approvals_status",
                 description: "Where one of your approvals stands: pending, approved, denied, \
@@ -668,6 +713,8 @@ impl Capability for Approvals {
                 "approvals_status" => self.status(cx, args).await,
                 "approvals_list" => self.list(cx).await,
                 crate::cards::PROPOSE_TOOL => crate::cards::propose_by_agent(cx, args).await,
+                crate::grants::PROPOSE_TOOL => crate::grants::propose(cx, args).await,
+                crate::grants::APPROVE_TOOL => crate::grants::approve(cx, args).await,
                 other => Err(unknown(other)),
             }
         })
@@ -727,6 +774,7 @@ pub fn listing(open: &[Record]) -> Value {
         .filter(|r| {
             r.state == State::Pending
                 && r.kind.name() != crate::cards::KIND
+                && r.kind.name() != pigeon_core::approval_grant::KIND
                 && !matches!(
                     r.kind,
                     ApprovalKind::ToolCall | ApprovalKind::InstanceDraft | ApprovalKind::LinkedPlan
@@ -746,7 +794,31 @@ pub fn listing(open: &[Record]) -> Value {
             })
         })
         .collect();
-    json!({ "calls": calls, "drafts": drafts, "plans": plans, "other": other, "cards": cards })
+    // Delegation grants the person may approve (docs/plans/approval-delegation.md): every limit
+    // in `summary.lines`, the keys by count and digest.
+    let grants: Vec<Value> = open
+        .iter()
+        .filter(|r| r.state == State::Pending && r.kind.name() == pigeon_core::approval_grant::KIND)
+        .map(|r| {
+            json!({
+                "id": r.id, "instance": r.subject, "grantee": r.summary["grantee"],
+                "summary": r.summary, "objects_sha256": r.summary["objects_sha256"],
+                "until_ms": r.summary["until_ms"],
+                "uses": r.summary["uses"], "uses_left": r.summary["uses"],
+                "created_ms": r.created_ms, "expires_ms": r.expires_ms,
+                "digest": short(r),
+                "plain": format!(
+                    "Let {} approve data_ingest_plan on {}",
+                    r.summary["grantee"].as_str().unwrap_or("the agent"),
+                    r.subject
+                ),
+            })
+        })
+        .collect();
+    json!({
+        "calls": calls, "drafts": drafts, "plans": plans, "other": other, "cards": cards,
+        "grants": grants,
+    })
 }
 
 fn plain_draft(r: &Record) -> String {
@@ -1216,7 +1288,7 @@ pub fn decided_at(r: &Record) -> i64 {
 /// One decided approval as the console's timeline reads it. Pure.
 pub fn decided_item(r: &Record) -> Value {
     let o = r.outcome.as_ref();
-    json!({
+    let mut item = json!({
         "id": r.id,
         "kind": r.kind.name(),
         // A card by its title, not its space.
@@ -1237,7 +1309,13 @@ pub fn decided_item(r: &Record) -> Value {
         "next": o.and_then(|o| o.next.as_deref()),
         "decided_ms": decided_at(r),
         "run": timeline_run(r),
-    })
+    });
+    // Approved by an agent under a delegation grant, not by the person: said only then.
+    if let (Some(grant), Some(o)) = (&r.delegated_by_grant, item.as_object_mut()) {
+        o.insert("delegated_by_grant".into(), json!(grant));
+        o.insert("decided_by".into(), json!(r.decided_by));
+    }
+    item
 }
 
 // Ingest plans name the job in their subject. Use it once the start succeeds, even if

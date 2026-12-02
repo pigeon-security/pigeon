@@ -852,6 +852,12 @@ pub fn decided_rows(decided: &[Value], home: &str) -> Vec<(Option<String>, Row)>
                 row.fact("Outcome", status);
             }
             row.links.insert("approval", id.to_string());
+            // Approved by an agent under a delegation grant, not by the person
+            // (docs/plans/approval-delegation.md).
+            if let Some(grant) = d["delegated_by_grant"].as_str() {
+                row.links.insert("grant", grant.to_string());
+                row.by = text(&d["decided_by"]);
+            }
             row.settle();
             Some((text(&d["run"]), row))
         })

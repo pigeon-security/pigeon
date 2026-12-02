@@ -96,7 +96,7 @@ fn bad(why: &str) -> Error {
 
 /// The Directory's schema, one statement per migration, applied in order and never edited.
 #[doc(hidden)]
-pub const MIGRATIONS: [&str; 26] = [
+pub const MIGRATIONS: [&str; 27] = [
     "CREATE TABLE users (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)",
     "CREATE TABLE service_ids (access_client_id TEXT PRIMARY KEY, user_id TEXT NOT NULL)",
     "CREATE TABLE passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, point TEXT NOT NULL, sign_count INTEGER NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER)",
@@ -133,7 +133,20 @@ pub const MIGRATIONS: [&str; 26] = [
     // Apps acting for a person (`crate::delegates`): an admin's override of which app a grant
     // belongs to. Empty on deploy; the roll-up is computed from the rows above.
     crate::delegates::ASSIGNMENTS_TABLE,
+    // Time-bound approval delegation (docs/plans/approval-delegation.md): the grants the person
+    // approved with their passkey, by the grant approval's id.
+    GRANTS_TABLE,
 ];
+
+/// Approval delegation grants (`pigeon_core::approval_grant::Grant`): the grant as JSON, with
+/// the columns it is looked up and taken by. `uses_left` and `revoked_ms` are the truth.
+#[doc(hidden)]
+pub const GRANTS_TABLE: &str = "CREATE TABLE approval_grants (id TEXT PRIMARY KEY, person_id TEXT NOT NULL, grantee_id TEXT NOT NULL, tool TEXT NOT NULL, instance TEXT NOT NULL, expires_ms INTEGER NOT NULL, uses_left INTEGER NOT NULL, revoked_ms INTEGER, record TEXT NOT NULL)";
+
+/// Takes one use of grant `?1` at time `?2`, atomically: only while it has a use left, is not
+/// revoked and has not expired. It answers the uses left in exactly one row when it took one,
+/// and no row otherwise.
+pub const TAKE_SQL: &str = "UPDATE approval_grants SET uses_left = uses_left - 1 WHERE id = ? AND uses_left > 0 AND revoked_ms IS NULL AND expires_ms > ? RETURNING uses_left";
 
 /// The users' platform role: `admin`, or null for a member.
 #[doc(hidden)]
@@ -857,6 +870,161 @@ impl Directory {
         r.state = approval::State::Used;
         r.used_ms = Some(t);
         Ok(())
+    }
+
+    /// Makes approved delegation grant `r` (`approval_grant`), approved by `person_id`: checked
+    /// again now, and only by an owner of its instance (or an admin). A grant that no longer
+    /// holds expires its approval with the reason instead.
+    fn apply_grant(&self, r: &mut approval::Record, t: i64, person_id: &str) -> Result<()> {
+        use pigeon_core::approval_grant as ag;
+        let checked = serde_json::from_value::<ag::Spec>(r.payload.clone())
+            .map_err(|e| format!("the grant does not read: {e}"))
+            .and_then(|spec| {
+                ag::validate_spec(&spec, t)?;
+                if approval::payload_digest(&r.kind, &r.subject, &r.payload) != r.digest
+                    || r.subject != spec.instance
+                {
+                    return Err("the grant is not the one proposed".into());
+                }
+                if spec.grantee_id != r.caller_id {
+                    return Err("the grant is not for the agent that asked".into());
+                }
+                Ok(spec)
+            });
+        let spec = match checked {
+            Ok(spec) => spec,
+            Err(why) => {
+                r.state = approval::State::Expired;
+                r.note = Some(format!("not granted: {why}"));
+                return Ok(());
+            }
+        };
+        let owner = self.admins()?.iter().any(|a| a == person_id)
+            || self
+                .owners(crate::membership::key(&spec.instance))?
+                .iter()
+                .any(|o| o == person_id);
+        if !owner {
+            r.state = approval::State::Expired;
+            r.note = Some(format!(
+                "not granted: only an owner of {} may delegate its approvals",
+                spec.instance
+            ));
+            return Ok(());
+        }
+        let g = ag::Grant {
+            id: r.id.clone(),
+            person_id: person_id.to_string(),
+            grantee_id: spec.grantee_id.clone(),
+            grantee_name: r.summary["grantee"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            uses_left: spec.uses,
+            spec,
+            created_ms: t,
+            revoked_ms: None,
+            revoked_by: None,
+            used: Vec::new(),
+        };
+        self.approval_grant_put(&g)?;
+        r.state = approval::State::Used;
+        r.used_ms = Some(t);
+        Ok(())
+    }
+
+    fn approval_grant_put(&self, g: &pigeon_core::approval_grant::Grant) -> Result<()> {
+        self.db.exec(
+            "INSERT OR REPLACE INTO approval_grants (id, person_id, grantee_id, tool, instance, expires_ms, uses_left, revoked_ms, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                g.id.as_str().into(),
+                g.person_id.as_str().into(),
+                g.grantee_id.as_str().into(),
+                g.spec.tool.as_str().into(),
+                g.spec.instance.as_str().into(),
+                g.spec.expires_ms.into(),
+                i64::from(g.uses_left).into(),
+                g.revoked_ms.map_or(worker::SqlStorageValue::Null, Into::into),
+                serde_json::to_string(g)?.into(),
+            ],
+        )
+    }
+
+    /// Grants matching `query`, which selects `record`, `uses_left` and `revoked_ms`.
+    fn approval_grants_where(
+        &self,
+        query: &str,
+        args: Vec<worker::SqlStorageValue>,
+    ) -> Result<Vec<pigeon_core::approval_grant::Grant>> {
+        #[derive(Deserialize)]
+        struct Row {
+            record: String,
+            uses_left: i64,
+            revoked_ms: Option<i64>,
+        }
+        let rows: Vec<Row> = self.db.rows(query, args)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let mut g: pigeon_core::approval_grant::Grant =
+                    serde_json::from_str(&row.record).ok()?;
+                g.uses_left = u8::try_from(row.uses_left.max(0)).unwrap_or(0);
+                g.revoked_ms = g.revoked_ms.or(row.revoked_ms);
+                Some(g)
+            })
+            .collect())
+    }
+
+    fn approval_grant_get(&self, id: &str) -> Result<Option<pigeon_core::approval_grant::Grant>> {
+        Ok(self
+            .approval_grants_where(
+                "SELECT record, uses_left, revoked_ms FROM approval_grants WHERE id = ?",
+                vec![id.into()],
+            )?
+            .pop())
+    }
+
+    /// The agent `caller_id` approves pending approval `id` under grant `grant_id`: checked,
+    /// matched, and one use taken with [`TAKE_SQL`], all in this one call.
+    fn approval_delegate(
+        &self,
+        id: &str,
+        grant_id: &str,
+        caller_id: &str,
+        t: i64,
+    ) -> Result<Value> {
+        let refused = |why: String| Ok(json!({ "refused": why }));
+        let Some(mut g) = self.approval_grant_get(grant_id)? else {
+            return refused(format!("no grant {grant_id}"));
+        };
+        let Some(mut r) = self.approval_get(id)? else {
+            return refused(approval::Refusal::NotFound(id.into()).to_string());
+        };
+        if let Err(why) =
+            crate::grants::delegation_refusal(&r, &g, caller_id, t, crate::ingest::delegation_facts)
+        {
+            return refused(why);
+        }
+        if let Err(why) = approval::delegate(&mut r, caller_id, &g.grantee_id, &g.id, t) {
+            // A refusal may still have changed the record, such as expiring it.
+            self.approval_put(&r)?;
+            return refused(why.to_string());
+        }
+        #[derive(Deserialize)]
+        struct Left {
+            uses_left: i64,
+        }
+        let taken: Vec<Left> = self
+            .db
+            .rows(TAKE_SQL, vec![g.id.as_str().into(), t.into()])?;
+        let [left] = taken.as_slice() else {
+            return refused(format!("grant {} has no use left", g.id));
+        };
+        g.uses_left = u8::try_from(left.uses_left.max(0)).unwrap_or(0);
+        g.used.push(r.id.clone());
+        self.approval_grant_put(&g)?;
+        self.approval_put(&r)?;
+        Ok(json!({ "record": r, "grant": g }))
     }
 
     fn approval_get(&self, id: &str) -> Result<Option<approval::Record>> {
@@ -3012,6 +3180,48 @@ impl Directory {
                 ran.truncate(50);
                 json!({ "ran": ran })
             }
+            // Delegation grants (docs/plans/approval-delegation.md): a person's or an agent's.
+            "grant.list" => {
+                let grants = match a["grantee_id"].as_str() {
+                    Some(grantee) => self.approval_grants_where(
+                        "SELECT record, uses_left, revoked_ms FROM approval_grants WHERE grantee_id = ? ORDER BY expires_ms DESC LIMIT 100",
+                        vec![grantee.into()],
+                    )?,
+                    None => self.approval_grants_where(
+                        "SELECT record, uses_left, revoked_ms FROM approval_grants WHERE person_id = ? ORDER BY expires_ms DESC LIMIT 100",
+                        vec![s("person_id").into()],
+                    )?,
+                };
+                json!({ "grants": grants })
+            }
+            "grant.get" => to_value(self.approval_grant_get(s("id"))?),
+            // The person who granted it, an owner of its instance or an admin revokes a grant;
+            // revoking again changes nothing.
+            "grant.revoke" => {
+                let id = s("id");
+                let Some(mut g) = self.approval_grant_get(id)? else {
+                    return Ok(json!({ "refused": format!("no grant {id}") }));
+                };
+                let who = s("person_id");
+                let may = g.person_id == who
+                    || self.admins()?.iter().any(|a| a == who)
+                    || self
+                        .owners(crate::membership::key(&g.spec.instance))?
+                        .iter()
+                        .any(|o| o == who);
+                if !may {
+                    return Ok(json!({ "refused": format!("grant {id} is not yours to revoke") }));
+                }
+                if g.revoked_ms.is_none() {
+                    g.revoked_ms = Some(t);
+                    g.revoked_by = Some(s("person_id").to_string());
+                    self.approval_grant_put(&g)?;
+                }
+                json!({ "grant": g })
+            }
+            "approval.delegate" => {
+                self.approval_delegate(s("id"), s("grant"), s("caller_id"), t)?
+            }
             "approval.decide" | "approval.take" => {
                 let id = s("id");
                 let mut r = self
@@ -3035,7 +3245,11 @@ impl Directory {
                     && r.state == approval::State::Approved
                     && r.kind.applies_on_approve()
                 {
-                    self.apply_draft(&mut r, t, s("person_id"))?;
+                    if r.kind.name() == pigeon_core::approval_grant::KIND {
+                        self.apply_grant(&mut r, t, s("person_id"))?;
+                    } else {
+                        self.apply_draft(&mut r, t, s("person_id"))?;
+                    }
                 }
                 // A refusal may still have changed the record, such as expiring it.
                 self.approval_put(&r)?;
