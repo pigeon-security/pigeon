@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// The console's design tokens (`src/capabilities/src/console/web/shell.css`), one asset catalog
-/// Color set each under `Assets.xcassets/Theme`, with Any and Dark appearances. Use these, not
-/// `Tokens` (the older web design system, kept only while its drift check exists).
+/// Color set each under `Assets.xcassets/Theme`, with Any and Dark appearances.
 enum Theme {
     static let bg = Color("bg")
     static let sunk = Color("sunk")
@@ -26,12 +25,17 @@ enum Theme {
     static let badSoft = Color("bad-soft")
     static let info = Color("info")
     static let infoSoft = Color("info-soft")
+    static let costSites = Color("cost-sites")
+    static let costData = Color("cost-data")
+    static let costPlatform = Color("cost-platform")
     static let markGround = Color("mark-ground")
     static let markEdge = Color("mark-edge")
 
     /// The type scale: Dynamic Type styles only (body 15, footnote 13, caption 11 at the default
     /// size), with SF Mono for ids, hashes, hosts and amounts that line up.
     enum Fonts {
+        /// A section heading, scaled with Dynamic Type.
+        static let heading = Font.callout.weight(.semibold)
         /// Row titles and body text (15 pt).
         static let body = Font.subheadline
         /// Row subtitles, meta lines and section notes (13 pt).
@@ -42,8 +46,10 @@ enum Theme {
         static let id = Font.system(.footnote, design: .monospaced)
         /// An id as a row's main text (15 pt, monospaced).
         static let idBody = Font.system(.subheadline, design: .monospaced)
-        /// A large figure, such as a cost total.
-        static let figure = Font.title2.weight(.bold).monospacedDigit()
+        /// Small counts, in SF Mono.
+        static let monoCaption = Font.system(.caption2, design: .monospaced)
+        /// A large figure, such as a cost total, in SF Mono.
+        static let figure = Font.system(.title2, design: .monospaced).weight(.semibold)
     }
 }
 

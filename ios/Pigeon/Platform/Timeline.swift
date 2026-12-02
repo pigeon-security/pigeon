@@ -50,10 +50,10 @@ enum TimelineGroup: String, CaseIterable, Identifiable, Hashable {
     /// groups that cost (T9), from the console's tokens, light and dark.
     var color: Color {
         switch self {
-        case .sites: return Theme.info
-        case .data: return Theme.warn
-        case .platform: return Theme.ink2
-        case .appr: return Theme.muted
+        case .sites: return Theme.costSites
+        case .data: return Theme.costData
+        case .platform: return Theme.costPlatform
+        case .appr: return Theme.lineStrong
         }
     }
 
@@ -175,15 +175,7 @@ struct TimelineRow: Decodable, Hashable, Identifiable {
     var timelineGroup: TimelineGroup? { TimelineGroup(rawValue: group) }
 
     /// The status pill's tone.
-    var statusTone: Tone {
-        switch tone {
-        case "ok": return .ok
-        case "bad": return .bad
-        case "warn": return .warn
-        case "run": return .accent
-        default: return .neutral
-        }
-    }
+    var statusTone: Tone { .timeline(tone) }
 
     /// The approval this row is or waits on, for a tapped notification.
     var approvalID: String? {
@@ -402,10 +394,12 @@ struct TimelineSummary: Decodable {
     let days: [String]
     let groups: [String: Activity]
     let cost: Cost?
+    /// Groups with at least one source missing from the summary.
+    let incomplete: Set<String>
     let unavailable: [TimelineUnavailable]
 
     private enum CodingKeys: String, CodingKey {
-        case range, days, groups, cost, unavailable
+        case range, days, groups, cost, incomplete, unavailable
         case fromMs = "from_ms"
         case toMs = "to_ms"
     }
@@ -424,8 +418,21 @@ struct TimelineSummary: Decodable {
         }
         groups = activity
         cost = c.lenient(Cost.self, forKey: .cost)
-        unavailable = c.lossyList(TimelineUnavailable.self, forKey: .unavailable)
+        let missing = c.lossyList(TimelineUnavailable.self, forKey: .unavailable)
+        unavailable = missing
+        // Older servers only list the sources, sometimes with a space after the op name.
+        incomplete = c.lenient(Set<String>.self, forKey: .incomplete) ?? Set(missing.compactMap { item in
+            switch item.source.split(separator: " ").first {
+            case "site_releases": return TimelineGroup.sites.rawValue
+            case "jobs_list": return TimelineGroup.data.rawValue
+            case "ci_jobs", "land_list", "ai_agents_status": return TimelineGroup.platform.rawValue
+            case "approvals_list", "app_cards", "approvals": return TimelineGroup.appr.rawValue
+            default: return nil
+            }
+        })
     }
+
+    func isIncomplete(_ group: TimelineGroup) -> Bool { incomplete.contains(group.rawValue) }
 
     /// Group `group`'s activity; none when the answer leaves it out.
     func activity(_ group: TimelineGroup) -> Activity { groups[group.rawValue] ?? Activity() }

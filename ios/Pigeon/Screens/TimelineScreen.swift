@@ -184,6 +184,7 @@ struct TimelineScreen: View {
     }
 
     var body: some View {
+        @Bindable var shell = shell
         List {
             switch page {
             case .loading:
@@ -205,17 +206,11 @@ struct TimelineScreen: View {
         .navigationTitle("Timeline")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                spaceMenu
-                Button {
-                    shell.sheet = .settings
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .accessibilityLabel("Settings")
-            }
+            ToolbarItem(placement: .topBarTrailing) { spaceButton }
         }
-        .searchable(text: $query, prompt: "Search runs, branches, buckets")
+        .searchable(text: $query, isPresented: $shell.searchPresented,
+                    placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "Search runs, branches, buckets")
         .onSubmit(of: .search) {
             submittedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -228,13 +223,13 @@ struct TimelineScreen: View {
         }
         .task(id: key) {
             await loadList()
-            reviewNotifiedApproval()
+            if !Task.isCancelled { reviewNotifiedApproval() }
         }
         .task(id: summaryKey) { await loadSummary() }
-        .onChange(of: NotificationRoute.shared.serial) { _, _ in
-            Task {
-                await loadList()
-                reviewNotifiedApproval()
+        .onChange(of: shell.searchPresented) { _, presented in
+            if !presented {
+                query = ""
+                submittedQuery = ""
             }
         }
         .confirmSheet($request)
@@ -265,6 +260,8 @@ struct TimelineScreen: View {
         let from = range.span.map { now - $0 } ?? 0
         do {
             let list = try await fetch(from: from, to: now, cursor: nil)
+            try Task.checkCancellation()
+            guard key == self.key else { return }
             page = .loaded(TimelinePage(
                 pinned: list.pinned, rows: list.rows, cursor: list.cursor,
                 unavailable: list.unavailable, fromMs: from, toMs: now))
@@ -272,6 +269,7 @@ struct TimelineScreen: View {
         } catch is CancellationError {
         } catch ConsoleError.signedOut {
         } catch {
+            guard !Task.isCancelled, key == self.key else { return }
             if page.value == nil {
                 page = .failed(error.localizedDescription)
             } else {
@@ -283,10 +281,13 @@ struct TimelineScreen: View {
     /// Reads the next page with the cursor and adds its rows.
     private func loadOlder() async {
         guard var p = page.value, let cursor = p.cursor, !loadingOlder else { return }
+        let key = self.key
         loadingOlder = true
         defer { loadingOlder = false }
         do {
             let list = try await fetch(from: p.fromMs, to: p.toMs, cursor: cursor)
+            try Task.checkCancellation()
+            guard key == self.key else { return }
             let seen = Set(p.rows.map(\.id))
             p.rows += list.rows.filter { !seen.contains($0.id) }
             p.cursor = list.cursor
@@ -294,6 +295,7 @@ struct TimelineScreen: View {
         } catch is CancellationError {
         } catch ConsoleError.signedOut {
         } catch {
+            guard !Task.isCancelled, key == self.key else { return }
             toasts.show("Couldn't load older rows: \(error.localizedDescription)", tone: .bad)
         }
     }
@@ -382,7 +384,7 @@ struct TimelineScreen: View {
                 spacing: 8
             ) {
                 ForEach(TimelineGroup.allCases) { group in
-                    groupPill(group, count: summary?.activity(group).count)
+                    groupPill(group, count: summary?.groups[group.rawValue]?.count)
                 }
             }
             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
@@ -393,44 +395,10 @@ struct TimelineScreen: View {
     }
 
     private func groupPill(_ group: TimelineGroup, count: Int?) -> some View {
-        let on = !groupsOff.contains(group.rawValue)
-        let only = enabledGroups == [group]
-        return HStack(spacing: 0) {
-            Button {
-                toggleGroup(group)
-            } label: {
-                HStack(spacing: 6) {
-                    Circle().fill(on ? group.color : Theme.line).frame(width: 8, height: 8)
-                    Text(group.title)
-                        .font(Theme.Fonts.meta.weight(.semibold))
-                        .foregroundStyle(on ? Theme.ink : Theme.muted)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    if let count {
-                        Text(String(count))
-                            .font(Theme.Fonts.caption.monospacedDigit())
-                            .foregroundStyle(Theme.muted)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.leading, 12)
-                .frame(maxWidth: .infinity, minHeight: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(group.title)
-            .accessibilityValue(on ? "Shown" : "Hidden")
-            Button(only ? "All" : "Only") { onlyGroup(group) }
-                .font(Theme.Fonts.caption)
-                .foregroundStyle(Theme.accent)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 36)
-                .contentShape(Rectangle())
-                .buttonStyle(.borderless)
-                .accessibilityLabel(only ? "Show all groups" : "Show only \(group.title)")
-        }
-        .background(on ? Theme.surface : Theme.sunk, in: Capsule())
-        .overlay(Capsule().stroke(on ? Theme.lineStrong : Theme.line, lineWidth: 1))
+        GroupPill(
+            group: group, count: count, isOn: !groupsOff.contains(group.rawValue),
+            isOnly: enabledGroups == [group], incomplete: summary?.isIncomplete(group) == true,
+            onToggle: { toggleGroup(group) }, onOnly: { onlyGroup(group) })
     }
 
     /// Switches a group on or off; the last group on stays on.
@@ -482,17 +450,22 @@ struct TimelineScreen: View {
         }
         ForEach(TimelineDay.split(rows)) { day in
             Section {
+                Spine.Day(title: day.title, summary: day.note)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                    .listRowSeparator(.hidden)
                 ForEach(day.rows) { row in
-                    TimelineRowView(
-                        row: row, showSpace: allSpaces, pinned: false,
-                        expanded: expanded.contains(row.id),
-                        onToggle: { toggle(row.id) },
-                        onAction: { perform($0, on: row) })
+                    Spine.Row(time: TimelineFormat.time(row.atMs), tone: row.statusTone) {
+                        TimelineRowView(
+                            row: row, showSpace: allSpaces, pinned: false,
+                            expanded: expanded.contains(row.id), showTime: false,
+                            onToggle: { toggle(row.id) },
+                            onAction: { perform($0, on: row) })
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                    .listRowSeparator(.hidden)
                 }
-            } header: {
-                Text(day.title)
-            } footer: {
-                Text(day.note)
             }
         }
         if p.cursor != nil {
@@ -529,40 +502,13 @@ struct TimelineScreen: View {
 
     // MARK: Space
 
-    private var spaceMenu: some View {
-        Menu {
-            Button {
-                shell.timelineSpace = nil
-            } label: {
-                if allSpaces {
-                    Label("All spaces", systemImage: "checkmark")
-                } else {
-                    Text("All spaces")
-                }
-            }
-            Divider()
-            ForEach(store.instances) { instance in
-                Button {
-                    shell.timelineSpace = instance.id
-                    if instance.id != store.selected?.id {
-                        Task { await store.select(instance.id, api) }
-                    }
-                } label: {
-                    if shell.timelineSpace == instance.id {
-                        Label(instance.title, systemImage: "checkmark")
-                    } else {
-                        Text(instance.title)
-                    }
-                }
-            }
+    private var spaceButton: some View {
+        Button {
+            shell.sheet = .settings
         } label: {
-            HStack(spacing: 4) {
-                Text(spaceTitle)
-                    .font(Theme.Fonts.meta.weight(.semibold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.bold))
-            }
+            Label(spaceTitle, systemImage: "chevron.down")
+                .font(Theme.Fonts.meta.weight(.semibold))
+                .lineLimit(1)
         }
         .accessibilityLabel("Space")
         .accessibilityValue(spaceTitle)
@@ -582,7 +528,13 @@ struct TimelineScreen: View {
     }
 
     private func perform(_ action: TimelineAction, on row: TimelineRow) {
-        guard action.isInApp else { return }
+        request = Self.actionRequest(action, on: row) { await reloadAll() }
+    }
+
+    fileprivate static func actionRequest(
+        _ action: TimelineAction, on row: TimelineRow, onDone: @escaping @MainActor () async -> Void
+    ) -> WriteRequest? {
+        guard action.isInApp else { return nil }
         var facts: [Fact] = [
             Fact("Space", row.instance, mono: true),
             Fact(TimelineFormat.kind(row.kind), row.title),
@@ -594,7 +546,7 @@ struct TimelineScreen: View {
         }
         facts.append(Fact("Id", action.target.text ?? action.target.compactText, mono: true))
         let words = Self.words(action)
-        request = WriteRequest(
+        return WriteRequest(
             title: words.title,
             subtitle: words.effect,
             facts: facts,
@@ -603,7 +555,7 @@ struct TimelineScreen: View {
             change: action.change,
             destructive: action.destructive,
             confirmLabel: words.confirm,
-            onDone: { _ in Task { await reloadAll() } })
+            onDone: { _ in Task { await onDone() } })
     }
 
     /// The confirm sheet's title, effect and button for each write the app makes.
@@ -681,7 +633,7 @@ struct TimelineCostView: View {
                 Circle().fill(group.color).frame(width: 7, height: 7)
                 Text(group.title).foregroundStyle(Theme.ink2)
                 Text(TimelineFormat.money(cost.byGroup[group.rawValue]?.total ?? 0))
-                    .monospacedDigit()
+                    .font(Theme.Fonts.id)
                     .foregroundStyle(Theme.ink)
             }
             .font(Theme.Fonts.meta)
@@ -736,6 +688,7 @@ struct TimelineRowView: View {
     let showSpace: Bool
     let pinned: Bool
     let expanded: Bool
+    var showTime = true
     let onToggle: () -> Void
     let onAction: (TimelineAction) -> Void
 
@@ -771,12 +724,14 @@ struct TimelineRowView: View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(TimelineFormat.time(row.atMs))
-                        .font(Theme.Fonts.id)
-                        .foregroundStyle(Theme.muted)
+                    if showTime {
+                        Text(TimelineFormat.time(row.atMs))
+                            .font(Theme.Fonts.id)
+                            .foregroundStyle(Theme.muted)
+                    }
                     TagLabel(TimelineFormat.kind(row.kind))
                     Spacer(minLength: 4)
-                    StatusPill(TimelineFormat.state(row.state), tone: row.statusTone)
+                    StatusChip(TimelineFormat.state(row.state), tone: row.statusTone)
                 }
                 Text(row.title)
                     .font(Theme.Fonts.body.weight(.semibold))
@@ -909,7 +864,7 @@ struct TimelineChildRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Circle().fill(row.statusTone.ink).frame(width: 6, height: 6)
+                Spine.Dot(tone: row.statusTone)
                 Text(TimelineFormat.kind(row.kind))
                     .font(Theme.Fonts.caption)
                     .foregroundStyle(Theme.muted)
@@ -919,7 +874,7 @@ struct TimelineChildRow: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
-                StatusPill(TimelineFormat.state(row.state), tone: row.statusTone)
+                StatusChip(TimelineFormat.state(row.state), tone: row.statusTone)
             }
             Text(
                 [
@@ -944,5 +899,89 @@ struct TimelineChildRow: View {
             }
         }
         .padding(.leading, 8)
+    }
+}
+
+/// An exact thread route, used by Activity marks independently of the timeline filters.
+/// `timeline_list` has no id filter; `q` is a text search, so page until the row id matches.
+struct TimelineThreadView: View {
+    let id: String
+    @Environment(ConsoleAPI.self) private var api
+    @Environment(ShellState.self) private var shell
+    @Environment(ManifestStore.self) private var store
+    @State private var result: Loadable<TimelineRow?> = .loading
+    @State private var expanded = true
+    @State private var request: WriteRequest?
+
+    var body: some View {
+        List {
+            switch result {
+            case .loading:
+                ProgressView("Finding thread…")
+            case .loaded(let row?):
+                Spine.Row(time: TimelineFormat.time(row.atMs), tone: row.statusTone) {
+                    TimelineRowView(
+                        row: row, showSpace: true, pinned: false, expanded: expanded,
+                        showTime: false, onToggle: { expanded.toggle() },
+                        onAction: { action in
+                            request = TimelineScreen.actionRequest(action, on: row) {
+                                await load()
+                                await store.refresh(api)
+                            }
+                        })
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            case .loaded(nil):
+                ContentUnavailableView(
+                    "Thread unavailable", systemImage: "clock",
+                    description: Text("The timeline didn't return this thread. It may have moved or a source may not have answered."))
+                Button("Try again") { Task { await load() } }
+            case .failed(let message):
+                SectionRetryError(message: message) { await load() }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Timeline thread")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { shell.showTimeline() }
+            }
+        }
+        .task(id: id) { await load() }
+        .refreshable { await load() }
+        .confirmSheet($request)
+    }
+
+    private func load() async {
+        result = .loading
+        var args: [String: JSON] = [
+            "from_ms": .number(0),
+            "to_ms": .number((Date().timeIntervalSince1970 * 1000).rounded()),
+            "limit": .number(100),
+        ]
+        var seen = Set<String>()
+        do {
+            while true {
+                try Task.checkCancellation()
+                let list = try await api.op("timeline_list", args: .object(args), as: TimelineList.self)
+                try Task.checkCancellation()
+                if let row = (list.pinned + list.rows).first(where: { $0.id == id }) {
+                    result = .loaded(row)
+                    return
+                }
+                guard let cursor = list.cursor, seen.insert(cursor).inserted else {
+                    result = .loaded(nil)
+                    return
+                }
+                args["cursor"] = .string(cursor)
+            }
+        } catch is CancellationError {
+        } catch ConsoleError.signedOut {
+        } catch {
+            guard !Task.isCancelled else { return }
+            result = .failed(error.localizedDescription)
+        }
     }
 }

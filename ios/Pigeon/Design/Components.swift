@@ -7,14 +7,14 @@ import SwiftUI
 // MARK: - Glass
 
 extension View {
-    /// Liquid Glass in `shape` on iOS 26 and later; the ultra-thin material before. For the
+    /// Liquid Glass in `shape` on iOS 26 and later; regular material before. For the
     /// switcher, the tab bar, toasts and other floating chrome only, never for content.
     @ViewBuilder
     func glass<S: Shape>(in shape: S, interactive: Bool = false) -> some View {
         if #available(iOS 26.0, *) {
             self.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
         } else {
-            self.background(.ultraThinMaterial, in: shape)
+            self.background(.regularMaterial, in: shape)
                 .overlay(shape.stroke(Theme.line.opacity(0.6), lineWidth: 0.5))
         }
     }
@@ -39,6 +39,17 @@ struct GlassPill<Content: View>: View {
 enum Tone: String, Hashable {
     case ok, warn, bad, info, accent, neutral
 
+    /// Maps a timeline list or summary tone to the console's outcome palette.
+    static func timeline(_ value: String) -> Tone {
+        switch value {
+        case "ok": return .ok
+        case "bad": return .bad
+        case "warn": return .warn
+        case "run": return .accent
+        default: return .neutral
+        }
+    }
+
     var ink: Color {
         switch self {
         case .ok: return Theme.ok
@@ -46,7 +57,7 @@ enum Tone: String, Hashable {
         case .bad: return Theme.bad
         case .info: return Theme.info
         case .accent: return Theme.accent
-        case .neutral: return Theme.ink2
+        case .neutral: return Theme.muted
         }
     }
 
@@ -284,8 +295,7 @@ struct UpgradeNotice: View {
 }
 
 extension EnvironmentValues {
-    /// Opens area `id` of the selected instance, when it has it: its tab when the area is in the
-    /// bar, else pushed on More. Set by the root.
+    /// Pushes area `id` of the selected space from its existing Settings screens.
     @Entry var openArea: (String) -> Void = { _ in }
 }
 

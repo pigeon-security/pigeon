@@ -27,11 +27,16 @@ final class TimelineTests: XCTestCase {
         let list: TimelineList = try fixture("timeline_list.json")
         XCTAssertEqual(list.instances, ["home", "docs", "notes", "blog"])
         XCTAssertNil(list.cursor)
-        XCTAssertEqual(list.pinned.map(\.id), ["approval:apr-c0de", "landing:land-89", "agent_run:r-502"])
+        XCTAssertEqual(list.pinned.map(\.id), [
+            "approval:crd_b2key00000000000001", "approval:crd_relink000000000000002",
+            "approval:crd_dokey00000000000003", "approval:crd_fed00000000000000004",
+            "approval:crd_ingest0000000000000005", "approval:crd_token000000000000006",
+            "approval:apr-c0de", "landing:land-89", "agent_run:r-502",
+        ])
         XCTAssertEqual(list.rows.count, 8)
         XCTAssertEqual(list.unavailable.first?.source, "ai_agents_status")
 
-        let approval = list.pinned[0]
+        let approval = try XCTUnwrap(list.pinned.first { $0.id == "approval:apr-c0de" })
         XCTAssertEqual(approval.timelineGroup, .appr)
         XCTAssertEqual(approval.statusTone, .warn)
         XCTAssertEqual(approval.approvalID, "apr-c0de")
@@ -42,7 +47,7 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(approval.actions[0].change, .null)
         XCTAssertTrue(approval.actions.allSatisfy(\.isInApp))
 
-        let landing = list.pinned[1]
+        let landing = try XCTUnwrap(list.pinned.first { $0.id == "landing:land-89" })
         XCTAssertEqual(landing.actions.first?.action, "land-cancel")
         XCTAssertEqual(landing.actions.first?.change, .object([:]))
         XCTAssertTrue(landing.actions.first?.destructive ?? false)

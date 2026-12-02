@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UserNotifications
 
 /// What the settings sheet's pages share: the space's capability rows (`capabilities_options`)
 /// and which area's Enable or Disable is being planned.
@@ -15,47 +17,65 @@ final class SettingsModel {
     }
 }
 
-/// Settings (docs/plans/console-timeline.md, T10–T12): one sheet per space. The space's name,
-/// Access (people, passkeys, apps: the Access area's screens), then Capabilities: Overview, which
-/// lists the space's capability areas (`console_manifest`'s `capability_areas`) with their parts
-/// and one Enable or Disable each, and a page for each area that is on, laying out the existing
-/// Manage screens by part. An area's Enable or Disable is planned by `app_area_plan` and written
-/// as one `instance-put`, approved with the passkey.
+/// Settings: spaces, the account and the selected space's legacy screens.
+/// The capability pages keep their existing passkey write flow until they migrate to cards.
 struct SettingsSheet: View {
     @Environment(ConsoleAPI.self) private var api
     @Environment(ManifestStore.self) private var store
     @Environment(ToastCenter.self) private var toasts
-    @Environment(\.openArea) private var openArea
+    @Environment(ShellState.self) private var shell
+    @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
     @State private var model = SettingsModel()
     @State private var request: WriteRequest?
+    @State private var path = NavigationPath()
+    @State private var selectingSpace: String?
+    @State private var name: String?
+    @State private var passkeys: Int?
+    @State private var notifications: UNAuthorizationStatus?
+    @State private var confirmSignOut = false
+    @AppStorage("theme") private var theme = AppearanceChoice.system.rawValue
+    @AppStorage("profileInitials") private var initials = ""
+
+    private struct AreaRoute: Hashable { let id: String }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let manifest = store.manifest {
-                    root(manifest)
-                } else {
-                    ProgressView("Loading the space…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        NavigationStack(path: $path) {
+            root
+                .navigationTitle("Settings")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
                 }
-            }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                .navigationDestination(for: AreaRoute.self) { route in
+                    if let manifest = store.manifest, let area = manifest.area(route.id) {
+                        AreaRoot(area: area, instance: manifest.instance)
+                            .id(manifest.instance.id)
+                            .navigationBarTitleDisplayMode(.inline)
+                    } else {
+                        ContentUnavailableView("Not on this space", systemImage: "square.dashed")
+                    }
                 }
-            }
         }
-        // A screen in the sheet that opens an area closes the sheet first.
         .environment(\.openArea) { id in
-            dismiss()
-            openArea(id)
+            if id == "inbox" {
+                shell.showTimeline()
+                dismiss()
+            } else {
+                path = NavigationPath([AreaRoute(id: id)])
+            }
         }
         .toasts(toasts)
         .confirmSheet($request)
+        .confirmationDialog("Sign out of pigeon?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("Sign out", role: .destructive) { Task { await session.userSignOut() } }
+            Button("Cancel", role: .cancel) {}
+        }
         .task(id: store.manifest?.instance.id) { await loadOptions() }
+        .task { await loadAccount() }
+        .task(id: store.instances) { await store.loadOthers(api) }
     }
 
     private func loadOptions() async {
@@ -68,45 +88,183 @@ struct SettingsSheet: View {
         await loadOptions()
     }
 
-    private func root(_ manifest: ConsoleManifest) -> some View {
+    private var root: some View {
+        List {
+            spaces
+            if let manifest = store.manifest {
+                spaceSettings(manifest)
+            } else if case .failed(let message) = store.phase {
+                Section {
+                    SectionRetryError(message: message) { await store.load(api) }
+                }
+            } else {
+                Section { ProgressView("Loading space settings…") }
+            }
+            account
+        }
+        .listStyle(.insetGrouped)
+    }
+
+    @ViewBuilder
+    private func spaceSettings(_ manifest: ConsoleManifest) -> some View {
         let areas = SettingsAreas.visible(manifest)
-        return List {
-            Section {
-                HStack(spacing: 12) {
-                    InstanceInitial(text: String(manifest.instance.title.prefix(1)).uppercased(), size: 40)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(manifest.instance.title).font(.headline).foregroundStyle(Theme.ink)
-                        Text(manifest.instance.home ? "Home space" : (manifest.instance.host ?? manifest.instance.id))
-                            .font(Theme.Fonts.meta)
-                            .foregroundStyle(Theme.muted)
+        Section {
+            HStack(spacing: 12) {
+                InstanceInitial(text: String(manifest.instance.title.prefix(1)).uppercased(), size: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(manifest.instance.title).font(.headline).foregroundStyle(Theme.ink)
+                    Text(manifest.instance.home ? "Home space" : (manifest.instance.host ?? manifest.instance.id))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        Section {
+            NavigationLink {
+                SettingsAccessPage(manifest: manifest)
+            } label: {
+                Label("Access", systemImage: "key")
+            }
+        } footer: {
+            Text("People, passkeys and apps.")
+        }
+        Section("Capabilities") {
+            NavigationLink {
+                SettingsOverviewPage(
+                    manifest: manifest, model: model,
+                    onSwitch: { area, on in switchArea(area, on: on) },
+                    onWrite: { Task { await reloadAfterWrite() } })
+            } label: {
+                Label("Overview", systemImage: "square.grid.2x2")
+            }
+            ForEach(areas.filter { !$0.isOff }) { area in
+                areaLink(area, manifest: manifest)
+            }
+        }
+        let views = TimelineNavigation.navigable(manifest.areas).filter { $0.id != "access" }
+        if !views.isEmpty {
+            Section("Views") {
+                ForEach(views) { area in
+                    NavigationLink(value: AreaRoute(id: area.id)) {
+                        Label(area.title, systemImage: AreaSymbol.name(for: area.id))
                     }
-                }
-                .padding(.vertical, 2)
-            }
-            Section {
-                NavigationLink {
-                    SettingsAccessPage(manifest: manifest)
-                } label: {
-                    Label("Access", systemImage: "key")
-                }
-            } footer: {
-                Text("People, passkeys and apps.")
-            }
-            Section("Capabilities") {
-                NavigationLink {
-                    SettingsOverviewPage(
-                        manifest: manifest, model: model,
-                        onSwitch: { area, on in switchArea(area, on: on) },
-                        onWrite: { Task { await reloadAfterWrite() } })
-                } label: {
-                    Label("Overview", systemImage: "square.grid.2x2")
-                }
-                ForEach(areas.filter { !$0.isOff }) { area in
-                    areaLink(area, manifest: manifest)
                 }
             }
         }
-        .listStyle(.insetGrouped)
+    }
+
+    private var spaces: some View {
+        Section("Spaces") {
+            Button { shell.timelineSpace = nil } label: {
+                HStack(spacing: 10) {
+                    AllSpacesMark(size: 30)
+                    spaceLabel("All spaces", detail: "One timeline across every space", current: shell.timelineSpace == nil)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(selectingSpace != nil)
+            ForEach(store.instances) { instance in
+                Button {
+                    Task { await selectSpace(instance.id) }
+                } label: {
+                    HStack(spacing: 10) {
+                        InstanceInitial(text: instance.initial, size: 30)
+                        spaceLabel(instance.title, detail: instance.host, current: shell.timelineSpace == instance.id)
+                        if selectingSpace == instance.id {
+                            ProgressView()
+                        } else if let count = store.manifests[instance.id]?.inbox?.count, count > 0 {
+                            StatusPill("\(count) waiting", tone: .accent)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(selectingSpace != nil)
+            }
+        }
+    }
+
+    private func spaceLabel(_ title: String, detail: String?, current: Bool) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Theme.Fonts.body).foregroundStyle(Theme.ink)
+                if let detail {
+                    Text(detail).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+                }
+            }
+            Spacer(minLength: 4)
+            if current {
+                Image(systemName: "checkmark").foregroundStyle(Theme.accent).accessibilityLabel("Current")
+            }
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func selectSpace(_ id: String) async {
+        guard selectingSpace == nil else { return }
+        selectingSpace = id
+        defer { selectingSpace = nil }
+        if store.manifest?.instance.id != id {
+            guard await store.select(id, api) != nil else {
+                toasts.show("Couldn't open that space. Try again.", tone: .bad)
+                return
+            }
+        }
+        shell.timelineSpace = id
+    }
+
+    @ViewBuilder
+    private var account: some View {
+        Section("Account") {
+            HStack(spacing: 10) {
+                InstanceInitial(text: initials.isEmpty ? "?" : initials, size: 36)
+                Text(name ?? "Signed in").font(Theme.Fonts.body)
+            }
+            if let passkeys { KeyValueRow("Passkeys", String(passkeys), mono: true) }
+            Button {
+                if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            } label: {
+                ListRow(title: "Notifications", subtitle: "Approvals and landings") {
+                    notificationPill
+                }
+            }
+            Picker("Theme", selection: $theme) {
+                ForEach(AppearanceChoice.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            let info = Bundle.main.infoDictionary
+            let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+            let build = info?["CFBundleVersion"] as? String ?? "?"
+            KeyValueRow("App version", "\(version) (\(build))", mono: true)
+        }
+        Section {
+            Button("Sign out", role: .destructive) { confirmSignOut = true }
+        }
+    }
+
+    @ViewBuilder
+    private var notificationPill: some View {
+        switch notifications {
+        case .authorized, .provisional, .ephemeral: StatusPill("On", tone: .ok)
+        case .denied: StatusPill("Off", tone: .warn)
+        case .notDetermined: StatusPill("Not asked", tone: .neutral)
+        default: EmptyView()
+        }
+    }
+
+    private func loadAccount() async {
+        notifications = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        if let who = try? await api.op("users_whoami") {
+            let person = who["acting_for"]["name"].string ?? who["user"]["name"].string
+            name = person
+            if let person { initials = who["initials"].string ?? initialsOf(person) }
+        }
+        if let people = try? await api.op("app_people"), let me = people["me"].string {
+            let mine = people["people"].items.first { $0["id"].string == me }
+            passkeys = mine?["passkeys"].array?.count
+        }
     }
 
     private func areaLink(_ area: CapabilityArea, manifest: ConsoleManifest) -> some View {
