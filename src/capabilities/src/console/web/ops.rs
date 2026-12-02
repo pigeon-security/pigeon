@@ -40,6 +40,10 @@ pub const READS: &[(&str, &[&str])] = &[
     ),
     (crate::console::areas::SITE_FOOTER, &["instance"]),
     (crate::instances::tenancy::conversion::TOOL, &["instance"]),
+    (
+        crate::instances::tenancy::conversion::REVIEW_TOOL,
+        &["instance"],
+    ),
     // What waits (P5), filtered by instance, and landings: the timeline's Needs you draws each
     // pending approval's change from `app_inbox`. The views that read the rest here (Inbox,
     // Sessions › Live, Cost, CI › Jobs, Jobs › Runs) were retired by the timeline
@@ -295,9 +299,23 @@ async fn linked_details(cx: &Context<'_>, args: &Value) -> Result<Value> {
         }),
         None => json!({ "status": "not linked" }),
     };
+    let incumbent = if let Some(account) = account_id {
+        crate::instances::tenancy::group(cx.env, account)
+            .await?
+            .and_then(|group| group.incumbent)
+            .filter(|owner| owner.instance == id)
+            .map(|owner| {
+                json!({
+                    "pending": owner.record_version != record.version || owner.review.is_none()
+                })
+            })
+    } else {
+        None
+    };
     Ok(json!({
         "id": id,
         "link": status,
+        "incumbent": incumbent,
         "worker": record.worker.clone().or_else(|| worker_for(&record).ok().flatten()),
     }))
 }
@@ -512,7 +530,7 @@ pub(super) async fn serve(
                 let record = crate::instances::one(cx.env, id)
                     .await?
                     .ok_or_else(|| bad("instance not found"))?;
-                crate::jobs_audit::setup_plan(cx.env, host, &record).await
+                crate::jobs_audit::configuration_plan(cx.env, host, &record).await
             }
             "app_inbox" => inbox(&person_cx, args).await,
             APP_CARDS => crate::cards::app_cards(cx.env, &caller.user, args).await,

@@ -500,6 +500,10 @@ pub async fn decide(env: &Env, id: &str, approve: bool, person: &User) -> Result
                  if there is something to do, it waits here for your approval.",
                 r.subject
             ),
+            State::Used if r.summary["incumbent_re_review"] == true => format!(
+                "Saved the record for `{}`. Open Cloudflare link → Review incumbent changes before planning.",
+                r.subject
+            ),
             State::Used => format!("Applied: instance `{}` has the approved record.", r.subject),
             State::Expired => format!(
                 "Not applied: {}. Ask for a new proposal.",
@@ -933,6 +937,7 @@ pub fn follow_up(r: &Record) -> std::result::Result<Option<FollowUp>, String> {
                 scope: r.payload["scope"].as_str().map(str::to_string),
             }))
         }
+        ApprovalKind::InstanceDraft if r.summary["incumbent_re_review"] == true => Ok(None),
         ApprovalKind::InstanceDraft => Ok(Some(FollowUp {
             tool: "instance_plan".into(),
             args: json!({ "instance": r.subject }),

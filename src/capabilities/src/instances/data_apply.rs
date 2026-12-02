@@ -205,6 +205,7 @@ pub async fn observe(
     secrets_store: &str,
     instance: &Instance,
     built: Option<&Artifact>,
+    group: Option<&super::tenancy::Group>,
 ) -> Result<SeenData> {
     let name = crate::data_store::store_name(instance);
     let a = account_id;
@@ -253,25 +254,24 @@ pub async fn observe(
         observe_backup(token, a, secrets_store, instance, &name, &mut seen).await?;
     }
     let sources = crate::ingest::connections::owned_bindings_for_account(instance, a)?;
-    // Each slot is looked up by its full name, as the backup key is: the Secrets Store's
-    // `search` does not match a bare `INGEST_SRC_` prefix, so a prefix search found nothing
-    // and the plan asked for a secret that was already there.
     for source in sources {
-        let listed = get(
-            token,
-            &format!(
-                "/accounts/{a}/secrets_store/stores/{secrets_store}/secrets?search={}",
-                source.slot
-            ),
-        )
-        .await?
-        .unwrap_or(Value::Null);
-        if listed
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|secret| secret["name"].as_str() == Some(source.slot.as_str()))
-        {
+        let observed = source_slot(token, a, secrets_store, &source.slot).await?;
+        if let Some(provider_id) = observed {
+            if let Some(group) = group.filter(|group| group.checks_incumbent_secrets(instance))
+                && !group.owns_source_slot(
+                    instance,
+                    secrets_store,
+                    &source.slot,
+                    &provider_id,
+                    &name,
+                    settings.as_ref(),
+                )
+            {
+                return Err(bad(format!(
+                    "The existing source slot {} has no matching reviewed ownership.",
+                    source.slot
+                )));
+            }
             seen.source_slots.push(source.slot);
         }
     }
@@ -281,6 +281,33 @@ pub async fn observe(
     };
     observe_mail(token, a, &domain, &mut seen).await?;
     Ok(seen)
+}
+
+/// Use the full name because Cloudflare's search does not match the common INGEST_SRC_ prefix.
+async fn source_slot(
+    token: &str,
+    account: &str,
+    store: &str,
+    slot: &str,
+) -> Result<Option<String>> {
+    let listed = get(
+        token,
+        &format!("/accounts/{account}/secrets_store/stores/{store}/secrets?search={slot}"),
+    )
+    .await?
+    .unwrap_or(Value::Null);
+    let mut exact = listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|secret| secret["name"] == slot);
+    let first = exact.next();
+    if exact.next().is_some() {
+        return Err(bad(format!(
+            "Cloudflare reported duplicate source slot {slot}."
+        )));
+    }
+    Ok(first.map(|secret| secret["id"].as_str().unwrap_or_default().to_string()))
 }
 
 fn queue_id<'a>(queues: &'a Value, name: &str) -> Option<&'a str> {
@@ -661,6 +688,7 @@ pub async fn run(
                 publisher,
                 scaleway_compute,
                 digitalocean_compute,
+                replaces,
                 ..
             } => {
                 if *mail_import != crate::data_store::mail_import_enabled(instance)
@@ -697,6 +725,23 @@ pub async fn run(
                     return Err(bad(
                         "the approved Backblaze container changed, so the Data Worker needs a new plan",
                     ));
+                }
+                if !instance.shared_sites
+                    && let Some(reservation) = a.shared_token
+                {
+                    if data_worker_settings(t, acc, name).await?.is_some() != *replaces {
+                        return Err(bad(
+                            "The incumbent Data Worker's presence changed. Review a new plan.",
+                        ));
+                    }
+                    if ingest_runtime.is_some() {
+                        let group = super::tenancy::group(a.env, acc)
+                            .await?
+                            .ok_or_else(|| bad("The shared account inventory disappeared."))?;
+                        group
+                            .verify_incumbent_runtime_apply(instance, ledger, t, reservation, name)
+                            .await?;
+                    }
                 }
                 let current_compute =
                     crate::ingest::scaleway_compute::registry(a.env, &instance.id).await?;
@@ -801,6 +846,9 @@ pub async fn run(
                 format!("configured backup consumer on {queue}")
             }
             Step::StartBrowseBackfill => {
+                if a.shared_token.is_some() {
+                    verify_catalog_runtime(a.env, instance).await?;
+                }
                 let (url, key) = crate::data_store::reach(a.env, instance).await?;
                 crate::ingest::net::data_post(
                     &url,
@@ -1089,7 +1137,7 @@ pub(crate) async fn verify_catalog_runtime(env: &Env, instance: &Instance) -> Re
     let sizes = crate::data_store::database_sizes(env, instance).await?;
     if sizes["catalog"]["bytes"].as_u64().is_none() {
         return Err(bad(
-            "the deployed Data Worker did not confirm its catalog database; verify cutover before cleanup",
+            "the deployed Data Worker did not confirm its catalog database; verify cutover before catalog maintenance",
         ));
     }
     Ok(())
@@ -1361,6 +1409,31 @@ async fn upload(
     }
     let owned_sources =
         crate::ingest::connections::owned_bindings_for_account(instance, a.account_id)?;
+    if !owned_sources.is_empty()
+        && let Some(group) = super::tenancy::group(a.env, a.account_id).await?
+        && group.checks_incumbent_secrets(instance)
+    {
+        let settings = data_worker_settings(a.token, a.account_id, name).await?;
+        for source in &owned_sources {
+            let provider_id =
+                source_slot(a.token, a.account_id, a.secrets_store, &source.slot).await?;
+            if !provider_id.as_deref().is_some_and(|id| {
+                group.owns_source_slot(
+                    instance,
+                    a.secrets_store,
+                    &source.slot,
+                    id,
+                    name,
+                    settings.as_ref(),
+                )
+            }) {
+                return Err(bad(format!(
+                    "The source slot {} has no matching reviewed ownership.",
+                    source.slot
+                )));
+            }
+        }
+    }
     data_plan::bind_owned_ingest_sources(&mut metadata, &owned_sources, a.secrets_store);
     data_plan::bind_backup_audit(&mut metadata, instance);
     data_plan::bind_backup_inventory(&mut metadata, instance);

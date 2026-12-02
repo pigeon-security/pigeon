@@ -8,7 +8,7 @@ use crate::{
         record::Instance,
         tenancy::{
             self,
-            conversion::{self, Target},
+            conversion::{self, ReviewTarget, Target},
         },
     },
     linked::{self, AccountUse, Link},
@@ -57,6 +57,61 @@ impl Directory {
         let group = conversion::keep(&record, &ledger, &args["inventory"], &target, time)?;
         self.setting_keep(
             &tenancy::key(&target.account),
+            &tenancy::value(&group)?,
+            time.saturating_add(instances::KEPT_MS),
+        )?;
+        Ok(json!(true))
+    }
+
+    pub(super) fn rereview_sites(&self, args: &Value, time: i64) -> Result<Value> {
+        let target: ReviewTarget = serde_json::from_value(args["target"].clone())?;
+        let ownership = &target.ownership;
+        let person = args["person"].as_str().unwrap_or_default();
+        if !self.admins()?.iter().any(|admin| admin == person)
+            && !self
+                .owners(crate::membership::key(&ownership.instance))?
+                .iter()
+                .any(|owner| owner == person)
+        {
+            return Ok(json!(
+                "An instance owner must approve the incumbent re-review."
+            ));
+        }
+        let Some(record) = self.setting_value(&instances::key(&ownership.instance), time)? else {
+            return Ok(json!(false));
+        };
+        let record: Instance = serde_json::from_str(&record)?;
+        let Some(link) = self
+            .setting_value(&linked::key(&ownership.instance), time)?
+            .filter(|link| !link.is_empty())
+        else {
+            return Ok(json!(false));
+        };
+        let link: Link = serde_json::from_str(&link)?;
+        let Some(ledger) = self.setting_value(&plan::ledger_key(&ownership.instance), time)? else {
+            return Ok(json!(false));
+        };
+        if !conversion::verify_target(
+            ownership,
+            person,
+            &record,
+            &link,
+            &ledger,
+            &args["inventory"],
+        ) || self
+            .setting_value(&linked::revoke_key(&ownership.account), time)?
+            .is_some()
+        {
+            return Ok(json!(
+                "The record, OAuth link or resource ledger changed. Review again."
+            ));
+        }
+        let Some(group) = self.linked_group(&ownership.account, time)? else {
+            return Ok(json!(false));
+        };
+        let group = conversion::keep_review(group, &record, &args["inventory"], &target, time)?;
+        self.setting_keep(
+            &tenancy::key(&ownership.account),
             &tenancy::value(&group)?,
             time.saturating_add(instances::KEPT_MS),
         )?;

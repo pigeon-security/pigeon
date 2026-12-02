@@ -647,7 +647,7 @@
         });
       } catch (err) { status.textContent = err.message || String(err); }
     }) : null;
-    const convert = !record.shared_sites && linked ? button("Review shared Sites conversion", async () => {
+    const convert = !record.shared_sites && linked && !d?.incumbent ? button("Review shared Sites conversion", async () => {
       convert.disabled = true;
       status.textContent = "Verifying the live Cloudflare resources…";
       try {
@@ -679,6 +679,32 @@
         convert.disabled = false;
       }
     }) : null;
+    const rereview = d?.incumbent?.pending && linked ? button("Review incumbent changes", async () => {
+      rereview.disabled = true;
+      status.textContent = "Verifying the live Cloudflare resources…";
+      try {
+        const review = await ctx.op("shared_sites_incumbent_review", { instance: inst.id });
+        if (review.reviewed) { status.textContent = "This record has already been reviewed."; return; }
+        if (!review.target) throw new Error("The re-review did not return an exact account.");
+        const ownership = review.target.ownership;
+        const zones = (review.evidence?.zones || []).map((zone) => zone.name);
+        status.textContent = "";
+        compose({
+          title: "Review incumbent changes",
+          target: [
+            ["Incumbent", code(inst.id)], ["Cloudflare account", code(ownership.account)],
+            ["Record version", String(ownership.version)], ...(zones.length ? [["Reserved zones", zones.join(", ")]] : []),
+          ],
+          effect: "Confirms the incumbent’s ownership and allows planning for this record version.",
+          action: "shared-sites-incumbent-review", id: review.target,
+          onDone: () => setTimeout(ctx.refresh, 0),
+        });
+      } catch (err) {
+        status.textContent = err.message || String(err);
+      } finally {
+        rereview.disabled = false;
+      }
+    }) : null;
     return el("section", { class: "panel" },
       el("div", { class: "section-head" }, el("h2", { text: "Cloudflare link" }), el("span", { class: "grow" }), pill(l.status || "unknown", tone)),
       facts([
@@ -691,7 +717,7 @@
       ]),
       l.status === "refresh failed" ? el("p", { class: "bad-text", text: "The platform couldn’t refresh this account’s access. Link again to restore it." }) : null,
       l.error ? el("p", { class: "bad-text", text: l.error }) : null,
-      el("div", { class: "toolbar" }, link, unlink, admit, convert), status);
+      el("div", { class: "toolbar" }, link, unlink, admit, convert, rereview), status);
   }
 
   function overview(ctx) {

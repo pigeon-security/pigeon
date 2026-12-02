@@ -176,7 +176,11 @@ pub(crate) async fn verify_registry(
     Ok(())
 }
 
-async fn fingerprint(account: &pigeon_core::Account, slot: &str) -> Result<String> {
+async fn fingerprint(
+    account: &pigeon_core::Account,
+    slot: &str,
+    check: Option<(&Env, &Instance)>,
+) -> Result<String> {
     let writer = Writer::open(account).await?;
     let listed = writer.list().await;
     let secret = writer
@@ -185,6 +189,12 @@ async fn fingerprint(account: &pigeon_core::Account, slot: &str) -> Result<Strin
         .into_iter()
         .find(|secret| secret.name == slot)
         .ok_or_else(|| bad("add the requested credential to the linked Secrets Store first"))?;
+    if let Some((env, record)) = check {
+        crate::instances::tenancy::secret_write::require_registered_identity(
+            env, record, account, slot, &secret.id,
+        )
+        .await?;
+    }
     super::scaleway_compute::metadata_fingerprint(&secret)
         .ok_or_else(|| bad("the linked Secrets Store did not report the credential generation"))
 }
@@ -201,7 +211,7 @@ async fn reviewed(
         .ok_or_else(|| bad("invalid DigitalOcean team credential"))?;
     crate::instances::tenancy::require_secret(cx.env, record, &slot).await?;
     let account = registration_account(cx, record).await?;
-    let fingerprint = fingerprint(&account, &slot).await?;
+    let fingerprint = fingerprint(&account, &slot, Some((cx.env, record))).await?;
     if target["fingerprint"].as_str() != Some(&fingerprint) {
         return Err(bad(
             "the linked secret fingerprint changed. Review the credential again",
@@ -258,7 +268,7 @@ pub(super) async fn preview(
         .ok_or_else(|| bad("invalid DigitalOcean team credential"))?;
     let credential_fingerprint = if verify {
         let account = registration_account(cx, record).await?;
-        Some(fingerprint(&account, &slot).await?)
+        Some(fingerprint(&account, &slot, None).await?)
     } else {
         None
     };
@@ -379,17 +389,16 @@ pub(super) async fn store(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
         .ok_or_else(|| bad("invalid DigitalOcean compute scope"))?;
     crate::instances::tenancy::require_secret(cx.env, &record, &slot).await?;
     let account = registration_account(cx, &record).await?;
-    let writer = Writer::open(&account).await?;
-    let put = writer
-        .put_scoped(
-            &slot,
-            value,
-            "pigeon DigitalOcean compute credential",
-            &["workers"],
-        )
-        .await;
-    writer.finish(put).await?;
-    let fingerprint = fingerprint(&account, &slot).await?;
+    crate::instances::tenancy::secret_write::put(
+        cx.env,
+        &record,
+        &account,
+        &slot,
+        value,
+        "pigeon DigitalOcean compute credential",
+    )
+    .await?;
+    let fingerprint = fingerprint(&account, &slot, None).await?;
     let mut target = w.target.clone();
     target["fingerprint"] = json!(fingerprint);
     let registered = Registered { pin, fingerprint };

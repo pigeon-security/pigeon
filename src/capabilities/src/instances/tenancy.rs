@@ -15,6 +15,7 @@ use crate::users::directory;
 
 pub(crate) mod conversion;
 pub mod evidence;
+pub(crate) mod secret_write;
 
 pub const ADMIT: &str = "shared-sites-admit";
 pub const STATUS: &str = "shared_sites_status";
@@ -256,8 +257,16 @@ fn scaleway_projects(record: &Instance) -> BTreeSet<&str> {
 /// account's one store (owned by the account, [`SHARED`]). Each slot name is derived from the
 /// instance id, so no two instances' names can be the same.
 pub fn secret_resources(record: &Instance) -> Vec<Resource> {
+    if record.shared_sites {
+        linked_secret_resources(record)
+    } else {
+        Vec::new()
+    }
+}
+
+fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     let mut out = Vec::new();
-    if !record.shared_sites || !crate::data_store::enabled(record) {
+    if !crate::data_store::enabled(record) {
         return out;
     }
     if super::data_mint::mints(record) {
@@ -290,8 +299,11 @@ pub fn secret_resources(record: &Instance) -> Vec<Resource> {
 /// pins a runner (docs/plans/shared-tenant-backblaze.md). Application names are unique in an
 /// account, so it is claimed like a Worker.
 pub fn container_app(record: &Instance) -> Option<String> {
-    (record.shared_sites
-        && crate::data_store::enabled(record)
+    record.shared_sites.then(|| ingest_app(record)).flatten()
+}
+
+pub(crate) fn ingest_app(record: &Instance) -> Option<String> {
+    (crate::data_store::enabled(record)
         && !crate::data_store::inline(record)
         && super::data_ingest_runtime::configured(record).is_some())
     .then(|| super::data_ingest_runtime::application_name(&crate::data_store::store_name(record)))
@@ -368,6 +380,16 @@ pub struct Adoption {
     pub converted_ms: i64,
 }
 
+/// Evidence reviewed for the current record, independent of the original adoption.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncumbentReview {
+    pub linked_ms: i64,
+    pub ledger_digest: String,
+    pub evidence_digest: String,
+    pub reviewed_ms: i64,
+}
+
 /// The previously dedicated instance whose applied footprint can be maintained in the account.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -381,6 +403,8 @@ pub struct Incumbent {
     pub runtime: Option<super::data_ingest_runtime::Ownership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<Adoption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<IncumbentReview>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub zones: BTreeSet<String>,
 }
@@ -450,6 +474,37 @@ pub fn resources(record: &Instance) -> Vec<Resource> {
     }
     resources.extend(secret_resources(record));
     resources.into_iter().collect()
+}
+
+/// Resources a reviewed incumbent can reserve in addition to its original claims.
+pub fn incumbent_resources(record: &Instance) -> Vec<Resource> {
+    let mut wanted: BTreeSet<_> = resources(record).into_iter().collect();
+    if crate::data_store::enabled(record) {
+        let data = crate::data_store::store_name(record);
+        wanted.insert(Resource::new(Kind::Bucket, &data));
+        wanted.insert(Resource::new(Kind::Database, &data));
+        if !crate::data_store::inline(record) {
+            wanted.insert(Resource::new(Kind::Worker, &data));
+            wanted.insert(Resource::new(
+                Kind::Database,
+                &pigeon_ingest::datastore::catalog_name(&data),
+            ));
+        }
+        if crate::data_store::backup(record).is_some() {
+            wanted.extend([
+                Resource::new(Kind::Queue, &pigeon_ingest::datastore::backup_queue(&data)),
+                Resource::new(Kind::Queue, &pigeon_ingest::datastore::backup_dlq(&data)),
+            ]);
+        }
+    }
+    if let Some(audit) = crate::jobs_audit::configured_bucket(record) {
+        wanted.insert(Resource::new(Kind::Bucket, audit));
+    }
+    if let Some(app) = ingest_app(record) {
+        wanted.insert(Resource::new(Kind::ContainerApp, &app));
+    }
+    wanted.extend(linked_secret_resources(record));
+    wanted.into_iter().collect()
 }
 
 impl Group {
@@ -592,6 +647,7 @@ impl Group {
             publisher_mint,
             runtime,
             adoption: None,
+            review: None,
             zones: BTreeSet::new(),
         });
         Ok(group)
@@ -601,6 +657,48 @@ impl Group {
         self.incumbent
             .as_ref()
             .is_some_and(|incumbent| incumbent.instance == instance)
+    }
+
+    /// Check a normal incumbent edit while preserving the account and conversion identity.
+    pub fn incumbent_edit(
+        &self,
+        prior: &Instance,
+        next: &Instance,
+    ) -> std::result::Result<(), String> {
+        if prior.id != next.id || prior.account != next.account || next.shared_sites {
+            return Err(
+                "An incumbent cannot change its Cloudflare account or Shared Sites status.".into(),
+            );
+        }
+        if self.active.is_some() {
+            return Err("A shared Sites apply is already active in this account.".into());
+        }
+        self.incumbent_jobs_edit(prior, next)?;
+        self.check_incumbent_record(next)
+    }
+
+    pub(crate) fn check_incumbent_record(
+        &self,
+        record: &Instance,
+    ) -> std::result::Result<(), String> {
+        if record.shared_sites
+            || linked_id(record) != Some(self.account_id.as_str())
+            || !self.is_incumbent(&record.id)
+        {
+            return Err("The incumbent account or ownership changed.".into());
+        }
+        if let Some(reason) = super::data_ingest_runtime::record_problem(record) {
+            return Err(reason.into());
+        }
+        for resource in incumbent_resources(record) {
+            if let Some(claim) = self.conflict(&record.id, &resource) {
+                return Err(format!(
+                    "{} is reserved by instance {}.",
+                    resource.id, claim.owner
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_adopted(&self, instance: &str) -> bool {
@@ -749,8 +847,17 @@ impl Group {
         {
             return false;
         }
-        if self.is_incumbent(&record.id) {
-            return !record.shared_sites;
+        if let Some(owner) = self
+            .incumbent
+            .as_ref()
+            .filter(|owner| owner.instance == record.id)
+        {
+            return !record.shared_sites
+                && owner.record_version == record.version
+                && (owner.review.is_none()
+                    || linked_secret_resources(record)
+                        .iter()
+                        .any(|resource| covers(resource, slot)));
         }
         record.shared_sites
             && self.members.contains(&record.id)
@@ -758,6 +865,13 @@ impl Group {
             && resources(record)
                 .iter()
                 .any(|resource| covers(resource, slot))
+    }
+
+    pub fn incumbent_needs_store(&self, record: &Instance) -> bool {
+        self.incumbent
+            .as_ref()
+            .is_some_and(|owner| owner.instance == record.id && owner.review.is_some())
+            && !linked_secret_resources(record).is_empty()
     }
 
     /// The recorded id of the account's Secrets Store, once a tenant's apply created it.
@@ -894,9 +1008,11 @@ impl Group {
             .as_ref()
             .filter(|incumbent| incumbent.instance == record.id)
         {
+            if record.version != incumbent.record_version {
+                return Err("This incumbent record needs re-review. Open Cloudflare link → Review incumbent changes.".into());
+            }
             if record.shared_sites
                 || linked_id(record) != Some(self.account_id.as_str())
-                || record.version != incumbent.record_version
                 || self.active.is_some()
                 || incumbent.resources.iter().any(|resource| {
                     self.owner(resource)
@@ -908,12 +1024,27 @@ impl Group {
                         .into(),
                 );
             }
+            let mut resources: BTreeSet<_> = incumbent.resources.iter().cloned().collect();
+            if let Some(runtime) = &incumbent.runtime {
+                resources.insert(Resource::new(Kind::ContainerApp, &runtime.application));
+            }
+            if incumbent.review.is_some() {
+                resources.extend(incumbent_resources(record));
+            }
+            for resource in &resources {
+                if let Some(other) = self.conflict(&record.id, resource) {
+                    return Err(format!(
+                        "{} is reserved by instance {}.",
+                        resource.id, other.owner
+                    ));
+                }
+            }
             return Ok(Proof {
                 account_id: self.account_id.clone(),
                 instance: record.id.clone(),
                 record_version: record.version,
                 revision: self.revision,
-                resources: incumbent.resources.clone(),
+                resources: resources.into_iter().collect(),
             });
         }
         if !record.shared_sites
@@ -954,6 +1085,10 @@ impl Group {
                 .as_ref()
                 .filter(|owner| owner.instance == record.id)
             {
+                if let Step::CreateJobsAuditBucket { name } = step {
+                    self.permit_incumbent_jobs(record, &proof, name)?;
+                    continue;
+                }
                 // Its own steps as before; a token a tenant minted is never the incumbent's.
                 if let Step::RevokePublisherToken { token, .. } = step
                     && self
@@ -962,7 +1097,18 @@ impl Group {
                 {
                     return Err("This token belongs to another instance.".into());
                 }
-                permit_incumbent_step(record, incumbent, &proof, step)?;
+                if incumbent.review.is_some()
+                    && let Step::CreateSecretsStore { .. } = step
+                {
+                    self.permit_tenant_step(record, &proof, step)?;
+                    continue;
+                }
+                permit_incumbent_step(record, incumbent, &proof, step, self.store_id())?;
+                for slot in step_slots(record, step) {
+                    if !self.permits_secret(record, &slot) {
+                        return Err("The plan names a Secrets Store slot outside this incumbent's reviewed claims.".into());
+                    }
+                }
             } else {
                 if let Step::AttachDomain { zone_id, .. } = step
                     && self
@@ -1053,10 +1199,24 @@ impl Group {
         seen: &Observed,
         domains: &[(String, Option<String>)],
     ) -> std::result::Result<(), String> {
-        if self.is_incumbent(&record.id) && !self.is_adopted(&record.id) {
-            // Legacy custom-domain IDs were not recorded by this ledger. Existing applies
-            // can observe these names, and the maintenance gate refuses any domain write.
-            return Ok(());
+        let incumbent = self
+            .incumbent
+            .as_ref()
+            .filter(|owner| owner.instance == record.id);
+        let reviewed = incumbent.filter(|owner| owner.review.is_some());
+        if let Some(owner) = reviewed {
+            for domain in &seen.domains {
+                if domain
+                    .zone_id
+                    .as_ref()
+                    .is_none_or(|zone| !owner.zones.contains(zone))
+                {
+                    return Err(format!(
+                        "{} is outside the incumbent's reviewed Cloudflare zones.",
+                        domain.hostname
+                    ));
+                }
+            }
         }
         let owns = |kind, id: &str| {
             self.owner(&Resource::new(kind, id))
@@ -1101,15 +1261,41 @@ impl Group {
             }
         }
         for (hostname, provider_id) in domains {
-            if !self
-                .owner(&Resource::new(Kind::Domain, hostname))
-                .is_some_and(|claim| {
-                    claim.owner == record.id
-                        && provider_id.is_some()
-                        && claim.provider_id == *provider_id
-                })
-                || !ledger.domains.contains(hostname)
+            let resource = Resource::new(Kind::Domain, hostname);
+            let claim = self.owner(&resource);
+            if claim.is_some_and(|claim| {
+                claim.owner == record.id
+                    && provider_id.is_some()
+                    && claim.provider_id == *provider_id
+            }) && ledger.domains.contains(hostname)
             {
+                continue;
+            }
+            let on_owned_worker = record.worker.as_ref().is_some_and(|worker| {
+                owns(Kind::Worker, worker)
+                    && ledger.workers.iter().any(|(name, _)| name == worker)
+                    && seen.domains.iter().any(|domain| {
+                        domain.hostname == *hostname && domain.service.as_ref() == Some(worker)
+                    })
+            });
+            let legacy = incumbent.is_some_and(|owner| {
+                owner.adoption.is_none()
+                    && owner.review.is_none()
+                    && owner.resources.contains(&resource)
+            }) && claim
+                .is_some_and(|claim| claim.owner == record.id && claim.provider_id.is_none())
+                && ledger.domains.contains(hostname);
+            let can_record = reviewed.is_some()
+                && provider_id
+                    .as_deref()
+                    .is_some_and(pigeon_core::workers::valid_segment)
+                && !ledger.domains.contains(hostname)
+                && claim.is_none_or(|claim| {
+                    claim.owner == record.id
+                        && (claim.provider_id.is_none() || claim.provider_id == *provider_id)
+                })
+                && self.conflict(&record.id, &resource).is_none();
+            if !on_owned_worker || (!legacy && !can_record) {
                 return Err(format!(
                     "The existing custom domain {hostname} has no matching owned provider ID."
                 ));
@@ -1118,11 +1304,8 @@ impl Group {
         Ok(())
     }
 
-    /// The account's Container applications named as `record`'s own ingest application
-    /// ([`container_app`]), each with the Durable Object namespace it serves, against the
-    /// inventory: one is the tenant's only when it holds the claim, pigeon uploaded its Data
-    /// Worker, and it serves that Worker's own namespace (`namespace`, when the Worker has one).
-    /// Any other is a conflict, never adopted (docs/plans/shared-tenant-backblaze.md).
+    /// Existing applications require a claim and the Worker's own Durable Object namespace.
+    /// A converted application also keeps the namespace observed at conversion.
     pub fn verify_container_apps(
         &self,
         record: &Instance,
@@ -1130,31 +1313,119 @@ impl Group {
         apps: &[(String, Option<String>)],
         namespace: Option<&str>,
     ) -> std::result::Result<(), String> {
-        if self.is_incumbent(&record.id) {
-            // The incumbent's applied Container is pinned by its conversion (`Incumbent.runtime`).
-            return Ok(());
-        }
-        let Some(app) = container_app(record) else {
+        let adopted = self
+            .incumbent
+            .as_ref()
+            .filter(|owner| owner.instance == record.id)
+            .and_then(|owner| owner.runtime.as_ref());
+        let Some(app) = ingest_app(record) else {
             return Ok(());
         };
         let data = crate::data_store::store_name(record);
-        let owns = |kind, id: &str| {
+        let owns = |kind: Kind, id: &str| {
             self.owner(&Resource::new(kind, id))
                 .is_some_and(|claim| claim.owner == record.id)
         };
-        for (name, served) in apps.iter().filter(|(name, _)| *name == app) {
-            if !owns(Kind::ContainerApp, name)
-                || !owns(Kind::Worker, &data)
-                || !ledger.workers.iter().any(|(worker, _)| *worker == data)
-                || namespace.is_none()
-                || served.as_deref() != namespace
-            {
-                return Err(format!(
-                    "The existing Container application {name} has no reviewed shared-account ownership."
-                ));
+        let matches = |name: &str, served: Option<&str>| {
+            let resource = Resource::new(Kind::ContainerApp, name);
+            (owns(Kind::ContainerApp, name) || adopted.is_some())
+                && self.conflict(&record.id, &resource).is_none()
+                && owns(Kind::Worker, &data)
+                && ledger.workers.iter().any(|(worker, _)| *worker == data)
+                && namespace.is_some()
+                && served == namespace
+                && adopted.is_none_or(|owner| {
+                    owner.worker == data
+                        && owner.application == name
+                        && Some(owner.namespace.as_str()) == namespace
+                })
+        };
+        let mut found = apps.iter().filter(|(name, _)| name == &app);
+        match found.next() {
+            Some((name, served)) if matches(name, served.as_deref()) && found.next().is_none() => {
+                Ok(())
             }
+            None if adopted.is_none() => Ok(()),
+            _ => Err(format!(
+                "The existing Container application {app} has no reviewed shared-account ownership."
+            )),
+        }
+    }
+
+    pub(crate) async fn observe_container_apps(
+        &self,
+        record: &Instance,
+        ledger: &Ledger,
+        bearer: &str,
+    ) -> Result<()> {
+        use super::data_ingest_runtime as runtime;
+        if let Some(reason) = runtime::record_problem(record) {
+            return Err(bad(reason));
+        }
+        if ingest_app(record).is_none() {
+            return Ok(());
+        }
+        let data = crate::data_store::store_name(record);
+        let apps = runtime::named(bearer, &self.account_id, &data).await?;
+        let namespace = if apps.is_empty() {
+            None
+        } else {
+            runtime::worker_namespace(bearer, &self.account_id, &data).await?
+        };
+        self.verify_container_apps(record, ledger, &apps, namespace.as_deref())
+            .map_err(bad)?;
+        if self.is_incumbent(&record.id)
+            && let Some(namespace) = namespace
+            && runtime::application(bearer, &self.account_id, &data, &namespace)
+                .await?
+                .is_none()
+        {
+            return Err(bad(
+                "The Container application changed during ownership verification.",
+            ));
         }
         Ok(())
+    }
+
+    // Recheck under the live Directory reservation before writing a shared account's Worker.
+    pub(crate) async fn verify_incumbent_runtime_apply(
+        &self,
+        record: &Instance,
+        ledger: &Ledger,
+        token: &str,
+        reservation: &str,
+        worker: &str,
+    ) -> Result<()> {
+        let Some(owner) = self
+            .incumbent
+            .as_ref()
+            .filter(|owner| owner.instance == record.id)
+        else {
+            return Err(bad(
+                "The incumbent disappeared from the shared account inventory.",
+            ));
+        };
+        let app = Resource::new(
+            Kind::ContainerApp,
+            &super::data_ingest_runtime::application_name(worker),
+        );
+        let claimed = self
+            .owner(&app)
+            .is_some_and(|claim| claim.owner == record.id)
+            || owner
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.application == app.id);
+        if !self.active_for(&record.id, reservation)
+            || owner.record_version != record.version
+            || !claimed
+            || self.conflict(&record.id, &app).is_some()
+        {
+            return Err(bad(
+                "The incumbent Container is outside the current reviewed reservation.",
+            ));
+        }
+        self.observe_container_apps(record, ledger, token).await
     }
 
     pub fn finish(&mut self, token: &str) -> bool {
@@ -1359,6 +1630,7 @@ fn permit_incumbent_step(
     owner: &Incumbent,
     proof: &Proof,
     step: &Step,
+    secrets_store: Option<&str>,
 ) -> std::result::Result<(), String> {
     let owns = |kind: Kind, id: &str| proof.resources.contains(&Resource::new(kind, id));
     let data_bucket = crate::data_store::store_name(record);
@@ -1375,7 +1647,7 @@ fn permit_incumbent_step(
             replaces,
             ..
         } => {
-            *replaces
+            (*replaces || owner.review.is_some())
                 && owns(Kind::Worker, name)
                 && bucket
                     .as_ref()
@@ -1393,21 +1665,128 @@ fn permit_incumbent_step(
             bucket,
             database,
             catalog: catalog_binding,
+            backup,
+            mail_import,
+            mail_import_audit,
             ingest_runtime,
             publisher,
+            scaleway_compute,
+            digitalocean_compute,
             ..
         } => {
-            *replaces
+            use super::data_ingest_runtime as runtime;
+            let app = runtime::application_name(name);
+            let store_ok = |store: &str| {
+                cloudflare_id(store) && secrets_store.is_none_or(|expected| expected == store)
+            };
+            let slots_covered = |slot: &str| proof.resources.iter().any(|r| covers(r, slot));
+            (*replaces || owner.review.is_some())
                 && name == &data_bucket
                 && owns(Kind::Worker, name)
                 && data(bucket)
                 && db(database)
                 && catalog_binding.as_deref().is_none_or(catalog)
-                && owner.runtime.is_none()
-                && ingest_runtime.is_none()
-                && publisher.as_ref().is_none_or(|publisher| {
-                    publisher.account == proof.account_id && publisher.bucket == *bucket
+                && backup.as_deref() == crate::data_store::backup(record).map(|b| b.bucket.as_str())
+                && *mail_import == crate::data_store::mail_import_enabled(record)
+                && mail_import_audit.as_deref()
+                    == crate::data_store::mail_import_audit_bucket(record)
+                && runtime::record_problem(record).is_none()
+                && ingest_runtime.as_ref() == runtime::configured(record)
+                && (ingest_runtime.is_none() || owner.adoption.is_some() || owner.review.is_some())
+                && (owner.review.is_some()
+                    || owner.runtime.as_ref().map(|applied| &applied.runtime)
+                        == ingest_runtime.as_ref())
+                && ingest_runtime.as_ref().is_none_or(|runtime| {
+                    runtime.valid_for(&proof.account_id)
+                        && (owns(Kind::ContainerApp, &app)
+                            || owner.runtime.as_ref().is_some_and(|applied| {
+                                applied.worker == *name && applied.application == app
+                            }))
                 })
+                && publisher.as_ref().is_none_or(|publisher| {
+                    publisher.account == proof.account_id
+                        && publisher.bucket == *bucket
+                        && store_ok(&publisher.store)
+                        && publisher
+                            .slot
+                            .strip_prefix(&super::data_publisher::slot_prefix(&record.id))
+                            .is_some_and(|suffix| lowercase_hex(suffix, 24))
+                })
+                && scaleway_compute.as_ref().is_none_or(|compute| {
+                    compute.account == proof.account_id
+                        && store_ok(&compute.store)
+                        && compute.pins.iter().all(|entry| {
+                            entry
+                                .pin
+                                .binding(&record.id)
+                                .is_some_and(|slot| owner.review.is_none() || slots_covered(&slot))
+                        })
+                })
+                && digitalocean_compute.as_ref().is_none_or(|compute| {
+                    compute.account == proof.account_id
+                        && store_ok(&compute.store)
+                        && compute.pins.iter().all(|entry| {
+                            entry
+                                .pin
+                                .binding(&record.id)
+                                .is_some_and(|slot| owner.review.is_none() || slots_covered(&slot))
+                        })
+                })
+        }
+        Step::CreateBucket { name, .. } if owner.review.is_some() => {
+            owns(Kind::Bucket, name)
+                && crate::jobs_audit::configured_bucket(record).is_none_or(|audit| audit != name)
+                && (data(name) || record.sites.iter().any(|site| site.bucket == *name))
+        }
+        Step::CreateDatabase { name } if owner.review.is_some() => db(name) || catalog(name),
+        Step::CreateQueue {
+            name,
+            consumer,
+            dead_letter,
+        } if owner.review.is_some() => {
+            owns(Kind::Queue, name)
+                && consumer
+                    .as_ref()
+                    .is_none_or(|worker| owns(Kind::Worker, worker))
+                && dead_letter
+                    .as_ref()
+                    .is_none_or(|queue| owns(Kind::Queue, queue))
+        }
+        Step::AttachDomain {
+            hostname,
+            worker,
+            zone_id,
+        } if owner.review.is_some() => {
+            owns(Kind::Domain, hostname)
+                && owns(Kind::Worker, worker)
+                && owner.zones.contains(zone_id)
+                && record.worker.as_deref() == Some(worker)
+        }
+        Step::AdoptDomain {
+            hostname,
+            worker,
+            attachment,
+        } if owner.review.is_some() => {
+            owns(Kind::Domain, hostname)
+                && owns(Kind::Worker, worker)
+                && record.worker.as_deref() == Some(worker)
+                && attachment.as_ref().is_some_and(|domain| {
+                    domain.hostname == *hostname
+                        && owner.zones.contains(&domain.zone_id)
+                        && pigeon_core::workers::valid_segment(&domain.provider_id)
+                })
+        }
+        Step::RegisterSiteMount { mount } if owner.review.is_some() => {
+            owns(Kind::Bucket, &mount.bucket)
+                && owns(Kind::Domain, &mount.hostname)
+                && super::site_mount::configured(record).contains(mount)
+        }
+        Step::StartBrowseBackfill if owner.review.is_some() => {
+            owns(Kind::Worker, &data_bucket)
+                && data(&data_bucket)
+                && db(&data_bucket)
+                && catalog(&data_catalog)
+                && super::data_ingest_runtime::configured(record).is_some()
         }
         Step::EnableWorkersDev { name } => owns(Kind::Worker, name),
         Step::Migrate { database, .. } => db(database) || catalog(database),
@@ -1450,7 +1829,11 @@ fn permit_incumbent_step(
         _ => false,
     };
     allowed.then_some(()).ok_or_else(|| {
-        "The incumbent plan needs an operation outside its existing owned footprint.".into()
+        if owner.review.is_none() {
+            "This operation needs an incumbent re-review. Open Cloudflare link → Review incumbent changes.".into()
+        } else {
+            "The incumbent plan needs an operation outside its reviewed ownership.".into()
+        }
     })
 }
 
@@ -1514,6 +1897,82 @@ pub async fn require_secret(env: &Env, record: &Instance, slot: &str) -> Result<
         _ => Err(bad(
             "This Secrets Store slot is not this instance's in the shared account inventory.",
         )),
+    }
+}
+
+impl Group {
+    /// Only a dedicated Jobs destination can become a new incumbent claim.
+    pub fn incumbent_jobs_edit(
+        &self,
+        prior: &Instance,
+        next: &Instance,
+    ) -> std::result::Result<(), String> {
+        let Some(bucket) = crate::jobs_audit::configured_bucket(next) else {
+            return Ok(());
+        };
+        if next.sites.iter().any(|site| site.bucket == bucket)
+            || bucket == crate::data_store::store_name(next)
+        {
+            return Err(
+                "Jobs needs a bucket separate from the instance's Sites and Data buckets.".into(),
+            );
+        }
+        if crate::jobs_audit::configured_bucket(prior) == Some(bucket) {
+            return Ok(());
+        }
+        let resource = Resource::new(Kind::Bucket, bucket);
+        if !self.new_incumbent_jobs_bucket(next, bucket) || self.owner(&resource).is_some() {
+            return Err("Choose the instance's default Jobs audit bucket, separate from any existing claim.".into());
+        }
+        Ok(())
+    }
+
+    fn new_incumbent_jobs_bucket(&self, record: &Instance, bucket: &str) -> bool {
+        bucket == crate::jobs_audit::default_bucket(&record.id)
+            && crate::jobs_audit::configured_bucket(record) == Some(bucket)
+            && bucket != crate::data_store::store_name(record)
+            && !record.sites.iter().any(|site| site.bucket == bucket)
+            && !self.legacy_incumbent_jobs_bucket(record, bucket)
+    }
+
+    pub fn legacy_incumbent_jobs_bucket(&self, record: &Instance, bucket: &str) -> bool {
+        let resource = Resource::new(Kind::Bucket, bucket);
+        self.incumbent
+            .as_ref()
+            .is_some_and(|owner| owner.instance == record.id && owner.resources.contains(&resource))
+            && self
+                .owner(&resource)
+                .is_some_and(|claim| claim.owner == record.id)
+    }
+
+    pub fn incumbent_jobs_writable(
+        &self,
+        record: &Instance,
+        ledger: &Ledger,
+        bucket: &str,
+    ) -> bool {
+        self.incumbent.as_ref().is_some_and(|owner| {
+            owner.instance == record.id && owner.record_version == record.version
+        }) && (self.legacy_incumbent_jobs_bucket(record, bucket)
+            || (ledger.jobs_audit_buckets.iter().any(|name| name == bucket)
+                && self
+                    .owner(&Resource::new(Kind::Bucket, bucket))
+                    .is_some_and(|claim| claim.owner == record.id)))
+    }
+
+    fn permit_incumbent_jobs(
+        &self,
+        record: &Instance,
+        proof: &Proof,
+        name: &str,
+    ) -> std::result::Result<(), String> {
+        if self.new_incumbent_jobs_bucket(record, name)
+            && proof.resources.contains(&Resource::new(Kind::Bucket, name))
+        {
+            Ok(())
+        } else {
+            Err("The Jobs audit bucket is outside the reviewed incumbent claims.".into())
+        }
     }
 }
 

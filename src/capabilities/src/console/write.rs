@@ -67,6 +67,7 @@ pub enum Target {
     IngestComputeStore,
     SharedSitesAdmission,
     SharedSitesConversion,
+    SharedSitesIncumbentReview,
     /// A person's name, as an invite takes it.
     Name,
     /// `on` or `off`.
@@ -228,6 +229,17 @@ pub const ACTIONS: &[Action] = &[
             Cap("instances"),
             false,
             Target::SharedSitesConversion,
+            Change::Nothing,
+        ),
+    ),
+    card(
+        CardKind::Plan,
+        act(
+            crate::instances::tenancy::conversion::REVIEW_ACTION,
+            "Review incumbent changes",
+            Cap("instances"),
+            false,
+            Target::SharedSitesIncumbentReview,
             Change::Nothing,
         ),
     ),
@@ -865,6 +877,15 @@ impl Action {
                 }
                 json!(target)
             }
+            Target::SharedSitesIncumbentReview => {
+                use crate::instances::tenancy::conversion::ReviewTarget;
+                let target: ReviewTarget = serde_json::from_value(raw.clone())
+                    .map_err(|_| "Select reviewed incumbent changes.")?;
+                if !instance_like(&target.ownership.instance) || !target.ownership.valid() {
+                    return Err("The incumbent re-review is invalid.".into());
+                }
+                json!(target)
+            }
             Target::DigitalOceanTeam => {
                 let o = raw
                     .as_object()
@@ -1271,6 +1292,13 @@ impl Action {
                 v["instance"].as_str().unwrap_or(""),
                 v["account"].as_str().unwrap_or(""),
                 v["version"],
+            ),
+            v if self.target == Target::SharedSitesIncumbentReview => format!(
+                "{} / Cloudflare account {} (record version {}, inventory revision {})",
+                v["ownership"]["instance"].as_str().unwrap_or(""),
+                v["ownership"]["account"].as_str().unwrap_or(""),
+                v["ownership"]["version"],
+                v["revision"],
             ),
             v if self.target == Target::DigitalOceanTeam => format!(
                 "{} / DigitalOcean team {} (record version {})",

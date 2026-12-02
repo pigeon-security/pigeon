@@ -505,6 +505,11 @@ pub fn jobs_audit_change(current: Option<&Instance>, next: &Instance) -> bool {
 /// stored version among them): a second home instance, or a changed account kind. Checked again
 /// when a draft is approved, against what is stored then.
 pub fn approval_problems(next: &Instance, stored: &[Instance]) -> Vec<String> {
+    draft_problems(next, stored, false)
+}
+
+/// An incumbent's Jobs declaration is reviewed before its provider provisioning plan.
+pub(crate) fn draft_problems(next: &Instance, stored: &[Instance], incumbent: bool) -> Vec<String> {
     let mut problems = Vec::new();
     check_home(next, stored, &mut problems);
     let current = stored.iter().find(|i| i.id == next.id);
@@ -513,7 +518,7 @@ pub fn approval_problems(next: &Instance, stored: &[Instance]) -> Vec<String> {
             "An instance owner must set or remove MCP Federation trust in the console.".into(),
         );
     }
-    if jobs_audit_change(current, next) {
+    if !incumbent && jobs_audit_change(current, next) {
         problems.push(
             "Set up the required Jobs audit bucket from the instance’s Capabilities console."
                 .into(),

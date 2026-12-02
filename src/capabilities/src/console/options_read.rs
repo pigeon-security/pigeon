@@ -2226,10 +2226,13 @@ pub fn audit_choices(plan: &Value) -> Vec<ChoiceAnswer> {
     let label = match action {
         "create" => format!("Create a private bucket, {bucket}"),
         "reuse" => format!("Reuse the existing private bucket, {bucket}"),
+        "after_incumbent_review" => {
+            format!("Plan private audit bucket {bucket} after incumbent re-review")
+        }
         _ => return Vec::new(),
     };
     vec![ChoiceAnswer {
-        change: Some(json!({ "jobs_audit": action })),
+        change: (action != "after_incumbent_review").then(|| json!({ "jobs_audit": action })),
         ..ChoiceAnswer::plain(bucket, label, json!(bucket))
     }]
 }
@@ -2495,7 +2498,7 @@ mod io {
                         None
                     } else {
                         match boxed(async {
-                            Some(crate::jobs_audit::setup_plan(cx.env, host, record).await)
+                            Some(crate::jobs_audit::configuration_plan(cx.env, host, record).await)
                         })
                         .await
                         {

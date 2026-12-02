@@ -170,7 +170,7 @@ fn picker_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
-async fn application(
+pub(crate) async fn application(
     token: &str,
     account: &str,
     worker: &str,

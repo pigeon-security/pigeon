@@ -209,6 +209,12 @@ pub fn write_need(action: &Action, target: &Value) -> Need {
     if matches!(action.id, "approval-approve" | "approval-deny") {
         return Need::Approval;
     }
+    if action.target == Target::SharedSitesIncumbentReview {
+        return Need::On(
+            target["ownership"]["instance"].as_str().map(str::to_owned),
+            Role::Owner,
+        );
+    }
     let instance = match action.target {
         Target::Instance => target.as_str(),
         Target::Site

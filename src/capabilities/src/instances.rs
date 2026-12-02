@@ -259,7 +259,7 @@ impl Instances {
         if changes.as_array().is_some_and(Vec::is_empty) {
             return Ok(json!({ "errors": ["nothing changes"] }));
         }
-        let setup = match audit_setup_change(current.as_ref(), &record, audit) {
+        let setup = match incumbent_audit_setup(cx.env, current.as_ref(), &record, audit).await {
             Ok(setup) => setup,
             Err(e) => return Ok(json!({"errors": [e.to_string()]})),
         };
@@ -306,7 +306,9 @@ impl Instances {
             return Err(bad("the record's id is not the target"));
         }
         federation_owner(cx, current.as_ref(), &record, person).await?;
-        if let Some((prior, action)) = audit_setup_change(current.as_ref(), &record, audit)? {
+        if let Some((prior, action)) =
+            incumbent_audit_setup(cx.env, current.as_ref(), &record, audit).await?
+        {
             crate::jobs_audit::setup_apply(cx.env, &self.passkeys.host, prior, action).await?;
             record.version += 1;
             let saved = directory(
@@ -377,10 +379,8 @@ impl Instances {
             Ok(pair) => pair,
             Err(problems) => return Ok(json!({ "problems": problems })),
         };
-        if record::jobs_audit_change(current.as_ref(), &record) {
-            return Ok(
-                json!({ "problems": ["Set up the required Jobs audit bucket from the instance’s Capabilities console."] }),
-            );
+        if let Err(reason) = incumbent_audit_setup(cx.env, current.as_ref(), &record, None).await {
+            return Ok(json!({ "problems": [reason.to_string()] }));
         }
         if crate::federation::changed(current.as_ref(), &record) {
             return Ok(
@@ -391,6 +391,13 @@ impl Instances {
         if changes.is_empty() {
             return Ok(json!({ "problems": ["nothing changes"] }));
         }
+        let incumbent = if let Some(prior) = current.as_ref() {
+            crate::jobs_audit::incumbent_group(cx.env, prior)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
         let base = current.as_ref().map_or(0, |c| c.version);
         let payload = json!({ "record": record, "base_version": base });
         let kind = pigeon_core::approval::Kind::InstanceDraft;
@@ -402,7 +409,7 @@ impl Instances {
                 "kind": kind.name(),
                 "subject": record.id,
                 "digest": digest,
-                "summary": { "instance": record.id, "version_from": base, "changes": changes },
+                "summary": { "instance": record.id, "version_from": base, "changes": changes, "incumbent_re_review": incumbent },
                 "payload": payload,
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
@@ -413,11 +420,13 @@ impl Instances {
             "approval": made["record"]["id"],
             "waits_until_ms": made["record"]["expires_ms"],
             "changes": changes,
-            "note": "Nothing changes until the person approves this on the console's Approvals \
+            "note": if incumbent {
+                "The owner approves the record on Approvals, then opens Cloudflare link → Review incumbent changes. Plan after re-review."
+            } else { "Nothing changes until the person approves this on the console's Approvals \
                      tab. Once approved, the record is saved and the platform plans the \
                      instance as you: a plan with something to do waits there for the person's \
                      approval too, and is then applied. approvals_status {id: <this approval>} \
-                     follows each step.",
+                     follows each step." },
         }))
     }
 }
@@ -481,6 +490,30 @@ async fn federation_owner(
         }
     }
     Ok(())
+}
+
+/// An incumbent record declares its Jobs destination. Provisioning happens in a later
+/// approved instance plan, after ownership has been reviewed.
+async fn incumbent_audit_setup<'a>(
+    env: &Env,
+    current: Option<&'a Instance>,
+    next: &Instance,
+    action: Option<&'a str>,
+) -> Result<Option<(&'a Instance, &'a str)>> {
+    if let Some(prior) = current
+        && let Some(group) = crate::jobs_audit::incumbent_group(env, prior).await?
+    {
+        if action.is_some() {
+            return Err(bad(
+                "Approve the incumbent record and re-review before setting up its Jobs audit bucket.",
+            ));
+        }
+        group
+            .incumbent_jobs_edit(prior, next)
+            .map_err(tenancy::bad)?;
+        return Ok(None);
+    }
+    audit_setup_change(current, next, action)
 }
 
 /// Bind setup to the existing linked account, the deterministic/configured bucket, and the
@@ -608,6 +641,7 @@ async fn subdomains(env: &Env, zone: &str) -> Result<Value> {
 async fn observe(
     account: &pigeon_core::Account,
     instance: &Instance,
+    reviewed_incumbent: bool,
 ) -> Result<(plan::Observed, Vec<(String, Option<String>)>)> {
     use pigeon_core::cloudflare::call;
     use pigeon_core::{r2, workers};
@@ -724,6 +758,14 @@ async fn observe(
         let service = selected
             .and_then(|d| d["service"].as_str())
             .map(str::to_string);
+        let zone_id = zone_id.filter(|zone| {
+            !reviewed_incumbent
+                || selected.is_none_or(|domain| {
+                    attached.len() == 1
+                        && domain["zone_id"].as_str() == Some(zone)
+                        && domain["environment"] == "production"
+                })
+        });
         if let Some(domain) = selected {
             domain_ids.push((hostname.clone(), domain["id"].as_str().map(str::to_string)));
         }
@@ -834,7 +876,7 @@ async fn observe_home(
     })
 }
 
-async fn ledger(env: &Env, id: &str) -> Result<plan::Ledger> {
+pub(crate) async fn ledger(env: &Env, id: &str) -> Result<plan::Ledger> {
     match directory(env, "setting.get", json!({ "key": plan::ledger_key(id) })).await? {
         Value::String(text) => Ok(serde_json::from_str(&text)?),
         _ => Ok(plan::Ledger::default()),
@@ -913,7 +955,11 @@ impl Instances {
                 account.id
             )));
         }
-        let (mut seen, domain_ids) = observe(&account, &instance).await?;
+        let reviewed_incumbent = group
+            .as_ref()
+            .and_then(|group| group.incumbent.as_ref())
+            .is_some_and(|owner| owner.instance == id && owner.review.is_some());
+        let (mut seen, domain_ids) = observe(&account, &instance, reviewed_incumbent).await?;
         for mount in site_mount::configured(&instance) {
             let key = site_mount::applied_key(&mount.hostname, &mount.segment);
             let found = directory(env, "setting.get", json!({ "key": &key })).await?;
@@ -928,10 +974,9 @@ impl Instances {
             group
                 .verify_observed(&instance, &kept, &seen, &domain_ids)
                 .map_err(tenancy::bad)?;
-            // A tenant's ingest Container application: an existing one under its name is its
-            // own only with the claim (docs/plans/shared-tenant-backblaze.md). Read only with
-            // the Containers scope; without it the data plan keeps the Worker as it is.
-            if tenancy::container_app(&instance).is_some() && !group.is_incumbent(id) {
+            // Existing applications in a shared account require matching ownership and
+            // namespace. Without the Containers grant, the data plan keeps the Worker as it is.
+            if tenancy::ingest_app(&instance).is_some() {
                 let granted = crate::linked::link(env, id).await?.and_then(|l| l.scope);
                 if crate::linked::capability_refusal(
                     id,
@@ -944,23 +989,33 @@ impl Instances {
                         .bearer
                         .as_deref()
                         .ok_or_else(|| bad("the instance's account is not a linked one"))?;
-                    let data = crate::data_store::store_name(&instance);
-                    let apps = data_ingest_runtime::named(token, &account.id, &data).await?;
-                    let namespace = if apps.is_empty() {
-                        None
-                    } else {
-                        data_ingest_runtime::worker_namespace(token, &account.id, &data).await?
-                    };
                     group
-                        .verify_container_apps(&instance, &kept, &apps, namespace.as_deref())
-                        .map_err(tenancy::bad)?;
+                        .observe_container_apps(&instance, &kept, token)
+                        .await?;
                 }
             }
         }
+        let jobs_audit = if !catalog_cleanup
+            && let Some(group) = group.as_ref().filter(|g| g.is_incumbent(id))
+        {
+            crate::jobs_audit::incumbent_step(&account, group, &instance, &kept).await?
+        } else {
+            None
+        };
         let caps = observe_capabilities(env, &account, &instance).await?;
-        let data = self
-            .linked_data(cx, &account, &instance, &kept, catalog_cleanup)
-            .await?;
+        let data = if jobs_audit.is_some() {
+            data_plan::DataParts::default()
+        } else {
+            self.linked_data(
+                cx,
+                &account,
+                &instance,
+                &kept,
+                catalog_cleanup,
+                reviewed_incumbent,
+            )
+            .await?
+        };
         // A capability's own Worker first (M5), so the instance Worker can bind it; the data
         // store's bucket, D1 and own Worker before the instance Worker, which may run it inline,
         // and its mail after (docs/plans/linked-data.md, decision 7).
@@ -984,8 +1039,10 @@ impl Instances {
         // Secrets Store: the first reviewed apply that needs it creates it
         // (docs/plans/shared-tenant-ingest.md).
         if !catalog_cleanup
-            && instance.shared_sites
-            && tenancy::needs_store(&instance)
+            && (tenancy::needs_store(&instance)
+                || group
+                    .as_ref()
+                    .is_some_and(|group| group.incumbent_needs_store(&instance)))
             && !steps
                 .iter()
                 .any(|step| matches!(step, plan::Step::CreateSecretsStore { .. }))
@@ -1003,12 +1060,55 @@ impl Instances {
             let ready = crate::data_store::enabled(&instance)
                 && !crate::data_store::inline(&instance)
                 && data_ingest_runtime::configured(&instance).is_some();
-            if !ready || group.is_some() {
+            if !ready || group.as_ref().is_some_and(|group| !group.is_incumbent(id)) {
                 return Err(bad(
-                    "Catalog backfill needs an approved standalone Data Worker with an ingest runtime, before the account enters shared staging.",
+                    "Catalog backfill needs an approved standalone Data Worker with an ingest runtime in a dedicated or reviewed incumbent account.",
                 ));
             }
+            if reviewed_incumbent
+                && !steps
+                    .iter()
+                    .any(|step| matches!(step, plan::Step::UploadDataWorker { .. }))
+            {
+                let worker = crate::data_store::store_name(&instance);
+                if !kept.workers.iter().any(|(name, _)| name == &worker) {
+                    return Err(bad(
+                        "Catalog backfill needs the incumbent's deployed Data Worker.",
+                    ));
+                }
+                data_apply::verify_catalog_runtime(env, &instance).await?;
+            }
             steps.push(plan::Step::StartBrowseBackfill);
+        }
+        if let Some(step) = jobs_audit {
+            steps.insert(0, step);
+        }
+        if reviewed_incumbent {
+            for step in &mut steps {
+                if let plan::Step::AdoptDomain {
+                    hostname,
+                    attachment,
+                    ..
+                } = step
+                {
+                    let zone_id = seen
+                        .domains
+                        .iter()
+                        .find(|domain| domain.hostname == *hostname)
+                        .and_then(|domain| domain.zone_id.clone())
+                        .ok_or_else(|| bad("The custom domain has no reviewed incumbent zone."))?;
+                    let provider_id = domain_ids
+                        .iter()
+                        .find(|(host, _)| host == hostname)
+                        .and_then(|(_, id)| id.clone())
+                        .ok_or_else(|| bad("The custom domain has no provider ID."))?;
+                    *attachment = Some(tenancy::evidence::DomainEvidence {
+                        hostname: hostname.clone(),
+                        provider_id,
+                        zone_id,
+                    });
+                }
+            }
         }
         let proof = group
             .as_ref()
@@ -1037,6 +1137,7 @@ impl Instances {
         instance: &Instance,
         kept: &plan::Ledger,
         catalog_cleanup: bool,
+        reviewed_incumbent: bool,
     ) -> Result<data_plan::DataParts> {
         if catalog_cleanup
             && (!crate::data_store::enabled(instance) || crate::data_store::inline(instance))
@@ -1097,26 +1198,52 @@ impl Instances {
         // The linked store is read for the B2 backup key and for source keys kept in the
         // owning account; without its id the slot lookups find nothing.
         let owned_sources = !crate::ingest::connections::owned_bindings(instance)?.is_empty();
-        let secrets_store = if backup.is_some() || owned_sources {
-            crate::secrets::linked_store(account)
-                .await?
-                .ok_or_else(|| {
-                    bad("Set up the linked instance's Secrets Store for its Data keys.")
-                })?
+        let can_create_store = reviewed_incumbent
+            && !catalog_cleanup
+            && backup.is_none()
+            && (owned_sources || data_mint::mints(instance));
+        let secrets_store = if backup.is_some() || owned_sources || can_create_store {
+            match crate::secrets::linked_store(account).await? {
+                Some(store) => store,
+                None if can_create_store => {
+                    return Ok(data_plan::DataParts {
+                        store: vec![plan::Step::CreateSecretsStore {
+                            name: crate::secrets::LINKED_STORE.into(),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                None => {
+                    return Err(bad(
+                        "Set up the linked instance's Secrets Store for its Data keys.",
+                    ));
+                }
+            }
         } else {
             String::new()
         };
         let built = data_apply::artifact(cx.account).await?;
-        let mut seen =
-            data_apply::observe(token, &account.id, &secrets_store, instance, built.as_ref())
-                .await
-                .map_err(|e| {
-                    bad(&crate::linked::explain(
-                        &instance.id,
-                        "data",
-                        &e.to_string(),
-                    ))
-                })?;
+        let secret_group = if reviewed_incumbent && owned_sources {
+            tenancy::group(cx.env, &account.id).await?
+        } else {
+            None
+        };
+        let mut seen = data_apply::observe(
+            token,
+            &account.id,
+            &secrets_store,
+            instance,
+            built.as_ref(),
+            secret_group.as_ref(),
+        )
+        .await
+        .map_err(|e| {
+            bad(&crate::linked::explain(
+                &instance.id,
+                "data",
+                &e.to_string(),
+            ))
+        })?;
         if catalog_cleanup {
             let store = data_plan::catalog_cleanup(instance, &seen, kept);
             if store.iter().any(plan::Step::changes) {
@@ -1243,6 +1370,7 @@ impl Instances {
                 &cx.account.secrets_store,
                 instance,
                 b,
+                None,
             )
             .await?;
             Ok(data_plan::data_steps(
@@ -1660,6 +1788,19 @@ impl Instances {
                 continue;
             }
             let outcome = match step {
+                plan::Step::CreateJobsAuditBucket { name } => {
+                    let bucket = r2::Bucket {
+                        name: name.clone(),
+                        jurisdiction: None,
+                    };
+                    if shared_token.is_none() || !r2::ensure_bucket(account, &bucket).await?.created
+                    {
+                        return Err(bad(
+                            "The Jobs audit bucket is outside the approved apply or appeared before creation.",
+                        ));
+                    }
+                    format!("created private Jobs audit bucket {name}")
+                }
                 plan::Step::CreateBucket {
                     name, jurisdiction, ..
                 } => {
@@ -1875,6 +2016,21 @@ impl Instances {
                 plan::Step::RegisterSiteMount { mount } => {
                     let key = site_mount::applied_key(&mount.hostname, &mount.segment);
                     let value = mount.applied_value(id);
+                    if shared_token.is_some() {
+                        let existing =
+                            directory(cx.env, "setting.get", json!({ "key": &key })).await?;
+                        if existing.as_str().is_some_and(|registered| {
+                            serde_json::from_str::<Value>(registered)
+                                .ok()
+                                .and_then(|site| site["instance"].as_str().map(str::to_owned))
+                                .as_deref()
+                                != Some(id)
+                        }) {
+                            return Err(bad(
+                                "This site path is already mounted. Review its ownership before changing it.",
+                            ));
+                        }
+                    }
                     directory(
                         cx.env,
                         "setting.put",
@@ -1908,16 +2064,36 @@ impl Instances {
                     }
                     format!("{hostname} is served by Worker {worker}")
                 }
-                plan::Step::AdoptDomain { hostname, worker } => {
+                plan::Step::AdoptDomain {
+                    hostname,
+                    worker,
+                    attachment,
+                } => {
                     // Only recorded, never attached: re-read that the Worker still serves it.
-                    let served = workers::custom_domains(account, hostname)
-                        .await?
-                        .iter()
-                        .any(|d| {
-                            d["hostname"].as_str() == Some(hostname.as_str())
-                                && d["service"].as_str() == Some(worker.as_str())
-                        });
-                    if !served {
+                    let attached = workers::custom_domains(account, hostname).await?;
+                    if let Some(token) = shared_token {
+                        let expected = attachment
+                            .as_ref()
+                            .ok_or_else(|| bad("Review the custom domain again."))?;
+                        let current = tenancy::evidence::exact_domain(
+                            hostname,
+                            worker,
+                            &expected.zone_id,
+                            &attached,
+                        )?;
+                        if &current != expected || !l.workers.iter().any(|(name, _)| name == worker)
+                        {
+                            return Err(bad(
+                                "The custom domain or Worker changed since plan review.",
+                            ));
+                        }
+                        tenancy::success(directory(cx.env, "cf.tenancy.domain", json!({
+                            "account": account.id, "instance": id, "token": token, "hostname": hostname, "provider_id": current.provider_id
+                        })).await?)?;
+                    } else if !attached.iter().any(|domain| {
+                        domain["hostname"].as_str() == Some(hostname)
+                            && domain["service"].as_str() == Some(worker)
+                    }) {
                         return Err(bad(&format!(
                             "{hostname} is no longer served by Worker {worker}; plan again"
                         )));
@@ -2149,6 +2325,13 @@ impl Capability for Instances {
                 input_schema: json!({"type":"object","properties":{"instance":{"type":"string"}},"required":["instance"]}),
             },
             Tool {
+                name: tenancy::conversion::REVIEW_TOOL,
+                description: "Review saved incumbent changes against owned Cloudflare resources and the shared \
+                    Sites inventory. Planning the saved record requires the owner's passkey approval \
+                    for this exact re-review.",
+                input_schema: json!({"type":"object","properties":{"instance":{"type":"string"}},"required":["instance"]}),
+            },
+            Tool {
                 name: "instance_retire_plan",
                 description: "Dry run of retiring a linked instance: lists exactly what would be \
                               removed, only what pigeon's ledger says pigeon made for it (its \
@@ -2260,6 +2443,14 @@ impl Capability for Instances {
                     tenancy::conversion::status(cx, &self.passkeys.host, arg(args, "instance")?)
                         .await
                 }
+                tenancy::conversion::REVIEW_TOOL => {
+                    tenancy::conversion::review_status(
+                        cx,
+                        &self.passkeys.host,
+                        arg(args, "instance")?,
+                    )
+                    .await
+                }
                 tenancy::STATUS => tenancy::status(cx.env, arg(args, "instance")?).await,
                 "instance_subdomains" => subdomains(cx.env, &self.zone).await,
                 "instance_apply" => self.apply(cx, args).await,
@@ -2279,6 +2470,9 @@ impl Capability for Instances {
         Box::pin(async move {
             if w.action.id == tenancy::conversion::ACTION {
                 return tenancy::conversion::write(cx, &self.passkeys.host, w, false).await;
+            }
+            if w.action.id == tenancy::conversion::REVIEW_ACTION {
+                return tenancy::conversion::write_review(cx, &self.passkeys.host, w, false).await;
             }
             if w.action.id == tenancy::ADMIT {
                 return tenancy::review(cx, &self.passkeys.host, w).await;
@@ -2303,6 +2497,9 @@ impl Capability for Instances {
         Box::pin(async move {
             if w.action.id == tenancy::conversion::ACTION {
                 return tenancy::conversion::write(cx, &self.passkeys.host, w, true).await;
+            }
+            if w.action.id == tenancy::conversion::REVIEW_ACTION {
+                return tenancy::conversion::write_review(cx, &self.passkeys.host, w, true).await;
             }
             if w.action.id == tenancy::ADMIT {
                 tenancy::review(cx, &self.passkeys.host, w).await?;

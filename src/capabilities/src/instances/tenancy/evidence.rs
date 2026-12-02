@@ -477,6 +477,27 @@ pub(crate) async fn inspect(
     record: &Instance,
     ledger: &Ledger,
 ) -> Result<Evidence> {
+    inspect_footprint(account, record, ledger, None).await
+}
+
+/// Re-review the applied ledger and retained zones, allowing the desired record to
+/// contain yet-to-be-provisioned bindings, buckets and domains.
+pub(crate) async fn reinspect(
+    account: &Account,
+    record: &Instance,
+    ledger: &Ledger,
+    retained_zones: &BTreeSet<String>,
+) -> Result<Evidence> {
+    inspect_footprint(account, record, ledger, Some(retained_zones)).await
+}
+
+async fn inspect_footprint(
+    account: &Account,
+    record: &Instance,
+    ledger: &Ledger,
+    retained_zones: Option<&BTreeSet<String>>,
+) -> Result<Evidence> {
+    let converting = retained_zones.is_none();
     let token = account
         .bearer
         .as_deref()
@@ -489,21 +510,27 @@ pub(crate) async fn inspect(
             "The linked provider account differs from the reviewed record.",
         ));
     }
-    let worker = record
-        .worker
-        .as_deref()
-        .ok_or_else(|| bad("The incumbent has no reviewed Worker."))?;
+    let worker = record.worker.as_deref();
+    if converting && worker.is_none() {
+        return Err(bad("The incumbent has no reviewed Worker."));
+    }
     let worker_names: BTreeSet<_> = ledger
         .workers
         .iter()
         .map(|(name, _)| name.as_str())
         .collect();
-    let bucket_names: BTreeSet<_> = ledger.buckets.iter().map(String::as_str).collect();
-    if !worker_names.contains(worker)
-        || record
-            .sites
-            .iter()
-            .any(|site| !bucket_names.contains(site.bucket.as_str()))
+    let bucket_names: BTreeSet<_> = ledger
+        .buckets
+        .iter()
+        .chain(ledger.jobs_audit_buckets.iter().filter(|_| !converting))
+        .map(String::as_str)
+        .collect();
+    if converting
+        && (worker.is_none_or(|name| !worker_names.contains(name))
+            || record
+                .sites
+                .iter()
+                .any(|site| !bucket_names.contains(site.bucket.as_str())))
     {
         return Err(bad(
             "The incumbent's Worker and site buckets must be recorded in its own ledger.",
@@ -519,28 +546,29 @@ pub(crate) async fn inspect(
     )?;
     let mut worker_evidence = Vec::new();
     let mut primary_settings = Value::Null;
-    for name in worker_names {
+    for &name in &worker_names {
         let (evidence, settings) = read_worker(token, &account.id, name).await?;
-        if name == worker {
+        if Some(name) == worker {
             primary_settings = settings;
         }
         worker_evidence.push(evidence);
     }
-    if record
-        .sites
-        .iter()
-        .find(|site| site.path_mount().is_none())
-        .is_some_and(|site| {
-            !expected_binding(&primary_settings, SITE_BINDING, "r2_bucket", &site.bucket)
-        })
-        || site_mount::configured(record).iter().any(|mount| {
-            !expected_binding(
-                &primary_settings,
-                &mount.binding,
-                "r2_bucket",
-                &mount.bucket,
-            )
-        })
+    if converting
+        && (record
+            .sites
+            .iter()
+            .find(|site| site.path_mount().is_none())
+            .is_some_and(|site| {
+                !expected_binding(&primary_settings, SITE_BINDING, "r2_bucket", &site.bucket)
+            })
+            || site_mount::configured(record).iter().any(|mount| {
+                !expected_binding(
+                    &primary_settings,
+                    &mount.binding,
+                    "r2_bucket",
+                    &mount.bucket,
+                )
+            }))
     {
         return Err(bad(
             "The incumbent's live Worker does not bind its reviewed site bucket.",
@@ -584,8 +612,9 @@ pub(crate) async fn inspect(
                 .any(|b| b["name"] == "DATA" || b["name"] == "DB")
         });
     let data_name = crate::data_store::store_name(record);
-    if (owned_inline_data
-        || crate::data_store::enabled(record) && crate::data_store::inline(record))
+    if converting
+        && (owned_inline_data
+            || crate::data_store::enabled(record) && crate::data_store::inline(record))
         && (!bucket_names.contains(data_name.as_str())
             || !expected_binding(&primary_settings, "DATA", "r2_bucket", &data_name)
             || !databases.iter().any(|db| {
@@ -599,12 +628,30 @@ pub(crate) async fn inspect(
     }
     let mut zones = Vec::new();
     let mail_worker = crate::data_store::worker(record);
-    for name in record
+    let mut zone_names: BTreeSet<String> = record
         .zones
         .iter()
         .chain(&ledger.email_zones)
-        .collect::<BTreeSet<_>>()
-    {
+        .cloned()
+        .collect();
+    if let Some(retained_zones) = retained_zones {
+        for zone_id in retained_zones {
+            if !super::cloudflare_id(zone_id) {
+                return Err(bad("A reserved zone identity is invalid."));
+            }
+            let zone = get(token, &format!("/zones/{zone_id}")).await?;
+            let name = zone["name"]
+                .as_str()
+                .ok_or_else(|| bad("A reserved zone no longer has a name."))?;
+            if exact_zone(&account.id, name, &json!([zone.clone()]))? != *zone_id {
+                return Err(bad(
+                    "A reserved zone changed. Reconcile its ownership first.",
+                ));
+            }
+            zone_names.insert(name.into());
+        }
+    }
+    for name in &zone_names {
         if !workers::valid_hostname(name) {
             return Err(bad("A reviewed zone name is invalid."));
         }
@@ -636,15 +683,18 @@ pub(crate) async fn inspect(
                 .iter()
                 .map(|redirect| redirect.host.as_str()),
         );
-    if configured_hosts
-        .clone()
-        .any(|host| !hostnames.contains(host))
+    if converting
+        && configured_hosts
+            .clone()
+            .any(|host| !hostnames.contains(host))
     {
         return Err(bad(
             "A configured custom domain is missing from the incumbent's ownership ledger.",
         ));
     }
-    hostnames.extend(configured_hosts);
+    if converting {
+        hostnames.extend(configured_hosts);
+    }
     let zone_by_name: BTreeMap<_, _> = zones
         .iter()
         .map(|zone| (zone.name.as_str(), zone.zone_id.as_str()))
@@ -660,7 +710,18 @@ pub(crate) async fn inspect(
                 bad("A ledger custom domain is outside the incumbent's reviewed zones.")
             })?;
         let actual = workers::custom_domains(account, hostname).await?;
-        let domain = exact_domain(hostname, worker, zone_id, &actual)?;
+        let service = if converting {
+            worker
+        } else {
+            actual
+                .first()
+                .and_then(|domain| domain["service"].as_str())
+                .filter(|name| worker_names.contains(name))
+        }
+        .ok_or_else(|| {
+            bad("An owned hostname no longer serves one of the incumbent's ledger Workers.")
+        })?;
+        let domain = exact_domain(hostname, service, zone_id, &actual)?;
         if !domain_ids.insert(domain.provider_id.clone()) {
             return Err(bad(
                 "Two reviewed custom domains have the same provider identity.",

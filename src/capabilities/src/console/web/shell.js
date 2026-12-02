@@ -49,7 +49,7 @@
   if (!root) return;
 
   // ---- Contract (P15): every op the shell and its views read, and every write they make.
-  const READS = Object.freeze(["shared_sites_conversion_status", "shared_sites_status", "console_manifest", "instances_list", "app_inbox", "app_linked_details", "app_jobs_audit_plan", "app_federation_people",
+  const READS = Object.freeze(["shared_sites_conversion_status", "shared_sites_incumbent_review", "shared_sites_status", "console_manifest", "instances_list", "app_inbox", "app_linked_details", "app_jobs_audit_plan", "app_federation_people",
     "data_read_list_objects", "source_resolve_revision", "source_read_file", "ci_jobs",
     "observability_worker_metrics", "jobs_list", "digitalocean_status", "digitalocean_verify",
     "data_email_mailboxes", "data_email_list", "data_email_get", "data_email_status", "data_read_list_buckets", "data_read_get_object",
@@ -72,7 +72,7 @@
     "land-cancel", "site-deploy", "site-rollback", "digitalocean-droplet-start", "digitalocean-droplet-cancel"]);
   // Every other change is a card's write (A1): proposed with cards.propose, checked on the server
   // and approved once, on Home. The write path never sends one of these alone.
-  const CARD_WRITES = Object.freeze(["instance-put", "linked-relink", "shared-sites-admit", "shared-sites-convert", "linked-unlink",
+  const CARD_WRITES = Object.freeze(["instance-put", "linked-relink", "shared-sites-admit", "shared-sites-convert", "shared-sites-incumbent-review", "linked-unlink",
     "visitor-invite", "visitor-revoke",
     // Access and Platform.
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",

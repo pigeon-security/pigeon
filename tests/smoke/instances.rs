@@ -7174,7 +7174,8 @@ fn plan_adopts_a_domain_served_by_pigeons_own_worker() {
         adopt,
         vec![Step::AdoptDomain {
             hostname: "example.com".into(),
-            worker: "example".into()
+            worker: "example".into(),
+            attachment: None
         }]
     );
     assert!(adopt[0].changes());

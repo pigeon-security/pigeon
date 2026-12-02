@@ -64,3 +64,12 @@ After conversion, admit each new instance separately with the normal Shared
 Sites admission. New tenants use distinct resources and cannot attach domains
 in the incumbent's zones. A later cross-account preview can still read the
 incumbent's existing release and stage it in a separate destination account.
+
+
+Later incumbent edits require two distinct owner approvals. Approve the
+record, then open **Review incumbent changes** in the Cloudflare link panel
+and approve the updated ownership evidence. The Directory advances the
+reviewed record version and account inventory revision together. Existing
+claims are retained. After re-review, plan and approve any provider writes
+through the usual apply flow. See [Maintaining a converted incumbent](shared-sites-accounts.md#maintaining-a-converted-incumbent)
+for the operations the incumbent can plan.

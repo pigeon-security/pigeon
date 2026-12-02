@@ -568,7 +568,10 @@ pub async fn area_plan(cx: &Context<'_>, args: &Value) -> Result<Value> {
         // The audit bucket is set up by the save itself (`instance-put`'s `jobs_audit`): read
         // now whether it is made or reused. A link that cannot say leaves the audit for later.
         let host = cx.env.var("PLATFORM_HOST")?.to_string();
-        match crate::jobs_audit::setup_plan(cx.env, &host, &current).await {
+        match crate::jobs_audit::configuration_plan(cx.env, &host, &current).await {
+            Ok(p) if p["action"] == "after_incumbent_review" => {
+                notes.push("Approve incumbent re-review, then plan the Jobs audit bucket.".into());
+            }
             Ok(p) => audit = p["action"].as_str().map(str::to_string),
             Err(e) => {
                 next.capabilities.remove(catalogue::JOBS);

@@ -30,6 +30,9 @@ pub struct Ledger {
     /// Buckets pigeon created.
     #[serde(default)]
     pub buckets: Vec<String>,
+    /// Buckets created by the incumbent Jobs audit provisioning step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs_audit_buckets: Vec<String>,
     /// Workers pigeon uploaded, with the digest of what it last uploaded.
     #[serde(default)]
     pub workers: Vec<(String, String)>,
@@ -144,6 +147,10 @@ pub enum Step {
         what: String,
         name: String,
     },
+    /// Provision a new private Jobs audit destination for a reviewed incumbent.
+    CreateJobsAuditBucket {
+        name: String,
+    },
     /// Create the R2 bucket.
     CreateBucket {
         name: String,
@@ -197,6 +204,8 @@ pub enum Step {
     AdoptDomain {
         hostname: String,
         worker: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment: Option<super::tenancy::evidence::DomainEvidence>,
     },
     /// Serve a platform subdomain, in the platform's own account, from the sites Worker, which
     /// passes it through to the instance Worker's workers.dev address.
@@ -429,6 +438,7 @@ impl Step {
         matches!(
             self,
             Step::CreateBucket { .. }
+                | Step::CreateJobsAuditBucket { .. }
                 | Step::UploadWorker { .. }
                 | Step::RegisterSiteMount { .. }
                 | Step::CreateSecretsStore { .. }
@@ -733,6 +743,7 @@ fn adopt_served_domains(steps: Vec<Step>, ledger: &Ledger, worker: &str) -> Vec<
                 Step::AdoptDomain {
                     hostname: name,
                     worker: worker.into(),
+                    attachment: None,
                 }
             }
             step => step,
@@ -1392,6 +1403,9 @@ pub fn record(ledger: &mut Ledger, step: &Step) {
                 ledger.protected_buckets.push(name.clone());
             }
         }
+        Step::CreateJobsAuditBucket { name } if !ledger.jobs_audit_buckets.contains(name) => {
+            ledger.jobs_audit_buckets.push(name.clone());
+        }
         Step::UploadCapabilityWorker { name, module, .. } => {
             ledger.workers.retain(|(n, _)| n != name);
             ledger.workers.push((name.clone(), module.clone()));
@@ -1460,6 +1474,7 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
         .iter()
         .map(|s| match s {
             Step::Ok { what, name } => json!(format!("{what} {name}: already there, unchanged")),
+            Step::CreateJobsAuditBucket { name } => json!(format!("create private Jobs audit bucket {name}")),
             Step::CreateBucket {
                 name,
                 jurisdiction,
@@ -1559,7 +1574,7 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 "serve {hostname} from Worker {worker} as a Workers Custom Domain; Cloudflare \
                  creates its DNS record and certificate"
             )),
-            Step::AdoptDomain { hostname, worker } => json!(format!(
+            Step::AdoptDomain { hostname, worker, .. } => json!(format!(
                 "record {hostname}, already served by Worker {worker}, as pigeon's custom domain; \
                  nothing in the account changes"
             )),

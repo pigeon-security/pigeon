@@ -1066,16 +1066,15 @@ async fn store_owned(
     account.secrets_store = crate::secrets::linked_store(&account)
         .await?
         .ok_or_else(|| super::bad("Create a Secrets Store in the owning account first."))?;
-    let writer = pigeon_core::secrets_store::Writer::open(&account).await?;
-    let put = writer
-        .put_scoped(
-            &source.slot,
-            pair,
-            &format!("pigeon ingest read key: {name}"),
-            &["workers"],
-        )
-        .await;
-    writer.finish(put).await?;
+    instances::tenancy::secret_write::put(
+        cx.env,
+        record,
+        &account,
+        &source.slot,
+        pair,
+        &format!("pigeon ingest read key: {name}"),
+    )
+    .await?;
     Ok(json!({
         "instance": record.id, "connection": name, "slot": source.slot, "verified": true,
         "stored": "owning_account", "next": "Review and apply the Data plan to bind the slot.",

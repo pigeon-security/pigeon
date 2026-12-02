@@ -1884,6 +1884,9 @@ fn approvals_auto_run() {
             .map(|f| (f.tool, f.args)),
         Some(("instance_plan".to_string(), json!({ "instance": "docs" })))
     );
+    let mut incumbent = draft.clone();
+    incumbent.summary["incumbent_re_review"] = json!(true);
+    assert_eq!(approvals::follow_up(&incumbent).unwrap(), None);
     approval::claim(&mut draft, "instance_plan", t0 + 2).unwrap();
     // ...an apply that did not hold (the record moved on) plans nothing.
     let mut stale = draft.clone();

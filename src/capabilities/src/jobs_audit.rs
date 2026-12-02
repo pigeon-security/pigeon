@@ -140,6 +140,15 @@ async fn open_target(
     Ok((account, bucket))
 }
 
+/// The console may declare an incumbent audit destination before provider setup.
+pub(crate) async fn configuration_plan(env: &Env, host: &str, record: &Instance) -> Result<Value> {
+    if incumbent_group(env, record).await?.is_some() {
+        let (_, bucket) = setup_target(record)?;
+        return Ok(json!({"bucket": bucket.name, "action": "after_incumbent_review"}));
+    }
+    setup_plan(env, host, record).await
+}
+
 /// Read-only inspection behind the console's instance operator check.
 pub(crate) async fn setup_plan(env: &Env, host: &str, record: &Instance) -> Result<Value> {
     let (account, bucket) = open_target(env, host, record).await?;
@@ -473,10 +482,69 @@ async fn export_object(
 }
 
 async fn current_target(env: &Env, instance: &str) -> Result<Option<Target>> {
-    Ok(instances::one(env, instance)
+    let Some(record) = instances::one(env, instance).await? else {
+        return Ok(None);
+    };
+    let Some(target) = target(&record) else {
+        return Ok(None);
+    };
+    if let Some(group) = instances::tenancy::group(env, &target.account).await?
+        && group.is_incumbent(instance)
+        && !group.incumbent_jobs_writable(
+            &record,
+            &instances::ledger(env, instance).await?,
+            &target.bucket,
+        )
+    {
+        return Err(setup_error(
+            "The Jobs audit destination awaits incumbent review or provisioning.",
+        ));
+    }
+    Ok(Some(target))
+}
+
+pub(crate) async fn incumbent_group(
+    env: &Env,
+    record: &Instance,
+) -> Result<Option<instances::tenancy::Group>> {
+    let Some(account) = instances::tenancy::linked_id(record) else {
+        return Ok(None);
+    };
+    Ok(instances::tenancy::group(env, account)
         .await?
-        .as_ref()
-        .and_then(target))
+        .filter(|group| group.is_incumbent(&record.id)))
+}
+
+pub(crate) async fn incumbent_step(
+    account: &pigeon_core::Account,
+    group: &instances::tenancy::Group,
+    record: &Instance,
+    ledger: &instances::plan::Ledger,
+) -> Result<Option<instances::plan::Step>> {
+    use instances::plan::Step;
+    let Some(name) = configured_bucket(record) else {
+        return Ok(None);
+    };
+    if group.legacy_incumbent_jobs_bucket(record, name) {
+        return Ok(None);
+    }
+    let bucket = r2::Bucket {
+        name: name.into(),
+        jurisdiction: None,
+    };
+    let exists = r2::bucket_exists(account, &bucket).await?;
+    if exists {
+        if !group.incumbent_jobs_writable(record, ledger, name) {
+            return Ok(Some(Step::Conflict {
+                what: "Jobs audit bucket".into(),
+                name: name.into(),
+                why: "An existing Jobs audit bucket has no matching provisioning receipt.".into(),
+            }));
+        }
+        require_private(account, &bucket).await?;
+        return Ok(None);
+    }
+    Ok(Some(Step::CreateJobsAuditBucket { name: name.into() }))
 }
 
 /// What is wrong with Jobs' audit bucket on `record`: it belongs to Jobs on a linked instance

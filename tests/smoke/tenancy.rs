@@ -781,6 +781,169 @@ fn shared_sites_conversion_passkey_binds_account_ledger_link_and_provider_eviden
     assert!(action.target(&malformed).is_err());
 }
 
+#[test]
+fn incumbent_rereview_advances_only_the_exact_owned_inventory() {
+    use pigeon_capabilities::instances::tenancy::{
+        Claim, Group, IncumbentReview, Kind, Resource, evidence::Evidence,
+    };
+
+    let account = "a".repeat(32);
+    let current = tenant(
+        "owner",
+        &account,
+        "owner-app",
+        "owner-files",
+        "owner.shared.example",
+    );
+    let ledger = Ledger {
+        workers: vec![("owner-app".into(), "current".into())],
+        buckets: vec!["owner-files".into()],
+        domains: vec!["owner.shared.example".into()],
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&current, &ledger, None).unwrap();
+    let old_proof = group.prepare(&current, &[]).unwrap();
+    let mut next = current.clone();
+    next.version += 1;
+    next.zones.push("new.example".into());
+    assert!(group.incumbent_edit(&current, &next).is_ok());
+    assert!(
+        group
+            .incumbent_edit(&current, &shared(next.clone()))
+            .is_err()
+    );
+    let moved = tenant(
+        "owner",
+        &"b".repeat(32),
+        "owner-app",
+        "owner-files",
+        "owner.shared.example",
+    );
+    assert!(group.incumbent_edit(&current, &moved).is_err());
+    assert!(group.prepare(&next, &[]).unwrap_err().contains("re-review"));
+
+    let stamp = IncumbentReview {
+        linked_ms: 17,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 18,
+    };
+    let zone = |name, id| {
+        json!({
+            "name":name, "zone_id":id, "worker_routes_digest":"routes",
+            "email_routing_enabled":false, "email_routing_digest":"mail", "email_mx_digest":null,
+        })
+    };
+    let evidence: Evidence = serde_json::from_value(json!({
+        "workers":[], "buckets":[],
+        "domains":[{"hostname":"owner.shared.example","provider_id":"owned-domain","zone_id":"owned-zone"}],
+        "zones":[zone("shared.example", "owned-zone"), zone("new.example", "new-zone")],
+        "databases":[], "queues":[], "email_destinations_digest":null
+    })).unwrap();
+    assert!(
+        group
+            .clone()
+            .rereview(&next, &evidence, group.revision + 1, stamp.clone())
+            .is_err()
+    );
+    let sibling = Claim {
+        resource: Resource {
+            kind: Kind::Domain,
+            id: "app.new.example".into(),
+        },
+        owner: "sibling".into(),
+        provider_id: Some("sibling-domain".into()),
+    };
+    group.claims.push(sibling);
+    assert!(
+        group
+            .clone()
+            .rereview(&next, &evidence, group.revision, stamp.clone())
+            .unwrap_err()
+            .contains("owned by sibling")
+    );
+    group.claims.pop();
+    let mut busy = group.clone();
+    busy.reserve(&current, &old_proof, "active").unwrap();
+    assert!(busy.incumbent_edit(&current, &next).is_err());
+    assert!(
+        busy.clone()
+            .rereview(&next, &evidence, busy.revision, stamp.clone())
+            .is_err()
+    );
+
+    let mut fresh = group
+        .clone()
+        .rereview(&next, &evidence, group.revision, stamp.clone())
+        .unwrap();
+    assert_eq!(fresh.revision, group.revision + 1);
+    let owner = fresh.incumbent.as_ref().unwrap();
+    assert_eq!(owner.review, Some(stamp.clone()));
+    assert_eq!(owner.record_version, next.version);
+    assert!(owner.zones.contains("new-zone"));
+    assert!(fresh.reserve(&current, &old_proof, "stale").is_err());
+    let proof = fresh.prepare(&next, &[]).unwrap();
+    assert!(fresh.reserve(&next, &proof, "reviewed").is_ok());
+    assert!(fresh.finish("reviewed"));
+
+    let mut third = next;
+    third.version += 1;
+    let mut drifted = evidence;
+    drifted.domains[0].provider_id = "changed".into();
+    assert!(
+        fresh
+            .clone()
+            .rereview(&third, &drifted, fresh.revision, stamp)
+            .unwrap_err()
+            .contains("changed its provider identity")
+    );
+    assert!(
+        fresh
+            .prepare(&third, &[])
+            .unwrap_err()
+            .contains("re-review")
+    );
+}
+
+#[test]
+fn incumbent_rereview_passkey_binds_current_revision_and_provider_evidence() {
+    use pigeon_capabilities::{
+        console::write::{Policy, action, digest},
+        membership::{Need, Role, write_need},
+    };
+
+    let review = action("shared-sites-incumbent-review").unwrap();
+    assert_eq!(review.policy, Policy::Passkey);
+    let target = review
+        .target(&json!({
+            "revision":7,
+            "ownership":{
+                "instance":"owner", "account":"a".repeat(32), "version":5, "linked_ms":17,
+                "ledger_digest":"l".repeat(43), "evidence_digest":"e".repeat(43),
+            }
+        }))
+        .unwrap();
+    assert_eq!(
+        write_need(review, &target),
+        Need::On(Some("owner".into()), Role::Owner)
+    );
+    let original = digest(review, "owner", &target, &json!(null), None);
+    let mut stale = target.clone();
+    stale["revision"] = json!(8);
+    assert_ne!(
+        original,
+        digest(review, "owner", &stale, &json!(null), None)
+    );
+    let mut drifted = target;
+    drifted["ownership"]["evidence_digest"] = json!("f".repeat(43));
+    assert_ne!(
+        original,
+        digest(review, "owner", &drifted, &json!(null), None)
+    );
+    drifted["provider_credentials"] = json!("unexpected");
+    assert!(review.target(&drifted).is_err());
+}
+
 fn data_tenant(account: &str, data: serde_json::Value) -> Instance {
     let mut value = json!({
         "id": "dawn",
@@ -2040,6 +2203,109 @@ fn shared_tenant_backblaze_runs_only_its_own_container() {
     );
 }
 
+#[test]
+fn incumbent_data_upload_carries_only_its_approved_runtime_and_owned_namespace() {
+    use pigeon_capabilities::instances::{
+        data_ingest_runtime::Ownership,
+        tenancy::{Claim, Group, Kind, Resource},
+    };
+
+    let account = "1".repeat(32);
+    let mut value = serde_json::to_value(b2_tenant("willow", &account, "b")).unwrap();
+    value["shared_sites"] = json!(false);
+    value["data"]["multipart_mint"] = json!(false);
+    let incumbent: Instance = serde_json::from_value(value).unwrap();
+    let namespace = "8".repeat(32);
+    let app = "willow-data-ingest".to_string();
+    let ledger = Ledger {
+        workers: vec![("willow-data".into(), "data".into())],
+        buckets: vec!["willow-data".into()],
+        databases: vec!["willow-data".into(), "willow-data-catalog".into()],
+        ..Default::default()
+    };
+    let ownership = Ownership {
+        worker: "willow-data".into(),
+        namespace: namespace.clone(),
+        application: app.clone(),
+        runtime: serde_json::from_value(b2_runtime(&account, "b")).unwrap(),
+    };
+    let mut group = Group::with_incumbent(&incumbent, &ledger, Some(ownership)).unwrap();
+    group.incumbent.as_mut().unwrap().adoption =
+        Some(pigeon_capabilities::instances::tenancy::Adoption {
+            linked_ms: 1,
+            ledger_digest: "ledger".into(),
+            evidence_digest: "evidence".into(),
+            converted_ms: 1,
+        });
+    let mut upload = b2_upload("willow", &account, &"4".repeat(32), "b");
+    upload.as_object_mut().unwrap().remove("publisher");
+    assert!(
+        group
+            .prepare(&incumbent, &[data_step(upload.clone())])
+            .is_ok()
+    );
+
+    for (path, field) in [
+        ("/ingest_runtime", b2_runtime(&"9".repeat(32), "b")),
+        ("/ingest_runtime", b2_runtime(&account, "c")),
+        ("/ingest_runtime", json!(null)),
+        ("/ingest_runtime/revision", json!("ccccccc")),
+        (
+            "/ingest_runtime/image",
+            json!(format!(
+                "registry.cloudflare.com/{account}/pigeon-ingest-runner:latest"
+            )),
+        ),
+        ("/name", json!("sibling-data")),
+    ] {
+        assert!(
+            group
+                .prepare(&incumbent, &[with_field(upload.clone(), path, field)])
+                .is_err(),
+            "{path}"
+        );
+    }
+
+    let existing = [(app.clone(), Some(namespace.clone()))];
+    assert!(
+        group
+            .verify_container_apps(&incumbent, &ledger, &existing, Some(&namespace))
+            .is_ok()
+    );
+    assert!(
+        group
+            .verify_container_apps(&incumbent, &ledger, &existing, None)
+            .is_err()
+    );
+    assert!(
+        group
+            .verify_container_apps(&incumbent, &ledger, &[], Some(&namespace))
+            .is_err()
+    );
+    let wrong_namespace = "a".repeat(32);
+    let different = [(app.clone(), Some(wrong_namespace.clone()))];
+    assert!(
+        group
+            .verify_container_apps(&incumbent, &ledger, &different, Some(&wrong_namespace))
+            .is_err()
+    );
+
+    group.claims.push(Claim {
+        resource: Resource {
+            kind: Kind::ContainerApp,
+            id: app,
+        },
+        owner: "sibling".into(),
+        provider_id: None,
+    });
+    assert!(
+        group
+            .verify_container_apps(&incumbent, &ledger, &existing, Some(&namespace))
+            .is_err()
+    );
+    assert!(group.prepare(&incumbent, &[data_step(upload)]).is_err());
+}
+
 /// A tenant's Backblaze run keeps its key in its own account
 /// (docs/plans/shared-tenant-backblaze.md): only a named Backblaze connection staged with "Use
 /// owning account" may run on its Container; a dedicated instance's Backblaze is unchanged.
@@ -2096,4 +2362,359 @@ fn shared_tenant_backblaze_run_needs_its_owned_key() {
     );
     assert_eq!(tenant_custody(&dedicated, None, false), Ok(()));
     assert!(Group::new(account).prepare(&dedicated, &[]).is_err());
+}
+
+#[test]
+fn incumbent_credential_write_reserves_only_the_reviewed_slot() {
+    use pigeon_capabilities::ingest::connections;
+    use pigeon_capabilities::instances::tenancy::{IncumbentReview, Kind, Resource};
+
+    let account = "4".repeat(32);
+    let store = "5".repeat(32);
+    let provider = "6".repeat(32);
+    let (_, mut group) = ingest_incumbent(&account);
+    let mut incumbent = b2_tenant("noisy", &account, "b");
+    incumbent.shared_sites = false;
+    let owner = group.incumbent.as_mut().unwrap();
+    incumbent.version = owner.record_version + 1;
+    let slot = connections::owned_bindings(&incumbent)
+        .unwrap()
+        .remove(0)
+        .slot;
+    let resource = Resource {
+        kind: Kind::Secret,
+        id: slot.clone(),
+    };
+
+    assert!(
+        group
+            .begin_secret_write(&incumbent, &store, &slot, "apply")
+            .is_err()
+    );
+    let owner = group.incumbent.as_mut().unwrap();
+    owner.record_version = incumbent.version;
+    owner.review = Some(IncumbentReview {
+        linked_ms: 1,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 2,
+    });
+    assert!(
+        group
+            .begin_secret_write(&incumbent, &store, "OTHER_SLOT", "apply")
+            .is_err()
+    );
+    assert_eq!(
+        group.begin_secret_write(&incumbent, &store, &slot, "apply"),
+        Ok((true, None))
+    );
+    assert!(
+        group
+            .begin_secret_write(&incumbent, &store, &slot, "racing")
+            .is_err()
+    );
+    assert_eq!(group.conflict("sibling", &resource).unwrap().owner, "noisy");
+    assert!(!group.record_secret_write("sibling", "apply", &slot, &provider));
+    assert!(group.record_secret_write("noisy", "apply", &slot, &provider));
+    assert!(group.finish("apply"));
+    assert!(
+        group
+            .begin_secret_write(&incumbent, &"7".repeat(32), &slot, "retry")
+            .is_err()
+    );
+    assert_eq!(
+        group.begin_secret_write(&incumbent, &store, &slot, "retry"),
+        Ok((true, Some(provider)))
+    );
+}
+
+#[test]
+fn incumbent_jobs_requires_a_new_reviewed_bucket_and_provisioning_receipt() {
+    use pigeon_capabilities::instances::tenancy::{Group, IncumbentReview, Kind, Resource};
+    let account = "a".repeat(32);
+    let prior = tenant(
+        "dawn",
+        &account,
+        "dawn-site",
+        "dawn-public",
+        "dawn.shared.example",
+    );
+    let ledger = Ledger {
+        buckets: vec!["dawn-public".into()],
+        workers: vec![("dawn-site".into(), "digest".into())],
+        domains: vec!["dawn.shared.example".into()],
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&prior, &ledger, None).unwrap();
+    let mut next = serde_json::to_value(&prior).unwrap();
+    next["jobs"] = json!({"audit_bucket": "dawn-public"});
+    let conflicting: Instance = serde_json::from_value(next.clone()).unwrap();
+    assert!(group.incumbent_edit(&prior, &conflicting).is_err());
+    next["jobs"] = json!({"audit_bucket": "dawn-jobs-audit"});
+    next["version"] = json!(prior.version + 1);
+    let next: Instance = serde_json::from_value(next).unwrap();
+    assert!(group.incumbent_edit(&prior, &next).is_ok());
+
+    let name = "dawn-jobs-audit".to_string();
+    let step = Step::CreateJobsAuditBucket { name: name.clone() };
+    assert!(group.prepare(&next, std::slice::from_ref(&step)).is_err());
+
+    let owner = group.incumbent.as_mut().unwrap();
+    owner.record_version = next.version;
+    owner.review = Some(IncumbentReview {
+        linked_ms: 1,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 2,
+    });
+    let proof = group.prepare(&next, std::slice::from_ref(&step)).unwrap();
+    group.reserve(&next, &proof, "apply").unwrap();
+    assert_eq!(
+        group
+            .owner(&Resource {
+                kind: Kind::Bucket,
+                id: name.clone()
+            })
+            .unwrap()
+            .owner,
+        next.id
+    );
+    assert!(!group.incumbent_jobs_writable(&next, &ledger, &name));
+    let mut ledger = ledger;
+    plan::record(&mut ledger, &step);
+    assert!(group.incumbent_jobs_writable(&next, &ledger, &name));
+
+    let (legacy, group) = ingest_incumbent(&account);
+    let name = "noisy-jobs-audit".to_string();
+    assert!(
+        group
+            .prepare(&legacy, &[Step::CreateJobsAuditBucket { name }])
+            .is_err()
+    );
+}
+
+#[test]
+fn reviewed_incumbent_reserves_new_site_names_without_overlapping_siblings() {
+    use pigeon_capabilities::instances::tenancy::{Group, IncumbentReview, Kind, Resource};
+
+    let account = "a".repeat(32);
+    let old = tenant(
+        "owner",
+        &account,
+        "owner-worker",
+        "old-site-bucket",
+        "old.shared.example",
+    );
+    let ledger = Ledger {
+        workers: vec![("owner-worker".into(), "old-digest".into())],
+        buckets: vec!["old-site-bucket".into()],
+        domains: vec!["old.shared.example".into()],
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&old, &ledger, None).unwrap();
+    let mut record = tenant(
+        &old.id,
+        &account,
+        "owner-worker",
+        "new-site-bucket",
+        "new.shared.example",
+    );
+    record.version = 2;
+    let hostname = "new.shared.example";
+    let mut seen = empty_account(&account, hostname);
+    seen.worker_exists = true;
+    let steps = plan::plan(&record, &seen, &ledger, None);
+    assert!(
+        steps.iter().any(
+            |step| matches!(step, Step::CreateBucket { name, .. } if name == "new-site-bucket")
+        )
+    );
+    assert!(steps.iter().any(
+        |step| matches!(step, Step::AttachDomain { hostname: domain, .. } if domain == hostname)
+    ));
+    assert!(group.prepare(&record, &steps).is_err());
+
+    let owner = group.incumbent.as_mut().unwrap();
+    owner.record_version = record.version;
+    owner.zones.insert("approved-zone".into());
+    owner.review = Some(IncumbentReview {
+        linked_ms: 1,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 2,
+    });
+    let south = shared(tenant(
+        "south",
+        &account,
+        "south-worker",
+        "south-bucket",
+        "south.shared.example",
+    ));
+    group.admit(&south.id, group.revision).unwrap();
+    let mut south_seen = empty_account(&account, "south.shared.example");
+    south_seen.domains[0].zone_id = Some("sibling-zone".into());
+    let south_steps = plan::plan(&south, &south_seen, &Ledger::default(), None);
+    let south_proof = group.prepare(&south, &south_steps).unwrap();
+    group.reserve(&south, &south_proof, "south-apply").unwrap();
+    assert!(group.finish("south-apply"));
+    assert!(
+        group
+            .prepare(
+                &record,
+                &[Step::CreateBucket {
+                    name: "south-bucket".into(),
+                    jurisdiction: None,
+                    protected: false,
+                }]
+            )
+            .is_err()
+    );
+    let sibling_zone = Step::AttachDomain {
+        hostname: hostname.into(),
+        zone_id: "sibling-zone".into(),
+        worker: "owner-worker".into(),
+    };
+    assert!(group.prepare(&record, &[sibling_zone]).is_err());
+    assert!(
+        group
+            .prepare(
+                &south,
+                &initial_plan(&south, &account, "south.shared.example")
+            )
+            .is_err()
+    );
+
+    let mut appeared = seen.clone();
+    appeared.bucket_exists = true;
+    assert!(
+        group
+            .verify_observed(&record, &ledger, &appeared, &[])
+            .is_err()
+    );
+    group.verify_observed(&record, &ledger, &seen, &[]).unwrap();
+    let proof = group.prepare(&record, &steps).unwrap();
+    group.reserve(&record, &proof, "owner-apply").unwrap();
+    assert!(group.record_domain(&record.id, "owner-apply", hostname, "new-provider-id"));
+    assert!(group.finish("owner-apply"));
+    for (kind, id) in [
+        (Kind::Bucket, "new-site-bucket"),
+        (Kind::Bucket, "old-site-bucket"),
+        (Kind::Domain, hostname),
+    ] {
+        let claim = group
+            .owner(&Resource {
+                kind,
+                id: id.into(),
+            })
+            .unwrap();
+        assert_eq!(claim.owner, record.id);
+    }
+    let colliding = shared(tenant(
+        "south",
+        &account,
+        "south-worker",
+        "new-site-bucket",
+        "south.shared.example",
+    ));
+    assert!(group.prepare(&colliding, &[]).is_err());
+
+    let mut owned = ledger;
+    owned.buckets.push("new-site-bucket".into());
+    owned.domains.push(hostname.into());
+    appeared.domains[0].service = Some("owner-worker".into());
+    group
+        .verify_observed(
+            &record,
+            &owned,
+            &appeared,
+            &[(hostname.into(), Some("new-provider-id".into()))],
+        )
+        .unwrap();
+    assert!(
+        group
+            .verify_observed(
+                &record,
+                &owned,
+                &appeared,
+                &[(hostname.into(), Some("replacement".into()))],
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn reviewed_incumbent_adopts_only_its_workers_domain_and_retries_its_receipt() {
+    use pigeon_capabilities::instances::tenancy::{
+        Group, IncumbentReview, evidence::DomainEvidence,
+    };
+
+    let account = "a".repeat(32);
+    let original = tenant(
+        "owner",
+        &account,
+        "owner-worker",
+        "owner-bucket",
+        "old.shared.example",
+    );
+    let mut ledger = Ledger {
+        workers: vec![("owner-worker".into(), "old-digest".into())],
+        buckets: vec!["owner-bucket".into()],
+        domains: vec!["old.shared.example".into()],
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&original, &ledger, None).unwrap();
+    let hostname = "new.shared.example";
+    let record = tenant("owner", &account, "owner-worker", "owner-bucket", hostname);
+    let owner = group.incumbent.as_mut().unwrap();
+    owner.zones.insert("approved-zone".into());
+    owner.review = Some(IncumbentReview {
+        linked_ms: 1,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 2,
+    });
+
+    let mut seen = empty_account(&account, hostname);
+    seen.worker_exists = true;
+    seen.domains[0].service = Some("other-worker".into());
+    let observed = [(hostname.into(), Some("live-attachment".into()))];
+    assert!(
+        group
+            .verify_observed(&record, &ledger, &seen, &observed)
+            .is_err()
+    );
+    seen.domains[0].service = Some("owner-worker".into());
+    group
+        .verify_observed(&record, &ledger, &seen, &observed)
+        .unwrap();
+    let adoption = Step::AdoptDomain {
+        hostname: hostname.into(),
+        worker: "owner-worker".into(),
+        attachment: Some(DomainEvidence {
+            hostname: hostname.into(),
+            provider_id: "live-attachment".into(),
+            zone_id: "approved-zone".into(),
+        }),
+    };
+    let proof = group
+        .prepare(&record, std::slice::from_ref(&adoption))
+        .unwrap();
+    group.reserve(&record, &proof, "apply").unwrap();
+    assert!(group.record_domain(&record.id, "apply", hostname, "live-attachment"));
+    assert!(group.finish("apply"));
+    // A failed ledger write after the provider ID is recorded permits retry of that same ID.
+    group
+        .verify_observed(&record, &ledger, &seen, &observed)
+        .unwrap();
+    assert!(!group.record_domain(&record.id, "old-apply", hostname, "live-attachment"));
+    plan::record(&mut ledger, &adoption);
+    group
+        .verify_observed(&record, &ledger, &seen, &observed)
+        .unwrap();
+    seen.domains[0].zone_id = Some("other-zone".into());
+    assert!(
+        group
+            .verify_observed(&record, &ledger, &seen, &observed)
+            .is_err()
+    );
 }

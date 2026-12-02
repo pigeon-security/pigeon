@@ -26,6 +26,7 @@ use crate::{Call, Capability, Context, arg, to_value, unknown};
 
 mod sites_conversion;
 mod sites_migration;
+mod tenancy_secrets;
 
 /// The Directory's binding, and the one object of it.
 pub const BINDING: &str = "DIRECTORY";
@@ -810,20 +811,31 @@ impl Directory {
                 stored.push(serde_json::from_str::<Instance>(&text)?);
             }
         }
-        if let Some(current) = stored.iter().find(|record| record.id == next.id)
+        let incumbent = if let Some(current) = stored.iter().find(|record| record.id == next.id)
             && let Some(account) = instances::tenancy::linked_id(current)
-            && self
-                .linked_group(account, t)?
-                .is_some_and(|group| group.is_incumbent(&current.id))
+            && let Some(group) = self.linked_group(account, t)?
+            && group.is_incumbent(&current.id)
         {
-            r.state = approval::State::Expired;
-            r.note = Some(
-                "The incumbent record is pinned while its shared staging footprint is reserved."
-                    .into(),
-            );
-            return Ok(());
-        }
-        let problems = instances::record::approval_problems(&next, &stored);
+            let problem = if self.admins()?.iter().any(|admin| admin == person_id)
+                || self
+                    .owners(crate::membership::key(&current.id))?
+                    .iter()
+                    .any(|owner| owner == person_id)
+            {
+                group.incumbent_edit(current, &next).err()
+            } else {
+                Some("An instance owner must approve incumbent record edits.".into())
+            };
+            if let Some(reason) = problem {
+                r.state = approval::State::Expired;
+                r.note = Some(reason);
+                return Ok(());
+            }
+            true
+        } else {
+            false
+        };
+        let problems = instances::record::draft_problems(&next, &stored, incumbent);
         if !problems.is_empty() {
             r.state = approval::State::Expired;
             r.note = Some(problems.join(" "));
@@ -838,6 +850,9 @@ impl Directory {
             self.setting_keep(instances::INDEX, &serde_json::to_string(&ids)?, until)?;
             // The person who approved a new instance is its first owner.
             self.grant(crate::membership::key(&next.id), person_id, "owner")?;
+        }
+        if incumbent {
+            r.summary["incumbent_re_review"] = json!(true);
         }
         r.state = approval::State::Used;
         r.used_ms = Some(t);
@@ -1869,6 +1884,7 @@ impl Directory {
                 json!(rows.into_iter().map(|row| row.value).collect::<Vec<_>>())
             }
             "cf.tenancy.convert" => self.convert_sites(a, t)?,
+            "cf.tenancy.rereview" => self.rereview_sites(a, t)?,
             "cf.tenancy.dedicated.begin" | "cf.tenancy.dedicated.finish" => {
                 self.dedicated_sites_write(op == "cf.tenancy.dedicated.begin", a, t)?
             }
@@ -1979,6 +1995,8 @@ impl Directory {
                 json!(true)
             }
             "cf.tenancy.reserve_stage" => self.reserve_sites_stage(a, t)?,
+            "cf.tenancy.secret.begin" => self.begin_tenancy_secret(a, t)?,
+            "cf.tenancy.secret.record" => self.record_tenancy_secret(a, t)?,
             "cf.tenancy.jobs_audit" => {
                 use crate::instances::{self, tenancy};
                 let key = tenancy::key(s("account"));
@@ -2083,16 +2101,29 @@ impl Directory {
                 }
                 let next: instances::record::Instance = serde_json::from_str(s("record"))?;
                 use instances::tenancy;
-                if let Some(existing) = current.as_deref()
+                let incumbent = if let Some(existing) = current.as_deref()
                     && let Some(account) = tenancy::linked_id(existing)
-                    && self
-                        .linked_group(account, t)?
-                        .is_some_and(|group| group.is_incumbent(&existing.id))
+                    && let Some(group) = self.linked_group(account, t)?
+                    && group.is_incumbent(&existing.id)
                 {
-                    return Err(bad(
-                        "The incumbent record is pinned while its shared staging footprint is reserved.",
-                    ));
-                }
+                    let person = s("person");
+                    if !self.admins()?.iter().any(|admin| admin == person)
+                        && !self
+                            .owners(crate::membership::key(&existing.id))?
+                            .iter()
+                            .any(|owner| owner == person)
+                    {
+                        return Err(bad(
+                            "An instance owner must approve incumbent record edits.",
+                        ));
+                    }
+                    group
+                        .incumbent_edit(existing, &next)
+                        .map_err(|reason| bad(&reason))?;
+                    true
+                } else {
+                    false
+                };
                 if let Some(previous) = current.as_deref().filter(|record| record.shared_sites) {
                     if !next.shared_sites || previous.account != next.account {
                         return Err(bad(
@@ -2109,7 +2140,7 @@ impl Directory {
                     let group: Option<tenancy::Group> =
                         stored.map(|raw| serde_json::from_str(&raw)).transpose()?;
                     if let Some(group) = group {
-                        if !next.shared_sites || group.active.is_some() {
+                        if (!next.shared_sites && !incumbent) || group.active.is_some() {
                             return Err(bad(
                                 "The shared Sites account is in use or requires explicit tenancy.",
                             ));

@@ -33,3 +33,26 @@ This is a Pigeon ownership boundary for Sites operations. Cloudflare grants
 and external Cloudflare administrators have their own permissions. The first
 live setup requires explicit approval for the new records, admissions, and
 their instance plans.
+
+## Maintaining a converted incumbent
+
+A dedicated instance can keep its Cloudflare resources when the account
+becomes shared. Conversion records which resources and zones it already owns.
+See [Keeping an incumbent in place](sites-account-migration.md#keeping-an-incumbent-in-place)
+for the conversion review.
+
+Approve an incumbent record edit with the usual owner passkey, then
+approve **Review incumbent changes** in the Cloudflare link panel. Until
+re-review succeeds, the new version cannot plan or apply. Re-review
+checks the record and link, the shared account inventory, and live
+Cloudflare evidence. If the evidence changes after review, open a fresh
+review. The linked account and tenancy stay fixed through this workflow.
+
+An incumbent can plan additions to its own footprint. The Directory
+reserves the proposed claims before an approved apply writes to Cloudflare.
+Existing unowned resources and sibling-owned resources are conflicts.
+Hostnames must be in reviewed incumbent zones, and new zones require
+re-review. The Data Worker can redeploy with its approved, digest-pinned
+runner and its own Container application. To add a Jobs audit bucket,
+save the instance’s default bucket in the record, complete re-review,
+and approve the instance plan that creates the private bucket.
