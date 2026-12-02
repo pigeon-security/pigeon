@@ -11,8 +11,9 @@
 //! Besides a proxy credential, it takes one other bearer: the CI job token of the deploy job of
 //! the live landing, while that landing is `deploying` and for its commit only
 //! ([`Host::deploy_grant`]). Its calls pass the same allowlist. `GET /cf/grant` asks only that:
-//! 200 for the live deploying landing's job token, 403 otherwise, so a deploy job not started by
-//! a landing stops before its build.
+//! 200 for the live deploying landing's job token, naming the account and its Secrets Store
+//! ([`grant_result`]), 403 otherwise, so a deploy job not started by a landing stops before its
+//! build.
 //!
 //! The deploy job of an artifact lane (`pigeon_core::lanes::ARTIFACT_LANES`, such as the data
 //! Worker's build) holds a deploy grant naming its bucket, not a Worker. Such a grant reaches only
@@ -76,6 +77,19 @@ pub fn grant_answer(method: &str, job_token: bool, granted: bool) -> (u16, &'sta
             "this job token is the deploy grant of the landing deploying its commit",
         )
     }
+}
+
+/// The `result` of a 200 answer of `GET /cf/grant`: that the grant is held, why, and the account
+/// and Secrets Store the deploy is for. The Workers' committed wrangler.toml files name neither
+/// (placeholders stand in, since the repository is public); the deploy job fills them in from
+/// here (ci/deploy/deploy.sh), and only a held deploy grant is answered them.
+pub fn grant_result(message: &str, account: &str, secrets_store: &str) -> Value {
+    json!({
+        "granted": true,
+        "message": message,
+        "account": account,
+        "secrets_store": secrets_store,
+    })
 }
 
 /// The API the proxy passes calls on to.
@@ -1091,7 +1105,7 @@ impl CfProxy {
                         "success": true,
                         "errors": [],
                         "messages": [],
-                        "result": {"granted": true, "message": msg}
+                        "result": grant_result(msg, &host.account_id(), &host.secrets_store_id())
                     }))?
                     .with_status(200),
                     None,

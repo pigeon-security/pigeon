@@ -126,6 +126,10 @@ impl Host for Core<'_> {
         self.account_id.clone()
     }
 
+    fn secrets_store_id(&self) -> String {
+        self.secrets_store.clone()
+    }
+
     fn verify<'a>(&'a self, presented: &'a str) -> Pending<'a, Option<ProxyCaller>> {
         Box::pin(async move {
             let now = now_ms();

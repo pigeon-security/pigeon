@@ -243,6 +243,10 @@ impl Host for Local<'_> {
         self.cx.account.id.clone()
     }
 
+    fn secrets_store_id(&self) -> String {
+        self.cx.account.secrets_store.clone()
+    }
+
     fn verify<'a>(&'a self, presented: &'a str) -> Pending<'a, Option<ProxyCaller>> {
         Box::pin(verify(self.cx.env, presented))
     }

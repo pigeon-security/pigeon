@@ -848,6 +848,12 @@ fn deploy_proxy_allowlist() {
     assert_eq!(grant_answer("POST", true, true).0, 405);
     assert_eq!(grant_answer("GET", false, true).0, 403);
     assert_eq!(grant_answer("GET", true, false).0, 403);
+    // A held grant names the account and its Secrets Store, which the deploy fills into the
+    // Worker's config (the committed files hold placeholders).
+    let result = pigeon_proxies::cf_proxy::grant_result("held", a, "store-id");
+    assert_eq!(result["granted"], true);
+    assert_eq!(result["account"], a);
+    assert_eq!(result["secrets_store"], "store-id");
 }
 
 #[test]

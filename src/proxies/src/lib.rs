@@ -55,6 +55,11 @@ pub trait Host {
     /// The account the proxies act on, by id: the `{account}` every allowed `/cf/` call names.
     fn account_id(&self) -> String;
 
+    /// The account's Secrets Store, by id. `GET /cf/grant` answers it with [`Host::account_id`],
+    /// so a deploy job fills both into the Worker's config, which names neither (they stay out of
+    /// the public repository).
+    fn secrets_store_id(&self) -> String;
+
     /// The holder of proxy credential `presented` (the whole bearer value, `pgn_px_…`), when it
     /// is live; `None` when it is unknown or has expired.
     fn verify<'a>(&'a self, presented: &'a str) -> Pending<'a, Option<ProxyCaller>>;
