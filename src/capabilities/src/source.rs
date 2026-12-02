@@ -337,6 +337,36 @@ impl Capability for Source {
     }
 
     fn tools(&self) -> Vec<Tool> {
+        let mut tools = self.own_tools();
+        tools.extend(crate::privacy_lists::tools());
+        tools
+    }
+
+    fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
+        Box::pin(async move {
+            use pigeon_core::privacy::{APPLY_TOOL, EXEMPT_TOOL, List, STATUS_TOOL, TERMS_TOOL};
+            Ok(match tool {
+                EXEMPT_TOOL => crate::privacy_lists::propose(cx, List::Exempt, args).await?,
+                TERMS_TOOL => crate::privacy_lists::propose(cx, List::Terms, args).await?,
+                APPLY_TOOL => crate::privacy_lists::apply(cx, args).await?,
+                STATUS_TOOL => crate::privacy_lists::status(cx, args).await?,
+                other => return self.call_own(cx, other, args).await,
+            })
+        })
+    }
+
+    fn footprint(&self) -> Footprint {
+        Footprint {
+            repos: vec![format!("{}/{}", self.namespace, self.repo)],
+            queues: vec![self.queue.clone()],
+            ..Footprint::default()
+        }
+    }
+}
+
+impl Source {
+    /// The source repository's own tools; [`crate::privacy_lists`] adds the privacy lists'.
+    fn own_tools(&self) -> Vec<Tool> {
         vec![
             Tool {
                 name: read::RESOLVE,
@@ -471,43 +501,34 @@ impl Capability for Source {
         ]
     }
 
-    fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
-        Box::pin(async move {
-            Ok(match tool {
-                read::RESOLVE | read::FILE => read::run(cx, tool, args).await?,
-                "source_token" => to_value(self.token(cx, args).await?),
-                "source_tokens" => {
-                    to_value(artifacts::tokens(cx.account, &self.namespace, &self.repo).await?)
-                }
-                "source_revoke" => {
-                    let id = arg(args, "id")?;
-                    artifacts::revoke(cx.account, &self.namespace, &self.repo, id).await?;
-                    json!({ "revoked": id })
-                }
-                "branch_patch" => self.branch_patch(cx, args).await?,
-                "privacy_check" => self.privacy_check(cx, args).await?,
-                "branch_push" => {
-                    push::branch_push(cx, &self.namespace, &self.repo, &self.default_branch, args)
-                        .await?
-                }
-                "session_credential" => {
-                    let remote = self
-                        .proxy_remote
-                        .as_deref()
-                        .ok_or_else(|| Error::RustError("this platform has no git proxy".into()))?;
-                    push::session_credential(cx, remote, args).await?
-                }
-                "setup_source" => to_value(self.setup(cx).await?),
-                other => return Err(unknown(other)),
-            })
+    /// The source repository's own tools, called.
+    async fn call_own(&self, cx: &Context<'_>, tool: &str, args: &Value) -> Result<Value> {
+        Ok(match tool {
+            read::RESOLVE | read::FILE => read::run(cx, tool, args).await?,
+            "source_token" => to_value(self.token(cx, args).await?),
+            "source_tokens" => {
+                to_value(artifacts::tokens(cx.account, &self.namespace, &self.repo).await?)
+            }
+            "source_revoke" => {
+                let id = arg(args, "id")?;
+                artifacts::revoke(cx.account, &self.namespace, &self.repo, id).await?;
+                json!({ "revoked": id })
+            }
+            "branch_patch" => self.branch_patch(cx, args).await?,
+            "privacy_check" => self.privacy_check(cx, args).await?,
+            "branch_push" => {
+                push::branch_push(cx, &self.namespace, &self.repo, &self.default_branch, args)
+                    .await?
+            }
+            "session_credential" => {
+                let remote = self
+                    .proxy_remote
+                    .as_deref()
+                    .ok_or_else(|| Error::RustError("this platform has no git proxy".into()))?;
+                push::session_credential(cx, remote, args).await?
+            }
+            "setup_source" => to_value(self.setup(cx).await?),
+            other => return Err(unknown(other)),
         })
-    }
-
-    fn footprint(&self) -> Footprint {
-        Footprint {
-            repos: vec![format!("{}/{}", self.namespace, self.repo)],
-            queues: vec![self.queue.clone()],
-            ..Footprint::default()
-        }
     }
 }

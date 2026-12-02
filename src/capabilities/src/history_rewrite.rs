@@ -103,7 +103,11 @@ async fn owner<'a>(cx: &'a Context<'a>) -> Result<&'a User> {
 /// ([`MAP_SETTING`]). Never answered, logged or committed.
 pub async fn replacement_map(env: &Env) -> Result<Vec<(String, String)>> {
     let kept = directory(env, "setting.get", json!({ "key": MAP_SETTING })).await?;
-    let text = kept["value"].as_str().map(str::to_string);
+    // `setting.get` answers the stored string itself (or null).
+    let text = kept
+        .as_str()
+        .or_else(|| kept["value"].as_str())
+        .map(str::to_string);
     let value: Value = match text {
         Some(t) => serde_json::from_str(&t).map_err(|_| bad("the replacement map is not JSON"))?,
         None if kept["value"].is_array() => kept["value"].clone(),

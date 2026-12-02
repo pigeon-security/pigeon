@@ -11,7 +11,9 @@
 //!   either side are not ASCII letters or digits (`-`, `_`, `.` and `/` are boundaries). A term
 //!   inside a `github.com/<owner>/<repo>` URL's owner or repo is exempt: there it names a GitHub
 //!   user or repository, which is public. Platform names and generic words never become terms
-//!   ([`exempt_term`]).
+//!   ([`exempt_term`]), nor do words made of the platform's own vocabulary ([`Vocabulary`],
+//!   derived at run time from the Workers map) or on the owner's private exempt list; the
+//!   owner's private extra terms are denied like the records' own ([`Rules::derive`], [`Lists`]).
 //! - **32-hex ids** (account ids and the like), unless a placeholder: mostly zeros, such as
 //!   `00000000000000000000000000000001`, or a short repeated run.
 //! - **Email addresses**, except placeholders (`*@example.test`, `*.test`, `*.example`, …), the
@@ -184,6 +186,44 @@ impl Rules {
         Rules { terms }
     }
 
+    /// The deny-list from where its terms come from ([`Sources`]), the platform's vocabulary
+    /// and the owner's lists:
+    ///
+    /// - `fixed` terms, unless [`exempt_term`];
+    /// - `named` terms, unless [`exempt_term`] or exactly a platform identifier;
+    /// - `words`, unless [`exempt_term`], a platform identifier, made of the platform's words
+    ///   ([`Vocabulary::covers`]) or on the owner's exempt list. A word that is also a whole
+    ///   identifier stays, as that identifier;
+    /// - every extra term of the owner's, as it is.
+    pub fn derive(sources: &Sources, vocabulary: &Vocabulary, lists: &Lists) -> Rules {
+        let norm = |t: &String| normalize(t);
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        set.extend(sources.fixed.iter().map(norm).filter(|t| !exempt_term(t)));
+        set.extend(
+            sources
+                .named
+                .iter()
+                .map(norm)
+                .filter(|t| !exempt_term(t) && !vocabulary.is_id(t)),
+        );
+        set.extend(sources.words.iter().map(norm).filter(|t| {
+            !exempt_term(t)
+                && !vocabulary.is_id(t)
+                && !vocabulary.covers(t)
+                && !lists.exempt.contains(t)
+        }));
+        set.extend(
+            lists
+                .terms
+                .iter()
+                .filter(|t| t.chars().count() >= MIN_EXTRA && !platform_name(t))
+                .cloned(),
+        );
+        let mut terms: Vec<String> = set.into_iter().filter(|t| !t.is_empty()).collect();
+        terms.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        Rules { terms }
+    }
+
     /// How many terms the deny-list holds (never which).
     pub fn len(&self) -> usize {
         self.terms.len()
@@ -208,6 +248,253 @@ impl Rules {
                     .count()
             })
             .sum()
+    }
+}
+
+/// The approval kind of a change to one of the owner's private lists: approved with the
+/// instance owner's passkey only, never under a grant (`approval_grant::NEVER_KINDS`).
+pub const LIST_KIND: &str = "privacy_list";
+/// The tools that propose a change to each list, the one that applies an approved change, and
+/// the one that counts them.
+pub const EXEMPT_TOOL: &str = "privacy_exempt_set";
+pub const TERMS_TOOL: &str = "privacy_terms_set";
+pub const APPLY_TOOL: &str = "privacy_lists_apply";
+pub const STATUS_TOOL: &str = "privacy_lists_status";
+/// The Directory settings that hold the lists: JSON arrays of lowercase strings. Never
+/// committed, logged or answered.
+pub const EXEMPT_SETTING: &str = "privacy:exempt";
+pub const TERMS_SETTING: &str = "privacy:terms";
+/// The shortest extra term: anything shorter matches too much.
+pub const MIN_EXTRA: usize = 3;
+
+/// One of the owner's two private lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum List {
+    /// Generic words the owner approves as allowed: dropped from the word-derived terms.
+    Exempt,
+    /// Private terms the owner adds: denied like the records' own.
+    Terms,
+}
+
+impl List {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            List::Exempt => "exempt",
+            List::Terms => "terms",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<List> {
+        match s {
+            "exempt" => Some(List::Exempt),
+            "terms" => Some(List::Terms),
+            _ => None,
+        }
+    }
+
+    /// The Directory setting that holds it.
+    pub fn setting(self) -> &'static str {
+        match self {
+            List::Exempt => EXEMPT_SETTING,
+            List::Terms => TERMS_SETTING,
+        }
+    }
+
+    /// The tool that proposes a change to it.
+    pub fn tool(self) -> &'static str {
+        match self {
+            List::Exempt => EXEMPT_TOOL,
+            List::Terms => TERMS_TOOL,
+        }
+    }
+}
+
+/// A list entry as kept and compared: trimmed and lowercase.
+pub fn normalize(term: &str) -> String {
+    term.trim().to_ascii_lowercase()
+}
+
+/// The SHA-256 of an entry, normalized, in hex: what approvals, answers and logs show of it
+/// (a prefix), never the entry itself.
+pub fn term_digest(term: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(normalize(term).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Where the deny-list's terms come from, by what may drop them.
+#[derive(Clone, Debug, Default)]
+pub struct Sources {
+    /// Whole identifiers nothing but the built-in [`exempt_term`] drops: instance ids, people's
+    /// display names in full, email addresses, account and other configuration ids.
+    pub fixed: Vec<String>,
+    /// Whole record identifiers (buckets, connections, zones and domains, accounts) that the
+    /// owner's exempt list never drops; dropped only when exactly a platform identifier
+    /// ([`Vocabulary::is_id`]).
+    pub named: Vec<String>,
+    /// Word-derived terms (each word of a person's name, each part of a namespaced id) and the
+    /// records' other values (Workers, repositories, projects, templates): dropped when made of
+    /// the platform's own vocabulary ([`Vocabulary::covers`]) or on the owner's exempt list.
+    pub words: Vec<String>,
+}
+
+impl Sources {
+    /// Whether `term` (normalized) exactly equals a whole identifier: one the exempt list may
+    /// never hold.
+    pub fn is_whole(&self, term: &str) -> bool {
+        self.fixed
+            .iter()
+            .chain(&self.named)
+            .any(|t| normalize(t) == term)
+    }
+}
+
+/// The platform's own vocabulary, derived at run time from what the repository already
+/// publishes (its Workers, scripts, container classes, queues and source directories, and the
+/// templates a record may name): exact identifiers, and the words they are made of.
+#[derive(Clone, Debug, Default)]
+pub struct Vocabulary {
+    ids: BTreeSet<String>,
+    words: BTreeSet<String>,
+}
+
+/// The alphanumeric pieces of `text`, lowercase.
+fn pieces(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+impl Vocabulary {
+    /// An exact platform identifier, and its words.
+    pub fn add_id(&mut self, id: &str) {
+        let id = normalize(id.trim_end_matches('*').trim_end_matches('/'));
+        if id.is_empty() {
+            return;
+        }
+        self.words.extend(pieces(&id));
+        self.ids.insert(id);
+    }
+
+    /// A path or path pattern: each of its segments, with and without an extension, is an
+    /// identifier.
+    pub fn add_path(&mut self, path: &str) {
+        for segment in path.trim_end_matches('*').split('/') {
+            if let Some((stem, _)) = segment.split_once('.') {
+                self.add_id(stem);
+            }
+            self.add_id(segment);
+        }
+    }
+
+    /// Everything the Workers map names: each Worker's name, script, directory, paths,
+    /// queues and container classes, and the map's own path patterns.
+    pub fn add_map(&mut self, map: &crate::lanes::Map) {
+        for p in map.docs.iter().chain(&map.shared).chain(&map.checks) {
+            self.add_path(p);
+        }
+        for w in &map.workers {
+            self.add_id(&w.name);
+            self.add_id(&w.script);
+            self.add_path(&w.dir);
+            for p in &w.paths {
+                self.add_path(p);
+            }
+            for q in w.queues.iter().chain(&w.containers) {
+                self.add_id(q);
+            }
+        }
+    }
+
+    /// How many identifiers it holds.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Whether `term` (normalized) is exactly a platform identifier, or one with a version
+    /// (`<id>@<n>`, as templates are named).
+    pub fn is_id(&self, term: &str) -> bool {
+        let base = match term.rsplit_once('@') {
+            Some((b, v)) if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) => b,
+            _ => term,
+        };
+        self.ids.contains(base)
+    }
+
+    /// Whether `term` (normalized) is made only of the platform's words and generic ones: each
+    /// of its alphabetic pieces is a vocabulary word or a built-in generic word, and it has at
+    /// least one. Digits alone are no part of a name.
+    pub fn covers(&self, term: &str) -> bool {
+        let mut any = false;
+        for p in pieces(term) {
+            if p.bytes().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if !(self.words.contains(&p) || EXEMPT_TERMS.contains(&p.as_str())) {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+}
+
+/// The owner's two lists, normalized.
+#[derive(Clone, Debug, Default)]
+pub struct Lists {
+    pub exempt: BTreeSet<String>,
+    pub terms: BTreeSet<String>,
+}
+
+impl Lists {
+    pub fn new<I, J>(exempt: I, terms: J) -> Lists
+    where
+        I: IntoIterator<Item = String>,
+        J: IntoIterator<Item = String>,
+    {
+        let clean = |t: String| Some(normalize(&t)).filter(|t| !t.is_empty());
+        Lists {
+            exempt: exempt.into_iter().filter_map(clean).collect(),
+            terms: terms.into_iter().filter_map(clean).collect(),
+        }
+    }
+}
+
+/// Whether `term` is a platform name: never an extra term (it would refuse everything).
+fn platform_name(term: &str) -> bool {
+    term == "pigeon"
+        || term.starts_with("pigeon-")
+        || term.starts_with("pigeon.")
+        || term.ends_with(".pigeon.dev")
+}
+
+/// Why `term` may not be added to `list`, if it may not. The exempt list never holds a whole
+/// record identifier (`sources`): those stay denied whatever the owner exempts. An extra term
+/// has at least [`MIN_EXTRA`] characters and is not a platform name. Never repeats the term.
+pub fn add_refusal(list: List, term: &str, sources: &Sources) -> Option<String> {
+    let t = normalize(term);
+    if t.is_empty() || t.contains('\n') {
+        return Some("the term is empty or spans lines".into());
+    }
+    match list {
+        List::Exempt if sources.is_whole(&t) => Some(
+            "the term is exactly a whole record identifier (an instance, a person's full name, \
+             an account, bucket, connection, domain or address): those are never exempt"
+                .into(),
+        ),
+        List::Exempt => None,
+        List::Terms if t.chars().count() < MIN_EXTRA => {
+            Some(format!("an extra term has at least {MIN_EXTRA} characters"))
+        }
+        List::Terms if platform_name(&t) => Some("an extra term may not be a platform name".into()),
+        List::Terms => None,
     }
 }
 

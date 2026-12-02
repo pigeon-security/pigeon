@@ -42,10 +42,14 @@ pub const NEVER: &[&str] = &[
     // Rewriting the source repository's whole history (docs/plans/history-rewrite.md): only
     // the owner's own passkey, ever.
     "source_history_rewrite_",
+    // The owner's private privacy lists (docs/plans/privacy-lists.md): their passkey only.
+    "privacy_exempt_",
+    "privacy_terms_",
+    "privacy_lists_apply",
 ];
 /// Approval kinds no grant ever approves, whatever its tool: checked on the target itself, so
 /// a grant that names an allowed tool still cannot approve one of these.
-pub const NEVER_KINDS: &[&str] = &[crate::history::KIND];
+pub const NEVER_KINDS: &[&str] = &[crate::history::KIND, crate::privacy::LIST_KIND];
 
 /// Whether an approval of `kind` is one that is never delegated.
 pub fn never_kind(kind: &str) -> bool {

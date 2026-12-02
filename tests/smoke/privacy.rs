@@ -370,3 +370,332 @@ fn privacy_deny_list_from_records() {
     // The platform's own zone and the site's generic name are never denied.
     assert!(privacy::scan_line("https://pigeon.dev/blog", &rules).is_empty());
 }
+
+/// The owner's private lists (docs/plans/privacy-lists.md) and the platform's own vocabulary:
+/// a generic word in a record's name is dropped, an exempt word passes, a whole record
+/// identifier is never exempt, and an extra term is denied like a record's own.
+#[test]
+fn privacy_lists_exempt_extra_terms_and_vocabulary() {
+    use pigeon_capabilities::privacy::{sources_from, vocabulary};
+    use pigeon_core::privacy::{List, Lists, Vocabulary, add_refusal};
+
+    // The platform's vocabulary comes from the Workers map at run time: a container class and
+    // a template a record may name, read from the code, never written here.
+    let map = pigeon_core::lanes::parse(include_str!("../../ci/workers.toml")).unwrap();
+    let container = map
+        .workers
+        .iter()
+        .flat_map(|w| w.containers.iter())
+        .next()
+        .expect("a Worker with a container class")
+        .clone();
+    let template = pigeon_capabilities::instances::record::HOME_TEMPLATES[1].to_string();
+    let vocab = vocabulary();
+    assert!(!vocab.is_empty());
+    assert!(vocab.is_id(&container.to_ascii_lowercase()));
+    assert!(vocab.is_id(&template));
+    assert!(vocab.covers(&container.to_ascii_lowercase()));
+    assert!(!vocab.covers("quarrybrook"));
+
+    // A person whose display name holds that platform word, and a record naming the template.
+    let person = format!("Ottoline {container}");
+    let record = json!({
+        "id": "zebra-instance",
+        "account": { "kind": "linked", "account_id": fake_account() },
+        "zones": ["zebra-domain.net"],
+        "worker": format!("{}-{}", "zebra", "instance"),
+        "sites": [{ "name": "home", "bucket": "zebra-vault-bucket", "template": template }],
+    });
+    let sources = sources_from(
+        std::slice::from_ref(&record),
+        &[person.clone(), "Quill Quarrybrook".into()],
+        &[],
+    );
+    let plain = Rules::derive(&sources, &vocab, &Lists::default());
+    // The generic word and the template are not terms; the person's own words still are.
+    for ok in [
+        format!("the {container} runs"),
+        format!("site template {template}"),
+    ] {
+        assert!(privacy::scan_line(&ok, &plain).is_empty(), "{ok}");
+    }
+    for hit in [
+        person.as_str(),
+        "Ottoline",
+        "hello Quarrybrook",
+        "zebra-instance",
+    ] {
+        assert_eq!(
+            privacy::scan_line(hit, &plain),
+            vec![Kind::DenyList],
+            "{hit}"
+        );
+    }
+    // Without the vocabulary, the platform word would be denied.
+    let bare = Rules::derive(&sources, &Vocabulary::default(), &Lists::default());
+    assert_eq!(
+        privacy::scan_line(&format!("the {container} runs"), &bare),
+        vec![Kind::DenyList]
+    );
+
+    // An exempt word passes where it is only a word of a name.
+    let exempt = Lists::new(["Quarrybrook".to_string()], Vec::<String>::new());
+    assert!(add_refusal(List::Exempt, "Quarrybrook", &sources).is_none());
+    let rules = Rules::derive(&sources, &vocab, &exempt);
+    assert!(privacy::scan_line("hello Quarrybrook", &rules).is_empty());
+    assert_eq!(
+        privacy::scan_line("Quill Quarrybrook", &rules),
+        vec![Kind::DenyList],
+        "the full name stays denied"
+    );
+    // A whole record identifier is never exempt: refused when proposed, and kept if listed.
+    for whole in [
+        "zebra-instance",
+        "Quill Quarrybrook",
+        "zebra-vault-bucket",
+        "zebra-domain.net",
+    ] {
+        let why = add_refusal(List::Exempt, whole, &sources).expect(whole);
+        assert!(why.contains("whole record identifier"));
+        assert!(!why.to_lowercase().contains(&whole.to_lowercase()));
+    }
+    assert!(add_refusal(List::Exempt, &fake_account(), &sources).is_some());
+    let sneaky = Lists::new(
+        [
+            "zebra-instance".to_string(),
+            "zebra-vault-bucket".to_string(),
+        ],
+        Vec::<String>::new(),
+    );
+    let rules = Rules::derive(&sources, &vocab, &sneaky);
+    assert_eq!(
+        privacy::scan_line("s3://zebra-vault-bucket and zebra-instance", &rules),
+        vec![Kind::DenyList]
+    );
+    assert_eq!(rules.len(), plain.len());
+
+    // An extra term, held by no record, is denied like a record's own: on word boundaries,
+    // ignoring case.
+    let extra_term = format!("{} {}", "Wendeline", "Ashgrove");
+    let alias = "marrowquill".to_string();
+    assert!(add_refusal(List::Terms, &extra_term, &sources).is_none());
+    assert!(add_refusal(List::Terms, "ab", &sources).is_some());
+    assert!(add_refusal(List::Terms, "pigeon", &sources).is_some());
+    assert!(add_refusal(List::Terms, "pigeon-sites", &sources).is_some());
+    let extra = Lists::new(Vec::<String>::new(), [extra_term.clone(), alias.clone()]);
+    let rules = Rules::derive(&sources, &vocab, &extra);
+    assert_eq!(rules.len(), plain.len() + 2);
+    for hit in [
+        "Signed, WENDELINE ASHGROVE".to_string(),
+        format!("prefix: exports/{alias}-2025/"),
+    ] {
+        assert_eq!(
+            privacy::scan_line(&hit, &rules),
+            vec![Kind::DenyList],
+            "{hit}"
+        );
+        assert!(privacy::scan_line(&hit, &plain).is_empty(), "{hit}");
+    }
+    assert!(privacy::scan_line("marrowquills", &rules).is_empty());
+    // A diff that adds it is refused by file and line, never by the term.
+    let diff = format!(
+        "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n\
+         @@ -1,1 +1,2 @@\n one\n+thanks to {extra_term}\n"
+    );
+    let found = privacy::scan_diff(&diff, &rules);
+    assert_eq!(privacy::summary(&found, 5), "docs/a.md:2 (deny-list)");
+    assert!(!shown(&found).to_lowercase().contains("ashgrove"));
+}
+
+/// An extra term is caught in what `branch_push` and the Lander scan (a bundle's commits) and
+/// in the history rewrite's proof.
+#[test]
+fn privacy_extra_terms_in_bundles_and_history() {
+    use pigeon_core::history;
+    use pigeon_core::privacy::{Lists, Sources, Vocabulary};
+
+    let alias = format!("{}{}", "marrow", "quill");
+    let rules = Rules::derive(
+        &Sources::default(),
+        &Vocabulary::default(),
+        &Lists::new(Vec::<String>::new(), [alias.clone()]),
+    );
+    let dir = repo("privacy-extra");
+    std::fs::write(dir.join("a.md"), "start\n").unwrap();
+    git(&dir, &["add", "a.md"], None);
+    git(&dir, &["commit", "-q", "-m", "start"], None);
+    let rev = |what: &str| {
+        String::from_utf8(git(&dir, &["rev-parse", what], None))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let main = rev("HEAD");
+    std::fs::write(dir.join("a.md"), format!("start\nkept at {alias}/notes\n")).unwrap();
+    git(&dir, &["add", "a.md"], None);
+    git(&dir, &["commit", "-q", "-m", "Notes"], None);
+    let tip = rev("HEAD");
+    let whole = |at: &str| {
+        git(
+            &dir,
+            &["pack-objects", "--stdout", "--revs", "-q"],
+            Some(&format!("{at}\n")),
+        )
+    };
+    let mut objects = pigeon_core::pack::objects(&pack(&dir, &tip, &main)).unwrap();
+    objects
+        .by_id
+        .extend(pigeon_core::pack::objects(&whole(&main)).unwrap().by_id);
+    let report = pigeon_capabilities::privacy::scan_objects(
+        &objects,
+        std::slice::from_ref(&main),
+        &tip,
+        &rules,
+    )
+    .unwrap();
+    let why = pigeon_capabilities::privacy::refusal(&report).unwrap();
+    assert!(why.contains("a.md:2 (deny-list)"), "{why}");
+    assert!(!why.contains(&alias));
+
+    // The history rewrite's proof counts it: a map that does not replace it leaves residue.
+    let map = vec![("zebra-instance".to_string(), "home-a".to_string())];
+    let with = history::Rules::new(&map, &[])
+        .unwrap()
+        .with_privacy(&map, rules.clone())
+        .unwrap();
+    assert_eq!(with.privacy_terms(), 1);
+    let all = whole(&tip);
+    let mut store = history::Store::open(&all, history::CACHE_BYTES).unwrap();
+    let o = history::rewrite(&mut store, &tip, &with).unwrap();
+    assert!(o.residue.files > 0);
+    assert!(
+        pigeon_capabilities::history_rewrite::refusal(&o)
+            .unwrap()
+            .contains("remain")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lists' approvals and answers never show a term, and are never delegated.
+#[test]
+fn privacy_lists_approvals_never_echo_or_delegate() {
+    use pigeon_capabilities::privacy_lists as pl;
+    use pigeon_core::approval::{self, Kind as ApprovalKind};
+    use pigeon_core::approval_grant::{self as ag, Grant, IngestConstraints, Spec};
+    use pigeon_core::privacy::{
+        APPLY_TOOL, EXEMPT_TOOL, LIST_KIND, List, STATUS_TOOL, TERMS_TOOL, term_digest,
+    };
+
+    let term = format!("{} {}", "Wendeline", "Ashgrove");
+    let sha = term_digest(&term);
+    assert_eq!(sha, term_digest("  wendeline ashgrove "));
+    for (list, remove) in [(List::Terms, false), (List::Exempt, true)] {
+        let payload = pl::payload(list, remove, &sha, term.chars().count());
+        let lines = pl::summary_lines(&payload).join("\n");
+        let all = format!("{payload}\n{lines}").to_lowercase();
+        assert!(
+            !all.contains("wendeline") && !all.contains("ashgrove"),
+            "{all}"
+        );
+        assert!(lines.contains(&sha[..pl::SHOWN_HEX]), "{lines}");
+        assert!(lines.contains(&format!("{} characters", term.chars().count())));
+        assert!(lines.contains(list.as_str()), "{lines}");
+    }
+    let status = pl::status_answer(
+        &["quarrybrook".into()],
+        std::slice::from_ref(&term),
+        7,
+        3,
+        true,
+    );
+    let shown_status = status.to_string().to_lowercase();
+    assert!(!shown_status.contains("quarrybrook") && !shown_status.contains("ashgrove"));
+    assert_eq!(status["terms"]["entries"], 1);
+    assert_eq!(
+        status["exempt"]["sha256"][0].as_str().unwrap().len(),
+        pl::SHOWN_HEX
+    );
+    assert!(
+        pl::status_answer(&[], &[], 0, 0, false)["exempt"]
+            .get("sha256")
+            .is_none()
+    );
+    let entries = vec!["quarrybrook".to_string(), term.to_lowercase()];
+    assert_eq!(pl::matching(&entries, &sha[..8]), vec![&entries[1]]);
+
+    // Never delegated: neither the tools nor the kind.
+    for tool in [EXEMPT_TOOL, TERMS_TOOL, APPLY_TOOL] {
+        assert!(ag::never(tool), "{tool}");
+    }
+    assert!(!ag::never(STATUS_TOOL));
+    assert!(ag::never_kind(LIST_KIND));
+    let t0 = 1_000_000;
+    let grant = Grant {
+        id: "grant1".into(),
+        person_id: "owner".into(),
+        grantee_id: "agent".into(),
+        grantee_name: "Agent".into(),
+        spec: Spec {
+            tool: "data_ingest_plan".into(),
+            instance: "home-a".into(),
+            grantee_id: "agent".into(),
+            constraints: IngestConstraints {
+                connection: "example-connection".into(),
+                keys: vec!["k".into()],
+                dry_run: true,
+                keep_archives: true,
+                reopen_kept_archives: None,
+                max_live_bytes: 1,
+                max_usd: 1.0,
+                max_minutes: None,
+                allow_continuation: false,
+                archive_inflated_gib: None,
+                archive_member_gib: None,
+                skip_over: None,
+                scratch_gib: None,
+            },
+            expires_ms: t0 + 1000,
+            uses: 1,
+        },
+        uses_left: 1,
+        created_ms: t0,
+        revoked_ms: None,
+        revoked_by: None,
+        used: vec![],
+    };
+    let kind = ApprovalKind::Other(LIST_KIND.into());
+    let payload = pl::payload(List::Terms, false, &sha, 18);
+    let subject = pl::subject(List::Terms);
+    let target = approval::new(
+        "list1".into(),
+        kind,
+        subject.into(),
+        pl::digest(subject, &payload),
+        json!({}),
+        payload,
+        "agent".into(),
+        Some("owner".into()),
+        t0 + 1,
+    );
+    let refused =
+        pigeon_capabilities::grants::delegation_refusal(&target, &grant, "agent", t0 + 2, |_| {
+            Ok(Default::default())
+        });
+    assert!(refused.unwrap_err().contains("never delegated"));
+    // Only the owner's own passkey decides it, and apply checks so again.
+    let mut r = target.clone();
+    let d = r.digest.clone();
+    assert!(approval::decide(&mut r, true, &d, "someone-else", t0 + 3).is_err());
+    assert!(approval::decide(&mut r, true, &d, "owner", t0 + 3).is_ok());
+    assert!(pl::approver_refusal(&r, "owner").is_none());
+    assert!(pl::approver_refusal(&r, "someone-else").is_some());
+    let mut delegated = r.clone();
+    delegated.delegated_by_grant = Some("grant1".into());
+    assert!(pl::approver_refusal(&delegated, "owner").is_some());
+    // Approved, it runs privacy_lists_apply.
+    let follow = pigeon_capabilities::approvals::follow_up(&r)
+        .unwrap()
+        .unwrap();
+    assert_eq!(follow.tool, APPLY_TOOL);
+    assert_eq!(follow.args["plan"], "list1");
+}

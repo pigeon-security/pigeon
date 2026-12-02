@@ -7,9 +7,12 @@
 //! - **The deny-list** ([`rules`]) is derived at runtime, on every scan, from what the platform
 //!   already holds: every instance record (its id, worker, zones, account ids, bucket and
 //!   connection names, provider project ids, addresses), every person's display name and every
-//!   OAuth client id, plus the platform's own account, Secrets Store and GitHub App ids. It is never written anywhere: not to the repository, a log or an answer. Only
-//!   its size is ever reported. Platform names and generic words are dropped
-//!   ([`pigeon_core::privacy::exempt_term`]).
+//!   OAuth client id, plus the platform's own account, Secrets Store and GitHub App ids, plus
+//!   the owner's private extra terms. It is never written anywhere: not to the repository, a
+//!   log or an answer. Only its size is ever reported. Platform names and generic words are
+//!   dropped ([`pigeon_core::privacy::exempt_term`]), and so are word-derived terms made of
+//!   the platform's own vocabulary ([`vocabulary`], from the Workers map it was built with) or
+//!   on the owner's private exempt list ([`crate::privacy_lists`]).
 //! - **What is scanned** is what a push or a landing adds: each new commit's message and the
 //!   lines it adds, and the net change from the base to the tip. Authors and committers are not
 //!   scanned (authorship is exempt).
@@ -19,11 +22,9 @@
 //! by the platform, not by CI); and `privacy_check` answers the findings of a branch or a bundle
 //! without writing anything. Each names `file:line (kind)` and never the text that matched.
 
-use std::collections::BTreeSet;
-
 use pigeon_core::git::{self, Remote};
 use pigeon_core::pack::{self, Objects};
-use pigeon_core::privacy::{self, Report, Rules};
+use pigeon_core::privacy::{self, List, Lists, Report, Rules, Sources, Vocabulary};
 use serde_json::{Value, json};
 use worker::{Env, Error, Result};
 
@@ -32,10 +33,10 @@ use crate::users::directory;
 /// How many findings a refusal names before it counts the rest.
 pub const SHOWN: usize = 40;
 
-/// Keys whose string values in an instance record identify it: workers, zones, accounts,
-/// buckets, connections, addresses, repositories.
-const RECORD_KEYS: &[&str] = &[
-    "worker",
+/// Keys whose string values in an instance record are whole identifiers: zones and domains,
+/// accounts, buckets, connections, addresses and provider ids. The owner's exempt list never
+/// drops one ([`Sources::named`]).
+const NAMED_KEYS: &[&str] = &[
     "zones",
     "zone",
     "account_id",
@@ -47,16 +48,17 @@ const RECORD_KEYS: &[&str] = &[
     "addresses",
     "domain",
     "domains",
-    "owner",
-    "repo",
-    "namespace",
-    "project",
     "project_id",
     "client_id",
     "app_id",
     "installation_id",
     "server_id",
 ];
+
+/// Keys whose string values in an instance record name it less directly: its Worker, its
+/// repository and project. Dropped when made of the platform's own words, or exempt by the
+/// owner ([`Sources::words`]).
+const WORD_KEYS: &[&str] = &["worker", "owner", "repo", "namespace", "project"];
 
 /// The platform's own configuration that identifies it: its account, Secrets Store and GitHub
 /// App. Read from the environment at runtime.
@@ -69,6 +71,10 @@ const CONFIG_VARS: &[&str] = &[
 
 /// Keys that name an item inside a record's `connections`.
 const CONNECTION_KEYS: &[&str] = &["id", "name", "label", "bucket"];
+
+/// The Workers map this Worker was built with: the platform's own vocabulary
+/// ([`vocabulary`]).
+const WORKERS_MAP: &str = include_str!("../../../ci/workers.toml");
 
 fn looks_hex_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -83,16 +89,27 @@ fn looks_uuid(s: &str) -> bool {
             .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn collect(v: &Value, key: &str, in_connections: bool, out: &mut Vec<String>) {
+/// Whether `s` is an email address: something, `@`, and a domain with a dot.
+fn looks_email(s: &str) -> bool {
+    s.rsplit_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && domain.contains('.') && !domain.starts_with('.')
+    })
+}
+
+fn collect(v: &Value, key: &str, in_connections: bool, out: &mut Sources) {
     match v {
+        Value::String(s) if s.is_empty() => {}
         Value::String(s) => {
-            let pick = RECORD_KEYS.contains(&key)
+            let at = s.contains('@') && !s.contains(char::is_whitespace);
+            if looks_hex_id(s) || looks_uuid(s) || (at && looks_email(s)) {
+                out.fixed.push(s.clone());
+            } else if NAMED_KEYS.contains(&key)
                 || (in_connections && CONNECTION_KEYS.contains(&key))
-                || looks_hex_id(s)
-                || looks_uuid(s)
-                || (s.contains('@') && !s.contains(char::is_whitespace));
-            if pick && !s.is_empty() {
-                out.push(s.clone());
+            {
+                out.named.push(s.clone());
+            } else if WORD_KEYS.contains(&key) || at {
+                // Another value with an `@`, such as a template's `<name>@<version>`.
+                out.words.push(s.clone());
             }
         }
         Value::Array(items) => {
@@ -109,54 +126,90 @@ fn collect(v: &Value, key: &str, in_connections: bool, out: &mut Vec<String>) {
     }
 }
 
-/// The deny-list terms an instance record (as stored: the layout JSON) gives: its id, and the
-/// values of its identifying keys ([`RECORD_KEYS`]) anywhere in it, every name inside its
-/// `connections`, and every 32-hex id, UUID or email address it holds.
-pub fn record_terms(record: &Value) -> Vec<String> {
-    let mut out = Vec::new();
+/// What an instance record (as stored: the layout JSON) gives the deny-list, by kind: its id
+/// (fixed) and the parts of a namespaced id (words); every 32-hex id, UUID or email address it
+/// holds (fixed); the values of its identifier keys ([`NAMED_KEYS`]) and every name inside its
+/// `connections` (named); the values of [`WORD_KEYS`] (words).
+pub fn record_sources(record: &Value, out: &mut Sources) {
     if let Some(id) = record["id"].as_str() {
-        out.push(id.to_string());
+        out.fixed.push(id.to_string());
         // An id with a namespace (`owner/name`) also denies its parts.
-        out.extend(id.split('/').map(str::to_string));
+        if id.contains('/') {
+            out.words.extend(id.split('/').map(str::to_string));
+        }
     }
-    collect(record, "", false, &mut out);
-    out
+    collect(record, "", false, out);
 }
 
-/// The deny-list terms people's display names give: each whole name, and each word of it four
-/// letters or longer.
-pub fn people_terms(names: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+/// Every deny-list term an instance record gives, of every kind ([`record_sources`]).
+pub fn record_terms(record: &Value) -> Vec<String> {
+    let mut s = Sources::default();
+    record_sources(record, &mut s);
+    s.fixed.into_iter().chain(s.named).chain(s.words).collect()
+}
+
+/// What people's display names give the deny-list: each whole name (fixed), and each word of
+/// it four letters or longer (words).
+pub fn people_sources(names: &[String], out: &mut Sources) {
     for n in names {
         let n = n.trim();
         if n.is_empty() {
             continue;
         }
-        out.push(n.to_string());
-        out.extend(
+        out.fixed.push(n.to_string());
+        out.words.extend(
             n.split(|c: char| c.is_whitespace() || c == ',')
                 .filter(|w| w.chars().count() >= 4 && w.chars().all(char::is_alphabetic))
                 .map(str::to_string),
         );
     }
-    out
 }
 
-/// The rules from what the platform holds: instance records, people's names and its own
-/// identifiers (account, Secrets Store, GitHub App and OAuth client ids).
-pub fn rules_from(records: &[Value], people: &[String], accounts: &[String]) -> Rules {
-    let mut terms: BTreeSet<String> = BTreeSet::new();
+/// Every deny-list term people's display names give ([`people_sources`]).
+pub fn people_terms(names: &[String]) -> Vec<String> {
+    let mut s = Sources::default();
+    people_sources(names, &mut s);
+    s.fixed.into_iter().chain(s.words).collect()
+}
+
+/// Where the terms come from: instance records, people's names and the platform's own
+/// identifiers (account, Secrets Store, GitHub App and OAuth client ids, fixed).
+pub fn sources_from(records: &[Value], people: &[String], accounts: &[String]) -> Sources {
+    let mut s = Sources::default();
     for r in records {
-        terms.extend(record_terms(r));
+        record_sources(r, &mut s);
     }
-    terms.extend(people_terms(people));
-    terms.extend(accounts.iter().cloned());
-    Rules::new(terms)
+    people_sources(people, &mut s);
+    s.fixed.extend(accounts.iter().cloned());
+    s
 }
 
-/// The rules as of now: read from the Directory's instance records, people and OAuth clients,
-/// and the platform's own configuration ([`CONFIG_VARS`]). Never kept.
-pub async fn rules(env: &Env) -> Result<Rules> {
+/// The rules from what the platform holds, with no vocabulary and no lists of the owner's.
+pub fn rules_from(records: &[Value], people: &[String], accounts: &[String]) -> Rules {
+    Rules::derive(
+        &sources_from(records, people, accounts),
+        &Vocabulary::default(),
+        &Lists::default(),
+    )
+}
+
+/// The platform's own vocabulary, derived at run time: everything the Workers map it was
+/// built with names (Workers, scripts, directories, paths, queues, container classes), and the
+/// templates a record may name for a site. Words made of it never become deny-list terms.
+pub fn vocabulary() -> Vocabulary {
+    let mut v = Vocabulary::default();
+    let map =
+        pigeon_core::lanes::parse(WORKERS_MAP).unwrap_or_else(|_| crate::land::merge::fallback());
+    v.add_map(&map);
+    for t in crate::instances::record::HOME_TEMPLATES {
+        v.add_id(t);
+    }
+    v
+}
+
+/// What the Directory's instance records, people and OAuth clients and the platform's own
+/// configuration ([`CONFIG_VARS`]) give the deny-list, as of now. Never kept.
+pub async fn sources(env: &Env) -> Result<Sources> {
     let mut records = Vec::new();
     for i in crate::instances::all(env).await? {
         records.push(serde_json::to_value(&i)?);
@@ -180,7 +233,43 @@ pub async fn rules(env: &Env) -> Result<Rules> {
             .flatten()
             .filter_map(|c| c["id"].as_str().map(str::to_string)),
     );
-    Ok(rules_from(&records, &people, &config))
+    Ok(sources_from(&records, &people, &config))
+}
+
+/// The entries of a list as a setting holds them: a JSON array of strings. Pure.
+pub fn parse_list(kept: &Value) -> Vec<String> {
+    let parsed: Value = match kept {
+        Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    parsed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect()
+}
+
+/// One of the owner's lists, from the Directory. Never answered, logged or committed.
+pub async fn list(env: &Env, which: List) -> Result<Vec<String>> {
+    let kept = directory(env, "setting.get", json!({ "key": which.setting() })).await?;
+    Ok(parse_list(&kept))
+}
+
+/// The owner's two lists, from the Directory.
+pub async fn lists(env: &Env) -> Result<Lists> {
+    Ok(Lists::new(
+        list(env, List::Exempt).await?,
+        list(env, List::Terms).await?,
+    ))
+}
+
+/// The rules as of now: the records' terms ([`sources`]), less the platform's own vocabulary
+/// ([`vocabulary`]) and the owner's exempt list, plus the owner's extra terms. Never kept.
+pub async fn rules(env: &Env) -> Result<Rules> {
+    let sources = sources(env).await?;
+    let lists = lists(env).await?;
+    Ok(Rules::derive(&sources, &vocabulary(), &lists))
 }
 
 fn bad(why: impl Into<String>) -> Error {

@@ -54,8 +54,9 @@ history would need a container job instead.
 1. The map from the Directory (`history_rewrite::replacement_map`, setting
    `privacy:replacements`, a JSON list of `[real, placeholder]` pairs), set by the owner; until
    it is, the plan refuses. And the public repo's runtime deny-list (`privacy::rules`, built from
-   the instance records, people and the platform's own ids on every call, never kept), which
-   every placeholder must also stay clear of.
+   the instance records, people and the platform's own ids on every call, never kept, less the
+   platform's vocabulary and the owner's exempt list, plus the owner's private extra terms:
+   privacy-lists.md), which every placeholder must also stay clear of.
 2. The whole history of main from Artifacts, one fetch with no haves. A tag would keep the old
    history reachable, so tags are refused.
 3. `history::rewrite`: commits in order, parents first. For each commit, its tree rewritten
@@ -124,8 +125,10 @@ everything under `history-rewrite/` after 30 days (`r2::ensure_expiry`).
 ## Owner steps
 
 1. Land the scrub of the current tree first, then make sure no landing is live.
-2. Set the replacement map in the Directory (`privacy:replacements`), covering every
-   deny-list term the history holds.
+2. Add any private term no record holds (legal name, aliases, path words) to the extra-terms
+   list (`privacy_terms_set`, privacy-lists.md), so the proof looks for it too. Set the
+   replacement map in the Directory (`privacy:replacements`), covering every deny-list term the
+   history holds, extra terms included.
 3. Call `source_history_rewrite_plan`. Check it answers `applies: true`, `denied_hits: 0` and
    `tree.equal: true`; note `old_tip`, `new_tip` and `map_digest`.
 4. Disable the GitHub rulesets (and branch protection) that block force-pushes to main.

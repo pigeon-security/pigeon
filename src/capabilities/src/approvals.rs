@@ -946,6 +946,7 @@ pub const PLAN_TOOLS: &[&str] = &[
     "data_ingest_start",
     "cloud_apply",
     pigeon_ingest::archive_delete::APPLY_TOOL,
+    pigeon_core::privacy::APPLY_TOOL,
 ];
 
 /// Tools renamed outright (docs/plans/record-reshape.md, docs/plans/data-ingest-names.md), old
@@ -1081,6 +1082,8 @@ pub fn follow_up(r: &Record) -> std::result::Result<Option<FollowUp>, String> {
             // A history rewrite never runs on approval: the owner disables the mirror's
             // rulesets first, then calls source_history_rewrite_apply themselves.
             pigeon_core::history::KIND => Ok(None),
+            // A privacy list change runs once the owner approves it with their passkey.
+            pigeon_core::privacy::LIST_KIND => plan(pigeon_core::privacy::APPLY_TOOL),
             _ => Ok(None),
         },
     }
@@ -1253,6 +1256,7 @@ fn decided_title(r: &Record) -> Option<String> {
             "observability_monitors" => "Monitor changes",
             "cloud_change" => "Cloud changes",
             pigeon_ingest::archive_delete::KIND => "Archive deletion plan",
+            pigeon_core::privacy::LIST_KIND => "Privacy list change",
             _ => return None,
         },
         _ => return None,
