@@ -24,7 +24,7 @@ this runs), [mail-connectors.md](mail-connectors.md) (mail pulled from mailboxes
 
 The person's words (#5): "Design a capability to use Cloudflare Vector Database. I would like to
 use the Cloudflare Vector database to be how data is ingested into Cloudflare to be used for
-later data enrichment and presentation operations. I have roughly 1TB of data, around 4-5TB
+later data enrichment and presentation operations. I have about a terabyte of data, several times that
 un-deduped. Design the ingestion to use multiple indicators to confirm a file is unique / not
 already ingested. We should have a mechanism to back this up to the Backblaze bucket. Look at
 ways to optimize this data: potentially a schema representation of contents in the vector DB and
@@ -367,7 +367,7 @@ website will offer merging.
 
 ### 9. R2 layout and storage class
 
-Bucket `{instance}-data`, in the instance's jurisdiction (EU for noisypigeon, as its site
+Bucket `{instance}-data`, in the instance's jurisdiction (EU for incumbent-a, as its site
 bucket):
 
 | Prefix | What | Written |
@@ -418,16 +418,16 @@ retrieval, a month's saving. The person decides (follow-ups).
 
 ### 11. Bulk ingest: where the data is, and how it moves
 
-**Where it is** (the person, 2026-11-22, answering this decision):
+**Where it is** (an illustrative collection; the planning figures below assume it):
 
 | Source | Size | Path |
 | --- | --- | --- |
-| DigitalOcean Spaces | 3.4 TB | cloud to cloud (main path) |
-| Scaleway Object Storage | 0.8 TB | cloud to cloud (main path) |
+| DigitalOcean Spaces | 3 TB | cloud to cloud (main path) |
+| Scaleway Object Storage | 1 TB | cloud to cloud (main path) |
 | Backblaze B2 | 1–2 TB | cloud to cloud (main path) |
 | Local disks | ~1 TB | the uploader |
-| Mailboxes (several accounts) | 0.3–0.4 TB | [mail-connectors.md](mail-connectors.md) |
-| **All** | **~6.5–7.6 TB raw**, of which ~5.2–6.2 TB in the three clouds | |
+| Mailboxes (several accounts) | ~0.5 TB | [mail-connectors.md](mail-connectors.md) |
+| **All** | **~6–7.5 TB raw**, of which ~5–6 TB in the three clouds | |
 
 The person's earlier estimate was about 1 TB unique. Phase 4's listing pass replaces both
 numbers with counts.
@@ -464,8 +464,8 @@ so a full pass costs cents.
 Every listed object becomes a **sighting** of its group (decision 2), whether or not its bytes
 were fetched, so the record knows every copy and where it lives.
 
-**What this saves.** If the person's estimate holds (about 1–1.5 TB unique in 6.5–7.6 TB), the
-clouds hold 5.2–6.2 TB, of which perhaps 1–1.5 TB is unique, so listing-based dedup skips about
+**What this saves.** If the person's estimate holds (about 1–1.5 TB unique in 6–7.5 TB), the
+clouds hold 5–6 TB, of which perhaps 1–1.5 TB is unique, so listing-based dedup skips about
 4–5 TB of transfer, processing and R2 writes. In money the saving is small, because egress is
 cheap here (below): at most about $40–55 of egress avoided. The real gains are time (days of
 transfer), R2 Class A operations, and not hashing 4–5 TB in Workers. The listing pass reports the
@@ -545,7 +545,7 @@ Apple Mail folders) as `Source::Upload` and talks IMAP to a local Proton Mail Br
 ### 12. Cost estimate
 
 **Assumptions** (to be replaced by phase 4's counts): about 1–1.5 TB of unique bytes in about
-6.5–7.6 TB raw (decision 11's table; about 8 million files seen); the item counts below are for
+6–7.5 TB raw (decision 11's table; about 8 million files seen); the item counts below are for
 1 TB unique and scale with it; unique items: 500,000 emails, 500,000 documents and attachments, 1.5 million
 images, 5,000 videos; text: about 2.4 billion tokens to embed (emails ~1,000 tokens, documents
 ~3,000, images ~260 each); 5.1 million chunks; 3,000 website queries a month.
@@ -564,8 +564,8 @@ One-time (the first full ingest):
 | Workers CPU | 2.5M items × ~50 ms = 125M CPU-ms, 30M included | ~$2 |
 | Basin Pipelines | ~35 GB of rows, 50 GB included | $0 |
 | D1 | ~32M near-duplicate rows written, 50M included | $0 |
-| Source egress, DigitalOcean | only chosen copies; at most 3.4 TB if nothing were deduplicated: (3,482 − 1,024 included) GiB × $0.01 | $0–25 (check the bill: the marketing page shows another rate) |
-| Source egress, Scaleway | at most 0.8 TB: (800 − 75 free) GB × €0.01 | €0–7 |
+| Source egress, DigitalOcean | only chosen copies; at most 3 TB if nothing were deduplicated: (3,072 − 1,024 included) GiB × $0.01 | $0–20 (check the bill: the marketing page shows another rate) |
+| Source egress, Scaleway | at most 1 TB: (1,000 − 75 free) GB × €0.01 | €0–9 |
 | Source egress, Backblaze B2 | to Cloudflare: free under the partner programme; else within 3 × stored | $0 |
 | Listing (8M objects) | ~8,000 list calls; B2 class C beyond 2,500 a day | under $1 |
 | Super Slurper | no charge on Cloudflare's side beyond R2 operations (already above) | $0 |
@@ -597,7 +597,7 @@ already exists, using several metrics. A file is left behind only when pigeon is
 certain (a strong hash match plus the size); otherwise it is brought into Cloudflare. The same
 runs inside Cloudflare for Backblaze B2, which has no compute. It is a pigeon capability
 deployed into an instance's account: the R2 bucket, the dedupe index and Vectorize live in the
-instance's account (`willowgraysen` first), not pigeon's.
+instance's account (`home-a` first), not pigeon's.
 
 **Parts** (all in this repository):
 
@@ -612,13 +612,13 @@ instance's account (`willowgraysen` first), not pigeon's.
 
 | Source | Host | Why there |
 | --- | --- | --- |
-| DigitalOcean Spaces (3.4 TB) | a Droplet in the Space's region | Spaces to Droplets in the same region is free ([Spaces pricing](https://docs.digitalocean.com/products/spaces/details/pricing/), read 2026-11-23); only unique bytes leave, against the team's Droplet transfer pool |
-| Scaleway Object Storage (0.8 TB) | an Instance in the bucket's region (`fr-par` → zone `fr-par-1`) | intra-region Object Storage traffic is free and Instances have no egress fees ([storage pricing](https://www.scaleway.com/en/pricing/storage/), [Instances pricing](https://www.scaleway.com/en/pricing/virtual-instances/), read 2026-11-23) |
+| DigitalOcean Spaces (3 TB) | a Droplet in the Space's region | Spaces to Droplets in the same region is free ([Spaces pricing](https://docs.digitalocean.com/products/spaces/details/pricing/), read 2026-11-23); only unique bytes leave, against the team's Droplet transfer pool |
+| Scaleway Object Storage (1 TB) | an Instance in the bucket's region (`fr-par` → zone `fr-par-1`) | intra-region Object Storage traffic is free and Instances have no egress fees ([storage pricing](https://www.scaleway.com/en/pricing/storage/), [Instances pricing](https://www.scaleway.com/en/pricing/virtual-instances/), read 2026-11-23) |
 | Backblaze B2 (1–2 TB) | a Cloudflare Container in the instance's account, held by the data Worker's `IngestJob` | B2 has no compute; B2 to Cloudflare is free under the partner programme (decision 11) |
 | Local disks (~1 TB, later) | the runner binary on the person's machine, `source.kind = "local"` | the uploader of decision 11, now the same code |
 
-VMs rather than serverless containers on DigitalOcean and Scaleway: a run lasts hours (3.4 TB
-at 100–150 MB/s is 6–10 hours), App Platform and Serverless Containers are built for requests,
+VMs rather than serverless containers on DigitalOcean and Scaleway: a run lasts hours (3 TB
+at 100–150 MB/s is 5.5–8.5 hours), App Platform and Serverless Containers are built for requests,
 and a VM can build the image itself (below), so no registry is needed.
 
 #### 13.1 The decision: when a file is left behind
@@ -708,8 +708,8 @@ to review. In a dry run the decisions are the same and nothing is written to `bl
   does not keep archives). A stopped archive is
   listed in the report with its flag.
 
-  The total once was a flat 32 GiB, so Google Takeout zips of 40 to 54 GB (photos and videos
-  stored about 1:1) stopped as `bomb_suspect` and were kept whole (willowgraysen, 2026-11). The
+  The total once was a flat 32 GiB, so Google Takeout zips of 40 to 50 GB (photos and videos
+  stored about 1:1) stopped as `bomb_suspect` and were kept whole (home-a, 2026-11). The
   factor 4 covers media at 1:1, a nested zip counted twice (its own bytes, then its members'),
   and documents that deflate 2 to 3 times; bombs are caught member by member by the ratio,
   which is unchanged. The total bounds inflation, not the disk: members pass through the spool
@@ -888,7 +888,7 @@ the OAuth link may call that endpoint.
 
 Every secret is set on the console's Access tab, never in chat. A slot exists for each declared
 storage account on DigitalOcean or Scaleway (`INGEST_HOST_…`) and for each instance that takes
-ingest (`INGEST_R2_<INSTANCE>`, `willowgraysen` declared). Each is checked live before it is
+ingest (`INGEST_R2_<INSTANCE>`, `home-a` declared). Each is checked live before it is
 written (`GET /v2/account`; Scaleway `GET /instance/v1/zones/{zone}/servers?per_page=1`; R2
 `HEAD` on the bucket). As with every Secrets Store secret, its binding in
 `src/platform/wrangler.toml` lands after the secret exists.
@@ -908,8 +908,8 @@ Cloudflare Container 80–120 MB/s); unique share about 25–30% (decision 11).
 
 | Source | Read | Time at 100–150 MB/s | Host | Copy out (unique ~25–30%) | Requests | Total |
 | --- | --- | --- | --- | --- | --- | --- |
-| DigitalOcean, 3.4 TB | free in region | 6.3–9.5 h | `s-4vcpu-8gb` at $0.071/h: ~$1 | ~0.9–1 TB from the Droplet pool: the Droplet accrues 5,000 GiB / 28 days (~180 GiB a day), the rest $0.01/GiB: ~$8 | ~4M R2 HEADs $1.50, ~1M PUTs $4.50 | **~$15** |
-| Scaleway, 0.8 TB | free in region | 1.5–2.2 h | `POP2-4C-16G` about €0.15/h plus a 100 GB volume: ~€1 | Instances have no egress fee: €0 | ~1M HEADs, ~0.25M PUTs: ~$1.50 | **~€3** |
+| DigitalOcean, 3 TB | free in region | 5.5–8.5 h | `s-4vcpu-8gb` at $0.071/h: ~$1 | ~0.75–0.9 TB from the Droplet pool: the Droplet accrues 5,000 GiB / 28 days (~180 GiB a day), the rest $0.01/GiB: ~$8 | ~4M R2 HEADs $1.50, ~1M PUTs $4.50 | **~$15** |
+| Scaleway, 1 TB | free in region | 2–3 h | `POP2-4C-16G` about €0.15/h plus a 100 GB volume: ~€1 | Instances have no egress fee: €0 | ~1M HEADs, ~0.25M PUTs: ~$1.50 | **~€3** |
 | B2, 1–2 TB, Cloudflare Container | free to Cloudflare | 2.3–7 h | `standard-4` ≈ $0.40/h: ~$1–3 | container egress to R2's endpoint: 1 TB a month included, then $0.025/GB: $0–13 | ~2.5M HEADs, ~0.6M PUTs: ~$4 | **~$5–20** |
 | Local, 1 TB | the person's disk | uplink-bound (decision 11) | the person's machine | unique only | ~1M HEADs | under $2 |
 
@@ -932,7 +932,7 @@ opened": the report says how many; a VM run can open them later).
 
 #### 13.9 What the person provides, and the first dry run
 
-1. **Link willowgraysen**: approve its instance record on the Instances tab and press Link
+1. **Link home-a**: approve its instance record on the Instances tab and press Link
    Cloudflare account (data-worker.md follow-up 1). Turn on Workers Paid there.
 2. **Name the source accounts** (`digitalocean:<name>`, `scaleway:<name>`, `backblaze:<name>`,
    with regions and buckets) and ask an agent to declare them in `data_read_accounts()`
@@ -945,17 +945,17 @@ opened": the report says how many; a VM run can open them later).
    - `INGEST_HOST_SCALEWAY_<NAME>`: `PROJECT_ID:SECRET_KEY` of an application with
      `InstancesFullAccess` on one project.
    - `STORAGE_BACKBLAZE_<NAME>`: a read-only application key.
-   - `INGEST_R2_WILLOWGRAYSEN`: in willowgraysen's dashboard, R2 → Manage API tokens → Create,
-     Object Read & Write, bucket `willowgraysen-data` only (create the bucket first, or let
+   - `INGEST_R2_HOME_A`: in home-a's dashboard, R2 → Manage API tokens → Create,
+     Object Read & Write, bucket `home-a-data` only (create the bucket first, or let
      the first approved plan create it and set the key after).
 4. **Ask an agent to bind the secrets** in `src/platform/wrangler.toml` and land (a binding to a
    missing secret fails the deploy, so this comes after step 3).
 5. **The first dry run** (DigitalOcean, one prefix): `data_ingest_plan {"instance":
-   "willowgraysen", "source": "digitalocean:<name>", "bucket": "<bucket>", "prefix":
+   "home-a", "source": "digitalocean:<name>", "bucket": "<bucket>", "prefix":
    "<a small prefix>", "dry_run": true}`, approve it on the Approvals tab, then
    `data_ingest_start {"plan": "<approval id>"}`; follow with `data_ingest_status` and read
    `data_ingest_report`. Nothing is copied in a dry run; the Droplet is deleted at the end.
-6. For B2: the data Worker must be deployed into willowgraysen first (data-worker.md phases 1
+6. For B2: the data Worker must be deployed into home-a first (data-worker.md phases 1
    and 3, plus a `wrangler deploy` that builds the container image there), which is a separate
    go-ahead.
 
@@ -991,7 +991,7 @@ opened": the report says how many; a VM run can open them later).
    that bucket only, with read and write. Enter it on the Access tab when phase 7 asks.
 5. **Check the DigitalOcean bill** after the first month of transfer: the docs and the pricing
    page disagree on the overage rate (decision 12).
-6. Choose the jurisdiction for each instance's data bucket (EU for noisypigeon, as its site?).
+6. Choose the jurisdiction for each instance's data bucket (EU for incumbent-a, as its site?).
 7. Approve or decline Infrequent Access for originals after 30 days (decision 9).
 8. Workers Paid on each instance account (needed for Queues retention, Pipelines, CPU limits and
    Vectorize beyond the free tier).
@@ -1017,8 +1017,8 @@ opened": the report says how many; a VM run can open them later).
   bucket; the uploader that hashes before upload is the main path, Super Slurper the second; B2
   is the backup target and pigeon writes only under `pigeon/{instance}/` in it. Nothing built for
   this plan beyond the email schema (email.md phase 1).
-- 2026-11-22 (evening): the person answered decision 11: 3.4 TB on DigitalOcean Spaces, 0.8 TB on
-  Scaleway, 1–2 TB on Backblaze B2, ~1 TB local, 0.3–0.4 TB in mailboxes. Decision 11 rewritten:
+- 2026-11-22 (evening): decision 11 answered with the collection's layout (cloud buckets on DigitalOcean Spaces,
+  Scaleway and Backblaze B2, local disks, mailboxes). Decision 11 rewritten:
   the main path is cloud to cloud; every source bucket is read-only; listings are deduplicated by
   size and ETag (strong for plain MD5 ETags, weak for multipart, unknown hashed after landing)
   before any transfer; copies are fetched from B2 first (free egress to Cloudflare), then
@@ -1089,7 +1089,7 @@ unless the caller supplies the full source size.
    deletion confirmation, and a private terminal audit. Use the existing passkey approval
    before provisioning compute. Resolve credentials from the owning capabilities after
    checking the approved plan and avoid storing them in diagnostic output.
-4. Run the Spaces canary on willowgraysen with a dedicated prefix. Reconcile exact hashes,
+4. Run the Spaces canary on home-a with a dedicated prefix. Reconcile exact hashes,
    duplicate sightings, distinct variants, archive containers and member lineage against
    the source and terminal audit. Verify cleanup before expanding the rollout.
 

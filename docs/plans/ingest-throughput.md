@@ -8,8 +8,8 @@ runner), [ingest-bucket-connections.md](ingest-bucket-connections.md),
 
 ## Why
 
-The willowgraysen dry run `20261128-b2-6f65616b335f326c6a3438616d507530` (Cloudflare Container,
-B2 `ca-east-006`, prefix `txt/`, about 471,000 files of about 640 bytes each) ran at about
+The home-a dry run `20261128-b2-<run-d>` (Cloudflare Container,
+B2 `ca-east-006`, prefix `txt/`, about 500,000 small files of well under a kilobyte each) ran at about
 **3.5 files a second** (about 70 ms a file) with no failures. Three things were wrong:
 
 1. **The deadline came from bytes alone.** 300 MB at 80 MB/s is about four seconds, so the plan
@@ -125,7 +125,7 @@ B2 `ca-east-006`, prefix `txt/`, about 471,000 files of about 640 bytes each) ra
 
 - The Data Worker's `head-many` operation reaches an instance with its next reviewed instance
   plan/apply (passkey). Until then the runner falls back to one HEAD per blob.
-- **Cloudflare (willowgraysen):** the runner image is built and pushed by hand into the instance
+- **Cloudflare (home-a):** the runner image is built and pushed by hand into the instance
   account's registry and pinned in the instance record; see the steps in the final report and
   [ingest.md](ingest.md). DigitalOcean and Scaleway build the runner at the approved commit, so
   they get the new engine with the next plan.

@@ -7,7 +7,7 @@ before the Log.
 
 The person's words: "Design a capability to do iOS code signing from the Apple side of things.
 Design a capability to do APNS notifications through the proxy. Extend the Buildkite capability
-to configure an iOS build, and an iOS release pipeline. Look at noisypigeon/pigeon and create a
+to configure an iOS build, and an iOS release pipeline. Look at example-owner/pigeon and create a
 basic iOS app that reuses/extends the design system capability so it has the same look and
 feel. The mobile app should be a 1-to-1 contract to platform.pigeon.dev but designed for iOS."
 
@@ -69,7 +69,7 @@ feel. The mobile app should be a 1-to-1 contract to platform.pigeon.dev but desi
   warns ahead of expiry. Linked accounts keep bulky credentials sealed with AES-256-GCM
   (`pigeon_core::crypto`) under a 32-byte key from the Secrets Store (`LINK_KEY`).
 
-**noisypigeon/pigeon at `841e7fb`** (cloned and read for this plan). It already has a native
+**example-owner/pigeon** (cloned and read for this plan). It already has a native
 app, `src/pigeon-ios`, and four decision records on it:
 - `2026-11-11-release-ios-app-buildkite-testflight.md`;
 - `2026-11-12-runtime-ios-app-approvals-insights.md`;
@@ -325,7 +325,7 @@ pushes. A caller names the app, never the topic, so it cannot push to another ap
 | 429 `TooManyRequests` | back that device off 10 min |
 | 500, 503 `ServiceUnavailable`, `Shutdown` | retry twice with backoff through the platform's queue, then report |
 
-**Open point: HTTP/2.** APNs speaks only HTTP/2. noisypigeon's control plane sent APNs from a
+**Open point: HTTP/2.** APNs speaks only HTTP/2. incumbent-a's control plane sent APNs from a
 Worker, but this plan has not confirmed that a Worker's `fetch` reaches APNs over HTTP/2. Phase 6
 proves it first with one push to a development device. If it fails, the sender moves into a
 container (the CI base image's curl speaks HTTP/2), started by the same Durable Object. The tool
@@ -517,7 +517,7 @@ client does. It adds no app-only API.
   - Regenerate with `cargo run -q -p pigeon-capabilities --example design_swift --target
     x86_64-unknown-linux-gnu`. The smoke suite fails when the committed file differs.
   - `Components.swift` builds the shared pieces from the tokens only: the dot grid, the
-    hard-shadow card, the mono eyebrow and the accent button. They follow noisypigeon's
+    hard-shadow card, the mono eyebrow and the accent button. They follow incumbent-a's
     `Theme.swift`, so the look carries over without its hand-copied hex values.
 - **What the skeleton does** (phase 0):
   - signs in as above and shows the passkeys list read-only, with pull to refresh and sign-out;
@@ -529,7 +529,7 @@ client does. It adds no app-only API.
 
 The person's decision (2026-11-22, evening): "Let's use dev.pigeon.app instead. I would like for
 this to overwrite the old app, that is now non-functional. The membership is active and I can
-provide the IDs." This app replaces noisypigeon/pigeon's `src/pigeon-ios` app under the same
+provide the IDs." This app replaces example-owner/pigeon's `src/pigeon-ios` app under the same
 bundle id. What that means:
 
 - **The existing records are reused, not created.**
@@ -550,7 +550,7 @@ bundle id. What that means:
   the new app's builds are also apart by version.
 - **Old signing material.** The old app was signed with an Apple Distribution certificate the
   person created and exported as a `.p12`, and an App Store profile named "Pigeon App Store"
-  (active until 2027-11-11, per noisypigeon's decision record). pigeon makes its own signing
+  (active until 2027-11-11, per incumbent-a's decision record). pigeon makes its own signing
   identity and profile in phase 2. Then:
   1. phase 2 creates pigeon's certificate and profile beside the old ones (Apple allows a few
      distribution certificates per team; `apple_status` lists them);
@@ -558,11 +558,11 @@ bundle id. What that means:
      certificate and deletes the old profile in Apple's developer portal (Certificates,
      Identifiers & Profiles). Phase 2 has no console write for it: pigeon never touches signing
      material it did not make;
-  3. the old `.p12` and its password, wherever they are kept (noisypigeon's control plane held
+  3. the old `.p12` and its password, wherever they are kept (incumbent-a's control plane held
      them as `APPLE_DIST_P12` and `APPLE_DIST_P12_PASSWORD`), are deleted there.
   Revoking a distribution certificate does not affect builds already on TestFlight or the App
   Store; it only stops new signing with it.
-- **The old App Store Connect API key.** noisypigeon's control plane held a Team API key
+- **The old App Store Connect API key.** incumbent-a's control plane held a Team API key
   (`APPLE_ASC_KEY`). The person makes a new App Manager key for pigeon (follow-up 3) and revokes
   the old one once nothing uses it, so no key is shared between the two systems.
 - **What in `src/pigeon-ios` conflicts, and how it is handled:**
@@ -633,8 +633,8 @@ a passkey. Enter every key and id on the console's secrets page once the slot ex
    phase 1.
 2. **Bundle id: decided, `dev.pigeon.app`.** This app takes over the old app's records (§6).
    After pigeon's first build reaches TestFlight: revoke the old distribution certificate on the
-   console, delete the old "Pigeon App Store" profile, revoke noisypigeon's old App Store Connect
-   key, and delete the old `.p12` and its password wherever noisypigeon kept them.
+   console, delete the old "Pigeon App Store" profile, revoke incumbent-a's old App Store Connect
+   key, and delete the old `.p12` and its password wherever incumbent-a kept them.
 3. **App Store Connect API key.**
    1. App Store Connect → Users and Access → Integrations → App Store Connect API → Team Keys →
       generate one with role **App Manager**, and allow it access to Certificates, Identifiers &
@@ -680,7 +680,7 @@ a passkey. Enter every key and id on the console's secrets page once the slot ex
 
 ## Open points
 
-- The Secrets Store's per-value size limit: phase 2 settles §2's storage note. noisypigeon's
+- The Secrets Store's per-value size limit: phase 2 settles §2's storage note. incumbent-a's
   record found a Worker secret's limit at 5.1 kB (a `.p12` with the intermediate did not fit),
   which agrees with sealing the distribution key outside the Store.
 - ~~Buildkite hosted macOS~~: settled 2026-11-22 (Log). The org's plan has it; the shapes are
@@ -692,7 +692,7 @@ a passkey. Enter every key and id on the console's secrets page once the slot ex
 
 ## Open items (handoff, 2026-11-22 23:40 UTC)
 
-The AI agents planner session (`session_015XFA1p5x6wTEFRENJaCUxN`) is wrapping up: the person
+The AI agents planner session (`session_…`) is wrapping up: the person
 made the Claude chat the only entry point, and open work goes to AI Gateway planners and
 executors through it. Each item: state, next step, who it waits on.
 
@@ -734,7 +734,7 @@ executors through it. Each item: state, next step, who it waits on.
     - this repository's plans README, buildkite-mcp, console, mcp-portal and blog;
     - `src/capabilities/src/lib.rs` (the Capability trait), the proxies, the Buildkite connector
       and setup, the design system, OAuth and the runner scripts;
-    - noisypigeon/pigeon at `841e7fb`: `src/pigeon-ios` and its four iOS decision records.
+    - example-owner/pigeon: `src/pigeon-ios` and its four iOS decision records.
   - Chose, without asking (the person was asleep; recorded above):
     - bundle id `dev.pigeon.platform` (the person changed it to `dev.pigeon.app` the same evening);
     - OAuth with an HTTPS callback over the console cookie;
@@ -767,7 +767,7 @@ executors through it. Each item: state, next step, who it waits on.
     to fetches from it). So their code was not read line by line here, only their reports and
     CI. The reviewer reads them first.
 - 2026-11-22 (evening): the person chose the bundle id `dev.pigeon.app`, taking over the old,
-  non-functional noisypigeon app's records (§6, written from noisypigeon/pigeon's
+  non-functional incumbent-a app's records (§6, written from example-owner/pigeon's
   `src/pigeon-ios` and its decision records). `ios/project.yml`, the keychain service and this
   plan now use `dev.pigeon.app`; `MARKETING_VERSION` 0.2.0. Phase 1 split into 1a (slots,
   checks, the client and `apple_status`, landed now) and 1b (the bindings, after the person

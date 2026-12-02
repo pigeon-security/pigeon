@@ -71,4 +71,4 @@ project, as the console already asks; Marketplace's local-image list needs no ex
 | Phase | What | State |
 | --- | --- | --- |
 | 1 | Builders, broker order, recovery write-back, smoke tests | Built |
-| 2 | willowgraysen data plan/apply (the person's passkey), then a dry run | Waits for the person |
+| 2 | home-a data plan/apply (the person's passkey), then a dry run | Waits for the person |

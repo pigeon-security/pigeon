@@ -10,15 +10,15 @@ parts), [ingest-retry.md](ingest-retry.md) (5xx and transport retries),
 
 | Slice | What | Needs | State |
 | --- | --- | --- | --- |
-| 1 | A `multipart-start` that finds its slot left starting reclaims it after a lease; the runner waits a pending initiation out | Data Worker (willowgraysen plan/apply, no run live) + runner image | landed (`1SnBAKZQN7kB8FQM`) |
+| 1 | A `multipart-start` that finds its slot left starting reclaims it after a lease; the runner waits a pending initiation out | Data Worker (home-a plan/apply, no run live) + runner image | landed (`1SnBAKZQN7kB8FQM`) |
 | 2a | Connection reuse: checked (already pooled); pools sized to the most worker threads | runner image | landing with 2b (`kJJ6n06Sjp2_wcKh`) |
 | 2b | Up to 4× worker threads (256 at most) for objects up to 256 KiB; bigger ones keep the job's threads and window | runner image | landing (`kJJ6n06Sjp2_wcKh`) |
-| 2c | `put-many`: up to 64 small payloads in one signed Data Worker request, per-item results, fallback to single puts | Data Worker (willowgraysen plan/apply, no run live) + runner image | built, landing |
+| 2c | `put-many`: up to 64 small payloads in one signed Data Worker request, per-item results, fallback to single puts | Data Worker (home-a plan/apply, no run live) + runner image | built, landing |
 
 ## Why
 
-willowgraysen (runner `5cf91db`), bucket `wg-grmwyl-deduplicated-misc`: 162,634 files,
-110.8 GB, a long stretch of ~2 KB files.
+home-a (runner `5cf91db`), bucket `example-source-bucket`: about 160,000 files,
+about 110 GB, a long stretch of ~2 KB files.
 
 - One container, 64 threads: ~90 files/s, CPU ~8 %, `worker_busy_share` ~0.5. Per tiny file the
   B2 open is ~200 ms, the existence check ~200 ms (batched `head-many`) and the upload through
@@ -70,7 +70,7 @@ two concurrent starts of a fresh slot and two concurrent reclaims each make one 
 original start that loses its row aborts its upload; failed creation and a failed or refused
 charge free the slot.
 
-**Going live.** The Data Worker part needs a willowgraysen instance plan/apply, which rotates
+**Going live.** The Data Worker part needs a home-a instance plan/apply, which rotates
 `DATA_KEY` and so breaks any run in progress: apply only with no run live. The runner part needs
 a new runner image and its approved pin. Either half alone is safe: an older runner gets the
 reclaim on its next start after the lease; a newer runner against an older Data Worker waits
@@ -153,6 +153,6 @@ request in flight a lone write goes alone and the seven queued behind it go toge
 them failing alone; and a 64-thread run through the batcher equals the serial run (report,
 manifest lines, blobs) while the flaky blob is the only write sent more than once.
 
-**Going live.** Data Worker first (a willowgraysen plan/apply with no run live: it rotates
+**Going live.** Data Worker first (a home-a plan/apply with no run live: it rotates
 `DATA_KEY`), then the runner image and its pin. A new runner against the old Data Worker falls
 back to single writes after one refused request.

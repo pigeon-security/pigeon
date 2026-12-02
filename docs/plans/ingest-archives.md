@@ -18,8 +18,8 @@ older Data Worker ignores them (no new flag value, which it could not parse).
 
 ## Why
 
-willowgraysen, run `20261128-b2-516b447a666d6d7554657259664d7653` on bucket
-`wg-ooeami-snapshot-2026-10-09` (700,296 files, 989 GB, mostly media), runner `cd5a6ee`. After
+home-a, run `20261128-b2-<run-a>` on bucket
+`example-source-bucket` (about 700,000 files, about 1 TB, mostly media), runner `cd5a6ee`. After
 9 minutes: 1,600 objects read, 1,467 recorded; 124 archives opened with 1,725 members; about 3
 members a second; workers 3% busy; `parts_in_flight_max` 0; `head_blocked` 0; 3 spool files
 (226 MB).
@@ -153,5 +153,5 @@ members out of order (breaks the serial-equals-parallel guarantee and the checkp
 ## Shipping
 
 The runner only: the person builds and pushes a runner image from the landed commit and
-approves the pin for willowgraysen. No Data Worker change, so no instance plan. The running
+approves the pin for home-a. No Data Worker change, so no instance plan. The running
 run is untouched; a continuation on the new image picks up from its checkpoint.

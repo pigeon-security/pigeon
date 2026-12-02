@@ -25,11 +25,11 @@ side of the app (OAuth, APNs, signing, release) stays as [ios.md](ios.md) says.
   `card-approve` is not `by_bearer`.
 - The timeline reads have gaps the app would show more plainly than the web (found in the live
   reads of 2 Dec): an approval whose run failed is drawn `ok`; decided approvals are titled by
-  tool or id ("Approved instance_apply", "Denied willowgraysen"); errors carry account and
+  tool or id ("Approved instance_apply", "Denied home-a"); errors carry account and
   database ids; a chain of approvals that each ask for the next (`next`) is one row each; when
   `jobs_list` or `site_releases` does not answer in 5 s, Data and Sites read as 0 while their cost
   is right; a landing's subtitle is cut mid-sentence.
-- pigeon.dev (`branding@1`), the console and noisypigeon.com (`blog@2`, `timeline@1`) share one
+- pigeon.dev (`branding@1`), the console and incumbent-a.example.test (`blog@2`, `timeline@1`) share one
   look (r5 tokens, the spine, dots, pill keys, the dotted ground); the app should too.
 
 ## Decisions
@@ -71,7 +71,7 @@ files); 6 and 7 follow 4.
   `READS`.
 - Decided approval rows (`timeline::decided_rows`): tone from the outcome (`status: failed` →
   `bad`, with the error as the subtitle), not from the decision; a title from the approval's
-  summary or plan ("Apply the plan for dawnajones", as pending rows already have), never a bare
+  summary or plan ("Apply the plan for tenant-a", as pending rows already have), never a bare
   tool name or id.
 - Errors on rows: the first line, with account, database and other resource ids taken out, by
   the rule `connections::provider_refusal` set (status and the provider's code, never echoed
@@ -170,7 +170,7 @@ files); 6 and 7 follow 4.
 
 ## Open questions
 
-1. Accent: the app follows pigeon.dev and the console (pink, #B03A6A). noisypigeon.com uses
+1. Accent: the app follows pigeon.dev and the console (pink, #B03A6A). incumbent-a.example.test uses
    purple (#6A4C9C). Assumed pink.
 2. Fonts: SF on iOS (assumed), or Inter and JetBrains Mono bundled to match the web exactly.
 3. Areas: kept, reached from Settings (assumed), or dropped where the timeline covers them.

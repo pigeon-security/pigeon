@@ -38,7 +38,7 @@ A portal puts several MCP servers behind one Streamable HTTP endpoint:
 
 | Server | Where | Client and auth | Identity pigeon sees |
 | --- | --- | --- | --- |
-| pigeon | `https://platform.pigeon.dev/mcp`: POST and JSON only; public, with no Access in front since `setup_platform` retired it | **claude.ai connector "Pigeon"** (server id `71fdea92-23ad-47d5-a156-53f536f8b55a`). It registered through pigeon's DCR as OAuth client `Claude` (`cJMDCifol-…`) and was allowed with Willow's passkey. Its tokens are `pgn_at_` (1 h) and `pgn_rt_` (30 d, rotated). Cloud sessions get it from the connector. | service user `Claude`, acting for Willow: the delegate |
+| pigeon | `https://platform.pigeon.dev/mcp`: POST and JSON only; public, with no Access in front since `setup_platform` retired it | **claude.ai connector "Pigeon"** (server id `<server-id>`). It registered through pigeon's DCR as OAuth client `Claude` (`<client-id>`) and was allowed with the owner's passkey. Its tokens are `pgn_at_` (1 h) and `pgn_rt_` (30 d, rotated). Cloud sessions get it from the connector. | service user `Claude`, acting for the owner: the delegate |
 | pigeon | the same | `.mcp.json` entry `pigeon-platform`. It is a duplicate that asks for sign-in, and another planner is removing it. | none (unauthorised) |
 | pigeon | the same | OAuth client `probe` (`0JXRzgaVO32X…`, redirect `http://localhost:1/cb`), linked to nobody. It looks like an old test. | none |
 | pigeon | the same | Long-lived `pgn_at_` tokens from `oauth_issue_token`, for agents with no browser. `oauth_clients` does not list them. | the issuing service user |
@@ -51,7 +51,7 @@ Not MCP, and unchanged by this plan: `proxy.pigeon.dev` `/git/` and `/cf/` with 
 ### Tool names pre-approved in `.claude/settings.json`
 
 `settings.rs` (`PIGEON`) writes each pigeon tool under two server names, `Pigeon` and
-`71fdea92-23ad-47d5-a156-53f536f8b55a`:
+`<server-id>`:
 
 - `policy_check`, `land`, `land_status` and `land_cancel` under each name;
 - `mcp__claude-code-remote__{send_message,create_session,archive_session}`;
@@ -91,8 +91,8 @@ not simplified or removed. The portal's server entry for pigeon uses **OAuth wit
 client registration and Require user auth on**:
 
 - The portal registers with pigeon once, as an OAuth client: a service user named by the portal's `client_name`.
-- When a person first opens pigeon through the portal, they pass Access (the portal's policy) and then pigeon's own `/oauth/authorize` page. There they allow the portal with their passkey. That links the portal's service user to them, as `Claude` is linked to Willow today.
-- After that, pigeon sees `pgn_at_` tokens that the portal holds for that person. `cx.caller` is *the portal client, acting for Willow*. `policy_check` answers as the delegate; the `as` string names the portal client instead of `Claude`. The AI Gateway tags `caller`, `for` and `task` are written as now.
+- When a person first opens pigeon through the portal, they pass Access (the portal's policy) and then pigeon's own `/oauth/authorize` page. There they allow the portal with their passkey. That links the portal's service user to them, as `Claude` is linked to the owner today.
+- After that, pigeon sees `pgn_at_` tokens that the portal holds for that person. `cx.caller` is *the portal client, acting for the owner*. `policy_check` answers as the delegate; the `as` string names the portal client instead of `Claude`. The AI Gateway tags `caller`, `for` and `task` are written as now.
 
 Without Require user auth, every portal user would act as the admin who set the server up. That
 would make per-caller identity meaningless, so it is rejected.
@@ -104,9 +104,9 @@ tag, `client`. It is a label for usage and logs only, never used for auth, as th
 
 **A second person.** `link.set` keys a link by service user. If two people authorise the same
 portal client, the second link replaces the first, and pigeon's links would then put the first
-person's portal calls down to the second. Today Willow is the only standard user. Before a
+person's portal calls down to the second. Today the owner is the only standard user. Before a
 second person uses the portal, phase 2 must tie links to the token instead (each token pair is
-issued after one person's passkey). Until then, the portal's Access policy lets in Willow alone.
+issued after one person's passkey). Until then, the portal's Access policy lets in the owner alone.
 
 ### 2. Tool names, the settings generator and `policy_check`
 
@@ -160,10 +160,10 @@ then share that one service user, kept apart from people. That is phase 5, if wa
 
 - The account has MCP portals with no upgrade prompt, beta notice or limits shown.
 - The portal form proposed the subdomain `platform`, which would have pointed `platform.pigeon.dev` at the portal. The portal is on `mcp` instead. Code mode is **off**, Managed OAuth is on (localhost and loopback clients allowed), and the one redirect URI is `https://claude.ai/api/mcp/auth_callback`. The portal and the server share the Access policy `mcp-portal-owner`: Allow, the person's email.
-- The server form has no "Require user auth" switch. With OAuth (Automatic), each user still goes through pigeon's own sign-in. pigeon registered **two** clients, both named `Cloudflare MCP Portal` and both linked to Willow by passkey:
+- The server form has no "Require user auth" switch. With OAuth (Automatic), each user still goes through pigeon's own sign-in. pigeon registered **two** clients, both named `Cloudflare MCP Portal` and both linked to the owner by passkey:
   - `qR7emClaUd86…`: the admin connection, with a redirect on `dash.cloudflare.com/…/mcp-server/oauth-callback/pigeon`;
   - `PVihBE3Hkjt-…`: the per-user connection, with the redirect `https://mcp.pigeon.dev/servers-callback`.
-- Through the connector, `users_whoami` answers *Cloudflare MCP Portal acting for Willow*, and `policy_check` answers as "Cloudflare MCP Portal, the delegate of Willow". The per-caller identity and the AI Gateway tags hold.
+- Through the connector, `users_whoami` answers *Cloudflare MCP Portal acting for the owner*, and `policy_check` answers as "Cloudflare MCP Portal, the delegate of the owner". The per-caller identity and the AI Gateway tags hold.
 - Tool names in a session are `mcp__Pigeon_MCP__pigeon_<tool>`, plus `portal_list_servers`, `portal_toggle_servers` and `portal_toggle_single_server`. The generator never lists the `portal_*` tools.
 - The portal **does** pass pigeon's `instructions` on, under "pigeon (Portal tool prefix: pigeon_)". The instructions need no rewording.
 - Still open: whether some sessions see this connector by a server UUID, as with the old one. If a session shows one, it is added to `PIGEON` in the generator.
@@ -191,7 +191,7 @@ Per the docs, newly discovered tools are enabled by default. A tool switched off
 | 5 | Optional: Cloudflare docs server, then other servers one by one; headless entry `pigeon-agents` | Person decides | dashboard only |
 
 **Cutover** comes after the portal connector has worked in cloud sessions for a few days. The
-checks: `users_whoami` through it answers *the portal client, acting for Willow*; `policy_check`
+checks: `users_whoami` through it answers *the portal client, acting for the owner*; `policy_check`
 and `land` run without a prompt; `models_usage` shows the new caller and the `client` tag.
 
 **Rollback**, at any point before phase 4: turn the old "Pigeon" connector back on (or keep

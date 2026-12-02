@@ -14,8 +14,8 @@ Related: [ingest-throughput.md](ingest-throughput.md) (the ordered coordinator),
 
 ## Why
 
-willowgraysen, run `20261128-b2-724e4b5277326a726e466b386159594e` (image `a86f756`): a re-run
-of 145,991 files, ~145k of them `unchanged` (one index lookup per listing page, no download) and
+home-a, run `20261128-b2-<run-c>` (image `a86f756`): a re-run
+of ~150,000 files, ~145k of them `unchanged` (one index lookup per listing page, no download) and
 ~690 over 16 MiB (~28 GB) uploaded through the managed multipart publisher.
 
 - First 3 minutes: 17,933 files, 76 large uploads, ~8 MB/s. Next ~100 s: 424 files, 6 large
@@ -132,5 +132,5 @@ serve several of them at once stays well inside its memory.
 
 - Slice a lands in the runner crate and the engine; it takes effect when the person builds and
   pushes a new runner image and approves its pin. No Worker change.
-- Slice b's Data Worker change needs a willowgraysen instance plan the person approves; the
+- Slice b's Data Worker change needs a home-a instance plan the person approves; the
   runner side is safe to ship first (it stays serial until the Worker advertises `parallel`).

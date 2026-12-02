@@ -181,7 +181,7 @@ A person is the platform's **admin** or a **member**. The role is platform-level
 so it lives in `users` (home-only, `scope: platform`): the Directory's `users.role` column,
 `admin` or null. It is not a catalogue capability and not a record setting.
 
-- **First admin.** The migration that adds the column makes the oldest standard user (Willow)
+- **First admin.** The migration that adds the column makes the oldest standard user (the owner)
   the first admin; on a new platform `users_bootstrap` makes the first person one. Everyone
   else is a member until an admin makes them an admin.
 - **Admin only:** inviting a person (`users_invite`, console `invite`), removing a user
@@ -255,7 +255,7 @@ change on any instance.
   `images` capability, its versions component, its `PLUMBING` entry and its inventory class are
   gone. `observability` is 1.1.0.
 - 2026-11-26: platform admin built ("Platform admin", above): the Directory's `users.role`,
-  Willow the first admin by migration, admin-only invites, removals, app disconnects, others'
+  the owner the first admin by migration, admin-only invites, removals, app disconnects, others'
   passkey links and passkeys, and role changes, at the MCP tools and the console's writes alike.
 - 2026-11-26: M3 built (above). The record's one setting is `placement`; there is no Worker
   name in it: an `own_worker` placement on a linked instance would be `<instance>-<capability>`
@@ -278,7 +278,7 @@ change on any instance.
     the scope is refused before any token is opened (`capability_refusal`, "re-link docs ...
     and allow it, to enable secrets"). A Cloudflare 403 on a link that did not report its
     scopes reads the same way (`explain`). `linked_status` lists `relink_for`. Today only
-    noisypigeon is linked, and it must be re-linked only if its record enables `secrets`.
+    incumbent-a is linked, and it must be re-linked only if its record enables `secrets`.
   - **Plan and apply.** `instance_plan` of a linked record enabling secrets reads the
     account's Secrets Store (`plan::SeenCapabilities`, `observe_capabilities`). It adds
     `create_secrets_store` (`pigeon`) when there is none, recorded in the ledger's

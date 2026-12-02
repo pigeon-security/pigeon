@@ -50,10 +50,10 @@ Hard lines:
   policy as `change_policy` (passkey) or `change_gate` (delegate).
 - **In flight elsewhere.** Neither branch is landed. Both add code that belongs to the sites
   Worker.
-  - The blog planner (`session_015XFA1ojbVbWeRgkAiZZxLr`, branch `claude/blog-phase1b`) is adding
+  - The blog planner (`session_…`, branch `claude/blog-phase1b`) is adding
     `pigeon_core::blog`. It is a pure renderer, "uses no other module of pigeon-core, so it can
     move to the sites Worker as it is".
-  - The linked-accounts planner (`session_015XFA1kti5zV4yt43rtNdxY`, branch
+  - The linked-accounts planner (`session_…`, branch
     `claude/instance-plan`) is adding `instances/plan.rs`, `instance_plan` and `instance_apply`,
     and `site_worker.js`.
 

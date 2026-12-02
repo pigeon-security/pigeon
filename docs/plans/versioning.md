@@ -6,8 +6,8 @@ person approving an instance record, as every record change is today.
 
 ## Goal
 
-The person's words: "noisypigeon uses pigeon-sites 1.2.3 and blog template 2.0.1 while
-willowgraysen uses pigeon-sites 2.0 and blog 3. Upgrades, and breaking changes that require
+The person's words: "incumbent-a uses pigeon-sites 1.2.3 and blog template 2.0.1 while
+home-a uses pigeon-sites 2.0 and blog 3. Upgrades, and breaking changes that require
 upgrades, can then be planned and worked."
 
 So:

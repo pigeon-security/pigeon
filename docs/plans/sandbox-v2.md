@@ -41,7 +41,7 @@ a clone of main at or after that landing, at the repository's root:
 Take the pushed linux/amd64 manifest digest (`wrangler containers images list`, or the push's
 output) and pin it in `src/ai-agents-worker/wrangler.toml`:
 
-    image = "registry.cloudflare.com/4f94676cb2cbe46fd985b089ca97ea27/pigeon-ai-agent-sandbox@sha256:<digest>"
+    image = "registry.cloudflare.com/00000000000000000000000000000003/pigeon-ai-agent-sandbox@sha256:<digest>"
 
 Land that pin together with the Worker side (the `fetch` agent tool, on
 `claude/sandboxd-v2-pin`), which needs v2: v1 answers 404 to `fetch`.

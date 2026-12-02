@@ -56,10 +56,10 @@ Both touch `tests/smoke.rs`; rebase the second onto main.
 
 ## Questions the runs answered for themselves (5-minute timeout)
 
-- **Where do the 4–5 TB live today, and is "the Backblaze bucket" existing or new?** The data
+- **Where do the several TB live today, and is "the Backblaze bucket" existing or new?** The data
   planner assumed the conventional answer (see [ingest.md](ingest.md), decision 11). It decides
-  whether files are de-duplicated before upload (a local uploader hashing first, saving about
-  4 TB of transfer) or after a bulk copy into a staging R2 bucket.
+  whether files are de-duplicated before upload (a local uploader hashing first, saving
+  most of the transfer) or after a bulk copy into a staging R2 bucket.
 - The other choices each planner made without asking are in its plan's Decisions.
 
 ## What broke in the AI agent runs (for the next round)
@@ -110,14 +110,14 @@ and `ios-archive` jobs in `.pigeon/ci.toml`; whether Swift tests may exist outsi
 - Ingest: where the raw data lives; the B2 bucket and key; each instance's data jurisdiction;
   Infrequent Access after 30 days; Workers Paid; an R2 token for the Pipelines sinks; about 200
   of your own items and 10 real questions for phase 0.
-- willowgraysen: onboard the account (with the linked-accounts work), Workers Paid, whether data
+- home-a: onboard the account (with the linked-accounts work), Workers Paid, whether data
   tools need your passkey per call, the data Worker's build job (a CI change).
 - Mail: a Google Cloud project with the Gmail API and OAuth; a Fastmail read-only API token; an
   iCloud app-specific password; Proton Mail Bridge on the uploading machine; mailboxes to skip.
 
 ## Follow-ups: state at handoff (2026-11-22 23:40 UTC)
 
-The AI agents planner session (`session_015XFA1p5x6wTEFRENJaCUxN`) is wrapping up: the person
+The AI agents planner session (`session_…`) is wrapping up: the person
 made the Claude chat the only entry point, and open work goes to AI Gateway planners and
 executors through it. Each item: state, next step, who it waits on.
 
@@ -134,7 +134,7 @@ executors through it. Each item: state, next step, who it waits on.
 - **#2 storage:** `storage-providers.md`, Open items. **#3 iOS:** `ios.md`, Open items.
 - **#4–#7 data platform:** designed only (`email.md` phase 1 built as a library). Every next step
   waits on the person's answers listed above under "#4–#7 Data platform", then an AI Gateway
-  planner per plan. The open question on where the 4–5 TB live (`ingest.md` decision 11) is
+  planner per plan. The open question on where the several TB live (`ingest.md` decision 11) is
   still the first one to ask.
 
 ## Log

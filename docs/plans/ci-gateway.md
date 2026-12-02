@@ -20,7 +20,7 @@ it into steps. Where the plan departs from the design, it says so under
   `ci-p<phase>-<step>`. `claude-opus-5-5` for the state machine, routing, job tokens, signing,
   webhook verification and the OIDC exchange; `claude-sonnet-5-5` for routine pieces. Three
   failed rounds on one step stop the step and are reported.
-- **Parent session (`session_015XFA1jgveJDEE8NJjTaHKg`):** merges, deploys, runs the live
+- **Parent session (`session_…`):** merges, deploys, runs the live
   checks.
 - **The person:** account-side setup (the queue, the Buildkite organization and pipeline, the
   secrets, the GitHub webhook, the base image), listed per phase below.

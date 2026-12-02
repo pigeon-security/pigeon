@@ -8,10 +8,10 @@ or trailing hyphen. This example illustrates the record fields.
 ```json
 {
   "name": "housing-instability",
-  "bucket": "willowgraysen-site-housing-instability",
+  "bucket": "home-a-site-example",
   "build": "workloads/housing-instability",
   "targets": [
-    {"kind": "path_mount", "hostname": "willowgraysen.com", "segment": "housing-instability"}
+    {"kind": "path_mount", "hostname": "home-a.example.test", "segment": "housing-instability"}
   ]
 }
 ```
@@ -27,7 +27,7 @@ instance's linked Cloudflare account.
 The linked Worker matches the first path segment literally. A request to a
 mount without its trailing slash redirects to the canonical URL and keeps the
 query. Descendants and missing files stay inside that mount. On
-`willowgraysen.com` the existing redirect to `noisypigeon.com` still handles
+`home-a.example.test` the existing redirect to `incumbent-a.example.test` still handles
 the root and paths outside configured mounts.
 
 Protecting a mount gates its HTML, direct assets and error pages before any

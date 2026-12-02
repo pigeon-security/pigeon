@@ -14,7 +14,7 @@ Scaleway Instance.
 ## Usage
 
 ```json
-data_ingest_plan {"instance": "willowgraysen", "connection": "<scaleway connection>",
+data_ingest_plan {"instance": "home-a", "connection": "<scaleway connection>",
                   "host": "cloudflare", "prefix": "...", "size_bytes": 0, "objects": 0}
 ```
 
@@ -58,10 +58,10 @@ start, status, activity, watchdog, stop, report and Jobs list, as a Backblaze ru
 | 2 | Data Worker passes the run grant into the Container; `granted_source` in ready | done |
 | 3 | Estimate: Scaleway egress, Container scratch note; approval lines | done |
 | 4 | Audit kind `scaleway-ingest` for these runs; smoke tests | done |
-| 5 | Land; the person applies willowgraysen's instance plan to redeploy its Data Worker | waiting |
+| 5 | Land; the person applies home-a's instance plan to redeploy its Data Worker | waiting |
 
 ## Deploying
 
-The platform half deploys on landing. The Data Worker half reaches willowgraysen only when its
+The platform half deploys on landing. The Data Worker half reaches home-a only when its
 instance plan is applied, which redeploys the Data Worker (and rotates `DATA_KEY`, so no run may
 be live then). Until then the plan answers `missing` with that step.

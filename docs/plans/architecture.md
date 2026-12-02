@@ -150,7 +150,7 @@ I check each result, apply it, and run fmt, clippy and the smoke suite myself.
   gated; landed with one fix: whether a binding is used is read from every crate the Worker is
   built from (its own, the crates its map entry lists, and src/core and src/contract), not its
   own crate alone, and the scenario loads every crate as core's build.rs embeds them. Phases 6
-  to 8 are still to do; instance hostnames (noisypigeon.com, noisypigeon.pigeon.dev) wait for
+  to 8 are still to do; instance hostnames (incumbent-a.example.test, incumbent-a.pigeon.dev) wait for
   phase 8, as they are attached at run time, not declared.
 - 2026-11-23: phase 6 (the drawing) and a public view for pigeon.dev planned in sites.md.
 
@@ -186,7 +186,7 @@ other Workers show up only as names in `split`'s footprint. Checked against the 
 | Queues | `pigeon-ci-events` as core's | Both core and the CI gateway produce to it |
 | Secrets | One list of 12, all core's | Core's 12 plus `CALLER_KEY` in every Worker and `BUILDKITE_API_TOKEN` in the CI gateway. Only core holds `CF_PARENT_TOKEN` |
 | `proxy.pigeon.dev` | Served by `pigeon-platform` | Served by `pigeon-proxy` since the cutover (workers-split log, 2026-11-22). `settings::PROXY_WORKER` was then still core; it names `pigeon-proxy` now |
-| Sites hostnames | Only `pigeon.dev` (core) | `pigeon-sites` serves the instance subdomains on pigeon.dev, such as `noisypigeon.pigeon.dev`. `noisypigeon.com` is served by the instance Worker in the linked account, from its own R2 bucket. These are instance records (Directory data), not code |
+| Sites hostnames | Only `pigeon.dev` (core) | `pigeon-sites` serves the instance subdomains on pigeon.dev, such as `incumbent-a.pigeon.dev`. `incumbent-a.example.test` is served by the instance Worker in the linked account, from its own R2 bucket. These are instance records (Directory data), not code |
 | MCP Server Portal | Not drawn | Claude reaches `/mcp` through the Cloudflare MCP Server Portal at `mcp.pigeon.dev` (servers `pigeon` and `buildkite`). The Lander syncs it after deploys (`portal_sync`) |
 | External services | AI gateway `pigeon` and the GitHub mirror only | Also Buildkite (cluster `pigeon`, hosted Linux and macOS queues), Cloudflare Containers as the second CI connector, the GitHub App, and linked Cloudflare accounts (OAuth) |
 | The Lander | A capability card | Per-Worker deploy lanes from `ci/workers.toml`, with attribution, rollback and bisect. The map is not drawn |
@@ -211,7 +211,7 @@ The authority for each fact, so nothing is written twice:
 | Which tools each Worker serves | The capability registry: core's `settings::capabilities()` and each binding's manifest. A remote capability names its Worker |
 | Hostnames | Footprints (`public_host`, `site`, the proxies), with `PROXY_WORKER` fixed |
 | External services (Buildkite, the portal, GitHub App, linked accounts, AI gateway, mirror) | A new `Footprint.externals`, filled from the settings each capability already uses (CI's connectors, the Lander's portal servers, `github`, `linked`, `models`, `mirror`) |
-| Instance sites (`noisypigeon.*`) | The instance records, only on the console tab and `architecture_describe`. Never on the public apex page (linked-accounts plan, §8) |
+| Instance sites (`incumbent-a.*`) | The instance records, only on the console tab and `architecture_describe`. Never on the public apex page (linked-accounts plan, §8) |
 
 Phases, each an executor branch built on the one before:
 

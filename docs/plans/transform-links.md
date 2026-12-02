@@ -5,14 +5,14 @@ made of it, from names alone, before reading the original. The person then choos
 originals and record the links (`link`), or to leave unread the originals whose transform exists
 (`skip_transformed`), which saves cold-storage reads.
 
-The first use: willowgraysen's DigitalOcean Spaces bucket `principal-vault-q3p1zt-backblaze-import`
-(connection `do-pvault-q3p1zt-b2-import`; 3.5 TiB in cold storage, about 1.07 M objects, the media
-originals), whose transform outputs are already in willowgraysen's R2, ingested from B2 bucket
-`wg-2tr6qn-snapshot-2026-10-17` and its identical Scaleway copy `pigeon-spc6f1-transform`.
+The first use: home-a's DigitalOcean Spaces bucket `example-source-bucket`
+(connection `do-example-import`; a few TiB in cold storage, about a million objects, the media
+originals), whose transform outputs are already in home-a's R2, ingested from B2 bucket
+`example-backup-bucket` and its identical Scaleway copy.
 
 ## The formula
 
-pigeon-cli (`noisypigeon/pigeon-cli`) ran two jobs over the originals:
+pigeon-cli (`example-owner/pigeon-cli`) ran two jobs over the originals:
 
 1. **`deduplicate`** (`src/commands/job/deduplicate/dedup.rs`, `place_one`) wrote one copy per
    distinct content to `<lower-case extension>/<sanitize_filename(basename)>`: directories
@@ -118,4 +118,4 @@ destination answers nothing.
 | 1 | Plan; pure derivation (`transform_links.rs`), the lookup statements, smoke tests | landing |
 | 2 | Data Worker route `transform-links`; manifest `transform` field and its `index_hints` rows | landing |
 | 3 | Engine (`link`, `skip_transformed`, counters), runner, `data_ingest_plan` argument | landing |
-| 4 | willowgraysen apply (data Worker), first small-prefix test (coordinator) | waiting |
+| 4 | home-a apply (data Worker), first small-prefix test (coordinator) | waiting |

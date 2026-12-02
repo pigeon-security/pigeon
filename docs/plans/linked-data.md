@@ -1,7 +1,7 @@
 # The data store and email on linked instances, inline or in a Worker of their own
 
 Status: **built 2026-11-27 on `claude/linked-data-email`; nothing enabled.** No linked account
-was read or changed while building. Enabling on noisypigeon and willowgraysen is the person's
+was read or changed while building. Enabling on incumbent-a and home-a is the person's
 step after this lands (see "What the person does").
 
 Related plans: [email.md](email.md) (the lite data store, the mail steps, the DNS review),
@@ -12,17 +12,17 @@ Related plans: [email.md](email.md) (the lite data store, the mail steps, the DN
 ## Goal
 
 The person's words (2026-11-27): any instance with a dedicated zone may enable `data` and
-`email`, not only pigeon.dev. noisypigeon (zone noisypigeon.com) and willowgraysen (zone
-willowgraysen.com, whose apex redirects to noisypigeon.com) must be able to. Add a placement
+`email`, not only pigeon.dev. incumbent-a (zone incumbent-a.example.test) and home-a (zone
+home-a.example.test, whose apex redirects to incumbent-a.example.test) must be able to. Add a placement
 choice for the data Worker: `inline` (the email handler and the signed `/data/call` ops run in
-the instance's own Worker, such as `noisypigeon`) or `own_worker` (a Worker of its own,
+the instance's own Worker, such as `incumbent-a`) or `own_worker` (a Worker of its own,
 `{instance}-data`, as `pigeon-data` on home). The person's configuration:
 
 | Instance | Placement | The store's Worker | Bucket and D1 |
 | --- | --- | --- | --- |
 | pigeon.dev (home) | `own_worker`, read-only | `pigeon-data` | `pigeon-data` |
-| noisypigeon | `inline` | `noisypigeon` (its site Worker) | `noisypigeon-data` |
-| willowgraysen | `own_worker` | `willowgraysen-data` | `willowgraysen-data` |
+| incumbent-a | `inline` | `incumbent-a` (its site Worker) | `incumbent-a-data` |
+| home-a | `own_worker` | `home-a-data` | `home-a-data` |
 
 On linked standalone stores, the Worker also binds `{store}-catalog` as
 `CATALOG` for browse and archive deletion evidence. Inline placement keeps
@@ -72,7 +72,7 @@ not change.
    site's steps (whose `UploadWorker` carries the inline store), then the email configuration
    and the mail steps (DNS review, Email Routing, catch-all to the store's Worker, forward
    destinations), then the capability steps. The catch-all and any queue consumer name the
-   store's Worker: `noisypigeon` inline, `willowgraysen-data` own.
+   store's Worker: `incumbent-a` inline, `home-a-data` own.
 8. **The digest.** An inline upload's ledger digest is the site's digest combined with the data
    build's digest, the store's names and the composing module, so a new data build re-uploads
    the instance Worker (shown as `UploadWorker`, replaces). An instance without inline data
@@ -92,7 +92,7 @@ not change.
 10. **B2 backup** on a linked instance is not built: a record with `[capabilities.data.backup]`
     on a linked instance is blocked in the plan, with why. (Its key would live in the linked
     account's Secrets Store; that is a later step.)
-11. **Every DNS record is shown.** Neither noisypigeon.com nor willowgraysen.com receives mail
+11. **Every DNS record is shown.** Neither incumbent-a.example.test nor home-a.example.test receives mail
     today (the person, 2026-11-27), so Email Routing may take over their MX, and no provider is
     preserved. The plan still shows each record before the passkey: while Email Routing is off
     the observe reads what turning it on writes (`GET /zones/{id}/email/routing/dns`), and the
@@ -110,28 +110,28 @@ not change.
 
 1. **Register the new scopes**: run `linked_setup` once; it patches pigeon's OAuth client with
    the four new optional scopes.
-2. **Re-link noisypigeon and willowgraysen** (Instances › {instance} › Overview, Link) and allow
+2. **Re-link incumbent-a and home-a** (Instances › {instance} › Overview, Link) and allow
    D1 Write, Email Routing Rules Write, Email Routing Addresses Write and Zone Settings Write
    (and Secrets Store Write, if wanted). Their links today grant only the base scopes.
 3. **Propose the records** with `instance_propose` (or the console's Capabilities view):
-   - noisypigeon: `[capabilities.data] placement = "inline"` and `[capabilities.email]` (with
+   - incumbent-a: `[capabilities.data] placement = "inline"` and `[capabilities.email]` (with
      its addresses and forward, if any);
-   - willowgraysen: `[capabilities.data] placement = "own_worker"` and `[capabilities.email]`.
+   - home-a: `[capabilities.data] placement = "own_worker"` and `[capabilities.email]`.
 
    Approve each with the passkey.
 4. **Plan and apply** each with `instance_plan` / `instance_apply`. The plan shows, before the
-   passkey: the bucket and D1, the migrations, the upload (`noisypigeon` with the data build
-   digest, or `willowgraysen-data`), `workers.dev` for noisypigeon's Worker, the DNS review of
+   passkey: the bucket and D1, the migrations, the upload (`incumbent-a` with the data build
+   digest, or `home-a-data`), `workers.dev` for incumbent-a's Worker, the DNS review of
    the zone (a foreign MX stops the plan; each stale Fastmail or Proton record is its own
    `RemoveStaleDns` step with its id and content), `EnableEmailRouting` with each record it adds,
    the catch-all to the store's Worker, and each forward destination.
-   willowgraysen.com's redirect to noisypigeon.com is unchanged: it is answered by
-   `willowgraysen`, which the own-Worker store does not touch.
+   home-a.example.test's redirect to incumbent-a.example.test is unchanged: it is answered by
+   `home-a`, which the own-Worker store does not touch.
 
 ## Tests (smoke)
 
 - home `own_worker` unchanged: the same steps and digest as before for pigeon.dev's record;
-- linked `own_worker`: `willowgraysen-data` uploaded, the catch-all and site untouched;
+- linked `own_worker`: `home-a-data` uploaded, the catch-all and site untouched;
 - linked `inline`: no data Worker upload; the site's `UploadWorker` carries the store, its
   digest changes, `workers.dev` is turned on, the catch-all names the instance Worker;
 - a record without a zone is refused email; data alone without a zone is accepted;

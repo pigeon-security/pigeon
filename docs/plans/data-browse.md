@@ -8,10 +8,10 @@ streams remain in the instance's Data bucket.
 
 | Tool | Example arguments | Result |
 | --- | --- | --- |
-| `data_browse_tree` | `{"instance":"willowgraysen","limit":25}` | One level of accounts, buckets, folders, files, or archive members. Follow an entry's opaque ID with `parent`. |
-| `data_browse_stats` | `{"instance":"willowgraysen","parent":"<folder-id>"}` | Scoped file and byte totals, MIME and kind counts, size buckets, largest files, sources, and top folders. |
-| `data_browse_file` | `{"instance":"willowgraysen","sha256":"<64 lowercase hex characters>","view":"paths"}` | Blob metadata and one page of indexed source locations. A `sighting` ID can select an indexed entry that has no SHA-256. |
-| `data_browse_run_entries` | `{"instance":"willowgraysen","run":"<run-id>","verdict":"failed","limit":25}` | Manifest entries with stored, duplicate, unchanged, failure, skip, or archive decisions and their reasons. |
+| `data_browse_tree` | `{"instance":"home-a","limit":25}` | One level of accounts, buckets, folders, files, or archive members. Follow an entry's opaque ID with `parent`. |
+| `data_browse_stats` | `{"instance":"home-a","parent":"<folder-id>"}` | Scoped file and byte totals, MIME and kind counts, size buckets, largest files, sources, and top folders. |
+| `data_browse_file` | `{"instance":"home-a","sha256":"<64 lowercase hex characters>","view":"paths"}` | Blob metadata and one page of indexed source locations. A `sighting` ID can select an indexed entry that has no SHA-256. |
+| `data_browse_run_entries` | `{"instance":"home-a","run":"<run-id>","verdict":"failed","limit":25}` | Manifest entries with stored, duplicate, unchanged, failure, skip, or archive decisions and their reasons. |
 
 Tree and stats accept `account` and `bucket` to narrow the source. An
 account can encode the source connection, such as `backblaze:archive`.
@@ -44,7 +44,7 @@ reading D1 or its own manifest bucket. Error responses omit query values
 and provider details. Catalog rows and names are omitted from logs.
 
 The repository landing deploys the Core tool surface. The owner must
-review and approve the Willow instance's current Data Worker plan to
+review and approve the home-a instance's current Data Worker plan to
 create and migrate the catalog database and bind it to the Worker. Check
 the new binding and reconcile pending archive deletes before requesting a
 separate owner-approved cleanup with `data_catalog_cleanup: true`. The
@@ -54,7 +54,7 @@ for replay are retained before approving it. Keep ingest quiesced through
 cutover. After cleanup, verify that the main database accepts an ingest
 write, since allocated file size can stay high when pages become reusable.
 To include retained history, request `instance_plan` with
-`{"instance":"willowgraysen","data_browse_backfill":true}`. The explicit
+`{"instance":"home-a","data_browse_backfill":true}`. The explicit
 instance owner approves the plan. The replay stores checkpoints on the
 existing ingest Durable Object and applies bounded, idempotent parts to
 the projection. Each alarm reads at most 2 MiB or processes 256 lines

@@ -312,7 +312,7 @@ nowhere else: never paste it into a chat, a command or a file.
 ## Standalone instance enablement
 
 Cloud Gateway is off by default, including on home. An owner can enable it for
-an approved linked instance such as `willowgraysen` from **Capabilities**, or
+an approved linked instance such as `home-a` from **Capabilities**, or
 propose this addition to that instance's existing record and approve the change:
 
 ```json
@@ -361,7 +361,7 @@ A match confirms the token belongs to the approved account. Provider payloads
 and secret values are excluded from status and error responses.
 
 Land the capability off by default, then use a separate approved opt-in and
-credential setup to verify one account on `willowgraysen`. Test home and
+credential setup to verify one account on `home-a`. Test home and
 cross-instance denial before treating the canary as complete. Spaces access,
 Droplet provisioning, and ingestion are later phases.
 

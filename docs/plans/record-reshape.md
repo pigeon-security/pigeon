@@ -44,28 +44,28 @@ Fields the table does not list keep their place and meaning: `id`, `title`, `acc
 `sites` (each site keeps `name`, `bucket`, `bucket_override`, `jurisdiction`, `build`,
 `targets`, `template`), `worker`, `worker_override`, `pins`, `platform`, `version`.
 
-An example, willowgraysen after the migration:
+An example, home-a after the migration:
 
 ```json
 {
-  "id": "willowgraysen", "title": "willowgraysen", "version": 12,
+  "id": "home-a", "title": "home-a", "version": 12,
   "account": { "kind": "linked", "account_id": "3fc9…" },
-  "zones": ["willowgraysen.com"],
-  "repo": { "kind": "github", "full_name": "noisypigeon/willowgraysen", "installation": 184534958,
+  "zones": ["home-a.example.test"],
+  "repo": { "kind": "github", "full_name": "example-owner/home-a", "installation": 1,
             "source": { "state": "enabled" } },
-  "worker": "willowgraysen",
-  "sites": [{ "name": "private", "bucket": "willowgraysen-site", "build": null,
-              "jurisdiction": null, "targets": [{ "kind": "subdomain", "label": "willowgraysen" }] }],
+  "worker": "home-a",
+  "sites": [{ "name": "private", "bucket": "home-a-site", "build": null,
+              "jurisdiction": null, "targets": [{ "kind": "subdomain", "label": "home-a" }] }],
   "site": { "publishing": { "state": "enabled", "site": "private" },
             "passkeys": { "private": { "allow": ["site"] } } },
   "observability": { "state": "enabled" },
-  "network": { "redirects": [{ "host": "willowgraysen.com", "to": "https://noisypigeon.com" }] },
+  "network": { "redirects": [{ "host": "home-a.example.test", "to": "https://incumbent-a.example.test" }] },
   "instance": { "mcp-federation": { "federation": [ … ] } },
   "data": { "placement": "own_worker",
-            "email": { "forward": { "scope": "all", "to": "willow.graysen@fastmail.com" } } },
+            "email": { "forward": { "scope": "all", "to": "user@example.test" } } },
   "cloud": { "gateway": { "placement": "inline" },
              "digitalocean": { "team_id": "…", "droplet_health": true, "spaces": { … } } },
-  "jobs": { "audit_bucket": "willowgraysen-jobs-audit" }
+  "jobs": { "audit_bucket": "home-a-jobs-audit" }
 }
 ```
 
@@ -214,7 +214,7 @@ setting, a `CapabilitySettings` field; `layout.rs` needs no change for a new `fi
 
 - 2026-11-27: plan written.
 - 2026-11-27: phase 2 merged as `07b8482` (landing `am0KWs1fI8FFLWtB`). Before it, the four
-  stored records (pigeon.dev, noisypigeon, sandbox, willowgraysen) held no `storage`, no `ingest`
+  stored records (pigeon.dev, incumbent-a, sandbox, home-a) held no `storage`, no `ingest`
   and no `data-ingest`, so the migration only moves settings; none is kept in a git repository.
 - 2026-11-27: phase 3 (`data_email_*`) and phase 4 (`data_read_*`) built; phase 5, the policy
   rename, reserved on the local branch `claude/reserved-record-reshape-policy` for the

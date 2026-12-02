@@ -6,8 +6,8 @@ and land. Related: [ingest-throughput.md](ingest-throughput.md) (the parallel en
 
 ## Findings
 
-The live run `20261128-b2-53426b6b6f3575734248697746656444` on willowgraysen (B2 bucket
-`wg-2tr6qn-snapshot-2026-10-17`, 145,991 files, 211.4 GB, about 1.4 MB a file on average;
+The live run `20261128-b2-<run-b>` on home-a (B2 bucket
+`example-source-bucket`, about 150,000 files, about 200 GB, about 1.4 MB a file on average;
 Cloudflare Container `standard-4`, runner revision 9de99a71, 32 worker threads, the B2 key in
 the container and the Data Worker's managed destination), read-only from `data_ingest_status`:
 
@@ -138,7 +138,7 @@ work done just before reading, such as creating the spool file.
 Expected: with the serial HEAD gone, the bound becomes the workers' own per-object time (B2's
 time to first byte, the transfer, the upload round trip) over 64 threads. If that is 0.5–1 s for
 a 1.4 MB file, a container does **about 60–130 files a second, roughly 90–180 MB/s** on this
-bucket's 1.4 MB average, against 17–22 files a second today: the 145,991 files in about 20–40
+bucket's 1.4 MB average, against 17–22 files a second today: the ~150,000 files in about 20–40
 minutes rather than about 2.3 hours. Past roughly that rate the container's network or the Data
 Worker's upload path is the limit, which is what shards are for. The timings of the first run on
 the new image will say which stage is left, and later plans use its measured rate.
@@ -193,7 +193,7 @@ the same prefix, under one approval.
 | --- | --- | --- |
 | a | Stage timings in status and report; keep-alive, sign-ahead, lookups off the coordinator, memory staging to 16 MiB, 64 threads, concurrent D1 charge, byte-rate estimate | landed (oacmQp6fLoE90nD3) |
 | b | Shards: partition, shard jobs, per-shard grants within the cap, combined status/report, one audit, per-shard continuation | landed (lWdso0TGSo21kKCm) |
-| c | The willowgraysen run's sudden end: control writes back off for about a minute, a stop checkpoints at once, the Data Worker waits two minutes on a fresh `running` status before failing a run | landing |
+| c | The home-a run's sudden end: control writes back off for about a minute, a stop checkpoints at once, the Data Worker waits two minutes on a fresh `running` status before failing a run | landing |
 
 ## The run that ended at its 50,000th line (slice c)
 
@@ -230,11 +230,11 @@ said `running` with no error. Its deadline was 07:31.
 
 ## Rollout
 
-- The runner changes reach willowgraysen when the person builds and pushes a new runner image and
+- The runner changes reach home-a when the person builds and pushes a new runner image and
   re-pins it (the steps are in the report). The Data Worker's `get_many` and the concurrent charge
   reach it with an instance plan; until then the runner falls back to one `get` per object.
 - Every new field (`timings`, `job.shard`, `execution.shards`, `estimate.shards`) is omitted
   when unset, so older jobs keep their approval digests and older readers ignore it.
 - **A sharded run needs the new runner image**: an older runner ignores `job.shard` and every
   shard would copy the whole prefix (still correct, being create-only, but N times the work).
-  Plan shards only once willowgraysen runs an image built from this revision or later.
+  Plan shards only once home-a runs an image built from this revision or later.

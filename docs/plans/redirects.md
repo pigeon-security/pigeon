@@ -1,19 +1,19 @@
 # Redirects
 
 Status: **built on `claude/redirects-capability`, not landed.** Nothing is applied until a
-person approves willowgraysen's record and then its plan.
+person approves home-a's record and then its plan.
 
 ## Goal
 
 A hostname in an instance's zone answers with an HTTP redirect to another URL. First use: the
-linked instance `willowgraysen` sends `willowgraysen.com` to `https://noisypigeon.com`.
+linked instance `home-a` sends `home-a.example.test` to `https://incumbent-a.example.test`.
 
 ## Record
 
 An optional list on the instance record, absent when empty (so no existing digest changes):
 
 ```json
-"redirects": [{ "host": "willowgraysen.com", "to": "https://noisypigeon.com" }]
+"redirects": [{ "host": "home-a.example.test", "to": "https://incumbent-a.example.test" }]
 ```
 
 - `host`: a lowercase hostname equal to, or under, one of the instance's `zones`.
@@ -42,7 +42,7 @@ The instance's own site Worker answers: no new Worker, no new scope (the linked 
   `no-store` for 302/307) and no body, and passes everything else to `served`.
 - The script runs before a protected origin's key check, so an instance whose only site is a
   passkey-protected platform subdomain (served through `pigeon-sites`, like `sandbox` and
-  willowgraysen) answers its redirect hosts publicly while its site stays gated.
+  home-a) answers its redirect hosts publicly while its site stays gated.
 - `redirects::answer` decides as the script does; the smoke suite checks both.
 - Without redirects the module and its digest are exactly as before: no instance's plan
   changes because of this.
@@ -71,9 +71,9 @@ The instance's own site Worker answers: no new Worker, no new scope (the linked 
 - Architecture: each redirect host is a hostname on the instance's Worker, labelled
   `redirects to <target>`.
 
-## willowgraysen
+## home-a
 
-Record fragment: `"redirects": [{ "host": "willowgraysen.com", "to": "https://noisypigeon.com" }]`.
+Record fragment: `"redirects": [{ "host": "home-a.example.test", "to": "https://incumbent-a.example.test" }]`.
 Its plan, with its passkey subdomain site already deployed: bucket ok; update the authenticated
-origin Worker `willowgraysen` with the map; workers.dev ok; attach `willowgraysen.com` as a
-custom domain of `willowgraysen` (needs the zone in the linked account); subdomain ok.
+origin Worker `home-a` with the map; workers.dev ok; attach `home-a.example.test` as a
+custom domain of `home-a` (needs the zone in the linked account); subdomain ok.

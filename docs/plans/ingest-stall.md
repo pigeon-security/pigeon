@@ -1,6 +1,6 @@
 # Ingest runs that go silent
 
-A willowgraysen Backblaze run (20261128-b2-6144…, runner f00e4df, Cloudflare `standard-4`)
+A home-a Backblaze run (20261128-b2-<run-g>, runner f00e4df, Cloudflare `standard-4`)
 copied for about five hours at 40–74 MB/s, then:
 
 - about 02:5x UTC five large files failed with `destination: managed multipart refused HTTP 500`;
@@ -40,7 +40,7 @@ stderr, and the Container application was created with logs off (below).
 |---|---|---|
 | a | Runner and engine: a panic in any worker, existence-check or part thread fails that file (retried first) instead of hanging the run; multipart requests retry 5xx and transport errors for about 30 s like single writes; every refusal records the Data Worker's reason (status and a short sanitized message, no upload ID or URL) in the failure line, the report and `last_error`; `status.json` is written every 30 s whatever is recorded, with live bytes read and sent and objects in flight; a stall watchdog fails the run with a clear error when nothing moved for 15 minutes and exits non-zero; one progress line every minute and every failure on stdout, and the last lines in the failed status | built |
 | b | The over-spool path through concurrent multipart, end to end, in the smoke suite | built |
-| c | Data Worker: multipart errors answered as JSON 500 with a sanitized reason, not the runtime's bare one, and logged; the run's Durable Object fails a run whose container still runs but whose timed status (one with `activity`) has not changed for 20 minutes, writing a `failed` status with the reason; the terminal record sent to Jobs carries the status's last error and last ten log lines (Jobs keeps it in the run's state; the content-addressed audit record's schema is unchanged) | built, second commit (live only after a willowgraysen plan and apply; the apply rotates `DATA_KEY`, so no run may be live) |
+| c | Data Worker: multipart errors answered as JSON 500 with a sanitized reason, not the runtime's bare one, and logged; the run's Durable Object fails a run whose container still runs but whose timed status (one with `activity`) has not changed for 20 minutes, writing a `failed` status with the reason; the terminal record sent to Jobs carries the status's last error and last ten log lines (Jobs keeps it in the run's state; the content-addressed audit record's schema is unchanged) | built, second commit (live only after a home-a plan and apply; the apply rotates `DATA_KEY`, so no run may be live) |
 
 | d | The second run (20261129-b2-3850…, runner f00e4df) stopped at the same object: reads fell from about 190 Mbit/s to about 0 over 6 minutes on the giant file's hash pass, with no Data Worker request after. A stream that trickles (bytes keep coming, too few to finish) never trips a read timeout, and the old runner then waits for that one object for ever. Now every source read is paced: under 1 MiB in 2 minutes spent waiting on it is a stall, and the read carries on from the byte it reached with a ranged request (`Source::open_at`: a `Range` on the managed source's presigned URL, a signed `Range` on the S3 source, only a 206 from exactly that byte), up to 8 times, before it fails and is retried whole. Both the hash pass and the verified re-read of an object larger than the spool do so | built, landing 2 |
 
@@ -88,5 +88,5 @@ stderr, and the Container application was created with logs off (below).
 
 ## Ships
 
-Slice a and b: a new runner image and an approved pin. Slice c: a willowgraysen plan and apply
+Slice a and b: a new runner image and an approved pin. Slice c: a home-a plan and apply
 with no run live (the apply rotates `DATA_KEY`, which breaks a run in progress).

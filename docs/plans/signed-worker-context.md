@@ -140,7 +140,7 @@ infer whether Sites finished before the lease expired.
 
 ## Live canaries before sender cutover
 
-- The approved `noisypigeon` Source profile resolved its existing live content
+- The approved `incumbent-a` Source profile resolved its existing live content
   commit and read `.pigeon/site.toml` through the Pigeon Access connector.
   Overriding the repository was denied, and profile discovery listed only
   the two Source tools and the existing publishing tools and wrapper.

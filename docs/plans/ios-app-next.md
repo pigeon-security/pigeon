@@ -38,7 +38,7 @@ also works against a server that does not have it yet.
 **`approvals_list`**, each item of `calls`, `drafts`, `plans`, `other` and `landings` gains
 `plain` (string): one plain sentence, built server side from the record. Examples: "Give a
 deploy token to Executor (acting for you)", "Land claude/x at 1a2b3c4", "Apply the plan for
-noisypigeon". An unknown tool falls back to "Run <tool> with <n> argument(s)". Items also carry
+incumbent-a". An unknown tool falls back to "Run <tool> with <n> argument(s)". Items also carry
 `created_ms` where the record has it. Pure function, smoke-tested.
 
 **`ai_agents_status`** (and the runs inside `ai_agents_inbox`), each run gains:
@@ -128,7 +128,7 @@ what it answered:
     { "id": "pigeon-security/platform", "title": "Pigeon Platform", "account_kind": "home",
       "zones": ["pigeon.dev"], "tabs": ["approvals", "status", "cost", "instances"],
       "settings": true, "facts": { "website": null, "site": null, "repository": null } },
-    { "id": "noisypigeon", "title": "Noisy Pigeon", "account_kind": "linked",
+    { "id": "incumbent-a", "title": "Noisy Pigeon", "account_kind": "linked",
       "zones": ["example.com"], "tabs": ["home", "instances"], "settings": false,
       "facts": { "website": "https://example.com", "site": "example.com", "repository": "owner/name" } }
   ]

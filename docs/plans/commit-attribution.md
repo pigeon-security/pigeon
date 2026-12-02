@@ -7,8 +7,8 @@ Status: **landed** (`3234439`, 2026-11-22; planner run `fHVIjaxK6nJZ`). The iden
 ## Goal
 
 Every git commit pigeon makes from now on is attributed on GitHub to the person's user,
-`noisypigeon`, through their public noreply address
-`167243387+noisypigeon@users.noreply.github.com`. GitHub links a commit to a user by the commit's
+`<user>`, through their public noreply address
+`<id>+<user>@users.noreply.github.com`. GitHub links a commit to a user by the commit's
 author email, so that address goes in the author line. Existing commits stay as they are: history
 is never rewritten.
 
@@ -34,16 +34,16 @@ git config, which today writes `Claude <noreply@anthropic.com>` as author and co
 the 271 commits on main). The Lander keeps that author when it rebases. To have those commits
 name the person, the person sets the identity in the Claude Code environment, one of:
 
-- environment variables in the cloud environment's settings: `GIT_AUTHOR_NAME=noisypigeon` and
-  `GIT_AUTHOR_EMAIL=167243387+noisypigeon@users.noreply.github.com` (leave the committer as
+- environment variables in the cloud environment's settings: `GIT_AUTHOR_NAME=<user>` and
+  `GIT_AUTHOR_EMAIL=<id>+<user>@users.noreply.github.com` (leave the committer as
   Claude, which keeps who typed the commit visible); or
 - an `env` block with the same two variables in `.claude/settings.json`. That file is generated
   from the policy and changes only with the person's passkey, so this is the person's call.
 
 ## The scheme
 
-- **Author: the person.** Name `noisypigeon`, email
-  `167243387+noisypigeon@users.noreply.github.com`, on every commit pigeon writes itself: notes
+- **Author: the person.** Name `<user>`, email
+  `<id>+<user>@users.noreply.github.com`, on every commit pigeon writes itself: notes
   commits and AI agent commits.
 - **Committer: pigeon.** The part of pigeon that wrote it, as today: `pigeon <land@pigeon.dev>`,
   `pigeon <ci@pigeon.dev>`, `pigeon AI agent run <id> <ai-agents@pigeon.dev>`. This keeps it

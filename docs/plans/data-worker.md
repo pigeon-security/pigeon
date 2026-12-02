@@ -6,7 +6,7 @@ with ingest.md's decision 13 parts only: signed `/ingest/start` and `/ingest/sto
 `DATA_KEY`), the `IngestJob` container object and the manifest queue consumer for the D1 index.
 It is not a platform Worker: `ci/workers.toml` lists it under `[checks]`, it has only
 `wrangler.example.toml`, and nothing deploys it. Phase 1 below (`data_status`, the signed contract
-ops) and the `data_*` tools are not built. `willowgraysen` is named as an ingest target in
+ops) and the `data_*` tools are not built. `home-a` is named as an ingest target in
 `src/platform/src/settings.rs`, but it is not onboarded: no account is linked and no data Worker
 is deployed (Follow-ups 1 and 2). Design branch `claude/ai-agent-AFc1coPrsJTT` (docs only). Instances and linked accounts belong to another
 planner ([linked-accounts.md](linked-accounts.md)); this plan changes none of their code and
@@ -31,14 +31,14 @@ Related plans: [email.md](email.md), [ingest.md](ingest.md),
 The person's words (#6): "When enabled, the instance should hold its vector database, and MCP
 connectors for the data pipeline. A Worker should be created in the destination account that
 facilitates this, but is reachable through MCP, granted the pigeon account has access to it. I
-will be onboarding another instance, willowgraysen, which has willowgraysen.com. This will live
+will be onboarding another instance, home-a, which has home-a.example.test. This will live
 there."
 
 Read as: an instance with data turned on gets, **in its own Cloudflare account**, a Worker and
 the resources of ingest.md (bucket with Iceberg tables, Vectorize index, queues, D1). pigeon
 reaches that Worker through its own MCP server, which is already behind the portal, and only
-while pigeon's link to that account is valid. The first instance with data is `willowgraysen`
-(willowgraysen.com, a new linked account); the home instance (pigeon.dev) and noisypigeon get it
+while pigeon's link to that account is valid. The first instance with data is `home-a`
+(home-a.example.test, a new linked account); the home instance (pigeon.dev) and incumbent-a get it
 for email capture (email.md).
 
 Hard lines:
@@ -55,8 +55,8 @@ Hard lines:
   account: AccountRef (Home | Linked {account_id}), zones, repo, sites, worker,
   worker_override, version}`, with `deny_unknown_fields`. Values are data in the Directory,
   changed by `instance_propose` and the person's passkey. `worker_for` names the instance's one
-  site Worker after its zone (`noisypigeon`); `bucket_for` names its site bucket
-  (`noisypigeon-site`).
+  site Worker after its zone (`incumbent-a`); `bucket_for` names its site bucket
+  (`incumbent-a-site`).
 - **Linked accounts** (`src/capabilities/src/linked.rs`): Cloudflare OAuth, tokens sealed with
   `LINK_KEY` in the Directory; `account_for(env, host, instance)` refreshes and answers an
   `Account` with a bearer; Unlink (passkey) revokes the grant and forgets the tokens, leaving
@@ -81,7 +81,7 @@ Hard lines:
 
 ### 1. One data Worker per instance, separate from its site Worker
 
-- Name `{instance}-data`: `willowgraysen-data`, `noisypigeon-data`, and `pigeon-data` for the
+- Name `{instance}-data`: `home-a-data`, `incumbent-a-data`, and `pigeon-data` for the
   home instance. Same rule style as `worker_for`; stored in the record, with an override flag.
 - Separate from the site Worker because its bindings (Vectorize, AI, Queues, D1, Pipelines,
   email), its risk (personal data) and its deploy rhythm differ. A site deploy never touches
@@ -218,20 +218,20 @@ Each step is safe to run twice, shows in the dry run and is recorded in the ledg
 deleted by a plan except what the ledger holds, and deletes of data resources (bucket, index,
 D1, queues with backlog) are never planned automatically: the person removes them by hand.
 
-### 7. willowgraysen
+### 7. home-a
 
 A new instance record, proposed by an agent and approved by the person:
 
 ```json
 {
-  "id": "willowgraysen",
-  "title": "willowgraysen.com",
+  "id": "home-a",
+  "title": "home-a.example.test",
   "account": {"kind": "linked"},
-  "zones": ["willowgraysen.com"],
+  "zones": ["home-a.example.test"],
   "data": {
     "enabled": false,
-    "worker": "willowgraysen-data",
-    "bucket": "willowgraysen-data",
+    "worker": "home-a-data",
+    "bucket": "home-a-data",
     "jurisdiction": null,
     "email": {"enabled": false, "addresses": []},
     "connectors": []
@@ -288,15 +288,15 @@ Numbered so they can answer item by item. None of this is built by this plan.
 | 0 | ingest.md phase 0 spikes that concern the Worker: raw-binding calls from Rust for Vectorize and Pipelines; HTTPS contract round trip across accounts with a signed caller | nothing kept | agent |
 | 1 | The data Worker crate (`src/data-worker`), off: handlers wired to stubs, signed contract ops, `data_status` answering "not set up"; built locally only | landing, code only; no deploy | executor, planner |
 | 2 | The instances planner's items 1–7 | their landings | instances planner |
-| 3 | `willowgraysen` linked; its record's `data` approved; the plan creates the resources and uploads the Worker | person's passkey, go-ahead per step | agent, person |
+| 3 | `home-a` linked; its record's `data` approved; the plan creates the resources and uploads the Worker | person's passkey, go-ahead per step | agent, person |
 | 4 | core's `data_*` tools (read ones first) through the portal | landing; portal sync | agent |
 | 5 | The uploader endpoints and `data_upload_token` | landing | agent |
-| 6 | The home instance and noisypigeon get data for email capture (email.md phase 3) | person's passkey | agent, person |
+| 6 | The home instance and incumbent-a get data for email capture (email.md phase 3) | person's passkey | agent, person |
 
 ## Follow-ups for the person
 
-1. Onboard willowgraysen: create (or confirm) the Cloudflare account holding willowgraysen.com,
-   with your login a member of it, then approve the `willowgraysen` instance record on the
+1. Onboard home-a: create (or confirm) the Cloudflare account holding home-a.example.test,
+   with your login a member of it, then approve the `home-a` instance record on the
    console and press Link Cloudflare account. Pick that account on Cloudflare's consent screen.
 2. Turn on Workers Paid on that account (Queues retention, Pipelines, CPU, Vectorize).
 3. Decide whether data tools need your passkey per call. Candidates: `data_item` (opens an
@@ -305,7 +305,7 @@ Numbered so they can answer item by item. None of this is built by this plan.
 4. The artifact build for the data Worker (decision 1) is a CI change (`ci/`, `.pigeon/ci.toml`):
    approve the approach when phase 3 comes, or say if you prefer the data Worker uploaded by a
    CI deploy job like the platform Workers.
-5. When phase 3 asks, say go for each step that touches willowgraysen.com's DNS (email routing
+5. When phase 3 asks, say go for each step that touches home-a.example.test's DNS (email routing
    on its capture subdomain).
 
 ## Open items (2026-11-22, handoff from the instances and linked-accounts planner)

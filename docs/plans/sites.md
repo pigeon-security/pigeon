@@ -52,7 +52,7 @@ pigeon's own Cloudflare account; no linked account touched; no long-lived secret
 ### Where it applies
 
 Only to hosts pigeon-sites serves itself: the platform subdomains of instance sites
-(`{label}.pigeon.dev`). The apex stays public. A site's own domain (such as `noisypigeon.com`)
+(`{label}.pigeon.dev`). The apex stays public. A site's own domain (such as `incumbent-a.example.test`)
 is served by the instance Worker in the linked account and never passes through pigeon-sites,
 so it cannot be gated here.
 

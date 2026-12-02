@@ -385,7 +385,7 @@ a time; DigitalOcean first is the safest, as it is read-only.
 
 ## Open items (handoff, 2026-11-22 23:40 UTC)
 
-The AI agents planner session (`session_015XFA1p5x6wTEFRENJaCUxN`) is wrapping up: the person
+The AI agents planner session (`session_…`) is wrapping up: the person
 made the Claude chat the only entry point, and open work goes to AI Gateway planners and
 executors through it. Each item: state, next step, who it waits on.
 

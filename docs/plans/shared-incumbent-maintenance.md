@@ -44,7 +44,7 @@ tenant and dedicated account cases.
 ## Rollout
 
 Land the record, runtime, and ownership changes together. Check the existing
-`noisypigeon` plan first. Settle any pending `willowgraysen` plan and have the
+`incumbent-a` plan first. Settle any pending `home-a` plan and have the
 owner approve Shared Sites conversion. Replan after conversion to verify the
 existing B2 runtime can accompany a Data Worker upload. Check that both ingest
-and catalog replay are idle before any approved `willowgraysen` apply.
+and catalog replay are idle before any approved `home-a` apply.

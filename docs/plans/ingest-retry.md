@@ -7,9 +7,9 @@ Related: [ingest.md](ingest.md), [ingest-throughput.md](ingest-throughput.md),
 
 ## Why
 
-On willowgraysen, bucket `wg-2tr6qn-snapshot-2026-10-17` (145,991 files, 211.4 GB) took three
-runs: `20261128-b2-53426b6b6f3575734248697746656444` and `…-6f344352737450735a46426c6e69794f`
-crashed, `…-6932665677586b55364c706a56747867` stopped at its cap at file 134,040. **306 files
+On home-a, bucket `example-source-bucket` (about 150,000 files, about 200 GB) took three
+runs: `20261128-b2-<run-b>` and `…-<run-e>`
+crashed, `…-<run-f>` stopped at its cap at file 134,040. **306 files
 failed** with `destination: managed destination refused HTTP 500`, in two bursts (14 files at
 one instant, 186 at another, within a minute), which looks transient. A plain continuation
 resumes after the checkpoint and never retries a failed file behind it; the report lists only
@@ -106,13 +106,13 @@ These are runner and Data Worker changes:
 1. Land (this plan's slice).
 2. The person builds and pushes a runner image from the landed commit, then main proposes the
    pin: `docker build … --build-arg PIGEON_COMMIT=<rev>` and
-   `CLOUDFLARE_ACCOUNT_ID=3fc9b528b7f9675254a15660a9ac78ed npx wrangler@4.166.0 containers push pigeon-ingest-runner:<short>`.
+   `CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000001 npx wrangler@4.166.0 containers push pigeon-ingest-runner:<short>`.
    Until the pin moves, a failed-only pick-up does nothing (fenced) and unchanged-skip is off.
-3. The Data Worker changes (`sightings-many`, the charge retry) reach willowgraysen with its
+3. The Data Worker changes (`sightings-many`, the charge retry) reach home-a with its
    next instance plan and apply. Until then the new runner reads every object (the lookup is
    refused) and still retries 500s.
-4. Then: `data_ingest_plan {instance: "willowgraysen", connection: <the B2 connection>,
-   continue: "20261128-b2-6932665677586b55364c706a56747867", only: "failed"}`, approve, start.
+4. Then: `data_ingest_plan {instance: "home-a", connection: <the B2 connection>,
+   continue: "20261128-b2-<run-f>", only: "failed"}`, approve, start.
 
 ## Phases
 
@@ -122,4 +122,4 @@ These are runner and Data Worker changes:
 | b | unchanged skip: `sightings-many`, engine, counters, `revalidate` | built, smoke-tested |
 | c | rates exclude unchanged objects | built |
 | d | runner put-blob backoff; Data Worker charge retry and 503 | built |
-| e | runner image pinned; Data Worker planned on willowgraysen; pick-up run | waits for the person |
+| e | runner image pinned; Data Worker planned on home-a; pick-up run | waits for the person |

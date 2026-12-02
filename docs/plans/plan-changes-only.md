@@ -3,10 +3,10 @@
 Status: **built** (29 November), landing from branch `claude/plan-changes-only`. The iOS change is not compiled here (no Swift toolchain in the session); the smoke suite checks its wiring only.
 
 The person asked: an instance plan's approval lists every step, most of them
-`… : already there, unchanged`. A recent willowgraysen plan was about 20 lines, of which one or
+`… : already there, unchanged`. A recent home-a plan was about 20 lines, of which one or
 two mattered. The approval should show **what changes**, plus what blocks or waits on the person.
 
-## Decided (with Willow)
+## Decided (with the owner)
 
 - **Each step has a kind**, read from its type (`plan::Step::kind`), never from its text:
 
@@ -36,4 +36,4 @@ two mattered. The approval should show **what changes**, plus what blocks or wai
 - `ios/Pigeon/Screens/InboxScreen.swift`: the same, in the app.
 - Tests: `tests/smoke/instances.rs` (each kind, and that `shown` keeps unchanged steps out of
   what is listed); `tests/smoke/console.rs` (the views read `summary.steps`).
-- Fixture: `console/web/fixtures/app_inbox.json` carries a willowgraysen-shaped plan.
+- Fixture: `console/web/fixtures/app_inbox.json` carries a home-a-shaped plan.

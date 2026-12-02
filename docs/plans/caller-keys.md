@@ -166,7 +166,7 @@ Each step is safe alone. Landing order is the order below.
       protected instance is re-applied, its site answers "protected origin unavailable" (503);
       every visitor of a protected site is signed out once (their session keys changed).
       **Person, right after it deploys:** for each protected instance (sandbox and
-      willowgraysen), `instance_plan`, check the only change is the site Worker's upload, then
+      home-a), `instance_plan`, check the only change is the site Worker's upload, then
       `instance_apply` with the passkey, and open the site to sign in again.
    3. **4c, drop the shared key from the code** (`K1 step 4c`; shared lane: src/contract, so
       every Worker; core's). `pigeon_contract::Keys` holds the own key only (no `shared`,
@@ -201,7 +201,7 @@ Each step is safe alone. Landing order is the order below.
    every request core accepts from a Worker.
 
 **Next: land step 4** from `claude/caller-keys-step4`, one commit per landing: 4a, then the
-person runs `workers_setup`; 4b, then the person re-applies sandbox and willowgraysen; 4c; 4d,
+person runs `workers_setup`; 4b, then the person re-applies sandbox and home-a; 4c; 4d,
 then the person deletes `CALLER_KEY`.
 
 ## Step 5: per-Worker allowed core operations (landed, inert until steps 2 and 3)
@@ -288,7 +288,7 @@ step 0 check by the person.
 1. Done (2026-11-25): `workers_setup` live reported all seven caller keys present.
 2. The binding name in each Worker is `CALLER_KEY_OWN` (used by the step 2 branches).
 3. Step 4, in order: after 4a deploys, run `workers_setup` live (it makes `SITE_KEY`); after
-   4b deploys, re-apply each protected instance (sandbox, willowgraysen) with `instance_plan`
+   4b deploys, re-apply each protected instance (sandbox, home-a) with `instance_plan`
    and `instance_apply` and a passkey; after 4d has deployed to all seven Workers, delete
    `CALLER_KEY` from the Secrets Store. Deleting it earlier refuses the deploy of any Worker
    that still binds it.

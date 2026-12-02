@@ -1,9 +1,9 @@
 # Legacy Worker retirements after the queued publishing cutover
 
 This status check applies the [signed Worker design](signed-worker-context.md)
-to the deployed core revision `6bed797`. A queued publication on `noisypigeon`
+to the deployed core revision `6bed797`. A queued publication on `incumbent-a`
 succeeded. The isolated `sandbox` instance completed the GitHub-triggered
-publication of `noisypigeon/sandbox` commit `b9f3c97` in one attempt.
+publication of `example-owner/sandbox` in one attempt.
 The owner reported redelivery, and the current queue row still shows the same
 commit and one attempt. The delivery response and independent release-activation
 history are still needed to close the replay check. The live adverse-path and

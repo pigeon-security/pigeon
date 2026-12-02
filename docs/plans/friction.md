@@ -2,7 +2,7 @@
 
 Status: deployed: `call`, the land flow and async model jobs are live. Built on `claude/friction` (commits 0 to 7).
 Branch `claude/friction`, from `origin/claude/gracious-ride-526fue`. One hand-back
-to the parent session (`session_015XFA1jgveJDEE8NJjTaHKg`), which merges and deploys it. It is
+to the parent session (`session_…`), which merges and deploys it. It is
 meant to be the last hand-merged deploy: after it, work lands through `land`.
 
 This round removes the friction found while building the secrets page, the AI Gateway, the

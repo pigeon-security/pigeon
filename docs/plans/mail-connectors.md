@@ -246,7 +246,7 @@ receipt without rereading IMAP. Messages over 25 MiB stop the batch
 without advancing the cursor so a future larger-message path can pick them up.
 
 To transition from historical backfill to forwarding, first configure a listed capture
-address such as `inbox@willowgraysen.com` in the instance's Email capability. Choose an
+address such as `inbox@home-a.example.test` in the instance's Email capability. Choose an
 independent, verified forwarding destination there, then verify the inbound route with a
 test message. Set that address as the source provider's automatic forwarding target and
 complete the source provider's confirmation. Repeat the IMAP command after forwarding

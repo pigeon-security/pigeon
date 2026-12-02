@@ -75,7 +75,7 @@ so the cutover can be checked from outside.
 public, and no Worker of its own. The `pigeon` `WorkerFootprint` goes. The architecture page then
 shows one Worker with three hostnames. Its `routes` for pigeon-platform are read from `lib.rs`,
 so the apex pages need no separate Worker entry. Coordinated with the architecture planner
-(`session_015XFA1mC8Le3vJWk6HpLW2U`), who owns regenerating the page per deploy. With this
+(`session_…`), who owns regenerating the page per deploy. With this
 design, regeneration needs no publish step.
 
 ## Phases

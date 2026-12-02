@@ -94,7 +94,7 @@ copies `ingest/canary/` objects.
 
 ### Completion signing
 
-**Fault (2026-11-28).** On willowgraysen the canary failed the same way twice: start and parts
+**Fault (2026-11-28).** On home-a the canary failed the same way twice: start and parts
 200, then `complete` 503 "completion unresolved". The Worker signed the completion with a
 temporary credential it derived locally (an HS256 JWT over the parent secret, session token
 `base64("jwt/" + jwt)`, secret `sha256(jwt)`, actions `[CompleteMultipartUpload]`, the one
@@ -141,7 +141,7 @@ that takes only the objects that run skipped as too large: `job.only_over` is th
 `skip_over` (16 MiB), so the runner lists the prefix from the start and passes over every
 object at or under it unread and unlisted. That is every object the prior run reported as
 `too_large`, including those past the report's 200-row list (its flag count is used for the
-estimate; 262 for willowgraysen's run). It needs large-file uploads ready (readiness after a
+estimate; 262 for home-a's run). It needs large-file uploads ready (readiness after a
 passing canary), else the plan is not ready. A continuation of such a run keeps `only_over`.
 Sharded runs (docs/plans/ingest-bytes.md): name one shard run as `continue`; the pick-up is
 one unsharded run over the whole prefix, so it takes every shard's too-large objects (it

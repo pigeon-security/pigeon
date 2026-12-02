@@ -6,7 +6,7 @@ applied** (2026-12-01). Related: [data-browse.md](data-browse.md),
 
 ## Why
 
-Some very large zips (40–54 GB Takeout exports) were stored whole as blobs in an instance's
+Some very large zips (tens of GB, such as Takeout exports) were stored whole as blobs in an instance's
 Data bucket. A run with `keep_archives: false` that re-opens them proves each one redundant:
 every member is stored on its own, and the originals stay in the source bucket. Deleting such
 a blob in R2 by hand would leave the D1 index and catalog claiming it is stored. This plan adds
@@ -16,9 +16,9 @@ a reviewed, owner-approved deletion that keeps them consistent.
 
 | Tool | Example arguments | Result |
 | --- | --- | --- |
-| `data_archive_delete_plan` | `{"instance":"willowgraysen","run":"<run-id>","limit":10}` | Read-only review of one page of the run's candidates: each eligible blob with its evidence and `evidence_digest`, each refused one with a `reason`; `next_cursor`. When any is eligible, a pending approval of exactly those blobs (kind `data_archive_delete`) for the instance owner. |
-| `data_archive_delete_plan` | `{"instance":"willowgraysen","run":"<run-id>","sha256s":["<64 hex>"]}` | The same, for named blobs (at most 25). |
-| `data_archive_delete_plan` | `{"instance":"willowgraysen","run":"<run-id>","rebuild_evidence":true,"part":0}` | Rebuilds the run's evidence projection from its manifest, two parts a call (`next_part`). Derived rows only; asks nothing. |
+| `data_archive_delete_plan` | `{"instance":"home-a","run":"<run-id>","limit":10}` | Read-only review of one page of the run's candidates: each eligible blob with its evidence and `evidence_digest`, each refused one with a `reason`; `next_cursor`. When any is eligible, a pending approval of exactly those blobs (kind `data_archive_delete`) for the instance owner. |
+| `data_archive_delete_plan` | `{"instance":"home-a","run":"<run-id>","sha256s":["<64 hex>"]}` | The same, for named blobs (at most 25). |
+| `data_archive_delete_plan` | `{"instance":"home-a","run":"<run-id>","rebuild_evidence":true,"part":0}` | Rebuilds the run's evidence projection from its manifest, two parts a call (`next_part`). Derived rows only; asks nothing. |
 | `data_archive_delete_apply` | `{"plan":"<approval id>"}` | Runs on approval (the platform calls it once, as the planner). Deletes the approved blobs; calling again resumes or answers `already_deleted`. |
 
 Both tools belong to the `data-ingest` capability, need an approved standalone Data Worker
@@ -149,7 +149,7 @@ is null.
 
 ### Two-location Takeout run
 
-For willowgraysen, one live run must account for **both** source locations of each of the
+For home-a, one live run must account for **both** source locations of each of the
 seven ZIP blobs. Use the 14 full object keys from the owner's saved manifest, not seven
 basenames, a guessed prefix or two separate runs. For example, given the old run's top-level
 manifest lines in `kept.jsonl` and the seven reviewed SHA-256 strings in `hashes.json`,
@@ -167,11 +167,11 @@ jq -sc --slurpfile wanted hashes.json '
 Inspect the 14 entries against the two source locations. The following builds the arguments
 for the **owner's** `data_ingest_plan` call, without calling any tool. Supply `cap` as the
 owner's reviewed live byte ceiling (in bytes, for all 14 objects). Adjust scratch and archive
-limits to the largest ZIP and member; a 32 GiB volume cannot walk a 54 GB ZIP.
+limits to the largest ZIP and member; a 32 GiB volume cannot walk a 50 GB ZIP.
 
 ```sh
 jq -n --slurpfile k keys.json --argjson cap "$cap" '{
-  instance:"willowgraysen", connection:"do-pvault-q3p1zt-b2-import", keys:$k[0],
+  instance:"home-a", connection:"do-example-import", keys:$k[0],
   dry_run:false, keep_archives:false, reopen_kept_archives:"all",
   scratch:"volume", scratch_gib:256, archive_inflated_gib:96, archive_member_gib:64,
   max_live_bytes:$cap

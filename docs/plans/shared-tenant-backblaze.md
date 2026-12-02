@@ -77,10 +77,10 @@ No D1 migration and no Data Worker or runner change.
 ## Image
 
 The owner (or release automation with that account's credentials) puts the runner in the
-account's registry; pigeon only pins it. For account `45017763d00a05ee9ff3aaaa15f05145`:
+account's registry; pigeon only pins it. For account `00000000000000000000000000000002`:
 
 1. Pick the revision: the full commit of the runner wanted, normally the same one
-   willowgraysen pins (`data.ingest.connections.<b2>.runtime.revision` in its record), so the
+   home-a pins (`data.ingest.connections.<b2>.runtime.revision` in its record), so the
    runner and Data Worker features match.
 2. From a checkout at that commit:
 
@@ -88,47 +88,47 @@ account's registry; pigeon only pins it. For account `45017763d00a05ee9ff3aaaa15
    REV=<40-hex commit>; SHORT=$(printf %.7s "$REV")
    docker build --platform linux/amd64 -f src/ingest-runner/Dockerfile \
      --build-arg PIGEON_COMMIT="$REV" -t "pigeon-ingest-runner:$SHORT" .
-   CLOUDFLARE_ACCOUNT_ID=45017763d00a05ee9ff3aaaa15f05145 \
+   CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000002 \
      npx wrangler@4.166.0 containers push "pigeon-ingest-runner:$SHORT"
-   CLOUDFLARE_ACCOUNT_ID=45017763d00a05ee9ff3aaaa15f05145 \
+   CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000002 \
      npx wrangler@4.166.0 containers images list
    ```
 
    with a Wrangler login (or API token) for that account holding Workers Containers Write.
 3. Take the pushed linux/amd64 manifest digest from the push or the list:
-   `registry.cloudflare.com/45017763d00a05ee9ff3aaaa15f05145/pigeon-ingest-runner@sha256:<digest>`.
+   `registry.cloudflare.com/00000000000000000000000000000002/pigeon-ingest-runner@sha256:<digest>`.
 
 Never delete or retag a digest a record pins. A tenant's plan refuses any other repository,
 tag or account.
 
-## Steps for a tenant (`dawnajones`)
+## Steps for a tenant (`tenant-a`)
 
-1. Re-link `dawnajones` with **Workers Containers Write** beside **Secrets Store Write**,
+1. Re-link `tenant-a` with **Workers Containers Write** beside **Secrets Store Write**,
    **D1 Write** and **Account API Tokens Write**.
 2. Push the image and read its digest (*Image*).
 3. Propose the record change (owner approves), beside the existing DigitalOcean connection:
 
    ```json
    "data": { "placement": "own_worker", "multipart_mint": true,
-     "ingest": { "connections": { "custodial": {
-       "provider": "backblaze", "name": "custodial", "region": "ca-east-006",
-       "bucket": "custodial-1bnc2a-duck-jellyfish",
+     "ingest": { "connections": { "b2-example": {
+       "provider": "backblaze", "name": "b2-example", "region": "ca-east-006",
+       "bucket": "example-source-bucket",
        "runtime": {
-         "image": "registry.cloudflare.com/45017763d00a05ee9ff3aaaa15f05145/pigeon-ingest-runner@sha256:<digest>",
+         "image": "registry.cloudflare.com/00000000000000000000000000000002/pigeon-ingest-runner@sha256:<digest>",
          "revision": "<40-hex commit>" } } } } }
    ```
 
-4. **Use owning account** for `custodial` (sets `source_generations.custodial`; owner
+4. **Use owning account** for `b2-example` (sets `source_generations.b2-example`; owner
    approves), then **Set** a B2 application key limited to the bucket with list and read only
    (`KEY_ID:APPLICATION_KEY`): it is checked and stored in its `INGEST_SRC_…` slot.
-5. `instance_plan`, review (the `dawnajones-data-ingest` claim, the image preparation, the Data
+5. `instance_plan`, review (the `tenant-a-data-ingest` claim, the image preparation, the Data
    Worker upload with `ingest_runtime`), approve and apply. If Cloudflare is still preparing the
    image, plan and apply again once it is ready.
-6. `data_ingest_multipart_check` for `dawnajones` (the largest object is about 4.2 GB).
-7. `data_ingest_plan {"instance": "dawnajones", "connection": "custodial", "prefix": "<a small
+6. `data_ingest_multipart_check` for `tenant-a` (the largest object is a few GB).
+7. `data_ingest_plan {"instance": "tenant-a", "connection": "b2-example", "prefix": "<a small
    prefix>/"}` (a dry run by default), approve, `data_ingest_start`, `data_ingest_status`.
 8. The full run: `data_ingest_plan` without the prefix, `dry_run: false`, `size_bytes` about
-   739 GB, `objects` about 373,000 and `shards` (for example 8), approve and start; continue each
+   700 GB, `objects` about 400,000 and `shards` (for example 8), approve and start; continue each
    shard that does not finish.
 
 ## Not yet

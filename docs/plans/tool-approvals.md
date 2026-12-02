@@ -111,7 +111,7 @@ and the smoke suite parse it), and this plan adds no other way for it to change.
    The same caller asking the same call again while one is pending gets the same id, not a new
    one. A caller has at most 5 pending at once.
 2. **The Approvals tab** shows a card per pending call: the tool, its arguments, the caller
-   (service user and whom it acts for, e.g. *Cloudflare MCP Portal acting for Willow*), the
+   (service user and whom it acts for, e.g. *Cloudflare MCP Portal acting for the owner*), the
    client label when one is known, when it was asked, when it expires, and the digest's first 12
    characters. Arguments are shown redacted: any key containing `token`, `secret`, `password`,
    `key` or `value` shows as `‹redacted›`. None of today's six tools takes such an argument, but
@@ -171,7 +171,7 @@ that matter, and the Directory is not written on every call.
 
 ### 4. One approval mechanism, shared with instance drafts
 
-The linked-accounts plan (session `session_015XFA1kti5zV4yt43rtNdxY`) puts `instance_propose`
+The linked-accounts plan (session `session_…`) puts `instance_propose`
 drafts on the same Approvals tab, approved with a passkey bound to the draft's digest. Both use
 one table and one console write:
 

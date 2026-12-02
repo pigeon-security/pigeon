@@ -130,7 +130,7 @@ Where the building departed from the contract above, or left something open:
   is open.
 - The async route code in `cards/steps.rs` has no Workers or Durable Object harness in the smoke
   suite; the scenarios cover the pure rules, `pigeon_core::approval`'s steps and the Directory's
-  SQL. A live check on `dawnajones` is the first thing to do after deploy: the B2 key card, the
+  SQL. A live check on `tenant-a` is the first thing to do after deploy: the B2 key card, the
   relink card, the plan and the dry-run ingest card, in that order.
 - Main's `connections::provider_refusal` (landed alongside) set the rule that a refused S3
   listing names the HTTP status and the provider's `Code`, never its `Message`, which can echo

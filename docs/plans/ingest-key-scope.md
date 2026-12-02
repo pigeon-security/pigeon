@@ -1,6 +1,6 @@
 # Ingest key scope
 
-Status: built on `claude/ingest-key-scope`; landing, then live verification on willowgraysen.
+Status: built on `claude/ingest-key-scope`; landing, then live verification on home-a.
 
 A named data-ingest bucket connection (`src/capabilities/src/ingest/connections.rs`) keeps its
 source key in the Directory, sealed with AES-GCM whose associated data is the connection's
@@ -70,13 +70,13 @@ keep both.
 `data_ingest_connections` reports a `Legacy` key as `configured` with `reseal_pending: true`; the
 listing itself never writes. Setting a key (`data-ingest-connection-key-set`) seals to v2.
 
-## Live state (willowgraysen)
+## Live state (home-a)
 
-- `b2-wg-grmwyl-deduplicated-misc`: runtime pinned (`…@sha256:bdf7c8f5…`, revision `48512c5…`),
+- `b2-example-a`: runtime pinned (`…@sha256:bdf7c8f5…`, revision `48512c5…`),
   key saved after that pin. Its v1 scope includes that runtime, so it is `Legacy` and migrates on
   the first verify. The person then re-pins the runtime (`…@sha256:f49fdd64…`, revision
   `9de99a7…`); the v2 scope is unchanged by that.
-- `b2-wg-ooeami-snapshot-2026-10-09`: no runtime, prefix `txt/`, key saved without one: `Legacy`,
+- `b2-example-b`: no runtime, prefix `txt/`, key saved without one: `Legacy`,
   migrates on first verify, and a later runtime pin keeps it.
 
 ## Phases
@@ -85,7 +85,7 @@ listing itself never writes. Setting a key (`data-ingest-connection-key-set`) se
 | --- | --- | --- |
 | 1 | v2 access-scope fingerprint, `sealed()` classification, re-seal on open, `data-ingest.bucket.reseal`, refused-pin message, smoke test | Built |
 | 2 | Land before the runtime re-pin | Pending |
-| 3 | Verify both willowgraysen connections with `data_ingest_connection_verify` (migrates them) | Pending |
+| 3 | Verify both home-a connections with `data_ingest_connection_verify` (migrates them) | Pending |
 
 ## Tests
 

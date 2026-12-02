@@ -11,7 +11,7 @@ also land in transcripts):
 | Host | What for | Credential today |
 | --- | --- | --- |
 | `platform.pigeon.dev` | MCP | OAuth bearer token |
-| `4f94676cb2cbe46fd985b089ca97ea27.artifacts.cloudflare.net` | git fetch and push | `source_token` git token, pasted |
+| `00000000000000000000000000000003.artifacts.cloudflare.net` | git fetch and push | `source_token` git token, pasted |
 | `api.cloudflare.com` | `wrangler deploy` | `deploy_token` API token, pasted |
 | `github.com` | the session's first clone | the session's own GitHub access |
 
@@ -40,7 +40,7 @@ only. The session's network proxy adds it as
   The connector's `models_run` call times out after 60 seconds, which is about 3,000 output
   tokens. So each task asks for one small piece (pure functions, one set of handlers, one
   script), and I finish any answer that is cut off, reviewing it like the rest.
-- **Parent session (`session_015XFA1jgveJDEE8NJjTaHKg`):** merges, deploys, runs the live
+- **Parent session (`session_…`):** merges, deploys, runs the live
   checks.
 - **The person:** issues the proxy credential on `/tokens`, saves it as the network secret,
   sets the environment variables for wrangler, and approves removing hosts.
@@ -236,7 +236,7 @@ deploy runs with:
 
 ```
 CLOUDFLARE_API_BASE_URL=https://proxy.pigeon.dev/cf/client/v4
-CLOUDFLARE_ACCOUNT_ID=4f94676cb2cbe46fd985b089ca97ea27
+CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000003
 CLOUDFLARE_API_TOKEN=unused      # wrangler won't start without one; the session's proxy replaces the header
 WRANGLER_SEND_METRICS=false
 ```
@@ -325,7 +325,7 @@ Steps:
 also allows requests to it.
 
 Hosts the person can remove from the environment's allowlist once phases 2 and 3 are live and
-checked: `4f94676cb2cbe46fd985b089ca97ea27.artifacts.cloudflare.net` and `api.cloudflare.com`.
+checked: `00000000000000000000000000000003.artifacts.cloudflare.net` and `api.cloudflare.com`.
 `github.com`: only after checking the session's own first clone and the GitHub tools don't
 depend on the allowlist entry; the hand-back will say what was checked.
 

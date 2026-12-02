@@ -41,22 +41,22 @@ like a Sites or redirect hostname. Listing the parent zone does not reserve it. 
 use different hostnames in the same unreserved zone. A site and an instance Worker are not
 required.
 
-For `dawnajones` **edit record v7**, keeping the other fields (especially `data.placement`,
-`multipart_mint` and the ingest connections). Set `zones` to `["pigeon.pizza"]` and add this
+For `tenant-a` **edit record v7**, keeping the other fields (especially `data.placement`,
+`multipart_mint` and the ingest connections). Set `zones` to `["example.test"]` and add this
 object at `data.email`, substituting the person's real forwarding address:
 
 ```json
 {
-  "domain": "dawnajones.pigeon.pizza",
+  "domain": "tenant-a.example.test",
   "addresses": [{ "local": "backblaze" }],
   "forward": { "scope": "listed", "to": "person@example.com" }
 }
 ```
 
-Only `backblaze@dawnajones.pigeon.pizza` gets a rule, to `dawnajones-data`. There is no tenant
-catch-all. The plan waits until Cloudflare's MX and SPF are on `dawnajones.pigeon.pizza`;
+Only `backblaze@tenant-a.example.test` gets a rule, to `tenant-a-data`. There is no tenant
+catch-all. The plan waits until Cloudflare's MX and SPF are on `tenant-a.example.test`;
 Cloudflare puts no DKIM key on a routed subdomain, so its apex key
-`cf2024-1._domainkey.pigeon.pizza` counts for it. See [Email: shared tenant subdomains](email.md#shared-tenant-subdomains) for the
+`cf2024-1._domainkey.example.test` counts for it. See [Email: shared tenant subdomains](email.md#shared-tenant-subdomains) for the
 link grants and Cloudflare onboarding steps.
 
 ## Not yet

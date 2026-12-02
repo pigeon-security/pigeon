@@ -36,7 +36,7 @@ Smoke: `proxy::deploy_proxy_renews_a_refused_scoped_credential`.
 
 ## 2. "The inline data store doesn't record a successful forward"
 
-Not reproduced; the rows are there. On noisypigeon (inline, in the site Worker) the data store
+Not reproduced; the rows are there. On incumbent-a (inline, in the site Worker) the data store
 holds two Email Routing messages and two `email_deliveries` rows:
 
 - `03a09436…` ("This is a test!", sent 07:45:03, received 07:45:24.072): `forward_failed`.
@@ -74,7 +74,7 @@ Smoke: `console::email::email_handler_stores_files_and_forwards` (redaction, cut
 The data Worker is not deployed by a landing: an instance picks up a new build only when the
 person runs and approves an instance plan (the data Worker artifact lane builds it; core, or
 the inline composition, uploads it on apply). Phase 3 needs a plan and apply on each instance
-with a data store: pigeon.dev (`pigeon-data`), noisypigeon (inline) and willowgraysen. Until
+with a data store: pigeon.dev (`pigeon-data`), incumbent-a (inline) and home-a. Until
 then they keep recording the fixed reason; nothing else changes.
 
 ## 4. Verification (read-only, 2026-11-27 08:40 UTC)

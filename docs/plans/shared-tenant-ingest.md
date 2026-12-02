@@ -86,7 +86,7 @@ reserved.
 
 No D1 migration and no Data Worker change: the Worker already binds slots by name.
 
-## Steps for a tenant (such as `dawnajones`)
+## Steps for a tenant (such as `tenant-a`)
 
 1. Re-link the tenant if its link lacks **Secrets Store Write**, **D1 Write** or, for the minted
    publisher, **Account API Tokens Write**. Admission is not reviewed again: membership stays,

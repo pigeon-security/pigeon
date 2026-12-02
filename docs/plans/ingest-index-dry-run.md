@@ -23,15 +23,15 @@ So a `blobs` row was not proof that R2 holds the blob: a dry run's repeated woul
 indexed as stored. That is why `head-many` could not answer from D1, and anything reading
 `blobs` or the dry-run `sightings` would show content that was never stored.
 
-### willowgraysen, read-only check
+### home-a, read-only check
 
-Run `20261128-b2-6f65616b335f326c6a3438616d507530` (dry run, Cloudflare Container) ended with
+Run `20261128-b2-<run-d>` (dry run, Cloudflare Container) ended with
 1,255 lines, all `would_upload`, no duplicates (`data_ingest_status`). Its parts were **not applied**
-to willowgraysen's D1, and could not have been:
+to home-a's D1, and could not have been:
 
 - The instance plan creates no `{instance}-ingest-manifests` queue and no R2 notification for it
   (only the backup queue); nothing delivers part events to the consumer.
-- willowgraysen's D1 `willowgraysen-data` holds the lite store (`data_email_status` reads its
+- home-a's D1 `home-a-data` holds the lite store (`data_email_status` reads its
   counts). Its migrations refuse a database that holds `blobs`, `hints` or `applied`, and the
   index schema was never run on it, so an apply would have failed on the missing `applied`
   table, as one D1 batch (all or nothing).
@@ -76,8 +76,8 @@ other lite store: no instance has index rows today.
 ## What reaches an instance, and what the person approves
 
 The data Worker code and the migration reach an instance only with its next instance plan and
-apply, which the person approves with their passkey. Per lite-store instance (willowgraysen,
-pigeon.dev; noisypigeon only if it has a lite store), the plan shows:
+apply, which the person approves with their passkey. Per lite-store instance (home-a,
+pigeon.dev; incumbent-a only if it has a lite store), the plan shows:
 
 - `Migrate` with `0007_ingest_index` (creates the five empty `index_` tables);
 - the data Worker upload at this revision (the `put-object` indexing and D1-first `head-many`).

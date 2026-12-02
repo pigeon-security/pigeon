@@ -45,8 +45,8 @@ in the Directory, on the first request after the deploy. It makes every person w
 (each standard user, not service users or site visitors) `owner` of every instance in
 `instances:index`. On deploy, then:
 
-- Willow, the admin, is owner everywhere by role and also has rows.
-- Every other person is owner of `pigeon.dev`, `noisypigeon`, `sandbox` and `willowgraysen`.
+- The owner, the admin, is owner everywhere by role and also has rows.
+- Every other person is owner of `pigeon.dev`, `incumbent-a`, `sandbox` and `home-a`.
 
 Nobody loses access. The admin narrows it afterwards, from Access › People or with
 `instance_member_set`.

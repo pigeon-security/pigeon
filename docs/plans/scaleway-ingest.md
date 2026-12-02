@@ -6,21 +6,21 @@ and targets the private R2 bucket provisioned by Data for the same instance.
 
 ```toml
 [data.ingest.scaleway]
-project = "0474092e-2f42-4b73-885c-f7061da83469"
+project = "00000000-0000-0000-0000-000000000001"
 region = "fr-par"
 bucket = "archive-import"
 prefix = "canary/"
 ```
 
-For willowgraysen, the provisioner expects these Worker secret bindings:
+For home-a, the provisioner expects these Worker secret bindings:
 
-- `INGEST_SCALEWAY_SOURCE_WILLOWGRAYSEN` holds an
+- `INGEST_SCALEWAY_SOURCE_HOME_A` holds an
   Object Storage access key and secret separated by a colon. Limit the IAM
   grant to reading and listing the approved source.
-- `INGEST_SCALEWAY_COMPUTE_WILLOWGRAYSEN` holds the
+- `INGEST_SCALEWAY_COMPUTE_HOME_A` holds the
   approved Scaleway project ID and compute secret separated by a colon. Limit
   the application to Instances and Block Storage in that project.
-- `INGEST_R2_WILLOWGRAYSEN` holds the Object
+- `INGEST_R2_HOME_A` holds the Object
   Read & Write R2 key scoped to the instance's Data bucket.
 
 Approve the record, complete the Data instance plan, set up the dedicated

@@ -93,7 +93,7 @@ verified-body fingerprint independently of the latest push and deploy settings.
 
 ## Storage, Ingest, and Metrics canary runbook
 
-The live `noisypigeon-preview-canary` record is version 1 and has an approved
+The live `incumbent-a-preview-canary` record is version 1 and has an approved
 linked Worker. Its Storage, Ingest, and Metrics profiles are absent.
 `storage_accounts` still reports zero declared stores. The canary is linked,
 but the latest status did not report a fresh grant or the

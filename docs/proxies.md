@@ -235,7 +235,7 @@ variables:
 
 ```
 CLOUDFLARE_API_BASE_URL=https://proxy.pigeon.dev/cf/client/v4
-CLOUDFLARE_ACCOUNT_ID=4f94676cb2cbe46fd985b089ca97ea27
+CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000003
 CLOUDFLARE_API_TOKEN=unused
 WRANGLER_SEND_METRICS=false
 ```
@@ -285,7 +285,7 @@ The pigeon environment allows neither `api.cloudflare.com` nor the Artifacts hos
    npm ci
    read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN   # paste the token, then Enter
    unset CLOUDFLARE_API_BASE_URL
-   CLOUDFLARE_ACCOUNT_ID=4f94676cb2cbe46fd985b089ca97ea27 WRANGLER_SEND_METRICS=false npx wrangler deploy
+   CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000003 WRANGLER_SEND_METRICS=false npx wrangler deploy
    unset CLOUDFLARE_API_TOKEN
    ```
 
@@ -304,7 +304,7 @@ cd src/platform
 npm ci
 npx wrangler login              # the person's own Cloudflare account, in the browser
 npx wrangler rollback           # back to the last good version; or, for a good commit:
-CLOUDFLARE_ACCOUNT_ID=4f94676cb2cbe46fd985b089ca97ea27 WRANGLER_SEND_METRICS=false npx wrangler deploy
+CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000003 WRANGLER_SEND_METRICS=false npx wrangler deploy
 ```
 
 Then land the fix the usual way, so main and the deployed Worker agree.
@@ -352,7 +352,7 @@ The MCP tools `source_token` and `deploy_token` still exist, for people and for 
 
 Once the proxies are checked live, the environment no longer needs:
 
-- the Artifacts git host `4f94676cb2cbe46fd985b089ca97ea27.artifacts.cloudflare.net`
+- the Artifacts git host `00000000000000000000000000000003.artifacts.cloudflare.net`
 - `api.cloudflare.com`
 
 Remove `github.com` only after checking that the session's first clone does not depend on it.

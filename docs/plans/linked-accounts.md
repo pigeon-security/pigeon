@@ -1,4 +1,4 @@
-# Linked accounts, instances and sites: noisypigeon.com through pigeon
+# Linked accounts, instances and sites: incumbent-a.example.test through pigeon
 
 Status: **phase 1 deployed; phase 2a (instance records and the Instances tab) landed** (2026-11-21); instance records are in use (`src/capabilities/src/instances/`). Branch
 `claude/linked-accounts`. Phase 0 has tests only the person can run.
@@ -7,43 +7,43 @@ Status: **phase 1 deployed; phase 2a (instance records and the Instances tab) la
 
 The person's words: link another Cloudflare account to pigeon, take ownership of its zone(s),
 and deploy a website on that zone and/or a pigeon.dev subdomain. The aim is to deploy the
-noisypigeon.com blog through the platform, from the public repo `noisypigeon/pigeon`, using R2
+incumbent-a.example.test blog through the platform, from the public repo `example-owner/pigeon`, using R2
 and a GitHub App. The GitHub App also talks to GitHub through GitHub's MCP server behind the
-portal. The console shows both instances: `pigeon-security/platform` and `noisypigeon`.
+portal. The console shows both instances: `pigeon-security/platform` and `incumbent-a`.
 
 Hard lines this plan keeps:
 - No new policy rules.
 - Tests only in `tests/smoke.rs`, which stays under 60 s.
 - Credentials never go through chat.
-- A change in the noisypigeon account touches only what pigeon made or was explicitly given. It
+- A change in the incumbent-a account touches only what pigeon made or was explicitly given. It
   shows a dry run first and is safe to run twice.
-- Nothing serving noisypigeon.com changes (DNS, zone settings, rules, routes, buckets) without
+- Nothing serving incumbent-a.example.test changes (DNS, zone settings, rules, routes, buckets) without
   the person's go-ahead **for that step, in the session that makes it**.
 
 ## What is true today (checked 2026-11-21)
 
-### noisypigeon.com
+### incumbent-a.example.test
 
-Read from `noisypigeon/pigeon` at `841e7fb`. noisypigeon.com is served by an earlier platform in
+Read from `example-owner/pigeon`. incumbent-a.example.test is served by an earlier platform in
 that repository. It has no Worker:
 
-- **Content.** `workloads/noisypigeon.com/blog/` holds the blog's content, about 165 files and
-  28 MB, mostly images. `config.yaml` pins site template `blog` 1.0.2.
-- **Build.** `pigeon sites build workloads/noisypigeon.com/blog` (`src/pigeon-harness`) builds
+- **Content.** `workloads/incumbent-a.example.test/blog/` holds the blog's content, about 165 files and
+  about 30 MB, mostly images. `config.yaml` pins site template `blog` 1.0.2.
+- **Build.** `pigeon sites build workloads/incumbent-a.example.test/blog` (`src/pigeon-harness`) builds
   it with Zola 0.23.6. The build needs no secrets, but it does need the repository's history,
   because the template is read at a git tag.
-- **Bucket.** An EU-jurisdiction R2 bucket, `blog-noisypigeon-com`, read from the repository as in the noisypigeon account. (2026-11-22: wrong. R2 was not enabled on that account; see the Log.)
+- **Bucket.** An EU-jurisdiction R2 bucket, `blog-incumbent-a`, read from the repository as in the incumbent-a account. (2026-11-22: wrong. R2 was not enabled on that account; see the Log.)
   Every `x/index.html` is also written as `x` and `x/`.
-- **Custom domains.** R2 custom domains `noisypigeon.com` and `www.noisypigeon.com` on the
+- **Custom domains.** R2 custom domains `incumbent-a.example.test` and `www.incumbent-a.example.test` on the
   bucket. They own those DNS records.
-- **Rules.** Two zone rules: a URL rewrite, `noisypigeon.com/` → `/index.html`, and a single
+- **Rules.** Two zone rules: a URL rewrite, `incumbent-a.example.test/` → `/index.html`, and a single
   redirect, `www` → apex (301).
-- **Other DNS records (Proton mail).** The apex unit owns Proton mail verification and DMARC
+- **Other DNS records (mail).** The apex unit owns its mail provider's verification and DMARC
   records. **pigeon must never touch them.**
-- **Tokens.** Hand-scoped tokens: `apex-noisypigeon.com` (DNS, Transform and Redirect Write) and
-  `site-noisypigeon.com-blog` (R2 Storage Write, Zone Read, DNS Write), rotated every 90 days.
+- **Tokens.** Hand-scoped tokens: `apex-incumbent-a` (DNS, Transform and Redirect Write) and
+  `site-incumbent-a-blog` (R2 Storage Write, Zone Read, DNS Write), rotated every 90 days.
 
-This session's network does not allow noisypigeon.com, so its live headers were not read. Phase
+This session's network does not allow incumbent-a.example.test, so its live headers were not read. Phase
 0 asks for the host.
 
 ### pigeon
@@ -110,31 +110,31 @@ GitHub (read from the github/docs sources and github/github-mcp-server):
   - [app auth, local only](https://github.com/github/github-mcp-server/blob/main/docs/github-app-auth.md)
 
 Coordination:
-- The MCP portal planner (`session_015XFA1jS9tQyZ6y3cuBKdBc`): portal state, service tokens,
+- The MCP portal planner (`session_…`): portal state, service tokens,
   never PUT a portal's server mapping from code.
-- The Buildkite planner (`session_015XFA1jUggi6PutoW6hQGyh`): no platform-as-MCP-client design
+- The Buildkite planner (`session_…`): no platform-as-MCP-client design
   exists; Buildkite uses REST from the Worker.
 - The parent session: OAuth is the primary way to link.
 
 ## Decisions
 
-### 1. "Take ownership" means the noisypigeon account holds the site, managed in place
+### 1. "Take ownership" means the incumbent-a account holds the site, managed in place
 
-The person's answer: the noisypigeon account holds the static site's R2 bucket, and its DNS
+The person's answer: the incumbent-a account holds the static site's R2 bucket, and its DNS
 records stay in that account. The platform account has no blog for now. pigeon creates and
-manages these resources **in** the noisypigeon account. The zone is not moved, so its
-nameservers and the Proton mail records are never at risk.
+manages these resources **in** the incumbent-a account. The zone is not moved, so its
+nameservers and the mail records are never at risk.
 
 What pigeon is given there is **declared**:
 
-| Kind | Declared for noisypigeon | pigeon may |
+| Kind | Declared for incumbent-a | pigeon may |
 | --- | --- | --- |
-| Zone | `noisypigeon.com` | read the zone and its DNS records, custom domains, routes and rules (the console's inventory) |
-| R2 bucket | `noisypigeon-site` (EU, made by pigeon; named after the site's hostname) | create; put, list and delete objects |
-| Worker | `noisypigeon` (made by pigeon), bound to that bucket | create, upload versions, enable workers.dev |
-| Route | `noisypigeon.com/*` → `noisypigeon` (made by pigeon) | create and delete, only with the person's go-ahead (the cutover) |
+| Zone | `incumbent-a.example.test` | read the zone and its DNS records, custom domains, routes and rules (the console's inventory) |
+| R2 bucket | `incumbent-a-site` (EU, made by pigeon; named after the site's hostname) | create; put, list and delete objects |
+| Worker | `incumbent-a` (made by pigeon), bound to that bucket | create, upload versions, enable workers.dev |
+| Route | `incumbent-a.example.test/*` → `incumbent-a` (made by pigeon) | create and delete, only with the person's go-ahead (the cutover) |
 | DNS records | only records pigeon creates for a declared hostname, tagged `pigeon` and recorded in the ledger. None are needed for the cutover | create and delete its own, with a dry run and the person's passkey |
-| The old bucket `blog-noisypigeon-com`, its R2 custom domains, the rules, every other DNS record (Proton) | none | read only |
+| The old bucket `blog-incumbent-a`, its R2 custom domains, the rules, every other DNS record | none | read only |
 
 Declarations are **data, not code** (the person, 2026-11-21: "We shouldn't encode subdomains for
 these in the code"). They live in the instance's record in the Directory (decision 7), not in
@@ -162,11 +162,11 @@ the lesson of the deleted Access apps: never act on "everything matching a domai
 2. **Link.** The console's instance page shows **Link Cloudflare account** for a declared
    instance with no link. The button sends the browser to `dash.cloudflare.com/oauth2/auth` with
    `state` (a Directory challenge bound to the instance and the signed-in person) and a PKCE
-   verifier. The person signs in to Cloudflare and picks the noisypigeon account on the consent
+   verifier. The person signs in to Cloudflare and picks the incumbent-a account on the consent
    screen.
 3. **Callback.** `GET /linked/callback` checks `state` and exchanges the code (client secret
    plus verifier). Before storing anything it checks the grant against the declaration. It lists
-   accounts, finds the declared account id, and finds zone `noisypigeon.com` in it, active. On a
+   accounts, finds the declared account id, and finds zone `incumbent-a.example.test` in it, active. On a
    mismatch it stores nothing and revokes the grant.
 4. **Storage.** The access and refresh tokens go in the Directory under `link:{instance}`,
    encrypted with AES-GCM. The key is `LINK_KEY`, a Secrets Store secret that the platform
@@ -199,29 +199,29 @@ the lesson of the deleted Access apps: never act on "everything matching a domai
    also revoke from Cloudflare: Profile → Access Management → Connected Applications. pigeon
    then sees `refresh failed` and says so.
 
-**Fallback: an account-owned API token** made by the person in the noisypigeon account. It has
-the same permissions, limited to zone `noisypigeon.com`, with an expiry. The person enters it on
-the Access tab as slot `CF_LINK_NOISYPIGEON`, bound in `wrangler.toml`.
+**Fallback: an account-owned API token** made by the person in the incumbent-a account. It has
+the same permissions, limited to zone `incumbent-a.example.test`, with an expiry. The person enters it on
+the Access tab as slot `CF_LINK_INCUMBENT_A`, bound in `wrangler.toml`.
 - Its `check_secret` calls `GET /accounts/{id}/tokens/verify` and makes one read of each kind.
 - Its expiry comes from `verify`'s `expires_on`.
 - To rotate: roll the token in the dashboard, then set the new value.
-- The fallback is used only if phase 0 shows that OAuth can't grant the noisypigeon account.
+- The fallback is used only if phase 0 shows that OAuth can't grant the incumbent-a account.
 
 **Open, for phase 0:**
 1. The person's login is a member of both accounts (their answer, 2026-11-21), so the client is
    **private**, owned by pigeon's account. The docs say private clients "can only be authorized
    by members of the parent account". Phase 0 checks that the consent screen then offers the
-   noisypigeon account. If it doesn't, the choice is:
+   incumbent-a account. If it doesn't, the choice is:
    - make the client public: permanent, needs a logo, URL and a TXT record on pigeon.dev (pigeon
      can add the record itself);
-   - own the client in the noisypigeon account: the person registers it there;
+   - own the client in the incumbent-a account: the person registers it there;
    - fall back to a token.
 2. Access token lifetime, refresh token lifetime and rotation, read from a real authorization.
 3. The exact scope IDs, read from `GET /oauth/scopes`.
 
-**Answered, 2026-11-22, from the real link to noisypigeon:**
-1. The private client works: the person's consent screen offered the noisypigeon account, and
-   the grant names it (account `45017763…`, "noisypigeon").
+**Answered, 2026-11-22, from the real link to incumbent-a:**
+1. The private client works: the person's consent screen offered the incumbent-a account, and
+   the grant names it (account `<account-id>`, "incumbent-a").
 2. The access token lives **one hour** (`expires_in` 3600). A refresh token comes only when the
    authorization request asks for **`offline_access`**: the client's `refresh_token` grant is not
    enough, and the first link had no refresh token. `authorize_url` now always adds it. A refresh
@@ -232,13 +232,13 @@ the Access tab as slot `CF_LINK_NOISYPIGEON`, bound in `wrangler.toml`.
 3. The scope IDs: `account-settings.read`, `zone.read`, `dns.write`, `workers-scripts.write`,
    `workers-routes.write`, `workers-r2.write`, plus `offline_access`.
 
-### 3. Serving: from the R2 bucket in the noisypigeon account, through a Worker there
+### 3. Serving: from the R2 bucket in the incumbent-a account, through a Worker there
 
-The bucket `noisypigeon-site` is in the noisypigeon account, EU jurisdiction (header
+The bucket `incumbent-a-site` is in the incumbent-a account, EU jurisdiction (header
 `cf-r2-jurisdiction: eu`) like the old one.
 
 **The bucket is named after the instance, like its Worker** (the person, 2026-11-21:
-`noisypigeon-site`, or `somesubdomain-site`).
+`incumbent-a-site`, or `somesubdomain-site`).
 - The name is the instance's name plus `-site`. The instance's name is its zone without the TLD,
   or its subdomain label.
 - So adding or removing a zone or subdomain later never renames the bucket. An instance's sites,
@@ -249,21 +249,21 @@ The bucket `noisypigeon-site` is in the noisypigeon account, EU jurisdiction (he
 - No two instances may share a bucket.
 
 **One Worker per instance** (the person, 2026-11-21: "They should share the worker. It either has
-a dedicated zone, a subdomain, or both."). The instance's zone (`noisypigeon.com`), its pigeon.dev
-subdomain (`noisypigeon.pigeon.dev`) or both are served by the same Worker in the instance's
+a dedicated zone, a subdomain, or both."). The instance's zone (`incumbent-a.example.test`), its pigeon.dev
+subdomain (`incumbent-a.pigeon.dev`) or both are served by the same Worker in the instance's
 account, reading the same bucket.
-- The Worker is named after the instance: its zone without the TLD (`noisypigeon`), or its
+- The Worker is named after the instance: its zone without the TLD (`incumbent-a`), or its
   subdomain label when it has no zone.
 - The rule is code (`record::worker_for`); the name is stored in the record (`worker`).
 - When the zone and the subdomain label disagree, validation asks the person to choose: make them
   the same, or set `worker_override`.
 - Validation refuses the platform's own Workers (`pigeon-platform`) and a name another instance
-  uses. A Worker in the same account, `noisypigeon`,
+  uses. A Worker in the same account, `incumbent-a`,
 serves it through an R2 binding (`{"type":"r2_bucket", "jurisdiction":"eu"}` in the upload's
 metadata). pigeon uploads the Worker: one small JS module embedded in the platform.
 
 **Layout, for atomic deploys and rollback:**
-- `blobs/{sha256}`: each file's content, written once and shared by every deploy. The 28 MB of
+- `blobs/{sha256}`: each file's content, written once and shared by every deploy. The ~30 MB of
   images go up once.
 - `deploys/{commit}.json`: the manifest, path → `{blob, content_type}`.
 - `live`: the commit being served.
@@ -297,26 +297,26 @@ The Worker, not the bucket, holds the hostnames, so the bucket gets no R2 custom
 
 | Target | Hostname | How | DNS |
 | --- | --- | --- | --- |
-| preview | `noisypigeon.<sub>.workers.dev` | per-script workers.dev | none |
-| live | `noisypigeon.com` | a **Worker route** `noisypigeon.com/*` at cutover | none: the apex record stays the old R2 custom domain's, and the route runs before it |
-| pigeon.dev subdomain (optional, later) | e.g. `noisypigeon.pigeon.dev` | below | in the platform account |
+| preview | `incumbent-a.<sub>.workers.dev` | per-script workers.dev | none |
+| live | `incumbent-a.example.test` | a **Worker route** `incumbent-a.example.test/*` at cutover | none: the apex record stays the old R2 custom domain's, and the route runs before it |
+| pigeon.dev subdomain (optional, later) | e.g. `incumbent-a.pigeon.dev` | below | in the platform account |
 
 **Why a route at cutover.**
 - "Routes take precedence over Custom Domains." A route's Worker runs before the origin.
 - Adding a route on the hostname the old R2 custom domain serves moves traffic in one call.
   Deleting it moves traffic back in one call. The old bucket, its custom domains, DNS and the
-  Proton records are untouched.
+  mail records are untouched.
 - The docs don't state outright that a route intercepts an **R2** custom domain (only forum
   reports do), so phase 0 tests it on a throwaway hostname in pigeon's own zone.
 - The `www` → apex redirect runs first, in the dynamic redirect phase. The `/` → `/index.html`
   rewrite also runs before the Worker, and the Worker serves `/index.html` either way.
 
 Once the person is happy, the route can later become a Workers Custom Domain on the Worker,
-replacing the old R2 custom domain. That is a DNS change in the noisypigeon account and gets its
+replacing the old R2 custom domain. That is a DNS change in the incumbent-a account and gets its
 own go-ahead.
 
 **The pigeon.dev subdomain.** The hostname is configured in the platform account, and the
-content stays in the noisypigeon bucket.
+content stays in the incumbent-a bucket.
 - **Ruled out: the bucket bound to a platform-account Worker.** An R2 binding names a bucket in
   the Worker's own account.
 - **Ruled out: the platform reading objects with the linked credentials on every request.**
@@ -325,44 +325,44 @@ content stays in the noisypigeon bucket.
   - The OAuth token would sit on the hot path.
   - S3 keys don't come from OAuth.
 - **Ruled out: an R2 custom domain on the bucket.** It must be on a zone in the bucket's account,
-  and `pigeon.dev` isn't in the noisypigeon account.
+  and `pigeon.dev` isn't in the incumbent-a account.
 - **Chosen: pigeon-platform serves the hostname by host, as it serves the apex.**
   - It sets up a Workers Custom Domain with `custom_domain::attach` in pigeon's own zone, so
     Cloudflare makes the DNS record in the platform account.
-  - It fetches the same path from the noisypigeon Worker's workers.dev URL and keeps the answer
+  - It fetches the same path from the incumbent-a Worker's workers.dev URL and keeps the answer
     in the platform's edge cache (`caches.default`, keyed by commit) for an hour.
-  - No credential is involved: the noisypigeon Worker is public, like the site.
+  - No credential is involved: the incumbent-a Worker is public, like the site.
   - The cost is one extra hop on a cache miss.
 
-**Built for one host only.** The build sets Zola's `base_url` to `https://noisypigeon.com`. On the
-preview and the subdomain, absolute links therefore point at noisypigeon.com. That is fine for
+**Built for one host only.** The build sets Zola's `base_url` to `https://incumbent-a.example.test`. On the
+preview and the subdomain, absolute links therefore point at incumbent-a.example.test. That is fine for
 checking content before the cutover; a per-target `base_url` can come later.
 
 ### 4. Build: a CI job with Zola, fed by the GitHub App (replaced 2026-11-22: see the Log)
 
-- **Trigger.** A push to `main` on `noisypigeon/pigeon` reaches
+- **Trigger.** A push to `main` on `example-owner/pigeon` reaches
   `https://platform.pigeon.dev/github/hook`.
 - **Check.** pigeon checks `X-Hub-Signature-256` (HMAC-SHA256, constant time) and answers within
   10 s. It keeps `X-GitHub-Delivery` to refuse repeats. It accepts only the declared
   installation id and repository.
 - **Build job.** The `sites` capability submits CI job `site-build` (Containers connector) for
-  `{instance: noisypigeon, site: blog, repo, commit}`:
+  `{instance: incumbent-a, site: blog, repo, commit}`:
   - The job runs on a new image `pigeon-ci-site`: the base image plus Zola 0.23.6,
-    checksum-pinned as noisypigeon's Dockerfile pins it.
+    checksum-pinned as incumbent-a's Dockerfile pins it.
   - It fetches the commit with full history (the template is read at a git tag). The fetch
     goes through a new git proxy route for GitHub, which adds a 1-hour installation token
     limited to that one repository and `contents: read`. The repository is public today, but
     the job then doesn't depend on that, and the job never holds the token.
-  - It runs the repository's own build: `pigeon sites build workloads/noisypigeon.com/blog`.
+  - It runs the repository's own build: `pigeon sites build workloads/incumbent-a.example.test/blog`.
   - It uploads `public/` as a tarball to `PUT https://proxy.pigeon.dev/sites/build`, with its
     job token. The grant names the instance, site and commit. pigeon unpacks it in the Worker and
-    writes blobs and the manifest to the noisypigeon bucket. The job never holds a Cloudflare
+    writes blobs and the manifest to the incumbent-a bucket. The job never holds a Cloudflare
     credential.
 - **Deploy.** The platform deploys the build to each target that is on. On GitHub it creates a
-  deployment (`environment: noisypigeon.com`) and deployment statuses, with `environment_url`
+  deployment (`environment: incumbent-a.example.test`) and deployment statuses, with `environment_url`
   and a `log_url` to the console.
 - **Why a job and not the Worker.** A Rust build of the harness plus Zola doesn't fit in a
-  Worker. noisypigeon's build is its repository's contract, so pigeon runs it rather than
+  Worker. incumbent-a's build is its repository's contract, so pigeon runs it rather than
   copying it.
 - **Policy.** `site-build` and its image land as gate changes (`ci/`, `.pigeon/ci.toml`),
   approved by the delegate under `gate-changes`. No new rule.
@@ -370,10 +370,10 @@ checking content before the cutover; a per-target `base_url` can come later.
 ### 5. The GitHub App
 
 - **Owner and visibility.** Owner `pigeon-security`, named `pigeon`. Visibility **Any account**,
-  because a private app can be installed only on its owner's account, and `noisypigeon/pigeon`
-  belongs to the user `noisypigeon`. Installation is still the repository owner's choice, and
+  because a private app can be installed only on its owner's account, and `example-owner/pigeon`
+  belongs to the user `incumbent-a`. Installation is still the repository owner's choice, and
   pigeon accepts webhooks only from declared installation ids.
-- **Installation.** On `noisypigeon` → **Only select repositories** → `pigeon`.
+- **Installation.** On `example-owner` → **Only select repositories** → `pigeon`.
 - **Permissions:**
   - Metadata: read.
   - Contents: read, for fetch, tarball, file reads and the `push` event.
@@ -441,7 +441,7 @@ Tool names through the portal are `github_<tool>`.
 | --- | --- |
 | The commit a push names, for the deploy record (message, author, time) | `get_commit` |
 | The repository section's recent commits and branches | `list_commits`, `list_branches` |
-| Read the site's declared config (`workloads/noisypigeon.com/blog/config.yaml`) before a build, to check it still names a static site | `get_file_contents` |
+| Read the site's declared config (`workloads/incumbent-a.example.test/blog/config.yaml`) before a build, to check it still names a static site | `get_file_contents` |
 | Agents' questions about the repository, through the platform | the same tools |
 
 **What stays on REST, and why** (the MCP server has no tool for any of these):
@@ -472,17 +472,17 @@ installation id. Nothing per-account goes in `settings.rs` or anywhere else in c
 ```rust
 // pigeon_capabilities::instances: the shape only.
 pub struct Instance {
-    pub id: String,                // "pigeon-security/platform", "noisypigeon"
+    pub id: String,                // "pigeon-security/platform", "incumbent-a"
     pub account: AccountRef,       // Home | Linked { account_id }
-    pub zones: Vec<String>,        // ["noisypigeon.com"]
+    pub zones: Vec<String>,        // ["incumbent-a.example.test"]
     pub repo: Option<RepoRef>,     // Artifacts { namespace, repo } | GitHub { full_name, installation }
     pub sites: Vec<SiteRecord>,    // name, bucket, worker, build, targets
     pub version: u64,              // bumped on every approved change
 }
 pub enum Target {
     Preview,                                   // the site Worker's workers.dev
-    Zone { hostname: String, route: String },  // e.g. noisypigeon.com, noisypigeon.com/*
-    Subdomain { label: String },               // under the platform's zone: "noisypigeon" → noisypigeon.pigeon.dev
+    Zone { hostname: String, route: String },  // e.g. incumbent-a.example.test, incumbent-a.example.test/*
+    Subdomain { label: String },               // under the platform's zone: "incumbent-a" → incumbent-a.pigeon.dev
 }
 ```
 
@@ -515,17 +515,17 @@ no new policy rule.
     platform's.
   - Its `Site`, `PublicHost`, `Source` and `Land` keep their settings. They are the platform
     itself, not an instance's data.
-- `noisypigeon`:
-  - the linked account (its id filled in by the Link flow), zone `noisypigeon.com`;
-  - repository GitHub `noisypigeon/pigeon` (installation id from phase 3b);
+- `incumbent-a`:
+  - the linked account (its id filled in by the Link flow), zone `incumbent-a.example.test`;
+  - repository GitHub `example-owner/pigeon` (installation id from phase 3b);
   - site `blog`:
-    - bucket `noisypigeon-site` (EU) and Worker `noisypigeon`;
-    - build `workloads/noisypigeon.com/blog`;
-    - targets: Preview; Zone `noisypigeon.com` with route `noisypigeon.com/*`, off until the
-      cutover; Subdomain `noisypigeon`, which gives `noisypigeon.pigeon.dev`.
+    - bucket `incumbent-a-site` (EU) and Worker `incumbent-a`;
+    - build `workloads/incumbent-a.example.test/blog`;
+    - targets: Preview; Zone `incumbent-a.example.test` with route `incumbent-a.example.test/*`, off until the
+      cutover; Subdomain `incumbent-a`, which gives `incumbent-a.pigeon.dev`.
 
 **Console.** The header gains an instance switcher: two entries, the choice kept in the URL as
-`?i=noisypigeon` and in local storage. The four tabs stay. One tab is added:
+`?i=incumbent-a` and in local storage. The four tabs stay. One tab is added:
 
 - **Instance** (`/instance`), with these sections:
   - **Account**: id, link status, scopes, expiry, Link/Unlink.
@@ -541,19 +541,19 @@ Speed, as in console-hardening:
 - Zones and Sites are served from a Directory snapshot (fresh for 5 min), refreshed by the page
   with `fresh=1`.
 - Deploys are Directory reads (well under 1 s).
-- The noisypigeon account is never called on the request path of another instance's tab.
+- The incumbent-a account is never called on the request path of another instance's tab.
 
 ### 8. Architecture
 
 - `Footprint` gains `account: Option<String>` (None means home) on hostnames, Workers and
   resources, and `zone` per hostname.
 - `Model` gains `accounts: [{id, name, linked_by, zones}]`.
-- The diagram draws one account box per account: pigeon's as today, noisypigeon's with its zone,
-  the Worker `noisypigeon`, its route or preview, and a dashed "not pigeon's" group for the
+- The diagram draws one account box per account: pigeon's as today, incumbent-a's with its zone,
+  the Worker `incumbent-a`, its route or preview, and a dashed "not pigeon's" group for the
   old bucket and custom domains it only reads.
-- It also draws the noisypigeon R2 bucket `noisypigeon-site` inside that account, the GitHub App
+- It also draws the incumbent-a R2 bucket `incumbent-a-site` inside that account, the GitHub App
   and the `github` portal server as external edges, the `site-build` job, and the pigeon.dev
-  subdomain's edge from pigeon-platform to the noisypigeon Worker.
+  subdomain's edge from pigeon-platform to the incumbent-a Worker.
 - The code-derived model (from the sources and `wrangler.toml`) is still built once per isolate,
   and the public apex page and its `/architecture.json` stay exactly that. Each deploy's commit
   check holds, and no account's data is published on pigeon.dev.
@@ -569,7 +569,7 @@ Speed, as in console-hardening:
   before and after, and a digest of the plan.
 - `instance_apply` takes the digest and refuses if the live state no longer gives the same plan.
   Applying twice is a no-op the second time.
-- Content deploys (a new Worker version of `noisypigeon`) are automatic on push. They
+- Content deploys (a new Worker version of `incumbent-a`) are automatic on push. They
   change only pigeon's own Worker, and only once it exists.
 - Creating the Worker, enabling its workers.dev preview, the route (cutover) and its removal
   (rollback) are console actions with a passkey bound to the plan digest, done only with the
@@ -632,55 +632,55 @@ myself, and land.
 
 | Phase | What | Live change | Who |
 | --- | --- | --- | --- |
-| 0 | Facts and tests: OAuth consent offers noisypigeon? token lifetimes and scope IDs; route-over-R2-custom-domain test on a throwaway `r2test.pigeon.dev` (pigeon's zone, removed after); run noisypigeon's build here and record its output path, time and size; noisypigeon.com's live headers | test resources in pigeon's account only | person (consent, network host), me |
+| 0 | Facts and tests: OAuth consent offers incumbent-a? token lifetimes and scope IDs; route-over-R2-custom-domain test on a throwaway `r2test.pigeon.dev` (pigeon's zone, removed after); run incumbent-a's build here and record its output path, time and size; incumbent-a.example.test's live headers | test resources in pigeon's account only | person (consent, network host), me |
 | 1 | Core: `Account` credential kind; `cloudflare_oauth` (authorize URL, exchange, refresh, revoke); `r2` (bucket ensure with jurisdiction, REST objects put/get/list/delete, the blob/manifest/live layout as pure functions); `workers` (module upload with an R2 binding, routes, workers.dev, custom domain read); `github_app` (JWT, installation token, webhook verify, tarball, deployments); WebCrypto RS256 sign and AES-GCM. Smoke scenarios: OAuth exchange/refresh with recorded answers, GitHub webhook HMAC, the plan digest refusing drift | none | executors (sonnet: r2, workers, github_app; haiku: crypto wrappers), me |
-| 2 | `instances` capability: the record type and validation, `instance_propose`, drafts on Approvals with passkey approval, the Instance tab and Edit form, the switcher, the architecture's instances layer; `linked` capability: `linked_setup` (LINK_KEY, OAuth client), Link/Unlink, callback, refresh, expiry rows | console shows both instances; noisypigeon "not linked" | executors (sonnet: console JS, architecture render), me |
-| 2b | **Person:** register or confirm the OAuth client; press Link; consent to the noisypigeon account | link stored; inventory of noisypigeon.com shows | person |
+| 2 | `instances` capability: the record type and validation, `instance_propose`, drafts on Approvals with passkey approval, the Instance tab and Edit form, the switcher, the architecture's instances layer; `linked` capability: `linked_setup` (LINK_KEY, OAuth client), Link/Unlink, callback, refresh, expiry rows | console shows both instances; incumbent-a "not linked" | executors (sonnet: console JS, architecture render), me |
+| 2b | **Person:** register or confirm the OAuth client; press Link; consent to the incumbent-a account | link stored; inventory of incumbent-a.example.test shows | person |
 | 3 | GitHub App: `github` capability, `/github/hook`, slots, deployments; the GitHub git proxy route | none until the App exists | executors, me |
-| 3b | **Person:** create the App, set its key and webhook secret on the Access tab, install it on noisypigeon/pigeon | push events recorded | person |
-| 4 | `sites`: `site-build` job and `pigeon-ci-site` image (gate change, delegate), `/sites/build` upload, the site Worker's JS, deploy (blobs, manifest, `live`), rollback, prune, deploy records | with the person's go-ahead: bucket `noisypigeon-site` and Worker `noisypigeon` in the noisypigeon account, workers.dev preview | executors, me |
-| 5 | **Cutover** of noisypigeon.com (below) | route `noisypigeon.com/*` | person's go-ahead, then me |
-| 5b | The pigeon.dev subdomain from the record's `Subdomain` targets: pigeon-platform serves any approved label by host (no hostname in code), attaches its custom domain in pigeon.dev on approval, and proxies to the instance's Worker with edge cache | `noisypigeon.pigeon.dev` | executors, me; person approves the record |
+| 3b | **Person:** create the App, set its key and webhook secret on the Access tab, install it on example-owner/pigeon | push events recorded | person |
+| 4 | `sites`: `site-build` job and `pigeon-ci-site` image (gate change, delegate), `/sites/build` upload, the site Worker's JS, deploy (blobs, manifest, `live`), rollback, prune, deploy records | with the person's go-ahead: bucket `incumbent-a-site` and Worker `incumbent-a` in the incumbent-a account, workers.dev preview | executors, me |
+| 5 | **Cutover** of incumbent-a.example.test (below) | route `incumbent-a.example.test/*` | person's go-ahead, then me |
+| 5b | The pigeon.dev subdomain from the record's `Subdomain` targets: pigeon-platform serves any approved label by host (no hostname in code), attaches its custom domain in pigeon.dev on approval, and proxies to the instance's Worker with edge cache | `incumbent-a.pigeon.dev` | executors, me; person approves the record |
 | 6 | The platform calls GitHub's MCP through the portal (decision 6): `pigeon_core::mcp` client, the server's credential rotation, the deploy record and the console's repository section over MCP | portal server `github`, service token (the person's dashboard steps) | executors, me; person (dashboard) |
 
 Part 1 of decision 6 (people's sessions reach GitHub through the portal) is a dashboard step for
 the person, possible any time after 3b.
 
-## Cutover of noisypigeon.com, and rollback
+## Cutover of incumbent-a.example.test, and rollback
 
 Before:
 1. The preview (`workers.dev`) serves the current commit's build.
 2. A page-by-page comparison of status, content type and body hash passes, for every path in the
-   build's file list, between the preview and live `https://noisypigeon.com`. This is a tool,
+   build's file list, between the preview and live `https://incumbent-a.example.test`. This is a tool,
    `site_compare`, run by me, and its report goes to the person. It needs this session's network
-   to allow `noisypigeon.com` and `www.noisypigeon.com` (and `*.workers.dev` for the preview; the
+   to allow `incumbent-a.example.test` and `www.incumbent-a.example.test` (and `*.workers.dev` for the preview; the
    exact host is proposed in phase 4).
 3. The old publisher's last build and pigeon's are of the same commit.
 
 Step (one call, with the person's go-ahead in the session and their passkey on the plan):
-`instance_apply` with the plan "create route `noisypigeon.com/*` → `noisypigeon`".
+`instance_apply` with the plan "create route `incumbent-a.example.test/*` → `incumbent-a`".
 
 Check, within a minute:
-- `https://noisypigeon.com/` and five deep paths answer 200 with `X-Served-By: noisypigeon`.
-- `www.noisypigeon.com` still answers 301 to the apex.
+- `https://incumbent-a.example.test/` and five deep paths answer 200 with `X-Served-By: incumbent-a`.
+- `www.incumbent-a.example.test` still answers 301 to the apex.
 - MX and TXT records are unchanged: an inventory diff before and after shows no change.
 
 Rollback (one call, no passkey wait, because it restores the earlier state): delete the route
 pigeon made. The R2 custom domain serves the old bucket again at once. A person can do the same
-in the dashboard: noisypigeon account → Workers → `noisypigeon` → Domains & Routes → delete
+in the dashboard: incumbent-a account → Workers → `incumbent-a` → Domains & Routes → delete
 the route. A bad deploy after the cutover is rolled back by deploying the previous Worker
 version, from the console's Sites section.
 
 Later, and only if the person asks: retire the old bucket's custom domains and the old publisher
-in noisypigeon/pigeon. That repository's own change, not pigeon's.
+in example-owner/pigeon. That repository's own change, not pigeon's.
 
 ## The person's one-time steps
 
 1. **Phase 0.**
    - Answered on 2026-11-21: ownership, serving, GitHub over MCP, and that the login is a
-     member of both accounts. The first pigeon.dev subdomain is `noisypigeon` (2026-11-21).
-   - On the consent screen in 2b, say whether the noisypigeon account is offered.
-   - Approve the network hosts `noisypigeon.com` and `www.noisypigeon.com` for this session when
+     member of both accounts. The first pigeon.dev subdomain is `incumbent-a` (2026-11-21).
+   - On the consent screen in 2b, say whether the incumbent-a account is offered.
+   - Approve the network hosts `incumbent-a.example.test` and `www.incumbent-a.example.test` for this session when
      asked (read-only checks).
 2. **OAuth client, only if pigeon can't register it by API.** pigeon account → Manage Account →
    OAuth clients → Create:
@@ -690,8 +690,8 @@ in noisypigeon/pigeon. That repository's own change, not pigeon's.
    - the scopes phase 0 lists.
 
    Enter its secret on Access → Secrets and credentials as `CF_OAUTH_CLIENT_SECRET`.
-3. **Link.** Console → switch to `noisypigeon` → Instance → Link Cloudflare account. On
-   Cloudflare, pick the noisypigeon account and allow.
+3. **Link.** Console → switch to `incumbent-a` → Instance → Link Cloudflare account. On
+   Cloudflare, pick the incumbent-a account and allow.
 4. **GitHub App.** github.com/organizations/pigeon-security/settings/apps → New GitHub App:
    - Name `pigeon`; homepage `https://pigeon.dev`.
    - Webhook URL `https://platform.pigeon.dev/github/hook`. Generate a secret and enter it on the
@@ -700,7 +700,7 @@ in noisypigeon/pigeon. That repository's own change, not pigeon's.
    - Where can it be installed: Any account.
    - Create, then generate a private key and upload the `.pem`'s contents on the Access tab as
      `GITHUB_APP_PRIVATE_KEY`. Delete the downloaded file.
-   - Install: Install App → noisypigeon → Only select repositories → `pigeon`. Tell the session
+   - Install: Install App → example-owner → Only select repositories → `pigeon`. Tell the session
      the App id and the installation id (both in the URL; neither is secret).
 5. **GitHub MCP for the platform (phase 6).** In Zero Trust:
    - Access → Service credentials → Create service token `pigeon-platform-mcp`. Enter its client
@@ -729,7 +729,7 @@ in noisypigeon/pigeon. That repository's own change, not pigeon's.
 ## What I need from the network
 
 This session (not the platform; the Worker's outbound calls aren't limited) needs
-`noisypigeon.com`, `www.noisypigeon.com` and the preview's `workers.dev` host for the live
+`incumbent-a.example.test`, `www.incumbent-a.example.test` and the preview's `workers.dev` host for the live
 checks. I'll propose them with the environment tools when phase 0 or 4 reaches them, not before.
 `api.cloudflare.com`, `dash.cloudflare.com` and `api.github.com` are reached by the platform,
 not by this session.
@@ -739,9 +739,9 @@ not by this session.
 This planner session is archived, and its work passes to the AI Gateway planners and executors.
 Each item gives its state and the next step.
 
-1. **Linked accounts**: done and live. `linked_setup` ran (OAuth client `28a843c4…`), with
-   `offline_access` so links get refresh tokens. noisypigeon is linked to account
-   `45017763d00a05ee9ff3aaaa15f05145`. `linked_check` and `linked_status` are read-only.
+1. **Linked accounts**: done and live. `linked_setup` ran (OAuth client `<client-id>`), with
+   `offline_access` so links get refresh tokens. incumbent-a is linked to account
+   `00000000000000000000000000000002`. `linked_check` and `linked_status` are read-only.
    - Next: none. If a link stops refreshing, run `linked_check` first.
 2. **OAuth scopes** (`linked_scopes`, landed as `8b1d517`): read-only; it lists Cloudflare's
    404 OAuth scopes.
@@ -756,38 +756,38 @@ Each item gives its state and the next step.
    digest to the person's passkey and re-check on apply. They touch only what pigeon made and
    never delete.
    - Next: the record shape for `data` (data-worker.md need 1). Nothing is built yet.
-4. **noisypigeon**: done and live.
-   - Bucket `noisypigeon-site` (eu) and Worker `noisypigeon` exist.
-   - noisypigeon.com and www are Workers Custom Domains, with www redirecting to the apex.
-   - noisypigeon.pigeon.dev is served by pigeon-sites.
+4. **incumbent-a**: done and live.
+   - Bucket `incumbent-a-site` (eu) and Worker `incumbent-a` exist.
+   - incumbent-a.example.test and www are Workers Custom Domains, with www redirecting to the apex.
+   - incumbent-a.pigeon.dev is served by pigeon-sites.
    - Mail on the zone was removed on purpose by the person.
    - Next: none. Any DNS or zone change needs the person's go-ahead for that step.
 5. **Sites** (`site_deploy` in pigeon-sites, landed): it reads the GitHub tarball, renders, and
    writes blobs, then the manifest, then `live`.
    - Next: a console view of deploys, and pruning old `deploys/*.json` and unreferenced blobs.
      Neither is started.
-6. **GitHub App** `pigeon-security` (App 5869577, installation 184534958, secrets in the
+6. **GitHub App** `pigeon-security` (App <app-id>, installation <installation-id>, secrets in the
    Secrets Store): done. `/github/hook` records pushes at `github:deploy:{instance}`, and the
    minute cron's `run_pending` deploys them (3-minute lease, 5 tries).
 7. **Deploy on push**: built but not yet confirmed on a real push. `github_status` shows
    `latest_deploy` null; the last push was 779a1ad, before the cron.
-   - Next: after the person's next push to noisypigeon/noisypigeon, or a redelivery from the
+   - Next: after the person's next push to example-owner/incumbent-a, or a redelivery from the
      App's settings, check that `github_status.latest_deploy` names the new commit, and that
-     `x-pigeon-commit` on https://noisypigeon.com matches. If it doesn't, read the pending entry
+     `x-pigeon-commit` on https://incumbent-a.example.test matches. If it doesn't, read the pending entry
      and the cron log.
-8. **Two more instances, later**: not started. Each follows noisypigeon's path:
+8. **Two more instances, later**: not started. Each follows incumbent-a's path:
    1. approve the record;
    2. link;
    3. plan and apply (bucket, Worker, domains);
    4. install the App on the repository;
    5. `site_deploy`.
-   One is likely `willowgraysen` (data-worker.md follow-up 1).
+   One is likely `home-a` (data-worker.md follow-up 1).
 9. **Housekeeping**: the branches `claude/linked-link-2`, `claude/linked-link-3` and
    `claude/github-bindings` were pushed to GitHub by mistake. The person can delete them there.
 
 ## Log
 
-- 2026-11-22, 05:40: **noisypigeon.pigeon.dev serves** (phase 5b), from the person's phone.
+- 2026-11-22, 05:40: **incumbent-a.pigeon.dev serves** (phase 5b), from the person's phone.
   - **In pigeon-sites, not core.** The split's end state gives sites the instance hostnames, so
     core serves no site traffic. A Subdomain target is an `AttachSubdomain` plan step: a Workers
     Custom Domain `{label}.{zone}` on `pigeon-sites`, in the platform's account, with the
@@ -807,48 +807,48 @@ Each item gives its state and the next step.
     first) and the Lander rolled core back to its last good build each time. The stand-in learned
     the call (4692601); a new proxy allowlist entry needs its stand-in route in the same landing.
 
-- 2026-11-22, later: **noisypigeon.com serves from pigeon.** In order:
-  - **Outage found.** noisypigeon.com and www answered Cloudflare error 1000. The zone had moved
+- 2026-11-22, later: **incumbent-a.example.test serves from pigeon.** In order:
+  - **Outage found.** incumbent-a.example.test and www answered Cloudflare error 1000. The zone had moved
     accounts, and the old R2 custom domains had become plain proxied A/AAAA records to
-    Cloudflare's own IPs; R2 was not even enabled on the noisypigeon account (10042 until the
-    person enabled it at 02:21), so `blog-noisypigeon-com` is not there. The site had been down
+    Cloudflare's own IPs; R2 was not even enabled on the incumbent-a account (10042 until the
+    person enabled it at 02:21), so `blog-incumbent-a` is not there. The site had been down
     since the move, not because of pigeon. The person emptied the zone on purpose, mail records
     included (mail is redone later, separately).
   - **Resources, by plan.** `instance_plan` / `instance_apply` (instances/plan.rs, pure; a ledger
     per instance of what pigeon made; anything else with pigeon's names is a conflict; nothing
     is deleted; the person's passkey binds the plan's digest). They made bucket
-    `noisypigeon-site` (eu), Worker `noisypigeon` (instances/site_worker.js: `live` →
+    `incumbent-a-site` (eu), Worker `incumbent-a` (instances/site_worker.js: `live` →
     `deploys/{commit}.json` → `blobs/{sha}`, www → apex 301) and its workers.dev preview.
   - **Custom domains instead of routes.** With the zone empty there is nothing proxied to route
     over, so the cutover is `Target::Domain`: a Workers Custom Domain per hostname, attached by
     the plan; Cloudflare makes and owns the DNS record and certificate. The record (v4) has
-    domain targets noisypigeon.com and www.noisypigeon.com; the zone/route target is gone.
+    domain targets incumbent-a.example.test and www.incumbent-a.example.test; the zone/route target is gone.
   - **Deploys live in pigeon-sites.** The person chose to wait for the sites Worker rather than
     deploy from core. `site_deploy` (src/sites/src/deploy.rs) reads the record through core's
     `dispatch`, the repository as one tarball (`pigeon_core::tarball`, pure; the App's
     installation token, or codeload for a public repository), sorts it
     (`pigeon_blog::repo::split`, pure), renders it (`pigeon_blog`) and writes the blobs the
     bucket lacks, the manifest and `live` with core's `linked` credential. The first deploy
-    (2787e52, 186 files) took three calls: the portal drops a call after 60 s and a deploy only
+    (<commit>, 186 files) took three calls: the portal drops a call after 60 s and a deploy only
     uploads what is missing, so each call got further.
-  - **The GitHub App** is `pigeon-security` (App 5869577, client `Iv23liHG7HdcPPzrnNfn`, in the
-    Worker's vars), installed on noisypigeon/noisypigeon only (installation 184534958, in the
+  - **The GitHub App** is `pigeon-security` (App <app-id>, client `<client-id>`, in the
+    Worker's vars), installed on example-owner/incumbent-a only (installation <installation-id>, in the
     record). Its key and webhook secret are core's Secrets Store slots, bound once set; the key
     is checked by signing in as the App before it is kept and never leaves core: other Workers
     get an installation token narrowed to one repository (`credential {kind: "github"}`).
     `/github/hook` checks the signature first and accepts only the record's repository and
     installation. A push to `main` starts `site_deploy` through `wait_until`, for the person who
     linked the instance; `github_status` shows the latest push and deploy.
-  - **Live.** 03:45 UTC: https://noisypigeon.com/ 200 (x-pigeon-commit 2787e52), www → apex 301.
+  - **Live.** 03:45 UTC: https://incumbent-a.example.test/ 200 (x-pigeon-commit <commit>), www → apex 301.
   - Still to do: the console's view of deploys; pruning old deploys.
 
-- 2026-11-22: linking works end to end. `linked_setup` registered the client (`28a843c4…`) and
+- 2026-11-22: linking works end to end. `linked_setup` registered the client (`<client-id>`) and
   wrote its secret and `LINK_KEY` to the Secrets Store; their bindings landed after. The person
-  approved both instance records and linked noisypigeon. `linked_check` (read-only: refresh,
+  approved both instance records and linked incumbent-a. `linked_check` (read-only: refresh,
   then the account and its zones) found the first grant had no refresh token; the fix asks for
   `offline_access`, and after linking again a refresh works (phase 0, item 2, above). The
-  noisypigeon record is at version 2: repository noisypigeon/noisypigeon, build
-  `.pigeon/site.toml`, account pinned. The blog moved there (commit `2787e52`): `.pigeon/site.toml`
+  incumbent-a record is at version 2: repository example-owner/incumbent-a, build
+  `.pigeon/site.toml`, account pinned. The blog moved there (commit `<commit>`): `.pigeon/site.toml`
   in the blog planner's `blog@1` schema, `content/`, `static/assets/`. With the blog planner:
   rendering runs in the platform Worker at deploy time (`pigeon_core::blog::render`, pure), so
   decision 4's CI job, Zola and `/sites/build` go; the deploy reads the repository through the
@@ -875,14 +875,14 @@ Each item gives its state and the next step.
     at the base version. Otherwise the draft expires as stale.
   - Built on the shared approvals table (tool-approvals, `7debe9f`).
 - 2026-11-21: the person, through the parent: the bucket takes the instance's name too,
-  `noisypigeon-site`. `bucket_for` now derives it from the instance (its Worker name), not
+  `incumbent-a-site`. `bucket_for` now derives it from the instance (its Worker name), not
   from a hostname, and validation also refuses a bucket another instance uses.
 - 2026-11-21: the person, through the parent: one Worker per instance, named after its zone
-  without the TLD or its subdomain label: `noisypigeon`. `worker` moves from the site to the
+  without the TLD or its subdomain label: `incumbent-a`. `worker` moves from the site to the
   instance, with `record::worker_for`, `worker_override` and collision checks against the
   platform's Workers and other instances.
 - 2026-11-21: the person, through the parent: a site's bucket is named after its hostname
-  (`noisypigeon-site`). Validation checks the rule unless the record sets `bucket_override`.
+  (`incumbent-a-site`). Validation checks the rule unless the record sets `bucket_override`.
   Writes to `/instance/put/*` now also need the console's signed-in session and the console's
   own origin, which closes the gap found after 2a. Open: whether the Worker follows the same
   rule.
@@ -900,9 +900,9 @@ Each item gives its state and the next step.
     and `instances.js` (write paths moved to `/instance/` so they don't fall under the
     `/instances` tab route).
 - 2026-11-21: the person, through the parent: per-account values such as subdomains are data,
-  not code; the first subdomain is `noisypigeon`. Decision 7 was rewritten: the shape in code,
+  not code; the first subdomain is `incumbent-a`. Decision 7 was rewritten: the shape in code,
   the values in Directory records, changed by `instance_propose` and the person's passkey.
-  Decisions 1 and 8 follow from it. Phase 5b (`noisypigeon.pigeon.dev`) is in scope.
+  Decisions 1 and 8 follow from it. Phase 5b (`incumbent-a.pigeon.dev`) is in scope.
 - 2026-11-21: phase 1 built on `claude/linked-accounts`. New blocks in `pigeon_core`:
   - `cloudflare_oauth`, `github_app`, `r2` (REST only, with the blob/manifest/`live` layout),
     `workers` (upload, workers.dev, routes that never take or delete another Worker's) and
@@ -915,18 +915,18 @@ Each item gives its state and the next step.
   17 s. Executors: four `claude-sonnet-5-5` jobs (oauth, github_app, r2, workers with crypto).
   All were used as returned, apart from two clippy fixes.
 
-  The local run of noisypigeon's build, part of phase 0, was refused in this session (running a
+  The local run of incumbent-a's build, part of phase 0, was refused in this session (running a
   downloaded Zola binary on an external repository). The first `site-build` job in phase 4
   records the output path, time and size instead.
 - 2026-11-21: the person's second answers, through the parent. GitHub over MCP (decision 6
   rewritten: the platform is an MCP client, with the REST exceptions listed); their login is a
   member of both accounts, so the OAuth client is private; phase 5b is left for later.
 - 2026-11-21: the person's answers, through the parent. The platform account has no blog for
-  now; the noisypigeon account holds the site's R2 bucket and DNS; a pigeon.dev subdomain may
+  now; the incumbent-a account holds the site's R2 bucket and DNS; a pigeon.dev subdomain may
   serve that bucket. Decisions 1 and 3 were rewritten: R2 serving through a Worker in the
-  noisypigeon account, and the subdomain proxied by pigeon-platform. Static assets and
+  incumbent-a account, and the subdomain proxied by pigeon-platform. Static assets and
   `pigeon-builds` were dropped.
-- 2026-11-21: design. The noisypigeon repository and its live serving were read; the Cloudflare,
+- 2026-11-21: design. The incumbent-a repository and its live serving were read; the Cloudflare,
   Cloudflare OAuth and GitHub docs checked; the portal and Buildkite planners consulted. The
   parent session made OAuth the primary link.
 

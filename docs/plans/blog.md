@@ -16,13 +16,13 @@ site (the new one) that the consumer then uses".
 
 - pigeon owns the blog's design as a versioned template, `blog@1`.
 - A consumer repository holds only content and settings. The first consumer is
-  `noisypigeon/noisypigeon`, set up by a separate move.
-- pigeon turns that repository into static files that look and link like noisypigeon.com.
+  `example-owner/incumbent-a`, set up by a separate move.
+- pigeon turns that repository into static files that look and link like incumbent-a.example.test.
 
 Hard lines:
 - No new policy rules.
 - Tests only in `tests/smoke.rs`, which stays under 60 s.
-- Nothing in the noisypigeon Cloudflare account is created or changed by this plan.
+- Nothing in the incumbent-a Cloudflare account is created or changed by this plan.
 
 ## Ownership
 
@@ -33,9 +33,9 @@ Hard lines:
 
 ## What is true today (read 2026-11-22)
 
-From `noisypigeon/pigeon` at `841e7fb`:
+From `example-owner/pigeon`:
 
-- **Config.** `workloads/noisypigeon.com/blog/config.yaml` pins template `blog` **1.0.2** with
+- **Config.** `workloads/incumbent-a.example.test/blog/config.yaml` pins template `blog` **1.0.2** with
   features `[math]`. It also sets the site metadata, `author.alternate_names`, the nav and the
   manifest icons.
 - **Template source.** It lives in `src/pigeon-site-templates/blog/`, a Zola theme tagged
@@ -57,8 +57,8 @@ From `noisypigeon/pigeon` at `841e7fb`:
   `SITE_COMMIT_SHA=<short sha>`:
   - Features are the template's defaults, plus those listed, minus `no-<feature>`. Defaults on:
     `feed`, `fonts`, `commit`. Live therefore has `feed`, `fonts`, `commit` and `math`.
-  - `base_url` is `https://noisypigeon.com`.
-- **Content.** 57 posts and 2 pages, plus 102 files (28 MB) under `assets/`.
+  - `base_url` is `https://incumbent-a.example.test`.
+- **Content.** about 60 posts and a couple of pages, plus about 100 files (about 30 MB) under `assets/`.
   - Front matter: TOML `+++`, with `title`, `date`, `description`, `aliases` (6 files),
     `[taxonomies] tags` (53 posts) and `[extra] og_image` (20).
   - Markdown with raw `<figure>`/`<img>` HTML, one table, plain fenced code. No shortcodes, no
@@ -87,15 +87,15 @@ template = "blog@1"
 features = ["math"]          # optional: template defaults plus these; "no-feed" turns a default off
 
 [site]
-title = "Willow Graysen"
-short_name = "noisypigeon"
-description = "Infra dev, data hoarder, mechanic-ish, photographer."
-intro = "Hi, I’m Willow Graysen. This is my digital shoebox — …"   # Markdown
+title = "Alex Example"
+short_name = "incumbent-a"
+description = "Notes, projects and photos."
+intro = "Hi, I’m Alex Example. This is my digital shoebox — …"   # Markdown
 avatar = "/assets/images/site/avatar.png"
 social_preview = "/assets/images/site/social_preview.png"
 author_page = "/pages/about"
 author_name = ""             # optional: the byline and JSON-LD name; defaults to title
-alternate_names = ["Willow Finch", "Kara Finch", "Kara Graysen", "Luna Graysen"]   # optional
+alternate_names = ["Alex Sample", "A. Example"]   # optional
 [[site.nav]]                 # in order
 title = "About"
 link = "/pages/about"
@@ -133,7 +133,7 @@ pub struct Input {
     posts: Vec<(String, String)>,     // file name, text
     pages: Vec<(String, String)>,
     statics: BTreeSet<String>,        // paths under static/, never their bytes
-    base_url: String,                 // from the instance record, e.g. https://noisypigeon.com
+    base_url: String,                 // from the instance record, e.g. https://incumbent-a.example.test
     commit: String,                   // short sha, for the footer
     commit_year: u16,                 // the footer's year, instead of now()
 }
@@ -264,12 +264,12 @@ Zola rule it follows. I read every line, run fmt, clippy and the smoke suite, an
 | Phase | What | Live change | Who |
 | --- | --- | --- | --- |
 | 1 | `pigeon_core::blog`: `site.rs` (site.toml and validation), `content.rs` (front matter, names, aliases), `markdown.rs` (Zola's rules), `pages.rs` (the templates), `feeds.rs` (Atom, sitemap, robots, manifest, 404, alias pages), `v1/` (CSS byte copies, UPSTREAM.md), `render`. Smoke scenario `blog_renders_a_consumer_repo`: an inline `example.com` fixture with two posts, a page, an alias, a tag and a bad file; it checks URLs, problems and that two renders give the same bytes. `cargo run -p pigeon-core --example blog -- <repo> <out>` for local previews. Bundle size measured | none (code only) | executors (`claude-sonnet-5-5`: markdown, feeds, pages); me (site, content, render) |
-| 2 | Fidelity: render today's content (converted in a scratch directory; the real move is separate), compare every URL Zola would produce, and republish the preview from the real renderer. With the person's approval of the read-only hosts `noisypigeon.com` and `www.noisypigeon.com` for this session, fetch live `/sitemap.xml` and check every live URL has a file in the output | none | me |
+| 2 | Fidelity: render today's content (converted in a scratch directory; the real move is separate), compare every URL Zola would produce, and republish the preview from the real renderer. With the person's approval of the read-only hosts `incumbent-a.example.test` and `www.incumbent-a.example.test` for this session, fetch live `/sitemap.xml` and check every live URL has a file in the output | none | me |
 | 3 | With linked-accounts phase 4: the deploy calls `render`; the deploy record carries the template version; the console Sites/Deploys and architecture instances layer show it; the `blog` footprint | with that phase | me; linked-accounts planner |
 
 ## Open questions for the person
 
-1. **The look.** `blog@1` uses the new `pigeon` colours. noisypigeon.com changes colour at the
+1. **The look.** `blog@1` uses the new `pigeon` colours. incumbent-a.example.test changes colour at the
    cutover; URLs and markup don't. Is that what you want? `look.color = "gameboy"` keeps today's
    colours if not.
 2. **Keys beyond the agreed layout.** OK to add `alternate_names`, `icons` and the optional
@@ -287,7 +287,7 @@ Zola rule it follows. I read every line, run fmt, clippy and the smoke suite, an
   `cargo run -p pigeon-capabilities --example blog --target x86_64-unknown-linux-gnu -- <repo>
   <out> [base_url]`, and the smoke scenario `blog_renders_a_consumer_repo`. The suite runs in
   11 s.
-  - **Real content.** noisypigeon/noisypigeon at `2787e52` renders with no problems: 84 files
+  - **Real content.** example-owner/incumbent-a renders with no problems: 84 files
     and 102 static. Every root-relative `href` and `src` in the output resolves to a file.
   - **Escaping.** Text is escaped as Tera escapes it (`/` as `&#x2F;`), so the HTML matches what
     Zola writes byte for byte where the templates allow.
@@ -310,7 +310,7 @@ Zola rule it follows. I read every line, run fmt, clippy and the smoke suite, an
   - Building Zola for a byte comparison was refused in this session.
   - The interface was proposed to the linked-accounts planner, and they agreed: it runs in the
     Worker, the tree and blobs are read through the GitHub App, and there is no record change.
-    They move the content into noisypigeon/noisypigeon with the `site.toml` schema above.
+    They move the content into example-owner/incumbent-a with the `site.toml` schema above.
     `/pages/names/` stays an alias on `lineage.md`.
 
 ## `blog@2`: a hero and a timeline home page

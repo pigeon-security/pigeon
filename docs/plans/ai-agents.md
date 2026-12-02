@@ -2,8 +2,8 @@
 
 Status: **landed and live** (2026-11-22). Phases 1 to 5 are on main; the `pigeon-ai-agents` Worker runs
 planners and executors through the model gateway on sandbox image v2 (`docs/plans/sandbox-v2.md`).
-Open items are listed before the Log. Planner session `session_015XFA1p5x6wTEFRENJaCUxN` (handed
-off 2026-11-22), seeded by the parent `session_015XFA1jgveJDEE8NJjTaHKg`.
+Open items are listed before the Log. Planner session `session_…` (handed
+off 2026-11-22), seeded by the parent `session_…`.
 
 ## Goal
 
@@ -280,9 +280,9 @@ deploys as for any session. A run waits on `land_status` like a session does.
   passkey at `/auth/link`: the one-time step the person does at setup.
 - `ai_agents_setup` asks core to ensure the two users exist and opens their link requests. This is a
   small contract op `service_user {name}` on core, the one core change outside `src/models`.
-- A run's caller is `{user: Pigeon executor, acting_for: Willow, run: "r_…"}`. `run` is a field
+- A run's caller is `{user: Pigeon executor, acting_for: the owner, run: "r_…"}`. `run` is a field
   added to the signed caller. The contract allows additions; core records it in audit lines and
-  approval cards ("Pigeon executor, run r_7Kp…, acting for Willow").
+  approval cards ("Pigeon executor, run r_7Kp…, acting for the owner").
 - Who may start runs: the person, or a service user acting for them: the parent session through
   the portal, or a planner run.
 - **Caller signing.** pigeon-ai-agents signs callers itself, because a run outlives the 60 s caller
@@ -693,7 +693,7 @@ Not done in this phase: no stored or built-in default changes, and nothing here 
 
 ## Open items (handoff, 2026-11-22 23:40 UTC)
 
-The AI agents planner session (`session_015XFA1p5x6wTEFRENJaCUxN`) is wrapping up: the person
+The AI agents planner session (`session_…`) is wrapping up: the person
 made the Claude chat the only entry point, and open work goes to AI Gateway planners and
 executors through it. Each item: state, next step, who it waits on.
 

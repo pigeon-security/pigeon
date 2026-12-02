@@ -14,8 +14,8 @@ Related plans: [ingest.md](ingest.md) (the record schema, the R2 layout, the B2 
 ## Goal
 
 The person's words (#4, 2026-11-22): "Design a capability to use Cloudflare Email. This will be
-used on the main instance for pigeon.dev, as well as in the noisypigeon instance for
-noisypigeon.com. Any emails sent to the email should be captured and an extensible schema will
+used on the main instance for pigeon.dev, as well as in the incumbent-a instance for
+incumbent-a.example.test. Any emails sent to the email should be captured and an extensible schema will
 capture the original email, attachments, full headers, as well as a taxonomy of the email. This
 should be fed into #5."
 
@@ -35,7 +35,7 @@ The person's design (2026-11-26), followed here:
 | Decision | Value |
 | --- | --- |
 | Which addresses | a **catch-all** on the zone, plus **listed addresses** that each get their own mailbox |
-| The old provider | the old Fastmail and Proton **MX records are deleted**; mail lost in the meantime is accepted. SPF, DKIM or DMARC TXT records may remain and are listed by the plan as stale |
+| The old provider | the old provider's **MX records are deleted**; mail lost in the meantime is accepted. SPF, DKIM or DMARC TXT records may remain and are listed by the plan as stale |
 | Retention | **forever**: there is no delete tool; spam is kept in `catch-all` |
 | Forwarding scope | **selectable**, default **listed** (`forward.scope = "listed"`); `"all"` includes catch-all |
 | First listed addresses | `cloudflare`, `buildkite`, `apple` (all `@pigeon.dev`) |
