@@ -1,17 +1,15 @@
 import SwiftUI
 
-/// The areas the timeline replaced (docs/plans/console-timeline.md, phase 8): the server no
-/// longer sends them, and the app has no screen for them. A server from before that change still
-/// lists them, so they are left out of the tab bar, More and the tab editor here too.
+/// Filters areas retired from the console manifest on older servers.
 enum TimelineNavigation {
     static let retired: Set<String> = ["inbox", "jobs", "ingest", "ci", "cost"]
 
-    /// The areas that can sit in the tab bar or More: the manifest's, less `retired`.
+    /// Areas still reachable from Settings.
     static func navigable(_ areas: [Area]) -> [Area] {
         areas.filter { !retired.contains($0.id) }
     }
 
-    /// The SF Symbol of the timeline's tab.
+    /// The SF Symbol for Timeline in the floating bar.
     static let symbol = "clock.arrow.circlepath"
 }
 
@@ -29,7 +27,6 @@ final class ShellState {
 
     enum Sheet: String, Identifiable {
         case settings
-        case switcher // The legacy switcher opens the same sheet.
         var id: String { rawValue }
     }
 
@@ -41,12 +38,6 @@ final class ShellState {
     var cardPath: [CardRoute] = []
     private(set) var notificationSerial = 0
 
-    // Kept for the old tab views until they are retired.
-    static let moreTab = "more:tab"
-    static let timelineTab = "home:timeline"
-    var selection = ShellState.timelineTab
-    var morePath = NavigationPath()
-    var barHidden = false
 
     /// Shows the regular timeline, keeping the current space and filters.
     func showTimeline() {

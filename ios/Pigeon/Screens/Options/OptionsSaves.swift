@@ -1,13 +1,9 @@
 import SwiftUI
 
-// Phase 7: settings whose values are not in any record (`Drawer.saves`). Each group is its own
-// section, drawn with the ordinary setting rows, and its own "Save with passkey" sends only the
-// settings the person changed through the group's write. It never joins the record diff.
-
 /// How a save group's changed values become its write. Pure, so the tests can run it on the
 /// recorded answers.
 enum OptionsSaves {
-    /// A save group's write, as the confirm sheet sends it.
+    /// A save group’s target and change, as the card receives them.
     struct Write: Equatable {
         let target: JSON
         let change: JSON
@@ -73,115 +69,36 @@ enum OptionsSaves {
         return .object(o)
     }
 
-    /// The confirm sheet's request for the group's write.
-    static func request(
-        _ group: OptionsSave, _ values: [String: JSON], instance: String, onDone: @escaping () -> Void
-    ) throws -> WriteRequest? {
-        guard let save = group.save, let w = try write(group, values) else { return nil }
-        var facts = [Fact("Instance", instance, mono: true)]
-        var lines: [DiffLine] = []
-        for (s, v) in changed(group, values) {
-            let label = s.kind == "toggle" ? s.label : "\(s.label) (\(s.path))"
-            if s.kind == "toggle" {
-                lines.append(.remove("\(label): \(isOn(s.value) ? "on" : "off")"))
-                lines.append(.add("\(label): \(isOn(v) ? "on" : "off")"))
-            } else {
-                lines.append(.remove("\(label): \(display(s, s.value))"))
-                lines.append(.add("\(label): \(display(s, v))"))
-            }
-        }
-        facts.append(Fact("Settings", group.label))
-        return WriteRequest(
-            title: save.title, subtitle: group.hint.isEmpty ? nil : group.hint, facts: facts, lines: lines,
-            action: save.action, target: w.target, change: w.change, destructive: save.destructive,
-            confirmLabel: "Save with passkey", onDone: { _ in onDone() })
-    }
-
-    private static func display(_ s: OptionsSetting, _ v: JSON) -> String {
-        if RecordDiff.isNone(v) || v == "" { return "unset" }
-        return s.choices.first { $0.matches(v) }?.label ?? v.text ?? v.compactText
-    }
 }
-
-/// One save group: its settings as ordinary rows, and its own Save with passkey. Its values
-/// start again whenever the drawer answers new ones (the view is identified by the group).
-struct SaveGroupSection: View {
+/// Changes values kept outside the instance record, sending only the changed values.
+struct SaveGroupForm: View {
     let group: OptionsSave
     let instance: String
-    var disabled = false
-    let onRequest: (WriteRequest) -> Void
-    let onDone: () -> Void
     @State private var values: [String: JSON]
-    @State private var failure: String?
+    var proposal = CardProposalFlow()
 
-    init(
-        group: OptionsSave, instance: String, disabled: Bool = false,
-        onRequest: @escaping (WriteRequest) -> Void, onDone: @escaping () -> Void
-    ) {
+    init(group: OptionsSave, instance: String) {
         self.group = group
         self.instance = instance
-        self.disabled = disabled
-        self.onRequest = onRequest
-        self.onDone = onDone
         _values = State(initialValue: OptionsSaves.values(group))
     }
 
-    private var changed: Int { OptionsSaves.changed(group, values).count }
-
     var body: some View {
-        Section {
+        ReviewForm(title: "Change \(group.label)", subtitle: group.hint, problem: proposal.failure,
+                   working: proposal.working, review: propose) {
             ForEach(group.settings) { s in
-                SettingField(
-                    setting: s,
-                    value: Binding(
-                        get: { values[s.path] ?? .null },
-                        set: { values[s.path] = $0 }),
-                    disabled: disabled || group.save == nil,
-                    problem: problem(s),
-                    changed: OptionsSaves.changed(group, values).contains { $0.setting.path == s.path })
+                SettingField(setting: s, value: Binding(get: { values[s.path] ?? .null }, set: { values[s.path] = $0 }))
             }
-            if let why = group.unavailable, group.save == nil {
-                Text(why).font(Theme.Fonts.meta).foregroundStyle(Theme.warn)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if group.save != nil, !disabled {
-                if let failure {
-                    Text(failure).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
-                }
-                HStack(spacing: 8) {
-                    Button("Save with passkey") { save() }
-                        .buttonStyle(RowButtonStyle(.primary))
-                        .disabled(changed == 0)
-                    if changed > 0 {
-                        Button("Discard") {
-                            values = OptionsSaves.values(group)
-                            failure = nil
-                        }
-                        .buttonStyle(RowButtonStyle(.quiet))
-                    }
-                }
-            }
-        } header: {
-            Text(group.label)
-        } footer: {
-            if !group.hint.isEmpty { Text(group.hint) }
         }
     }
 
-    /// A changed value its setting does not accept.
-    private func problem(_ s: OptionsSetting) -> String? {
-        guard let v = OptionsSaves.changed(group, values).first(where: { $0.setting.path == s.path })?.value
-        else { return nil }
-        return OptionsEdit.problem(s, v)
-    }
-
-    private func save() {
-        do {
-            failure = nil
-            if let r = try OptionsSaves.request(group, values, instance: instance, onDone: onDone) {
-                onRequest(r)
+    private func propose() {
+        proposal.submit(inline: true) {
+            guard let save = group.save, let write = try OptionsSaves.write(group, values) else {
+                throw InputError("Nothing changes.")
             }
-        } catch {
-            failure = error.localizedDescription
+            return CardProposal(space: instance, title: save.title, kind: "setting", why: group.hint,
+                                writes: [CardWrite(action: save.action, target: write.target, change: write.change)])
         }
     }
 }

@@ -152,13 +152,12 @@ struct PlatformViewPicker: View {
     }
 }
 
-/// A form sheet's frame: a title, a line under it, the fields, a problem, and Review / Cancel.
-/// Review hands over to the confirm sheet in the same sheet.
+/// A form for a scoped proposal, with validation, progress and cancellation.
 struct ReviewForm<Fields: View>: View {
     let title: String
     var subtitle: String?
     var problem: String?
-    var reviewLabel = "Review"
+    var working = false
     let review: () -> Void
     @ViewBuilder let fields: Fields
     @Environment(\.dismiss) private var dismiss
@@ -172,15 +171,17 @@ struct ReviewForm<Fields: View>: View {
                         Text(subtitle).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
                     }
                 }
-                fields
+                fields.disabled(working)
                 if let problem {
                     Text(problem).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
                 }
                 VStack(spacing: 10) {
-                    Button(reviewLabel, action: review)
+                    Button(working ? "Opening card…" : "Propose card", action: review)
                         .buttonStyle(SheetButtonStyle(.primary))
+                        .disabled(working)
                     Button("Cancel") { dismiss() }
                         .buttonStyle(SheetButtonStyle(.quiet))
+                        .disabled(working)
                 }
                 .padding(.top, 4)
             }
@@ -191,6 +192,7 @@ struct ReviewForm<Fields: View>: View {
         .scrollBounceBehavior(.basedOnSize)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(working)
     }
 }
 

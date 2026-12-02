@@ -3,22 +3,22 @@ import UIKit
 import UserNotifications
 
 /// What the settings sheet's pages share: the space's capability rows (`capabilities_options`)
-/// and which area's Enable or Disable is being planned.
+/// and which card is being proposed.
 @MainActor
 @Observable
 final class SettingsModel {
     let options = OpResource<OptionsList>("capabilities_options")
-    /// The id of the area whose `app_area_plan` is being read.
+    /// The area or account with a proposal in flight.
     var planning: String?
 
     /// The capability row named `name`, once the rows are read.
-    func row(_ name: String) -> OptionsRow? {
-        options.value?.capabilities.first { $0.name == name }
+    func row(_ name: String, instance: String) -> OptionsRow? {
+        guard let list = options.value, list.instance == instance else { return nil }
+        return list.capabilities.first { $0.name == name }
     }
 }
 
-/// Settings: spaces, the account and the selected space's legacy screens.
-/// The capability pages keep their existing passkey write flow until they migrate to cards.
+/// The timeline's space switcher and settings for the selected space.
 struct SettingsSheet: View {
     @Environment(ConsoleAPI.self) private var api
     @Environment(ManifestStore.self) private var store
@@ -27,7 +27,8 @@ struct SettingsSheet: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
     @State private var model = SettingsModel()
-    @State private var request: WriteRequest?
+    @State private var waiting: SettingsWaiting?
+    @State private var proposal: Task<Void, Never>?
     @State private var path = NavigationPath()
     @State private var selectingSpace: String?
     @State private var name: String?
@@ -68,14 +69,18 @@ struct SettingsSheet: View {
             }
         }
         .toasts(toasts)
-        .confirmSheet($request)
+        .onDisappear { proposal?.cancel() }
         .confirmationDialog("Sign out of pigeon?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign out", role: .destructive) { Task { await session.userSignOut() } }
             Button("Cancel", role: .cancel) {}
         }
         .task(id: store.manifest?.instance.id) { await loadOptions() }
         .task { await loadAccount() }
-        .task(id: store.instances) { await store.loadOthers(api) }
+        .task(id: store.instances) { await loadWaiting() }
+        .task(id: store.instances) { await store.loadOthers(api) } // Access may need the home manifest.
+        .onChange(of: store.selected?.id) { _, id in
+            if shell.timelineSpace != nil { shell.timelineSpace = id }
+        }
     }
 
     private func loadOptions() async {
@@ -103,6 +108,10 @@ struct SettingsSheet: View {
             account
         }
         .listStyle(.insetGrouped)
+        .refreshable {
+            await store.load(api)
+            await loadWaiting()
+        }
     }
 
     @ViewBuilder
@@ -120,6 +129,10 @@ struct SettingsSheet: View {
             }
             .padding(.vertical, 2)
         }
+        SettingsCloudflareAccount(instance: manifest.instance, busy: model.planning != nil) {
+            relink(manifest.instance)
+        }
+        .id(manifest.instance.id)
         Section {
             NavigationLink {
                 SettingsAccessPage(manifest: manifest)
@@ -138,11 +151,11 @@ struct SettingsSheet: View {
             } label: {
                 Label("Overview", systemImage: "square.grid.2x2")
             }
-            ForEach(areas.filter { !$0.isOff }) { area in
+            ForEach(areas) { area in
                 areaLink(area, manifest: manifest)
             }
         }
-        let views = TimelineNavigation.navigable(manifest.areas).filter { $0.id != "access" }
+        let views = manifest.areas.filter { SettingsAreas.retainedViews.contains($0.id) }
         if !views.isEmpty {
             Section("Views") {
                 ForEach(views) { area in
@@ -159,7 +172,10 @@ struct SettingsSheet: View {
             Button { shell.timelineSpace = nil } label: {
                 HStack(spacing: 10) {
                     AllSpacesMark(size: 30)
-                    spaceLabel("All spaces", detail: "One timeline across every space", current: shell.timelineSpace == nil)
+                    let count = store.instances.count
+                    spaceLabel("All spaces", detail: "\(count) \(count == 1 ? "space" : "spaces"), one timeline",
+                               current: shell.timelineSpace == nil)
+                    waitingBadge(waiting?.total(for: store.instances))
                 }
             }
             .buttonStyle(.plain)
@@ -170,17 +186,37 @@ struct SettingsSheet: View {
                 } label: {
                     HStack(spacing: 10) {
                         InstanceInitial(text: instance.initial, size: 30)
-                        spaceLabel(instance.title, detail: instance.host, current: shell.timelineSpace == instance.id)
+                        spaceLabel(instance.title, detail: recordLine(instance), current: shell.timelineSpace == instance.id)
                         if selectingSpace == instance.id {
                             ProgressView()
-                        } else if let count = store.manifests[instance.id]?.inbox?.count, count > 0 {
-                            StatusPill("\(count) waiting", tone: .accent)
+                        } else {
+                            waitingBadge(waiting?.count(for: instance.id))
                         }
                     }
                 }
                 .buttonStyle(.plain)
                 .disabled(selectingSpace != nil)
             }
+        }
+        .disabled(model.planning != nil)
+    }
+
+    private func recordLine(_ instance: InstanceSummary) -> String {
+        [instance.host ?? instance.id, instance.isHome ? "Home" : "Linked"].joined(separator: " · ")
+    }
+
+    @ViewBuilder private func waitingBadge(_ count: Int?) -> some View {
+        if let count, count > 0 { StatusPill("\(count) waiting", tone: .accent) }
+    }
+
+    private func loadWaiting() async {
+        guard !store.instances.isEmpty else { return }
+        do {
+            let result = try await SettingsWaiting.load(api)
+            try Task.checkCancellation()
+            waiting = result
+        } catch {
+            if !Task.isCancelled { waiting = nil }
         }
     }
 
@@ -288,44 +324,49 @@ struct SettingsSheet: View {
         }
     }
 
-    /// Plans area `area` on or off (`app_area_plan`), then opens the confirm sheet for the one
-    /// `instance-put` it answers.
     private func switchArea(_ area: CapabilityArea, on: Bool) {
-        guard let instance = store.manifest?.instance, model.planning == nil else { return }
-        model.planning = area.id
-        Task {
-            defer { model.planning = nil }
+        guard let instance = store.manifest?.instance else { return }
+        let verb = on ? "Enable" : "Disable"
+        propose(key: area.id) {
+            let plan = try await api.op("app_area_plan", args: [
+                "instance": .string(instance.id), "area": .string(area.id), "on": .bool(on),
+            ])
+            let write = try SettingsAreaChange.write(plan: plan, instance: instance.id)
+            return try await api.proposeOrOpenCard(
+                space: instance.id, writes: [write], title: "\(verb) \(area.title) on \(instance.title)",
+                kind: "record", why: on
+                    ? "Turns on parts of this area in one record change."
+                    : "Turns off this area's parts in one record change. Nothing in the account is deleted.",
+                from: "Settings › \(area.title)")
+        }
+    }
+
+    private func relink(_ instance: ConsoleManifest.Instance) {
+        propose(key: "account") {
+            try await api.proposeOrOpenCard(
+                space: instance.id, writes: [CardWrite(action: "linked-relink", target: .string(instance.id))],
+                title: "Relink Cloudflare for \(instance.title)", kind: "link",
+                why: "Cloudflare's new grant is checked before it replaces the current link.",
+                from: "Settings › Cloudflare account")
+        }
+    }
+
+    /// Leaves Settings with the proposed or matching card open for review, never applied.
+    private func propose(key: String, _ make: @escaping @MainActor () async throws -> CardView) {
+        guard model.planning == nil, selectingSpace == nil else { return }
+        model.planning = key
+        proposal = Task { @MainActor in
+            defer { model.planning = nil; proposal = nil }
             do {
-                let args: JSON = [
-                    "instance": .string(instance.id), "area": .string(area.id), "on": .bool(on),
-                ]
-                let plan = try await api.op("app_area_plan", args: args, as: AreaPlan.self)
-                let verb = on ? "Enable" : "Disable"
-                let parts = area.parts.filter { $0.on != on }.map(\.title)
-                var facts = [
-                    Fact("Space", instance.id, mono: true),
-                    Fact(on ? "Turns on" : "Turns off", parts.isEmpty ? "—" : parts.joined(separator: ", ")),
-                ]
-                if let version = plan.version {
-                    facts.append(Fact("Record", "v\(version) → v\(version + 1)", mono: true))
-                }
-                request = WriteRequest(
-                    title: "\(verb) \(area.title) on \(instance.title)",
-                    subtitle: on
-                        ? "One change to the space's record turns on every part listed."
-                        : "One change to the space's record turns off every part listed. Their settings are removed from the record.",
-                    facts: facts,
-                    lines: plan.lines,
-                    action: "instance-put",
-                    target: .string(plan.instance.isEmpty ? instance.id : plan.instance),
-                    change: plan.putChange,
-                    destructive: !on,
-                    confirmLabel: "\(verb) with passkey",
-                    onDone: { _ in Task { await reloadAfterWrite() } })
+                let card = try await make()
+                try Task.checkCancellation()
+                shell.openCard(id: card.id) // Also clears shell.sheet.
             } catch is CancellationError {
             } catch ConsoleError.signedOut {
             } catch {
-                toasts.show("Couldn't plan \(area.title): \(error.localizedDescription)", tone: .bad)
+                if !Task.isCancelled {
+                    toasts.show("Couldn't open a card: \(error.localizedDescription)", tone: .bad)
+                }
             }
         }
     }
@@ -333,6 +374,8 @@ struct SettingsSheet: View {
 
 /// The capability areas a space shows, and the console areas that go with each.
 enum SettingsAreas {
+    static let retainedViews: Set<String> = ["site", "storage", "source", "metrics", "sessions", "platform"]
+
     /// The space's areas: Platform on the home space only.
     static func visible(_ manifest: ConsoleManifest) -> [CapabilityArea] {
         manifest.capabilityAreas.filter { !$0.homeOnly || manifest.instance.home }
@@ -343,7 +386,7 @@ enum SettingsAreas {
         switch areaID {
         case "site": return ["site"]
         case "data": return ["storage", "email"]
-        case "code": return ["source", "ci"]
+        case "code": return ["source"]
         case "platform": return ["platform", "instances"]
         default: return []
         }
@@ -478,11 +521,11 @@ struct SettingsOverviewPage: View {
         } else {
             HStack(spacing: 8) {
                 if !area.isOn {
-                    Button("Enable") { onSwitch(area, true) }
+                    Button("Enable…") { onSwitch(area, true) }
                         .buttonStyle(RowButtonStyle(.primary))
                 }
                 if !area.isOff {
-                    Button("Disable") { onSwitch(area, false) }
+                    Button("Disable…") { onSwitch(area, false) }
                         .buttonStyle(RowButtonStyle(.danger))
                 }
                 Spacer(minLength: 8)
@@ -530,7 +573,7 @@ struct SettingsAreaPage: View {
                             onSwitch(area, false)
                         } label: {
                             HStack {
-                                Text("Disable \(area.title)")
+                                Text("Disable \(area.title)…")
                                 Spacer()
                                 if model.planning == area.id { ProgressView() }
                             }
@@ -567,7 +610,7 @@ struct SettingsAreaPage: View {
                 .foregroundStyle(Theme.muted)
             if area.switchable {
                 HStack(spacing: 8) {
-                    Button("Enable \(area.title)") { onSwitch(area, true) }
+                    Button("Enable \(area.title)…") { onSwitch(area, true) }
                         .buttonStyle(RowButtonStyle(.primary))
                     if model.planning == area.id { ProgressView() }
                 }
@@ -579,7 +622,7 @@ struct SettingsAreaPage: View {
 
     @ViewBuilder
     private func partRow(_ part: CapabilityArea.Part) -> some View {
-        let row = model.row(part.name)
+        let row = model.row(part.name, instance: instance.id)
         if part.on {
             if let row {
                 NavigationLink {
@@ -597,7 +640,7 @@ struct SettingsAreaPage: View {
                 ListRow(title: part.title) {
                     HStack(spacing: 8) {
                         StatusPill("Off", tone: .neutral)
-                        Text("Enable")
+                        Text("Enable…")
                             .font(Theme.Fonts.meta.weight(.semibold))
                             .foregroundStyle(Theme.accent)
                     }

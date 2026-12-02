@@ -1,10 +1,6 @@
 import SwiftUI
 
-/// A capability's Manage screen, drawn from `capability_options` alone: the header and facts,
-/// then Settings, Connections and credentials, Checks and the Danger zone, always in that
-/// order, in one scroll. Settings edit a draft of the record; while it differs, the diff bar
-/// takes the tab bar's place, and Review sends it as one `instance-put` through the confirm
-/// sheet. Credentials and checks send the drawer's resolved writes as they are.
+/// The approved capability settings and the actions that propose changes.
 struct OptionsDetailScreen: View {
     /// The row's title, until the drawer answers.
     let title: String
@@ -12,26 +8,26 @@ struct OptionsDetailScreen: View {
     var onWrite: () -> Void = {}
     @State private var model: OptionsModel
     @Environment(ConsoleAPI.self) private var api
-    @Environment(ToastCenter.self) private var toasts
-    @Environment(ShellState.self) private var shell
-    @Environment(ManifestStore.self) private var store
+    var proposal = CardProposalFlow()
+    private let enabling: Bool
     @State private var request: WriteRequest?
-    @State private var credential: CredentialRef?
+    @State private var form: RecordOptionForm.Scope?
+    @State private var group: OptionsSave?
     @State private var item: ItemRef?
     @State private var adding: ItemRef?
-    @State private var preparing = false
 
     init(instance: String, row: OptionsRow, enabling: Bool = false, onWrite: @escaping () -> Void = {}) {
         title = row.title
         self.onWrite = onWrite
-        _model = State(initialValue: OptionsModel(instance: instance, capability: row.name, enabling: enabling))
+        self.enabling = enabling
+        _model = State(initialValue: OptionsModel(instance: instance, capability: row.name))
     }
 
     var body: some View {
         List {
             if let drawer = model.drawer {
                 header(drawer)
-                if !(drawer.settings.isEmpty && !drawer.saveGroups.isEmpty) {
+                if enabling || !(drawer.settings.isEmpty && !drawer.saveGroups.isEmpty) {
                     settings(drawer)
                 }
                 saves(drawer)
@@ -48,26 +44,13 @@ struct OptionsDetailScreen: View {
         .navigationTitle(model.drawer?.title ?? title)
         .navigationBarTitleDisplayMode(.inline)
         .task { await model.load(api) }
-        .refreshable { await model.load(api, keepDraft: true) }
+        .refreshable { await model.load(api) }
         .task(id: running) { await follow() }
-        .safeAreaInset(edge: .bottom) {
-            if model.pending {
-                DiffBar(
-                    lines: RecordDiff.lines(model.base, model.changes),
-                    count: model.changes.count,
-                    problems: Array(model.problems.values).sorted(),
-                    onDiscard: { model.discard() },
-                    onReview: { request = model.saveRequest { written() } })
-            }
-        }
-        .onChange(of: model.pending) { _, pending in shell.barHidden = pending }
-        .onDisappear { shell.barHidden = false }
         .confirmSheet($request)
-        .sheet(item: $credential) { c in
-            CredentialSheet(credential: c.credential, write: c.write, instance: model.instance) {
-                credentialWritten()
-            }
+        .sheet(item: $form) { scope in
+            if let d = model.drawer { RecordOptionForm(model: model, drawer: d, scope: scope) }
         }
+        .sheet(item: $group) { SaveGroupForm(group: $0, instance: model.instance) }
         .sheet(item: $item) { ItemScreen(ref: $0, model: model) }
         .sheet(item: $adding) { ItemEditSheet(ref: $0, model: model) }
     }
@@ -86,9 +69,6 @@ struct OptionsDetailScreen: View {
                     StatusPill(d.on ? "On" : "Off", tone: d.on ? .ok : .neutral)
                     if let a = d.attention { StatusPill(a.text, tone: a.pillTone) }
                     if d.readOnly { StatusPill("Read-only", tone: .neutral) }
-                    if model.pending {
-                        StatusPill(model.changes.count == 1 ? "1 unsaved change" : "\(model.changes.count) unsaved changes", tone: .accent)
-                    }
                 }
                 if model.stale {
                     Text("The record has changed since this was read. Pull to read it again.")
@@ -105,57 +85,38 @@ struct OptionsDetailScreen: View {
 
     @ViewBuilder
     private func settings(_ d: OptionsDrawer) -> some View {
-        let shown = d.settings.filter { model.shown($0) }
-        Section {
+        let shown = d.settings.filter { OptionsEdit.shown($0, field: d.field, in: model.base) }
+        Section("Settings") {
             if shown.isEmpty {
                 MutedNoteRow(d.declared ? "Nothing to set here." : "Nothing to set. It is on or off.")
             }
             ForEach(shown) { s in
-                let binding = Binding<JSON>(
-                    get: { model.value(s.recordPath) },
-                    set: { model.set(s.recordPath, $0.present) })
-                if s.kind == "modes" {
-                    ModesField(
-                        setting: s, selected: model.mode(s), disabled: !model.editable,
-                        problem: model.problems[s.recordPath],
-                        onChoose: { model.choose($0, for: s) })
-                } else if s.kind == "rows" {
-                    RowsField(
-                        setting: s, value: binding,
-                        approved: OptionsEdit.value(model.base, s.recordPath),
-                        disabled: !model.editable)
-                } else {
-                    SettingField(
-                        setting: s, value: binding, disabled: !model.editable,
-                        problem: model.problems[s.recordPath],
-                        changed: model.value(s.recordPath) != OptionsEdit.value(model.base, s.recordPath),
-                        onChoose: { model.choiceChanges[s.recordPath] = $0?.change })
-                }
-                ForEach(model.serverProblems(s), id: \.self) { p in
-                    Text(p).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
+                OptionValueRow(setting: s, value: s.value)
+                if d.on, model.editable, s.unavailable == nil, OptionsEdit.knownKinds.contains(s.kind) {
+                    Button("Change \(s.label)…") { form = .setting(s) }
                 }
             }
-        } header: {
-            Text("Settings")
-        } footer: {
-            if !shown.isEmpty, model.editable {
-                Text("Writes \(d.field). Changes wait in the record diff until you review them.")
+            ForEach(d.problems.indices, id: \.self) { i in
+                Text(d.problems[i].message).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
+            }
+            if !d.on, enabling, model.editable, d.onKind != "non_empty" || !d.settings.isEmpty {
+                Button("Enable \(d.title)…") { form = .enable }
             }
         }
     }
 
-    // MARK: Saves
-
-    /// Settings kept outside the record: each group its own section with its own Save with
-    /// passkey, sending only what changed. Never part of the record diff.
     @ViewBuilder
     private func saves(_ d: OptionsDrawer) -> some View {
         ForEach(d.saveGroups) { g in
-            SaveGroupSection(
-                group: g, instance: model.instance,
-                onRequest: { request = $0 },
-                onDone: { credentialWritten() })
-                .id(g)
+            Section {
+                ForEach(g.settings) { s in OptionValueRow(setting: s, value: s.value) }
+                if let why = g.unavailable { MutedNoteRow(why) }
+                if !d.readOnly, g.save != nil { Button("Change \(g.label)…") { group = g } }
+            } header: {
+                Text(g.label)
+            } footer: {
+                if !g.hint.isEmpty { Text(g.hint) }
+            }
         }
     }
 
@@ -164,7 +125,7 @@ struct OptionsDetailScreen: View {
     @ViewBuilder
     private func connections(_ d: OptionsDrawer) -> some View {
         let shown = d.connections.filter {
-            if case .credential(let c) = $0 { return model.shows(c) }
+            if case .credential(let c) = $0 { return c.shown }
             if case .unknown = $0 { return false }
             return true
         }
@@ -173,12 +134,7 @@ struct OptionsDetailScreen: View {
             ForEach(shown) { c in
                 switch c {
                 case .credential(let cred):
-                    CredentialRow(
-                        credential: cred, disabled: d.readOnly,
-                        onSet: { credential = CredentialRef(credential: cred, write: $0) },
-                        onVerify: { await read($0) },
-                        onOffer: model.offerAction,
-                        staged: { model.staged($0) })
+                    OptionsCredentialRow(credential: cred, model: model, onVerify: { await read($0) })
                 case .collection(let col):
                     collection(col)
                 case .unknown:
@@ -188,7 +144,7 @@ struct OptionsDetailScreen: View {
         } header: {
             Text("Connections and credentials")
         } footer: {
-            if !shown.isEmpty { Text("Each credential is saved with its own passkey approval. Values are never shown back.") }
+            if !shown.isEmpty { Text("Credential values are entered only on the card and are never shown back.") }
         }
     }
 
@@ -233,13 +189,9 @@ struct OptionsDetailScreen: View {
             if list.isEmpty { MutedNoteRow("None.") }
             ForEach(list) { c in
                 CheckRow(
-                    check: c, disabled: d.readOnly,
+                    check: c, disabled: d.readOnly || proposal.working,
                     onRead: { await read($0) },
-                    onWrite: { w in
-                        request = WriteRequest(w, facts: [Fact("Instance", model.instance, mono: true)]) { _ in
-                            Task { await model.load(api, keepDraft: true) }
-                        }
-                    })
+                    onWrite: checkWrite)
             }
         }
     }
@@ -251,14 +203,14 @@ struct OptionsDetailScreen: View {
         Section {
             if d.on, d.danger.canDisable, model.editable {
                 Button(role: .destructive) {
-                    disable()
+                    proposal.submit { try await model.disable(api) }
                 } label: {
                     HStack {
                         Text("Disable \(d.title)…")
-                        if preparing { Spacer(); ProgressView() }
+                        if proposal.working { Spacer(); ProgressView() }
                     }
                 }
-                .disabled(preparing)
+                .disabled(proposal.working)
             } else {
                 MutedNoteRow(d.on ? "This capability cannot be disabled here." : "Off on this instance.")
             }
@@ -288,7 +240,7 @@ struct OptionsDetailScreen: View {
         while running {
             try? await Task.sleep(for: .seconds(5))
             if Task.isCancelled { return }
-            await model.load(api, keepDraft: true)
+            await model.load(api)
         }
     }
 
@@ -297,42 +249,25 @@ struct OptionsDetailScreen: View {
     private func read(_ r: OptionsRead) async -> String? {
         do {
             let answer = try await api.op(r.op, args: r.args)
-            await model.load(api, keepDraft: true)
+            await model.load(api)
             return OptionsEdit.summary(answer)
         } catch {
             return error.localizedDescription
         }
     }
 
-    private func disable() {
-        preparing = true
-        Task {
-            defer { preparing = false }
-            do {
-                if let r = try await model.disableRequest(api, onDone: { written() }) {
-                    request = r
-                } else {
-                    toasts.show("Nothing changes.", tone: .info)
-                }
-            } catch {
-                toasts.show(error.localizedDescription, tone: .bad)
+    private func checkWrite(_ w: OptionsWrite) {
+        switch w.action {
+        case "digitalocean-droplet-start", "digitalocean-droplet-cancel":
+            // These one-click check controls are not accepted by the card API.
+            request = WriteRequest(title: w.title, facts: [Fact("Instance", model.instance, mono: true)],
+                                   action: w.action, target: w.target, change: w.change, destructive: w.destructive,
+                                   onDone: { _ in Task { await model.load(api); onWrite() } })
+        default:
+            proposal.submit {
+                CardProposal(space: model.instance, title: w.title,
+                             writes: [CardWrite(action: w.action, target: w.target, change: w.change)])
             }
-        }
-    }
-
-    /// After Review or Disable: the record moved on, so the draft starts again.
-    private func written() {
-        Task {
-            await model.load(api)
-            await store.refresh(api)
-            onWrite()
-        }
-    }
-
-    private func credentialWritten() {
-        Task {
-            await model.load(api, keepDraft: true)
-            onWrite()
         }
     }
 }

@@ -16,7 +16,7 @@ struct OverviewScreen: View {
     @Environment(ManifestStore.self) private var store
     @Environment(\.openArea) private var openArea
     @State private var state: Loadable<OverviewData> = .loading
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
     @State private var editing: RecordEdit?
 
     private var instance: ConsoleManifest.Instance { context.instance }
@@ -63,11 +63,8 @@ struct OverviewScreen: View {
         .listStyle(.insetGrouped)
         .refreshable { await load() }
         .task { await load() }
-        .confirmSheet($request)
         .sheet(item: $editing) { edit in
-            RecordEditSheet(record: edit.record) {
-                Task { await reloadAll() }
-            }
+            RecordEditSheet(record: edit.record)
         }
     }
 
@@ -92,11 +89,6 @@ struct OverviewScreen: View {
         } catch {
             return ["link": ["status": "unknown", "error": .string("Couldn’t read the link: \(error.localizedDescription)")]]
         }
-    }
-
-    private func reloadAll() async {
-        await load()
-        await store.refresh(api)
     }
 
     // MARK: Sections
@@ -167,7 +159,7 @@ struct OverviewScreen: View {
                     Text(error).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
                 }
                 if linked {
-                    Button("Unlink…") { unlink(l) }
+                    Button("Unlink…") { unlink() }
                         .buttonStyle(RowButtonStyle(.danger))
                 }
             } header: {
@@ -178,22 +170,12 @@ struct OverviewScreen: View {
         }
     }
 
-    private func unlink(_ l: JSON) {
-        var facts = [Fact("Instance", instance.id, mono: true)]
-        if let name = l["account_name"].string { facts.append(Fact("Account", name)) }
-        if let id = l["account_id"].string { facts.append(Fact("Account id", id, mono: true)) }
-        let what = "link: \(l["account_name"].string ?? "account") \(l["account_id"].string ?? "")"
-            .trimmingCharacters(in: .whitespaces)
-        request = WriteRequest(
-            title: "Unlink \(instance.title)",
-            subtitle: "This instance loses access until you link it again. The platform keeps grants on shared accounts or when exclusive use is uncertain. Cloudflare resources and sites stay available.",
-            facts: facts,
-            lines: [.remove(what)],
-            action: "linked-unlink",
-            target: .string(instance.id),
-            destructive: true,
-            confirmLabel: "Unlink with passkey",
-            onDone: { _ in Task { await reloadAll() } })
+    private func unlink() {
+        proposal.submit {
+            CardProposal(space: instance.id, title: "Unlink \(instance.title)", kind: "link",
+                         why: "This space loses access until it is linked again. Cloudflare resources and sites stay available.",
+                         writes: [CardWrite(action: "linked-unlink", target: .string(instance.id))])
+        }
     }
 }
 
@@ -203,20 +185,18 @@ struct RecordEdit: Identifiable {
     var id: String { record["id"].text ?? "record" }
 }
 
-/// The record's own fields (title, zones, repository, Worker) as a form, the diff as they are
-/// typed, then the passkey through `instance-put`. Capabilities and pins stay as they are.
+/// Proposes changes to the record’s own fields without changing capabilities or pins.
 struct RecordEditSheet: View {
     let record: JSON
-    let onDone: () -> Void
+    var proposal = CardProposalFlow()
     @State private var title: String
     @State private var zones: String
     @State private var repo: String
     @State private var worker: String
     @State private var override: Bool
 
-    init(record: JSON, onDone: @escaping () -> Void) {
+    init(record: JSON) {
         self.record = record
-        self.onDone = onDone
         _title = State(initialValue: record["title"].string ?? "")
         _zones = State(initialValue: record["zones"].items.compactMap(\.string).joined(separator: ", "))
         _repo = State(initialValue: Self.repoText(record["repo"]))
@@ -273,20 +253,10 @@ struct RecordEditSheet: View {
         return .object(o)
     }
 
-    private var request: WriteRequest {
-        let done = onDone
-        return WriteRequest(
-            title: "Save \(record["title"].string ?? record["id"].text ?? "the record")",
-            subtitle: "Saves the record a version on. Capabilities and pins stay as they are.",
-            facts: [Fact("Instance", record["id"].text ?? "—", mono: true)],
-            action: "instance-put",
-            target: .string(record["id"].text ?? ""),
-            confirmLabel: "Save with passkey",
-            onDone: { _ in done() })
-    }
-
     var body: some View {
-        ConfirmSheet(request, prepare: { try change() }) {
+        ReviewForm(title: "Change \(record["title"].string ?? "record")",
+                   subtitle: "Capabilities and pins stay as they are.",
+                   problem: proposal.failure, working: proposal.working, review: propose) {
             VStack(alignment: .leading, spacing: 12) {
                 field("Title", text: $title, mono: false, hint: nil)
                 field("Zones", text: $zones, mono: true, hint: "Comma-separated DNS zones this instance may serve hostnames in.")
@@ -294,29 +264,7 @@ struct RecordEditSheet: View {
                 field("Worker", text: $worker, mono: true, hint: "The one Worker that serves the instance’s sites; empty for the default.")
                 Toggle("The Worker’s name may differ from the default", isOn: $override)
                     .font(Theme.Fonts.meta)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Diff")
-                        .font(Theme.Fonts.caption).textCase(.uppercase)
-                        .foregroundStyle(Theme.muted)
-                    preview
-                }
             }
-        }
-    }
-
-    @ViewBuilder
-    private var preview: some View {
-        let result = Result { try next() }
-        switch result {
-        case .success(let to):
-            let list = RecordDiff.changes(record, to)
-            if list.isEmpty {
-                Text("No changes yet.").font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
-            } else {
-                DiffBlock(lines: RecordDiff.lines(record, list))
-            }
-        case .failure(let error):
-            Text(error.localizedDescription).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
         }
     }
 
@@ -334,9 +282,13 @@ struct RecordEditSheet: View {
         }
     }
 
-    private func change() throws -> JSON {
-        let to = try next()
-        if RecordDiff.changes(record, to).isEmpty { throw InputError("Nothing changes.") }
-        return RecordDiff.putChange(to)
+    private func propose() {
+        proposal.submit(inline: true) {
+            guard let id = record["id"].string else { throw InputError("The record has no space id.") }
+            let to = try next()
+            guard !RecordDiff.changes(record, to).isEmpty else { throw InputError("Nothing changes.") }
+            return CardProposal(space: id, title: "Change record details on \(id)", kind: "record",
+                                writes: [CardWrite(action: "instance-put", target: .string(id), change: RecordDiff.putChange(to))])
+        }
     }
 }

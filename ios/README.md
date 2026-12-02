@@ -1,23 +1,13 @@
 # Pigeon for iOS
 
-A SwiftUI app for platform.pigeon.dev, being rebuilt from the approved iPhone mock-up
-(docs/plans/ios-app-redesign.md). It signs in the way any MCP client does (OAuth with PKCE, the
-passkey step on the platform's own page). It reads through the console's `/app/op` and writes
-through `/console/write/<action>/{begin,finish}` with its OAuth bearer (`ConsoleAPI`), each write
-approved with the person's passkey in one confirm sheet. The first tab is the timeline
-(docs/plans/console-timeline.md, `Screens/TimelineScreen.swift`, from `timeline_list` and
-`timeline_summary`): Needs you, the cost summary, the group pills and every row, on All spaces by
-default. The other tabs are the areas of the selected space's `console_manifest` (Inbox, Jobs,
-CI, Sessions › Live, Cost and Site › Deployments were retired: the timeline replaced them): up
-to three in the app's own tab bar and the rest in More, with a layout the person edits per space
-(More › Edit). The switcher pinned at the leading edge of the bar opens one sheet for the space
-and the account; Settings (`Screens/SettingsSheet.swift`) is one sheet per space with Access and
-the capability areas of `console_manifest`'s `capability_areas`. "Space" is the display word for
-an instance; code names keep "instance". Capabilities is drawn from `capabilities_options`, and
-each capability's Manage screen from `capability_options` (`Screens/Options/`), with no capability
-names in the drawing code. Areas not yet ported show a placeholder that links to the same page on
-the web console. Colours are the console's tokens (`Assets.xcassets/Theme`, from `shell.css`,
-through `Theme`).
+Pigeon for iOS opens on Timeline. The floating bar opens Timeline, Activity, Search or Settings.
+Timeline shows pinned work and a filterable history. Activity has its own range and shows which
+sources did not answer. Settings lists the spaces and their areas from `console_manifest`.
+
+The app signs in with OAuth and PKCE. Reads go through `/app/op`. A card can be checked without
+applying it. To approve, review the changes and digest, then use a passkey. A secret is entered
+again for approval; the app doesn't store it. Timeline's one-click actions keep their own passkey
+confirmation. See [the iOS timeline plan](../docs/plans/ios-timeline-app.md).
 
 ## Not built on Linux
 
@@ -26,7 +16,7 @@ compiles Swift. Use the macOS `ios-check` job for an unsigned build and the simu
 
 ## Tests
 
-`PigeonTests` covers the tab layout (`TabLayout`, `TabLayoutStore`) and the capability options: the
+`PigeonTests` covers capability options: the
 answers of `capability_options` and `capabilities_options` decoded from the console's recorded
 fixtures (read from `src/capabilities/src/console/web/fixtures/`, so they cannot drift), and the
 record edits the Manage screen makes (`OptionsEdit`), and the timeline's reads (`TimelineTests`:

@@ -1,20 +1,6 @@
 import SwiftUI
 
-/// The small part of an embedded card needed by Home before the full card screen is opened.
-/// Older timeline fixtures label even card rows `approval` and put their state inside `card`.
-struct TimelinePinnedCard: Decodable {
-    let state: String?
-    let mayApprove: Bool?
-    let expiresMs: Double?
-
-    private enum CodingKeys: String, CodingKey {
-        case state
-        case mayApprove = "may_approve"
-        case expiresMs = "expires_ms"
-    }
-}
-
-/// A pinned item, classified without depending on the card screen's model.
+/// A pending or running item at the top of Timeline.
 struct TimelinePinnedItem: Identifiable {
     let row: TimelineRow
     let cardID: String?
@@ -31,16 +17,17 @@ struct TimelinePinnedItem: Identifiable {
         return TimelineFormat.state(state)
     }
 
-    init?(row: TimelineRow, card: TimelinePinnedCard?, now: Double) {
+    init?(row: TimelineRow, now: Double) {
+        let card = row.card
         self.row = row
         guard row.endedMs == nil else { return nil }
         let sourceID = row.links["card"] ?? row.approvalID ?? row.id.split(separator: ":", maxSplits: 1).last.map(String.init)
         let isCard = row.kind == "card" || row.links["card"] != nil
             || (row.kind == "approval" && (card != nil || sourceID?.hasPrefix("crd_") == true))
-        cardID = isCard ? sourceID : nil
+        cardID = isCard ? (card?.id ?? sourceID) : nil
         let state = isCard ? (card?.state ?? row.state) : row.state
         self.state = state
-        canApprove = isCard && state == "ready" && card?.mayApprove != false
+        canApprove = isCard && state == "ready" && card?.mayApprove == true
         let expires = card?.expiresMs ?? row.facts.first(where: { $0.label == "Expires" }).flatMap { Double($0.value) }
         if let expires, expires <= now { return nil }
 

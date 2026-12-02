@@ -38,8 +38,6 @@ struct WriteRequest: Identifiable {
     var destructive = false
     /// The button's text; "Approve with passkey" when nil.
     var confirmLabel: String?
-    /// The change is a typed secret `{value}`: begin gets only its digest (`ConsoleAPI.write`).
-    var secret = false
     /// Called with the finished write, before the sheet closes (or shows a reveal).
     var onDone: @MainActor (WriteResult) -> Void = { _ in }
 }
@@ -51,12 +49,12 @@ struct InputError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// The one sheet for every write (decision: one confirm sheet). It names the target and the
+/// Confirms a direct write (one-click actions). It names the target and the
 /// exact change, then runs begin → the passkey → finish through `ConsoleAPI.write`, showing the
 /// platform's own summary while the passkey sheet is up. A write that reveals something turns
 /// into the show-once content. On success it closes and shows the platform's message as a toast.
 ///
-/// `form` adds fields (a secret's value, an invite's name); `prepare` reads them when the
+/// `form` adds fields (for example, the revision to deploy); `prepare` reads them when the
 /// person confirms and answers the change to send, or throws an `InputError`.
 struct ConfirmSheet<Form: View>: View {
     let request: WriteRequest
@@ -178,8 +176,7 @@ struct ConfirmSheet<Form: View>: View {
             defer { working = false }
             do {
                 let result = try await api.write(
-                    action: request.action, target: request.target, change: change,
-                    secret: request.secret
+                    action: request.action, target: request.target, change: change
                 ) { s in
                     summary = s
                     status = "Waiting for your passkey…"

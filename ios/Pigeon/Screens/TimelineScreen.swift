@@ -72,7 +72,6 @@ enum TimelineFormat {
 /// One loaded run of timeline pages: the first page's Needs you, and every row so far.
 struct TimelinePage {
     let pinned: [TimelineRow]
-    let cardHints: [String: TimelinePinnedCard]
     var rows: [TimelineRow]
     var cursor: String?
     var unavailable: [TimelineUnavailable]
@@ -269,20 +268,14 @@ struct TimelineScreen: View {
             let data = try await history
             let list = try data.decode(TimelineList.self)
             let extra = try await pinnedOnly
-            let pinnedData = extra ?? data
             let pins = try extra?.decode(TimelineList.self) ?? list
-            let hints = pinnedData["pinned"].items.reduce(into: [String: TimelinePinnedCard]()) { hints, item in
-                if let id = item["id"].string, let hint = try? item["card"].decode(TimelinePinnedCard.self) {
-                    hints[id] = hint
-                }
-            }
             try Task.checkCancellation()
             guard key == self.key, revision == listRevision else { return }
             let unavailable = (list.unavailable + pins.unavailable).reduce(into: [TimelineUnavailable]()) {
                 if !$0.contains($1) { $0.append($1) }
             }
             page = .loaded(TimelinePage(
-                pinned: pins.pinned, cardHints: hints, rows: list.rows, cursor: list.cursor,
+                pinned: pins.pinned, rows: list.rows, cursor: list.cursor,
                 unavailable: unavailable, fromMs: from, toMs: now))
             loadedKey = key
         } catch is CancellationError {
@@ -366,7 +359,7 @@ struct TimelineScreen: View {
     private func pinned(_ p: TimelinePage) -> some View {
         TimelineView(.periodic(from: .now, by: 15)) { clock in
             let now = clock.date.timeIntervalSince1970 * 1000
-            let items = p.pinned.compactMap { TimelinePinnedItem(row: $0, card: p.cardHints[$0.id], now: now) }
+            let items = p.pinned.compactMap { TimelinePinnedItem(row: $0, now: now) }
             let waiting = items.filter { !$0.isRunning }
             let running = items.filter(\.isRunning)
             let layout = typeSize.isAccessibilitySize
@@ -573,7 +566,7 @@ struct TimelineScreen: View {
         guard request == nil, let p = page.value else { return }
         guard let id = NotificationRoute.shared.takeApproval() else { return }
         for row in p.pinned {
-            guard let item = TimelinePinnedItem(row: row, card: p.cardHints[row.id], now: nowMs()) else { continue }
+            guard let item = TimelinePinnedItem(row: row, now: nowMs()) else { continue }
             if item.cardID == id {
                 shell.openCard(id: id)
                 return

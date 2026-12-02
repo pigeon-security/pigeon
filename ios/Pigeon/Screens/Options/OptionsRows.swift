@@ -1,9 +1,5 @@
 import SwiftUI
 
-// The row primitives of the options screens: the list's `OptionsRowView`, `CredentialRow`,
-// `CheckRow` and the floating `DiffBar`. Each draws what the drawer answered and hands its
-// resolved writes to the confirm sheet unchanged.
-
 extension OptionsAttention {
     var pillTone: Tone { tone == "danger" ? .bad : .warn }
 }
@@ -38,10 +34,6 @@ struct CredentialRow: View {
     var disabled = false
     let onSet: (OptionsWrite) -> Void
     let onVerify: (OptionsRead) async -> String?
-    /// Stages an offer's writes into the record diff; nil draws no offers.
-    var onOffer: ((OptionsOffer) -> Void)?
-    /// Whether an offer's writes are in the draft already.
-    var staged: (OptionsOffer) -> Bool = { _ in false }
     @State private var verifying = false
     @State private var result: String?
 
@@ -77,21 +69,8 @@ struct CredentialRow: View {
                     .disabled(verifying)
                 }
                 if let set = credential.set, credential.held == nil, !disabled {
-                    Button(credential.state == "missing" ? "Set" : "Replace") { onSet(set) }
+                    Button(CardWrite.isSecret(set.action) ? (credential.state == "missing" ? "Set…" : "Replace…") : "Register…") { onSet(set) }
                         .buttonStyle(RowButtonStyle(credential.state == "missing" ? .primary : .quiet))
-                }
-                if let onOffer, !disabled {
-                    ForEach(credential.offers ?? []) { offer in
-                        Button(staged(offer) ? "\(offer.label) ✓" : offer.label) { onOffer(offer) }
-                            .buttonStyle(RowButtonStyle(.quiet))
-                            .disabled(staged(offer))
-                    }
-                }
-            }
-            if onOffer != nil, !disabled {
-                ForEach((credential.offers ?? []).filter { !$0.hint.isEmpty }) { offer in
-                    Text(offer.hint).font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -215,42 +194,38 @@ struct CheckRow: View {
     }
 }
 
-/// The pending record diff, floating where the tab bar is: the lines, Discard and Review.
-struct DiffBar: View {
-    let lines: [DiffLine]
-    let count: Int
-    /// What is wrong with the draft; Review waits until it is fixed.
-    let problems: [String]
-    let onDiscard: () -> Void
-    let onReview: () -> Void
+
+/// The approved value; the editor is presented separately.
+struct OptionValueRow: View {
+    let setting: OptionsSetting
+    let value: JSON
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Record diff").font(Theme.Fonts.body.weight(.semibold)).foregroundStyle(Theme.ink)
-                StatusPill(count == 1 ? "1 change" : "\(count) changes", tone: .accent)
-                Spacer()
-            }
-            // The bar stays short; the confirm sheet shows every line.
-            DiffBlock(lines: lines.count > 7
-                ? Array(lines.prefix(6)) + [.note("+ \(lines.count - 6) more lines in Review")]
-                : lines)
-            if let first = problems.first {
-                Text(first).font(Theme.Fonts.meta).foregroundStyle(Theme.bad)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 10) {
-                Button("Discard", action: onDiscard)
-                    .buttonStyle(SheetButtonStyle(.quiet))
-                Button("Review", action: onReview)
-                    .buttonStyle(SheetButtonStyle(.primary))
-                    .disabled(!problems.isEmpty)
-            }
+        KeyValueRow(setting.label, display, mono: setting.mono)
+        if let why = setting.unavailable { MutedNoteRow(why) }
+    }
+
+    private var display: String {
+        if let choice = setting.choices.first(where: { $0.matches(value) || $0.value == value.text }) {
+            return choice.label
         }
-        .padding(14)
-        .glass(in: RoundedRectangle(cornerRadius: 24))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 6)
+        if setting.kind == "toggle" { return OptionsSaves.isOn(value) ? "On" : "Off" }
+        if RecordDiff.isNone(value) { return "—" }
+        return value.text ?? value.compactText
+    }
+}
+
+/// Verifies the saved credential or opens the card that will change it.
+struct OptionsCredentialRow: View {
+    let credential: OptionsCredential
+    let model: OptionsModel
+    let onVerify: (OptionsRead) async -> String?
+    var proposal = CardProposalFlow()
+
+    var body: some View {
+        CredentialRow(credential: credential, disabled: model.drawer?.readOnly != false || proposal.working,
+                      onSet: { w in proposal.submit { try model.credential(credential, write: w) } },
+                      onVerify: onVerify)
     }
 }
 

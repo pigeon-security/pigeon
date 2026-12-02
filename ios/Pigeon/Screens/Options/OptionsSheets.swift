@@ -1,72 +1,5 @@
 import SwiftUI
 
-// The sheets of the options screens. Every write is the app's one `ConfirmSheet`: a credential's
-// set (its typed value only as a digest at begin and the value at finish), a check's Start and
-// Cancel, Review and Disable. A collection's item opens `ItemScreen`, presented as approvals
-// are (medium and large detents, drag indicator); its edits join the record diff.
-
-/// Set or replace a credential: a secure field (two for a pair), then the passkey. The value
-/// goes only to the credential's `set` write and is never shown again.
-struct CredentialSheet: View {
-    let credential: OptionsCredential
-    let write: OptionsWrite
-    let instance: String
-    let onDone: () -> Void
-    @State private var first = ""
-    @State private var second = ""
-
-    private var request: WriteRequest {
-        let done = onDone
-        var r = WriteRequest(
-            write,
-            subtitle: "Saved to the instance’s Secrets Store and never shown again. The record does not change.",
-            facts: [
-                Fact("Instance", instance, mono: true),
-                Fact("Credential", credential.label),
-                Fact("Scope", credential.scope),
-            ],
-            confirmLabel: "Save with passkey",
-            onDone: { _ in done() })
-        r.change = .null
-        r.secret = true
-        return r
-    }
-
-    var body: some View {
-        ConfirmSheet(request, prepare: {
-            try OptionsEdit.credentialValue(credential.input, first: first, second: second)
-        }) {
-            VStack(alignment: .leading, spacing: 10) {
-                secure(credential.input.isPair ? (credential.input.first ?? "Key") : credential.label, $first)
-                if credential.input.isPair {
-                    secure(credential.input.second ?? "Secret", $second)
-                }
-                Text("A secure field: no autofill and no reveal. The platform keeps only what you save here.")
-                    .font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private func secure(_ label: String, _ text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(Theme.Fonts.meta.weight(.semibold)).foregroundStyle(Theme.ink)
-            SecureField(label, text: text)
-                .font(Theme.Fonts.idBody)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .textFieldStyle(.roundedBorder)
-        }
-    }
-}
-
-/// A credential to set, with the write that sets it.
-struct CredentialRef: Identifiable {
-    let credential: OptionsCredential
-    let write: OptionsWrite
-    var id: String { credential.id + "|" + write.action + "|" + write.target.compactText }
-}
-
 /// What a collection's item sheet edits: an item by its key, or a new one.
 struct ItemRef: Identifiable, Hashable {
     let collection: OptionsCollection
@@ -76,19 +9,17 @@ struct ItemRef: Identifiable, Hashable {
 }
 
 /// A collection's item (a bucket connection): its facts, Edit, its credentials and Remove,
-/// presented as approvals are. Edit and Remove join the record diff, shown here too.
+/// presented as a sheet. Edits and removal each open their own card.
 struct ItemScreen: View {
     let ref: ItemRef
     let model: OptionsModel
     @Environment(ConsoleAPI.self) private var api
     @Environment(\.dismiss) private var dismiss
     @State private var editing: ItemRef?
-    @State private var credential: CredentialRef?
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     private var item: OptionsItem? {
-        ref.collection.items.first { $0.key == ref.key }
-            ?? currentCollection?.items.first { $0.key == ref.key }
+        currentCollection?.items.first { $0.key == ref.key }
     }
 
     /// The collection as the drawer answers it now (after a reload).
@@ -118,45 +49,30 @@ struct ItemScreen: View {
                     HStack {
                         Text("Source")
                         Spacer()
-                        if model.editable {
-                            Button("Edit") { editing = ref }.textCase(nil)
+                        if model.editable, item != nil {
+                            Button("Change…") {
+                                if let currentCollection { editing = ItemRef(collection: currentCollection, key: ref.key) }
+                            }.textCase(nil)
                         }
                     }
-                } footer: {
-                    Text("Edit adds the change to the record diff.")
                 }
-                let creds = (currentCollection?.items.first { $0.key == ref.key } ?? item)?.credentials ?? []
+                let creds = item?.credentials ?? []
                 if !creds.isEmpty {
                     Section("Credentials") {
                         ForEach(creds.filter(\.shown)) { c in
-                            CredentialRow(
-                                credential: c, disabled: !model.editable,
-                                onSet: { credential = CredentialRef(credential: c, write: $0) },
-                                onVerify: { await verify($0) },
-                                onOffer: model.offerAction,
-                                staged: { model.staged($0) })
+                            OptionsCredentialRow(credential: c, model: model, onVerify: verify)
                         }
                     }
                 }
-                if model.editable {
+                if model.editable, item != nil {
                     Section {
                         Button("Remove \(ref.collection.noun)…", role: .destructive) { remove() }
                     } footer: {
-                        Text("Removes it from the record (one diff, approved with your passkey). A saved key stays in the Secrets Store.")
+                        Text("A saved key stays in the Secrets Store.")
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .safeAreaInset(edge: .bottom) {
-                if model.pending {
-                    DiffBar(
-                        lines: RecordDiff.lines(model.base, model.changes),
-                        count: model.changes.count,
-                        problems: Array(model.problems.values).sorted(),
-                        onDiscard: { model.discard() },
-                        onReview: { request = model.saveRequest { reload() } })
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
@@ -164,43 +80,42 @@ struct ItemScreen: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .sheet(item: $editing) { ItemEditSheet(ref: $0, model: model) }
-        .sheet(item: $credential) { c in
-            CredentialSheet(credential: c.credential, write: c.write, instance: model.instance) { reload() }
-        }
-        .confirmSheet($request)
     }
 
     private func verify(_ read: OptionsRead) async -> String? {
         do {
             let answer = try await api.op(read.op, args: read.args)
-            reload()
+            await model.load(api)
             return OptionsEdit.summary(answer)
         } catch {
             return error.localizedDescription
         }
     }
 
-    private func reload() {
-        Task { await model.load(api, keepDraft: true) }
-    }
-
     private func remove() {
         guard let key = ref.key else { return }
-        let path = ref.collection.recordPath
-        model.set(path, OptionsEdit.settingItem(model.value(path), key: key, nil))
-        dismiss()
+        proposal.submit {
+            let record = model.base
+            let path = ref.collection.recordPath
+            let collection = OptionsEdit.value(record, path)
+            let next = OptionsEdit.setting(record, path, OptionsEdit.settingItem(collection, key: key, nil),
+                                           keep: model.drawer?.field ?? path)
+            return CardProposal(space: model.instance, title: "Remove \(key)", kind: "record",
+                                why: "A saved key stays in the Secrets Store.",
+                                writes: [try model.recordWrite(from: record, to: next)])
+        }
     }
 }
 
-/// Edit or Add a collection's item: its settings (and a name, to add), then Apply, which puts
-/// the change in the record diff.
+/// Edit an item or add one with a new name, then open a card for that record change.
 struct ItemEditSheet: View {
     let ref: ItemRef
     let model: OptionsModel
     @Environment(\.dismiss) private var dismiss
     @State private var values: JSON = .object([:])
     @State private var name = ""
-    @State private var failure: String?
+    @State private var record: JSON = .null
+    var proposal = CardProposalFlow()
 
     var body: some View {
         NavigationStack {
@@ -222,54 +137,149 @@ struct ItemEditSheet: View {
                             value: Binding(
                                 get: { OptionsEdit.value(values, s.recordPath) },
                                 set: { values = RecordDiff.setting(values, path: s.recordPath, $0.present) }),
-                            problem: failure == nil ? nil : OptionsEdit.problem(s, OptionsEdit.value(values, s.recordPath)))
+                            problem: proposal.failure == nil ? nil : OptionsEdit.problem(s, OptionsEdit.value(values, s.recordPath)))
                     }
                 } footer: {
-                    if let failure { Text(failure).foregroundStyle(Theme.bad) }
+                    if let failure = proposal.failure { Text(failure).foregroundStyle(Theme.bad) }
                 }
             }
+            .disabled(proposal.working)
             .navigationTitle(ref.key == nil ? "Add \(ref.collection.noun)" : "Edit source")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Apply") { apply() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(proposal.working) }
+                ToolbarItem(placement: .confirmationAction) { Button("Propose card") { propose() }.disabled(proposal.working) }
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(proposal.working)
         .onAppear(perform: start)
     }
 
     private func start() {
+        guard record.isNull else { return }
+        record = model.base
         let path = ref.collection.recordPath
         if let key = ref.key {
-            let now = OptionsEdit.itemValue(model.value(path), key: key)
+            let now = OptionsEdit.itemValue(OptionsEdit.value(record, path), key: key)
             values = now.object == nil ? .object([:]) : now
         }
     }
 
-    private func apply() {
-        let key = (ref.key ?? name).trimmingCharacters(in: .whitespacesAndNewlines)
-        let problems = OptionsEdit.problems(ref.collection.item, field: "", in: values)
-        if key.isEmpty {
-            failure = "Fill in a name."
-            return
+    private func propose() {
+        proposal.submit(inline: true) {
+            let key = (ref.key ?? name).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { throw InputError("Fill in a name.") }
+            if let first = OptionsEdit.problems(ref.collection.item, field: "", in: values).values.sorted().first {
+                throw InputError(first)
+            }
+            let path = ref.collection.recordPath
+            let collection = OptionsEdit.value(record, path)
+            if ref.key == nil, !OptionsEdit.itemValue(collection, key: key).isNull {
+                throw InputError("A \(ref.collection.noun) named \(key) exists.")
+            }
+            let base = collection.isNull ? JSON.object([:]) : collection
+            let item = (values.object ?? [:]).filter { !RecordDiff.isNone($0.value) && $0.value != "" }
+            let next = OptionsEdit.setting(record, path, OptionsEdit.settingItem(base, key: key, .object(item)),
+                                           keep: model.drawer?.field ?? path)
+            return CardProposal(space: model.instance, title: "\(ref.key == nil ? "Add" : "Change") \(key)",
+                                kind: "record", writes: [try model.recordWrite(from: record, to: next)])
         }
-        if let first = problems.values.sorted().first {
-            failure = first
-            return
+    }
+}
+
+/// Edits one setting, or collects the settings needed to enable a capability.
+struct RecordOptionForm: View {
+    enum Scope: Identifiable {
+        case enable
+        case setting(OptionsSetting)
+
+        var id: String {
+            switch self {
+            case .enable: return "enable"
+            case .setting(let s): return "setting:\(s.id)"
+            }
         }
-        let path = ref.collection.recordPath
-        let collection = model.value(path)
-        if ref.key == nil, !OptionsEdit.itemValue(collection, key: key).isNull {
-            failure = "A \(ref.collection.noun) named \(key) exists."
-            return
+    }
+
+    let model: OptionsModel
+    let drawer: OptionsDrawer
+    let scope: Scope
+    @State private var base: JSON
+    @State private var next: JSON
+    @State private var choices: [String: OptionsChoice] = [:]
+    var proposal = CardProposalFlow()
+
+    init(model: OptionsModel, drawer: OptionsDrawer, scope: Scope) {
+        self.model = model
+        self.drawer = drawer
+        self.scope = scope
+        let record = model.base
+        _base = State(initialValue: record)
+        switch scope {
+        case .enable:
+            _next = State(initialValue: OptionsEdit.enabling(record, field: drawer.field, settings: drawer.settings,
+                                                            onKind: drawer.onKind, enable: drawer.enable))
+        case .setting:
+            _next = State(initialValue: record)
         }
-        // An empty collection starts as a map by name.
-        let base = collection.isNull ? JSON.object([:]) : collection
-        var item = values.object ?? [:]
-        item = item.filter { !RecordDiff.isNone($0.value) && $0.value != "" }
-        model.set(path, OptionsEdit.settingItem(base, key: key, .object(item)))
-        dismiss()
+    }
+
+    private var title: String {
+        switch scope {
+        case .enable: return "Enable \(drawer.title)"
+        case .setting(let s): return "Change \(s.label)"
+        }
+    }
+
+    private var settings: [OptionsSetting] {
+        switch scope {
+        case .enable: return drawer.settings.filter { OptionsEdit.shown($0, field: drawer.field, in: next) }
+        case .setting(let s): return [s]
+        }
+    }
+
+    var body: some View {
+        ReviewForm(title: title, problem: proposal.failure, working: proposal.working, review: propose) {
+            ForEach(settings) { s in
+                let value = Binding<JSON>(get: { OptionsEdit.value(next, s.recordPath) }, set: {
+                    next = OptionsEdit.setting(next, s.recordPath, $0.present, keep: drawer.field)
+                })
+                if s.kind == "modes" {
+                    ModesField(setting: s, selected: mode(s)?.value, onChoose: { choice in
+                        choices[s.recordPath] = choice
+                        next = OptionsEdit.choosing(choice, in: next, keep: drawer.field)
+                    })
+                } else if s.kind == "rows", s.unavailable == nil {
+                    RowsField(setting: s, value: value, approved: OptionsEdit.value(base, s.recordPath))
+                } else {
+                    SettingField(setting: s, value: value, onChoose: { choices[s.recordPath] = $0 })
+                }
+            }
+        }
+    }
+
+    private func mode(_ s: OptionsSetting) -> OptionsChoice? {
+        choices[s.recordPath] ?? OptionsEdit.mode(s, in: next) ?? s.choices.first { $0.value == s.value.text }
+    }
+
+    private func propose() {
+        proposal.submit(inline: true) {
+            for s in settings where s.unavailable == nil {
+                if s.kind == "modes" {
+                    guard let choice = mode(s) else { throw InputError("Choose \(s.label.lowercased()).") }
+                    if let why = choice.why { throw InputError(why) }
+                } else if let problem = OptionsEdit.problem(s, OptionsEdit.value(next, s.recordPath)) {
+                    throw InputError(problem)
+                }
+            }
+            guard drawer.version == base["version"].int else {
+                throw InputError("The record has changed. Read the options again.")
+            }
+            let changes = settings.compactMap { choices[$0.recordPath]?.change }
+            return CardProposal(space: model.instance, title: title, kind: "record",
+                                writes: [try model.recordWrite(from: base, to: next, choices: changes)])
+        }
     }
 }

@@ -166,6 +166,8 @@ struct TimelineRow: Decodable, Hashable, Identifiable {
     /// The approval that started this row, kept as a list of none or one (a struct cannot hold
     /// an optional of itself).
     private let approvedByRows: [TimelineRow]
+    /// The card carried by a pinned card row.
+    let card: CardView?
     let actions: [TimelineAction]
     /// `release`, `run`, `landing`, `approval`, `commit`: ids, as text.
     let links: [String: String]
@@ -186,7 +188,7 @@ struct TimelineRow: Decodable, Hashable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, group, kind, instance, title, subtitle, state, tone, by, facts, children, actions,
-            links, usd
+            links, usd, card
         case startedMs = "started_ms"
         case endedMs = "ended_ms"
         case atMs = "at_ms"
@@ -216,6 +218,7 @@ struct TimelineRow: Decodable, Hashable, Identifiable {
         }
         children = c.lossyList(TimelineRow.self, forKey: .children)
         approvedByRows = c.lenient(TimelineRow.self, forKey: .approvedBy).map { [$0] } ?? []
+        card = c.lenient(CardView.self, forKey: .card)
         actions = c.lossyList(TimelineAction.self, forKey: .actions)
         let rawLinks = c.lenient([String: JSON].self, forKey: .links) ?? [:]
         links = rawLinks.compactMapValues(\.text)
@@ -311,30 +314,69 @@ struct TimelineSummary: Decodable {
         }
     }
 
+    /// Ranked counts of individual records, including records folded into another thread.
+    struct Breakdown: Decodable, Hashable {
+        struct Entry: Decodable, Hashable {
+            let key: String
+            let count: Int
+        }
+
+        let byOutcome: [Entry]?
+        let bySpace: [Entry]?
+        let byTool: [Entry]?
+        let failureReasons: [Entry]?
+
+        private enum CodingKeys: String, CodingKey {
+            case byOutcome = "by_outcome"
+            case bySpace = "by_space"
+            case byTool = "by_tool"
+            case failureReasons = "failure_reasons"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            byOutcome = c.lenient([Entry].self, forKey: .byOutcome)
+            bySpace = c.lenient([Entry].self, forKey: .bySpace)
+            byTool = c.lenient([Entry].self, forKey: .byTool)
+            failureReasons = c.lenient([Entry].self, forKey: .failureReasons)
+        }
+    }
+
     struct Activity: Decodable, Hashable {
         let count: Int
         let spans: [Span]
         let events: [Event]
+        let breakdown: Breakdown?
+        /// An omitted or unreadable group payload is not evidence of no activity.
+        let hasMarks: Bool
 
-        private enum CodingKeys: String, CodingKey { case count, spans, events }
+        private enum CodingKeys: String, CodingKey { case count, spans, events, breakdown }
 
         init(count: Int = 0, spans: [Span] = [], events: [Event] = []) {
             self.count = count
             self.spans = spans
             self.events = events
+            breakdown = nil
+            hasMarks = false
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            spans = c.lossyList(Span.self, forKey: .spans)
-            events = c.lossyList(Event.self, forKey: .events)
-            count = c.lenient(Int.self, forKey: .count) ?? (spans.count + events.count)
+            let spans = c.lenient([LossyItem<Span>].self, forKey: .spans)
+            let events = c.lenient([LossyItem<Event>].self, forKey: .events)
+            self.spans = (spans ?? []).compactMap(\.value)
+            self.events = (events ?? []).compactMap(\.value)
+            count = c.lenient(Int.self, forKey: .count) ?? (self.spans.count + self.events.count)
+            breakdown = c.lenient(Breakdown.self, forKey: .breakdown)
+            hasMarks = spans != nil && events != nil
         }
     }
 
     struct GroupCost: Decodable, Hashable {
         let total: Double
         let byDay: [String: Double]
+        let hasDailyCost: Bool
+        let hasTotal: Bool
 
         private enum CodingKeys: String, CodingKey {
             case total
@@ -343,9 +385,12 @@ struct TimelineSummary: Decodable {
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            let days = c.lenient([String: JSON].self, forKey: .byDay) ?? [:]
-            byDay = days.compactMapValues(\.double)
-            total = c.lenient(Double.self, forKey: .total) ?? byDay.values.reduce(0, +)
+            let days = c.lenient([String: Double].self, forKey: .byDay)
+            let reportedTotal = c.lenient(Double.self, forKey: .total)
+            byDay = days ?? [:]
+            hasDailyCost = days != nil
+            hasTotal = reportedTotal != nil || days != nil
+            total = reportedTotal ?? byDay.values.reduce(0, +)
         }
     }
 
@@ -355,6 +400,7 @@ struct TimelineSummary: Decodable {
         let byGroup: [String: GroupCost]
         /// `included` or `excluded`.
         let modelCost: String
+        let hasModelCost: Bool
         let perSpace: Bool
 
         private enum CodingKeys: String, CodingKey {
@@ -377,7 +423,9 @@ struct TimelineSummary: Decodable {
             byGroup = groups
             total = c.lenient(Double.self, forKey: .total)
                 ?? groups.values.map(\.total).reduce(0, +)
-            modelCost = c.lenient(String.self, forKey: .modelCost) ?? "excluded"
+            let model = c.lenient(String.self, forKey: .modelCost)
+            modelCost = model ?? "excluded"
+            hasModelCost = model == "included" || model == "excluded"
             perSpace = c.lenient(Bool.self, forKey: .perSpace) ?? false
         }
 
@@ -421,15 +469,24 @@ struct TimelineSummary: Decodable {
         let missing = c.lossyList(TimelineUnavailable.self, forKey: .unavailable)
         unavailable = missing
         // Older servers only list the sources, sometimes with a space after the op name.
-        incomplete = c.lenient(Set<String>.self, forKey: .incomplete) ?? Set(missing.compactMap { item in
-            switch item.source.split(separator: " ").first {
-            case "site_releases": return TimelineGroup.sites.rawValue
-            case "jobs_list": return TimelineGroup.data.rawValue
-            case "ci_jobs", "land_list", "ai_agents_status": return TimelineGroup.platform.rawValue
-            case "approvals_list", "app_cards", "approvals": return TimelineGroup.appr.rawValue
-            default: return nil
+        incomplete = c.lenient(Set<String>.self, forKey: .incomplete) ?? Set(missing.flatMap { item in
+            switch Self.sourceName(item.source) {
+            case "spaces", "instance_record", "cost_daily", "stored rollups":
+                return TimelineGroup.costed.map(\.rawValue)
+            case "site_releases": return [TimelineGroup.sites.rawValue]
+            case "jobs_list": return [TimelineGroup.data.rawValue]
+            case "ci_jobs", "land_list", "ai_agents_status", "AI Gateway", "agent roles",
+                "Anthropic", "model cost": return [TimelineGroup.platform.rawValue]
+            case "billable usage": return [TimelineGroup.sites.rawValue, TimelineGroup.platform.rawValue]
+            case "approvals_list", "app_cards", "approvals": return [TimelineGroup.appr.rawValue]
+            default: return []
             }
         })
+    }
+
+    /// Per-space source names carry a suffix such as `site_releases (docs)`.
+    static func sourceName(_ source: String) -> String {
+        source.components(separatedBy: " (").first ?? source
     }
 
     func isIncomplete(_ group: TimelineGroup) -> Bool { incomplete.contains(group.rawValue) }

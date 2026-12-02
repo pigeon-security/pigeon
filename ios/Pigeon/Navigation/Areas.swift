@@ -60,9 +60,7 @@ enum AreaSymbol {
     }
 }
 
-/// The root of one area, in its own tab or pushed on More: the area's screen under its large
-/// title. The switcher is not here; it is pinned beside the tab bar (`ShellBar`). Keeps which of
-/// the area's views is selected.
+/// An area opened from Settings. Keeps its selected view as the manifest changes.
 struct AreaRoot: View {
     let area: Area
     let instance: ConsoleManifest.Instance

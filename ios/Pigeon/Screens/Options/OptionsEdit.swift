@@ -282,7 +282,7 @@ enum OptionsEdit {
         var out: [String: String] = [:]
         for s in settings where shown(s, field: field, in: record) && s.unavailable == nil {
             if s.kind == "modes" {
-                // A mode is checked as chosen (`OptionsModel.problems`), not by its own path.
+                // A mode is checked as chosen in the option form, not by its own path.
                 continue
             }
             if let p = problem(s, value(record, s.recordPath)) { out[s.recordPath] = p }

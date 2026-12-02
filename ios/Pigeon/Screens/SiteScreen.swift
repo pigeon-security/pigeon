@@ -205,7 +205,6 @@ struct SiteVisitorsView: View {
     @Environment(ConsoleAPI.self) private var api
     @Environment(\.openArea) private var openArea
     @State private var hosts = OpResource<JSON>("app_site_hosts")
-    @State private var request: WriteRequest?
     @State private var invite: VisitorInvite?
 
     var body: some View {
@@ -225,7 +224,6 @@ struct SiteVisitorsView: View {
                         host: h["host"].string ?? "",
                         site: h["site"].string ?? "",
                         segment: h["segment"].string,
-                        request: $request,
                         invite: $invite)
                 }
             }
@@ -239,9 +237,8 @@ struct SiteVisitorsView: View {
         .listStyle(.insetGrouped)
         .refreshable { await load() }
         .task { await load() }
-        .confirmSheet($request)
         .sheet(item: $invite) { i in
-            InviteVisitorSheet(target: i.target, host: i.host, whereFacts: i.whereFacts, onDone: i.onDone)
+            InviteVisitorSheet(target: i.target, host: i.host)
         }
     }
 
@@ -250,13 +247,11 @@ struct SiteVisitorsView: View {
     }
 }
 
-/// A hostname to invite a visitor to, and what to reload after.
+/// A hostname to invite a visitor to.
 struct VisitorInvite: Identifiable {
     let id = UUID()
     let target: JSON
     let host: String
-    let whereFacts: [Fact]
-    let onDone: () -> Void
 }
 
 /// One protected hostname and its visitors, loaded with the view.
@@ -265,7 +260,7 @@ struct VisitorHostSection: View {
     let host: String
     let site: String
     let segment: String?
-    @Binding var request: WriteRequest?
+    var proposal = CardProposalFlow()
     @Binding var invite: VisitorInvite?
     @Environment(ConsoleAPI.self) private var api
     @State private var visitors = OpResource<JSON>("app_site_visitors")
@@ -279,10 +274,6 @@ struct VisitorHostSection: View {
     private var address: String {
         if let segment { return "\(host)/\(segment)/" }
         return host
-    }
-
-    private var whereFacts: [Fact] {
-        [Fact("Address", address, mono: true), Fact("Site", site), Fact("Instance", instance, mono: true)]
     }
 
     var body: some View {
@@ -328,12 +319,7 @@ struct VisitorHostSection: View {
     }
 
     private func startInvite() {
-        let resource = visitors
-        let api = api
-        let args = target
-        invite = VisitorInvite(target: target, host: address, whereFacts: whereFacts) {
-            Task { await resource.load(api, args: args) }
-        }
+        invite = VisitorInvite(target: target, host: address)
     }
 
     private func load() async {
@@ -342,53 +328,37 @@ struct VisitorHostSection: View {
 
     private func revoke(_ v: JSON) {
         let name = v["name"].string ?? "this visitor"
-        request = WriteRequest(
-            title: "Remove \(name)",
-            subtitle: "\(name) can no longer sign in to \(address). To let them back, invite them again.",
-            facts: [Fact("Visitor", name), Fact("Id", v["id"].text ?? "—", mono: true)] + whereFacts,
-            lines: [.remove("visitor \(name) and their passkeys")],
-            action: "visitor-revoke",
-            target: target,
-            change: ["user": v["id"]],
-            destructive: true,
-            confirmLabel: "Remove with passkey",
-            onDone: { _ in Task { await load() } })
+        proposal.submit {
+            CardProposal(space: instance, title: "Remove \(name) from \(address)",
+                         why: "The visitor can no longer sign in there.",
+                         writes: [CardWrite(action: "visitor-revoke", target: target, change: ["user": v["id"]])])
+        }
     }
 }
 
-/// Invite a visitor: their name, then the passkey through `visitor-invite`; the one-time link
-/// comes back as the show-once content.
+/// Propose a visitor invite. The approved card reveals the one-time link.
 struct InviteVisitorSheet: View {
     let target: JSON
     let host: String
-    let whereFacts: [Fact]
-    let onDone: () -> Void
     @State private var name = ""
 
-    private var request: WriteRequest {
-        let done = onDone
-        return WriteRequest(
-            title: "Invite a visitor to \(host)",
-            subtitle: "Makes a one-time link for them to register a passkey for this hostname. It is shown once, next.",
-            facts: whereFacts,
-            lines: [.add("visitor, invited")],
-            action: "visitor-invite",
-            target: target,
-            confirmLabel: "Create invite with passkey",
-            onDone: { _ in done() })
-    }
+    var proposal = CardProposalFlow()
 
     var body: some View {
-        ConfirmSheet(request, prepare: { try change() }) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Visitor name").font(Theme.Fonts.meta.weight(.semibold)).foregroundStyle(Theme.ink)
-                TextField("Their name", text: $name)
-                    .font(Theme.Fonts.body)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.roundedBorder)
-                Text("Shown to you here; the visitor registers their own passkey.")
-                    .font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
+        ReviewForm(title: "Invite a visitor to \(host)",
+                   subtitle: "The one-time link is shown after approval.",
+                   problem: proposal.failure, working: proposal.working, review: propose) {
+            FormField(label: "Visitor name") {
+                TextField("Their name", text: $name).autocorrectionDisabled()
             }
+        }
+    }
+
+    private func propose() {
+        proposal.submit(inline: true) {
+            guard let space = target["instance"].string else { throw InputError("The hostname has no space id.") }
+            return CardProposal(space: space, title: "Invite a visitor to \(host)",
+                                writes: [CardWrite(action: "visitor-invite", target: target, change: try change())])
         }
     }
 

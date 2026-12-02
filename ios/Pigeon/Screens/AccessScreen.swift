@@ -1,17 +1,6 @@
 import SwiftUI
 
-/// Access (platform-wide, home only): Secrets, Tokens and People, as the web console's
-/// `access.js`. Every write goes through the confirm sheet; a token or invite link comes back in
-/// the show-once content.
-///
-/// - Secrets: `secrets_list`, `credentials_expiry`; `secret-set` (the value is typed in the
-///   confirm sheet and never kept).
-/// - Tokens: `app_proxy_tokens`; `token-issue`, `token-revoke`.
-/// - People: `app_people`, each person with their passkeys and the apps acting for them, rolled
-///   up one per real app (`app_groups`), and the apps acting for no one under them for an admin;
-///   `invite`, `passkey-remove`, `app-disconnect` (one client at a time). The console's
-///   `app-group-disconnect` and `user-remove` are its own: the server refuses them by bearer, so
-///   the app neither disconnects a whole app of several clients at once nor removes a person.
+/// Access for the home space. Changes open cards; credential values are entered only on the card.
 struct AccessScreen: View {
     let context: AreaContext
 
@@ -30,7 +19,7 @@ struct AccessSecrets: View {
     let context: AreaContext
     @Environment(ConsoleAPI.self) private var api
     @State private var state: Loadable<Listing> = .loading
-    @State private var editing: Secret?
+    var proposal = CardProposalFlow()
 
     struct Secret: Identifiable, Hashable {
         let name: String
@@ -80,7 +69,7 @@ struct AccessSecrets: View {
         List {
             PlatformViewPicker(context: context)
             Section {
-                Text("Values are never shown. Setting one asks for your passkey, bound to that name and a hash of the value.")
+                Text("Values are never shown. Open a card to set or replace a secret.")
                     .font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
             }
             LoadableSection(
@@ -120,14 +109,16 @@ struct AccessSecrets: View {
         .listStyle(.insetGrouped)
         .refreshable { await load() }
         .task { await load() }
-        .sheet(item: $editing) { secret in
-            SecretSetSheet(secret: secret) { Task { await load() } }
-        }
+
     }
 
     private func secretRow(_ s: Secret) -> some View {
         Button {
-            editing = s
+            proposal.submit {
+                CardProposal(space: context.instance.id, title: "\(s.isSet ? "Replace" : "Set") \(s.name)",
+                             kind: "credential", why: s.purpose, from: "Settings › Access › Secrets",
+                             writes: [CardWrite(action: "secret-set", target: .string(s.name))])
+            }
         } label: {
             ListRow(
                 title: s.name,
@@ -180,46 +171,6 @@ struct AccessSecrets: View {
     }
 }
 
-/// The confirm sheet for `secret-set`, with the value typed in it. Begin carries only the
-/// value's digest; the client sends the value once, at finish.
-private struct SecretSetSheet: View {
-    let secret: AccessSecrets.Secret
-    let onDone: () -> Void
-    @State private var value = ""
-
-    var body: some View {
-        ConfirmSheet(request, prepare: {
-            let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !v.isEmpty else { throw InputError("Type the value first.") }
-            return ["value": .string(v)]
-        }) {
-            FormField(
-                label: secret.isSet ? "New value" : "Value",
-                hint: "Your passkey is bound to this name and a hash of this value. The value is never shown or kept in the app."
-            ) {
-                SecureField("Value", text: $value)
-                    .font(Theme.Fonts.idBody)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-            }
-        }
-    }
-
-    private var request: WriteRequest {
-        var facts = [Fact("Secret", secret.name, mono: true)]
-        if let owner = secret.owner { facts.append(Fact("Owner", owner)) }
-        facts.append(Fact("Purpose", secret.purpose ?? "—"))
-        return WriteRequest(
-            title: secret.isSet ? "Replace secret" : "Set secret",
-            subtitle: secret.isSet ? "The new value replaces the stored one at once." : nil,
-            facts: facts,
-            action: "secret-set",
-            target: .string(secret.name),
-            confirmLabel: "Save with passkey",
-            onDone: { _ in onDone() })
-    }
-}
-
 // MARK: - Tokens
 
 struct AccessTokens: View {
@@ -227,7 +178,7 @@ struct AccessTokens: View {
     @Environment(ConsoleAPI.self) private var api
     @State private var state: Loadable<[Token]> = .loading
     @State private var issuing = false
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     struct Token: Identifiable, Hashable {
         let id: String
@@ -275,7 +226,7 @@ struct AccessTokens: View {
                     }
                     ForEach(live) { t in
                         Button {
-                            request = revokeRequest(t)
+                            revoke(t)
                         } label: {
                             ListRow(title: t.label, subtitle: "\(t.id) · \(t.person ?? "someone removed")") {
                                 let days = t.daysLeft
@@ -288,7 +239,7 @@ struct AccessTokens: View {
                         .buttonStyle(.plain)
                         .accessibilityHint("Revoke this token")
                         .swipeActions(edge: .trailing) {
-                            Button("Revoke", role: .destructive) { request = revokeRequest(t) }
+                            Button("Revoke", role: .destructive) { revoke(t) }
                         }
                     }
                 }
@@ -307,26 +258,17 @@ struct AccessTokens: View {
         .listStyle(.insetGrouped)
         .refreshable { await load() }
         .task { await load() }
-        .confirmSheet($request)
         .sheet(isPresented: $issuing) {
-            IssueTokenSheet { Task { await load() } }
+            IssueTokenSheet(space: context.instance.id)
         }
     }
 
-    private func revokeRequest(_ t: Token) -> WriteRequest {
-        WriteRequest(
-            title: "Revoke proxy token",
-            subtitle: "Sessions using it lose proxy access at once.",
-            facts: [
-                Fact("Token", t.label), Fact("Id", t.id, mono: true),
-                Fact("Issued by", t.person ?? "someone removed"),
-                Fact("Expires", PlatformFormat.day(t.expiresAt)),
-            ],
-            action: "token-revoke",
-            target: .string(t.id),
-            destructive: true,
-            confirmLabel: "Revoke with passkey",
-            onDone: { _ in Task { await load() } })
+    private func revoke(_ t: Token) {
+        proposal.submit {
+            CardProposal(space: context.instance.id, title: "Revoke \(t.label)",
+                         why: "Sessions using it lose proxy access at once.", from: "Settings › Access › Tokens",
+                         writes: [CardWrite(action: "token-revoke", target: .string(t.id))])
+        }
     }
 
     private func load() async {
@@ -342,31 +284,27 @@ struct AccessTokens: View {
     }
 }
 
-/// Issue a proxy token: a label and a lifetime, then the confirm sheet, then the token once.
+/// Enter a proxy token label and lifetime. The approved card reveals the token once.
 private struct IssueTokenSheet: View {
-    let onDone: () -> Void
+    let space: String
     @State private var label = ""
     @State private var days = 30
     @State private var problem: String?
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     var body: some View {
-        if let request {
-            ConfirmSheet(request)
-        } else {
-            ReviewForm(
-                title: "Issue proxy token",
-                subtitle: "The token is shown once, after your passkey. Put it in the cloud session's environment then.",
-                problem: problem, review: { review() }
-            ) {
-                FormField(label: "Label", hint: "Names the cloud session or machine that will hold it.") {
-                    TextField("ci-gateway session", text: $label)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                FormField(label: "Lifetime", hint: "1 to 90 days.") {
-                    Stepper(PlatformFormat.count(days, "day", "days"), value: $days, in: 1...90)
-                }
+        ReviewForm(
+            title: "Issue proxy token",
+            subtitle: "The token is shown once, after your passkey. Put it in the cloud session's environment then.",
+            problem: problem ?? proposal.failure, working: proposal.working, review: review
+        ) {
+            FormField(label: "Label", hint: "Names the cloud session or machine that will hold it.") {
+                TextField("ci-gateway session", text: $label)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            FormField(label: "Lifetime", hint: "1 to 90 days.") {
+                Stepper(PlatformFormat.count(days, "day", "days"), value: $days, in: 1...90)
             }
         }
     }
@@ -381,15 +319,11 @@ private struct IssueTokenSheet: View {
             problem = "A label is at most 64 characters."
             return
         }
-        request = WriteRequest(
-            title: "Issue proxy token",
-            subtitle: "Shown once, after your passkey.",
-            facts: [Fact("Label", text), Fact("Lifetime", PlatformFormat.count(days, "day", "days"))],
-            action: "token-issue",
-            target: .string(text),
-            change: ["days": .number(Double(days))],
-            confirmLabel: "Issue with passkey",
-            onDone: { _ in onDone() })
+        problem = nil
+        proposal.submit(inline: true) {
+            CardProposal(space: space, title: "Issue proxy token", from: "Settings › Access › Tokens",
+                         writes: [CardWrite(action: "token-issue", target: .string(text), change: ["days": .number(Double(days))])])
+        }
     }
 }
 
@@ -523,7 +457,7 @@ struct AccessPeople: View {
     @Environment(ConsoleAPI.self) private var api
     @State private var state: Loadable<PeopleListing> = .loading
     @State private var inviting = false
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     var body: some View {
         List {
@@ -557,7 +491,7 @@ struct AccessPeople: View {
                                 Text("No apps act for them.").font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
                             }
                             ForEach(person.apps) { app in
-                                appRow(app, for: person.name, meAdmin: listing.meAdmin)
+                                appRow(app, meAdmin: listing.meAdmin)
                             }
                         } label: {
                             personRow(person)
@@ -567,7 +501,7 @@ struct AccessPeople: View {
                 if listing.meAdmin && !listing.unassigned.isEmpty {
                     Section {
                         ForEach(listing.unassigned) { app in
-                            appRow(app, for: nil, meAdmin: true)
+                            appRow(app, meAdmin: true)
                         }
                     } header: {
                         Text("Apps acting for no one")
@@ -580,9 +514,8 @@ struct AccessPeople: View {
         .listStyle(.insetGrouped)
         .refreshable { await load() }
         .task { await load() }
-        .confirmSheet($request)
         .sheet(isPresented: $inviting) {
-            InviteSheet { Task { await load() } }
+            InviteSheet(space: context.instance.id)
         }
     }
 
@@ -622,7 +555,7 @@ struct AccessPeople: View {
             if person.passkeys.count <= 1 {
                 Text("Only passkey").font(Theme.Fonts.meta).foregroundStyle(Theme.muted)
             } else if person.isMe || meAdmin {
-                Button("Remove") { request = removeRequest(key, of: person) }
+                Button("Remove…") { remove(key, of: person) }
                     .buttonStyle(RowButtonStyle(.danger))
             }
         }
@@ -633,13 +566,13 @@ struct AccessPeople: View {
     /// `app-group-disconnect`, which disconnects every client at once, is the console's only: the
     /// server refuses it by bearer.
     @ViewBuilder
-    private func appRow(_ a: PeopleListing.App, for personName: String?, meAdmin: Bool) -> some View {
+    private func appRow(_ a: PeopleListing.App, meAdmin: Bool) -> some View {
         if a.members.count > 1 {
             DisclosureGroup {
                 ForEach(a.members) { m in
                     ListRow(title: m.name, subtitle: clientDetail(m, of: a)) {
                         if meAdmin {
-                            Button("Disconnect") { request = disconnectRequest(m, of: a, for: personName) }
+                            Button("Disconnect…") { disconnect(m, of: a) }
                                 .buttonStyle(RowButtonStyle(.danger))
                         }
                     }
@@ -650,7 +583,7 @@ struct AccessPeople: View {
         } else {
             ListRow(title: a.label, subtitle: appDetail(a)) {
                 if meAdmin, let m = a.members.first {
-                    Button("Disconnect") { request = disconnectRequest(m, of: a, for: personName) }
+                    Button("Disconnect…") { disconnect(m, of: a) }
                         .buttonStyle(RowButtonStyle(.danger))
                 }
             }
@@ -676,40 +609,21 @@ struct AccessPeople: View {
         return parts.joined(separator: " · ")
     }
 
-    private func removeRequest(_ key: PeopleListing.Passkey, of person: PeopleListing.Person) -> WriteRequest {
-        WriteRequest(
-            title: "Remove passkey",
-            subtitle: "That device can no longer sign in or approve.",
-            facts: [
-                Fact("Person", person.name), Fact("Passkey", key.name),
-                Fact("Added", PlatformFormat.day(key.createdAt)),
-            ],
-            action: "passkey-remove",
-            target: .string(key.id),
-            destructive: true,
-            confirmLabel: "Remove with passkey",
-            onDone: { _ in Task { await load() } })
+    private func remove(_ key: PeopleListing.Passkey, of person: PeopleListing.Person) {
+        proposal.submit {
+            CardProposal(space: context.instance.id, title: "Remove \(key.name) from \(person.name)",
+                         why: "That device can no longer sign in or approve.", from: "Settings › Access › People",
+                         writes: [CardWrite(action: "passkey-remove", target: .string(key.id))])
+        }
     }
 
-    /// Disconnects one client of `a`: the whole app when it is its only one.
-    private func disconnectRequest(
-        _ m: PeopleListing.Member, of a: PeopleListing.App, for personName: String?
-    ) -> WriteRequest {
-        let only = a.members.count <= 1
-        return WriteRequest(
-            title: only ? "Disconnect app" : "Disconnect client",
-            subtitle: only
-                ? "Revokes its tokens and its link, so it acts for no one. Signing in again with a passkey reconnects it. Proxy tokens a person issued stay."
-                : "Revokes its tokens and its link, so it acts for no one. The app's other clients stay connected.",
-            facts: [
-                Fact("App", a.label), Fact("Client", m.name), Fact("Id", m.id, mono: true),
-                Fact("Acting for", personName ?? "No one"), Fact("Live tokens", String(m.tokens)),
-            ],
-            action: "app-disconnect",
-            target: .string(m.id),
-            destructive: true,
-            confirmLabel: "Disconnect with passkey",
-            onDone: { _ in Task { await load() } })
+    private func disconnect(_ member: PeopleListing.Member, of app: PeopleListing.App) {
+        proposal.submit {
+            CardProposal(space: context.instance.id, title: "Disconnect \(app.members.count == 1 ? app.label : member.name)",
+                         why: "Revokes the client's tokens and its link. Proxy tokens a person issued stay.",
+                         from: "Settings › Access › People",
+                         writes: [CardWrite(action: "app-disconnect", target: .string(member.id))])
+        }
     }
 
     private func load() async {
@@ -723,26 +637,22 @@ struct AccessPeople: View {
     }
 }
 
-/// Invite a person: their name, then the confirm sheet, then the one-time link once.
+/// Enter a name. The approved card reveals the invite once.
 private struct InviteSheet: View {
-    let onDone: () -> Void
+    let space: String
     @State private var name = ""
     @State private var problem: String?
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     var body: some View {
-        if let request {
-            ConfirmSheet(request)
-        } else {
-            ReviewForm(
-                title: "Invite person",
-                subtitle: "They register their own passkey from the link, which works once, within 15 minutes.",
-                problem: problem, review: { review() }
-            ) {
-                FormField(label: "Name") {
-                    TextField("Their name", text: $name)
-                        .textInputAutocapitalization(.words)
-                }
+        ReviewForm(
+            title: "Invite person",
+            subtitle: "They register their own passkey from the link, which works once, within 15 minutes.",
+            problem: problem ?? proposal.failure, working: proposal.working, review: review
+        ) {
+            FormField(label: "Name") {
+                TextField("Their name", text: $name)
+                    .textInputAutocapitalization(.words)
             }
         }
     }
@@ -757,13 +667,10 @@ private struct InviteSheet: View {
             problem = "A name is at most 64 characters."
             return
         }
-        request = WriteRequest(
-            title: "Invite person",
-            subtitle: "The invite link is shown once, after your passkey.",
-            facts: [Fact("Name", text)],
-            action: "invite",
-            target: .string(text),
-            confirmLabel: "Create invite with passkey",
-            onDone: { _ in onDone() })
+        problem = nil
+        proposal.submit(inline: true) {
+            CardProposal(space: space, title: "Invite person", from: "Settings › Access › People",
+                         writes: [CardWrite(action: "invite", target: .string(text))])
+        }
     }
 }

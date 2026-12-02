@@ -3675,8 +3675,8 @@ fn console_decommissioned() {
             "{gone} is back"
         );
     }
-    // The app's Sessions keeps Compare only; nothing names a deleted screen, and More has no
-    // "Earlier views" left.
+    // The app's Sessions keeps Compare only; nothing names a deleted screen. The old
+    // area tab shell and its More screen must not return.
     let ios = |p: &str| std::fs::read_to_string(root.join("ios/Pigeon").join(p)).unwrap();
     let sessions = ios("Screens/SessionsScreen.swift");
     assert!(sessions.contains("SessionsCompare(context: context)"));
@@ -3689,7 +3689,14 @@ fn console_decommissioned() {
     ] {
         assert!(!sessions.contains(gone), "SessionsScreen.swift: {gone}");
     }
-    assert!(!ios("Navigation/MoreScreen.swift").contains("Earlier views"));
+    for name in ["MoreScreen", "ShellBar", "TabLayout", "EditTabsView"] {
+        assert!(
+            !root
+                .join(format!("ios/Pigeon/Navigation/{name}.swift"))
+                .exists(),
+            "{name} is back"
+        );
+    }
     assert!(!ios("Screens/SiteScreen.swift").contains("SiteDeploymentsView"));
     for file in &files {
         if file.extension().is_some_and(|e| e == "swift") {

@@ -16,9 +16,8 @@ struct CapabilitiesScreen: View {
     let context: AreaContext
     @Environment(ConsoleAPI.self) private var api
     @Environment(ManifestStore.self) private var store
-    @Environment(ToastCenter.self) private var toasts
     @State private var state: Loadable<CapabilitiesData> = .loading
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     private var instance: ConsoleManifest.Instance { context.instance }
 
@@ -49,7 +48,6 @@ struct CapabilitiesScreen: View {
         .listStyle(.insetGrouped)
         .refreshable { await load() }
         .task { await load() }
-        .confirmSheet($request)
     }
 
     // MARK: Loading
@@ -72,11 +70,6 @@ struct CapabilitiesScreen: View {
     /// A read whose failure only leaves its section out, as on the web.
     private func softRead(_ name: String) async -> JSON {
         (try? await api.op(name, args: ["instance": .string(instance.id)])) ?? .null
-    }
-
-    private func reloadAll() async {
-        await load()
-        await store.refresh(api)
     }
 
     // MARK: Rows
@@ -132,7 +125,8 @@ struct CapabilitiesScreen: View {
                 + (view.map { " · unlocks \($0.title)" } ?? ""),
             monoTitle: true
         ) {
-            Button("Upgrade") { Task { await upgrade(step) } }
+            Button("Upgrade…") { proposal.submit { try await upgrade(step) } }
+                .disabled(proposal.working)
                 .buttonStyle(RowButtonStyle(view != nil || major ? .primary : .quiet))
         }
     }
@@ -143,40 +137,21 @@ struct CapabilitiesScreen: View {
     }
 
     /// Moves the pin on the step's component to the suggested requirement: one record diff.
-    private func upgrade(_ step: JSON) async {
-        guard let record = try? await InstanceRecordLoader.load(api, id: instance.id) else {
-            toasts.show("Couldn't read the record. Try again.", tone: .bad)
-            return
+    private func upgrade(_ step: JSON) async throws -> CardProposal {
+        guard let record = try await InstanceRecordLoader.load(api, id: instance.id) else {
+            throw InputError("Couldn't read the record. Try again.")
         }
         let component = step["component"].string ?? ""
         let suggested = step["suggested"]
         let next = RecordDiff.setting(record, "pins", RecordDiff.setting(record["pins"], component, suggested))
-        let list = RecordDiff.changes(record, next)
-        guard !list.isEmpty else {
-            toasts.show("Nothing changes.", tone: .info)
-            return
-        }
-        var facts = [
-            Fact("Instance", instance.id, mono: true),
-            Fact("Component", component, mono: true),
-            Fact("Version", "\(step["from"].text ?? "held") → \(step["to"].text ?? "—")", mono: true),
-        ]
+        guard !RecordDiff.changes(record, next).isEmpty else { throw InputError("Nothing changes.") }
         let work = step["work"].items.map { w -> String in
-            var line = "\(w["version"].text ?? ""): \(w["summary"].text ?? "")"
-            if let m = w["migration"].string, !m.isEmpty { line += " Migration: \(m)" }
-            return line
+            let summary = "\(w["version"].text ?? ""): \(w["summary"].text ?? "")"
+            return summary + (w["migration"].string.map { " Migration: \($0)" } ?? "")
         }
-        if !work.isEmpty { facts.append(Fact("Breaking on the way", work.joined(separator: "\n"))) }
-        let unlocks = gated[component].map { " It unlocks \($0.title)." } ?? ""
-        request = WriteRequest(
-            title: "Upgrade \(component) on \(instance.title)",
-            subtitle: "Moves the pin on \(component) to \(suggested.text ?? "—"), which selects \(step["to"].text ?? "—").\(unlocks)",
-            facts: facts,
-            lines: RecordDiff.lines(record, list),
-            action: "instance-put",
-            target: .string(instance.id),
-            change: RecordDiff.putChange(next),
-            confirmLabel: "Upgrade with passkey",
-            onDone: { _ in Task { await reloadAll() } })
+        return CardProposal(
+            space: instance.id, title: "Upgrade \(component) on \(instance.title)", kind: "record",
+            why: (["Moves the pin to \(suggested.text ?? "—")."] + work).joined(separator: " "),
+            writes: [CardWrite(action: "instance-put", target: .string(instance.id), change: RecordDiff.putChange(next))])
     }
 }

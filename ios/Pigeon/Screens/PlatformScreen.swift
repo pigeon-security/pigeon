@@ -271,10 +271,10 @@ struct PlatformModels: View {
         .refreshable { await load() }
         .task { await load() }
         .sheet(item: $editingModel) { slot in
-            ModelDefaultSheet(slot: slot) { Task { await load() } }
+            ModelDefaultSheet(slot: slot, space: context.instance.id)
         }
         .sheet(item: $editingCap) { edit in
-            CapSheet(edit: edit) { Task { await load() } }
+            CapSheet(edit: edit, space: context.instance.id)
         }
     }
 
@@ -446,37 +446,33 @@ struct PlatformModels: View {
     }
 }
 
-/// Edit a default model: choose, then the confirm sheet for `model-defaults`.
+/// Edit a default model: choose a value to propose with `model-defaults`.
 private struct ModelDefaultSheet: View {
     let slot: PlatformModels.ModelSlot
-    let onDone: () -> Void
+    let space: String
     @State private var choice = ""
     @State private var problem: String?
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     var body: some View {
-        if let request {
-            ConfirmSheet(request)
-        } else {
-            ReviewForm(
-                title: "Edit \(slot.label) default",
-                subtitle: "A bare provider name means its model for this slot's tier. A run can still choose its own.",
-                problem: problem, review: { review() }
-            ) {
-                FormField(label: "Now") {
-                    Text(slot.current ?? "the planner default").font(Theme.Fonts.idBody)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                FormField(label: "Model") {
-                    Picker("Model", selection: $choice) {
-                        ForEach(slot.choices, id: \.self) { Text($0).font(Theme.Fonts.idBody).tag($0) }
-                    }
-                    .pickerStyle(.menu)
+        ReviewForm(
+            title: "Edit \(slot.label) default",
+            subtitle: "A bare provider name means its model for this slot's tier. A run can still choose its own.",
+            problem: problem ?? proposal.failure, working: proposal.working, review: review
+        ) {
+            FormField(label: "Now") {
+                Text(slot.current ?? "the planner default").font(Theme.Fonts.idBody)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                }
             }
-            .onAppear { if choice.isEmpty { choice = slot.current ?? slot.choices.first ?? "" } }
+            FormField(label: "Model") {
+                Picker("Model", selection: $choice) {
+                    ForEach(slot.choices, id: \.self) { Text($0).font(Theme.Fonts.idBody).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
+        .onAppear { if choice.isEmpty { choice = slot.current ?? slot.choices.first ?? "" } }
     }
 
     private func review() {
@@ -484,49 +480,39 @@ private struct ModelDefaultSheet: View {
             problem = "Choose a different model first."
             return
         }
-        var lines: [DiffLine] = []
-        if let current = slot.current { lines.append(.remove("\(slot.slot): \(current)")) }
-        lines.append(.add("\(slot.slot): \(choice)"))
-        request = WriteRequest(
-            title: "Edit \(slot.label) default",
-            facts: [Fact("Slot", slot.slot, mono: true), Fact("Now", slot.current ?? "the planner default", mono: true)],
-            lines: lines,
-            action: "model-defaults",
-            target: "models",
-            change: ["set": .object([slot.slot: .string(choice)])],
-            confirmLabel: "Save with passkey",
-            onDone: { _ in onDone() })
+        problem = nil
+        proposal.submit(inline: true) {
+            CardProposal(space: space, title: "Change \(slot.label) default", kind: "setting",
+                         writes: [CardWrite(action: "model-defaults", target: "models",
+                                            change: ["set": .object([slot.slot: .string(choice)])])])
+        }
     }
 }
 
-/// Set a concurrency cap: a number in its range, then the confirm sheet for `agents-config`.
+/// Set a concurrency cap: a number in its range, then propose with `agents-config`.
 private struct CapSheet: View {
     let edit: PlatformModels.CapEdit
-    let onDone: () -> Void
+    let space: String
     @State private var value = 0
     @State private var started = false
     @State private var problem: String?
-    @State private var request: WriteRequest?
+    var proposal = CardProposalFlow()
 
     var body: some View {
-        if let request {
-            ConfirmSheet(request)
-        } else {
-            ReviewForm(
-                title: "Set \(edit.cap.label.lowercased())",
-                subtitle: "\(edit.cap.hint) \(edit.cap.min) to \(edit.cap.max).",
-                problem: problem, review: { review() }
-            ) {
-                FormField(label: edit.cap.label, hint: nowText) {
-                    Stepper(String(value), value: $value, in: edit.cap.min...edit.cap.max)
-                        .font(Theme.Fonts.idBody)
-                }
+        ReviewForm(
+            title: "Set \(edit.cap.label.lowercased())",
+            subtitle: "\(edit.cap.hint) \(edit.cap.min) to \(edit.cap.max).",
+            problem: problem ?? proposal.failure, working: proposal.working, review: review
+        ) {
+            FormField(label: edit.cap.label, hint: nowText) {
+                Stepper(String(value), value: $value, in: edit.cap.min...edit.cap.max)
+                    .font(Theme.Fonts.idBody)
             }
-            .onAppear {
-                if !started {
-                    started = true
-                    value = min(max(edit.current ?? edit.cap.min, edit.cap.min), edit.cap.max)
-                }
+        }
+        .onAppear {
+            if !started {
+                started = true
+                value = min(max(edit.current ?? edit.cap.min, edit.cap.min), edit.cap.max)
             }
         }
     }
@@ -540,19 +526,13 @@ private struct CapSheet: View {
             problem = "Choose a different value first."
             return
         }
-        var lines: [DiffLine] = []
-        if let current = edit.current { lines.append(.remove("\(edit.cap.key): \(current)")) }
-        lines.append(.add("\(edit.cap.key): \(value)"))
-        request = WriteRequest(
-            title: "Set \(edit.cap.label.lowercased())",
-            subtitle: "A run beyond a cap stays queued and starts as slots free.",
-            facts: [Fact("Limit", edit.cap.key, mono: true), Fact("Now", nowText)],
-            lines: lines,
-            action: "agents-config",
-            target: "limits",
-            change: .object([edit.cap.key: .number(Double(value))]),
-            confirmLabel: "Save with passkey",
-            onDone: { _ in onDone() })
+        problem = nil
+        proposal.submit(inline: true) {
+            CardProposal(space: space, title: "Set \(edit.cap.label.lowercased())", kind: "setting",
+                         why: "A run beyond a cap stays queued and starts as slots free.",
+                         writes: [CardWrite(action: "agents-config", target: "limits",
+                                            change: .object([edit.cap.key: .number(Double(value))]))])
+        }
     }
 }
 

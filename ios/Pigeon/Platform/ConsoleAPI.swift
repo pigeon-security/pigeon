@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Observation
 
@@ -182,44 +181,20 @@ final class ConsoleAPI {
 
     // MARK: Write
 
-    /// Makes write `action` (one of the console's `WRITES`) on `target` with `change`: begin,
-    /// the passkey, then finish. `onSummary` gets what the platform says it will do, before
-    /// the passkey sheet. `beginChange` is sent to begin instead of `change` when they differ.
-    ///
-    /// A `secret-set` change, or any change sent with `secret` (a credential's set from
-    /// `capability_options`), is `{value}`: begin gets only the value's digest, the value is
-    /// sent once, at finish, over a session that never follows a redirect, and no error
-    /// carries the platform's text, which could echo it.
+    /// Executes one of the direct actions retained on Timeline and the area screens. All other
+    /// changes go through a card. The platform still binds begin and finish to the passkey.
     func write(
-        action: String, target: JSON, change: JSON = .null, beginChange: JSON? = nil,
-        secret: Bool = false, onSummary: (WriteSummary) -> Void = { _ in }
+        action: String, target: JSON, change: JSON = .null, onSummary: (WriteSummary) -> Void = { _ in }
     ) async throws -> WriteResult {
-        let secret = secret || action == "secret-set"
-        var change = change
-        var beginChange = beginChange
-        var session = URLSession.shared
-        if secret {
-            let value = (change["value"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { throw ConsoleError.rejected(["Enter a value."]) }
-            change = ["value": .string(value)]
-            beginChange = ["digest": .string(Base64URL.encode(Data(SHA256.hash(data: Data(value.utf8)))))]
-            session = URLSession(
-                configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+        switch action {
+        case "approval-approve", "approval-deny", "run-stop", "run-note", "run-extend", "land-cancel",
+            "land-approve", "site-rollback", "site-deploy", "digitalocean-droplet-start", "digitalocean-droplet-cancel": break
+        default: throw ConsoleError.rejected(["Review this change on a card."])
         }
-        defer { if secret { session.finishTasksAndInvalidate() } }
         let path = "/console/write/\(action)"
-
-        let begin: JSON
-        do {
-            let (status, json) = try await post(
-                "\(path)/begin", ["target": target, "change": beginChange ?? change],
-                session: session)
-            guard (200..<300).contains(status), json["error"].isNull else {
-                throw Self.failure(status: status, json: json, what: action)
-            }
-            begin = json
-        } catch let error as ConsoleError where secret {
-            throw Self.quiet(error, step: "begin")
+        let (beginStatus, begin) = try await post("\(path)/begin", ["target": target, "change": change])
+        guard (200..<300).contains(beginStatus), begin["error"].isNull else {
+            throw Self.failure(status: beginStatus, json: begin, what: action)
         }
         if !begin["errors"].isNull {
             let errors = begin["errors"]
@@ -243,20 +218,89 @@ final class ConsoleAPI {
         }
         try Task.checkCancellation()
 
+        let (status, json) = try await post("\(path)/finish", [
+            "target": target, "change": change, "challenge_id": .string(challengeId), "assertion": assertion,
+        ])
+        guard (200..<300).contains(status), json["error"].isNull else {
+            throw Self.failure(status: status, json: json, what: action)
+        }
+        return WriteResult(json)
+    }
+
+    // MARK: Cards
+
+    enum CardStep: String { case propose, update, check, discard }
+
+    func cardPost(_ step: CardStep, _ body: JSON, quiet: Bool = false) async throws -> JSON {
+        try await cardRequest("/console/card/\(step.rawValue)", body, quiet: quiet)
+    }
+
+    /// Gets the server digest and challenge without asking for a passkey or sending raw values.
+    func beginCardApproval(id: String, secretDigests: JSON) async throws -> CardApproval {
+        let begin = try await cardRequest("/console/write/card-approve/begin", [
+            "target": .string(id), "change": ["values": secretDigests],
+        ])
+        guard let digest = begin["digest"].string, Base64URL.decode(digest)?.count == 32,
+            let challengeID = begin["challenge_id"].string, !challengeID.isEmpty,
+            let challenge = begin["options"]["challenge"].string, !challenge.isEmpty
+        else { throw ConsoleError.badResponse("The platform did not answer with a digest and passkey challenge.") }
+        return CardApproval(cardID: id, digest: digest, challengeID: challengeID,
+                            options: begin["options"], secretDigests: secretDigests)
+    }
+
+    /// Asks for the reviewed challenge, then sends the raw values only to finish.
+    func finishCardApproval(_ approval: CardApproval, values: CardSecretValues) async throws -> CardApprovalResult {
+        guard values.digests == approval.secretDigests else {
+            throw ConsoleError.rejected(["The values changed. Prepare approval again."])
+        }
+        try Task.checkCancellation()
+        let assertion: JSON
         do {
-            let (status, json) = try await post(
-                "\(path)/finish",
-                [
-                    "target": target, "change": change,
-                    "challenge_id": .string(challengeId), "assertion": assertion,
-                ],
-                session: session)
+            assertion = try await PasskeyPrompt().assertion(options: approval.options)
+        } catch PasskeyError.cancelled {
+            throw ConsoleError.passkeyCancelled
+        } catch {
+            throw ConsoleError.passkeyFailed("The passkey could not answer this challenge.")
+        }
+        try Task.checkCancellation()
+        let answer = try await cardRequest("/console/write/card-approve/finish", [
+            "target": .string(approval.cardID), "change": ["values": values.raw],
+            "challenge_id": .string(approval.challengeID), "assertion": assertion,
+        ], quiet: true)
+        let card = try? values.maskingDiagnostics(in: answer["card"]).decode(CardView.self)
+        let reveal = answer["reveal"]
+        guard card?.id == approval.cardID || (card == nil && reveal["value"].string != nil) else {
+            throw ConsoleError.badResponse("The approval result could not be read. Reload the card before trying again.")
+        }
+        return CardApprovalResult(card: card, reveal: reveal["value"].string.map {
+            Reveal(value: $0, note: nil, kind: reveal["kind"].string ?? "token")
+        })
+    }
+
+    private func cardRequest(_ path: String, _ body: JSON, quiet: Bool = false) async throws -> JSON {
+        try Task.checkCancellation()
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (status, json) = try await post(path, body, session: session)
             guard (200..<300).contains(status), json["error"].isNull else {
-                throw Self.failure(status: status, json: json, what: action)
+                throw Self.failure(status: status, json: json, what: "Card request")
             }
-            return WriteResult(json)
-        } catch let error as ConsoleError where secret {
-            throw Self.quiet(error, step: "finish")
+            if !json["errors"].isNull {
+                let errors = json["errors"].array ?? [json["errors"]]
+                throw ConsoleError.rejected(errors.map { $0["message"].string ?? $0.text ?? "The card was refused." })
+            }
+            return json
+        } catch let error as ConsoleError where quiet {
+            switch error {
+            case .signedOut: throw error
+            case .unauthorized: throw ConsoleError.unauthorized("The card request was refused.")
+            case .notAllowed: throw ConsoleError.notAllowed("The card request was refused.")
+            default: throw ConsoleError.server("The card request failed. Reload the card for its current status.")
+            }
         }
     }
 
@@ -299,16 +343,6 @@ final class ConsoleAPI {
         case 504: return .timedOut(why)
         case 200..<300: return .badResponse("\(what): \(why)")
         default: return json["retry"].bool == true ? .timedOut(why) : .server(why)
-        }
-    }
-
-    /// A secret write's error without the platform's text.
-    private static func quiet(_ error: ConsoleError, step: String) -> ConsoleError {
-        switch error {
-        case .signedOut, .passkeyCancelled, .passkeyFailed, .network: return error
-        case .unauthorized: return .unauthorized("the secret write (\(step)) was refused")
-        case .notAllowed: return .notAllowed("the secret write (\(step)) was refused")
-        default: return .server("The secret write failed at \(step). Nothing was changed.")
         }
     }
 
