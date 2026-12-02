@@ -571,7 +571,7 @@ pub const ACTIONS: &[Action] = &[
     )),
     // An approval card's one passkey (A4): bound to the card's digest, which covers its writes
     // (a secret by its SHA-256) and its checks; the writes are made in this request (A11).
-    Action {
+    app(Action {
         policy: Policy::Approval,
         ..act(
             "card-approve",
@@ -581,7 +581,7 @@ pub const ACTIONS: &[Action] = &[
             Target::Id,
             Change::CardValues,
         )
-    },
+    }),
     // Apple signing (P8): shown in Access › Secrets once APPLE_ASC_KEY is set.
     card(
         CardKind::Setting,

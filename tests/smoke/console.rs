@@ -22,9 +22,13 @@ fn bound_purpose(
     let a = action(id).unwrap();
     let target = a.target(&target)?;
     let change = a.change(&change, step)?;
+    // Approval writes bind the current record too. Keep that record fixed for these samples.
+    let anchor = (a.policy == Policy::Approval).then(|| {
+        pigeon_core::approval::purpose(target.as_str().unwrap(), &hash("sample approval"))
+    });
     Ok(purpose(
         a,
-        &digest(a, caller, &target, &a.bound(&change), None),
+        &digest(a, caller, &target, &a.bound(&change), anchor.as_deref()),
     ))
 }
 
@@ -169,6 +173,7 @@ const APP_WRITES: &[&str] = &[
     "land-approve",
     "approval-approve",
     "approval-deny",
+    "card-approve",
     "model-defaults",
     "agents-config",
     "site-rollback",
@@ -278,6 +283,14 @@ fn console_app_bearer_parity() {
         ("approval-approve", json!("a1"), same(json!({}))),
         ("approval-deny", json!("a1"), same(json!({}))),
         (
+            "card-approve",
+            json!("c1"),
+            (
+                json!({ "values": { "0": { "digest": hash("v") } } }),
+                json!({ "values": { "0": { "value": "v" } } }),
+            ),
+        ),
+        (
             "model-defaults",
             Value::Null,
             same(json!({ "set": { "executor": "m" } })),
@@ -342,6 +355,8 @@ fn console_app_bearer_parity() {
     for (path, yes) in [
         ("/app/op", true),
         ("/console/write/secret-set/begin", true),
+        ("/console/write/card-approve/begin", true),
+        ("/console/write/card-approve/finish", true),
         ("/console/write/land-approval/finish", true),
         ("/console/sign-in/begin", false),
         ("/console/sign-in/finish", false),
@@ -378,9 +393,17 @@ fn console_app_bearer_parity() {
     }
 
     // Reads: the one allowlist, whoever asks; no op or argument more for the app.
-    for op in ["instances_list", "console_manifest", "app_inbox"] {
+    for op in [
+        "instances_list",
+        "console_manifest",
+        "app_inbox",
+        "app_cards",
+    ] {
         assert!(allowed(op, &json!({})), "{op}");
     }
+    assert_eq!(read_keys("app_cards"), Some(["space"].as_slice()));
+    assert!(allowed("app_cards", &json!({ "space": "blog" })));
+    assert!(!allowed("app_cards", &json!({ "instance": "blog" })));
     assert!(allowed("console_manifest", &json!({ "instance": "blog" })));
     assert!(!allowed("ios_releases", &json!({})), "not a console read");
     assert!(!allowed("site_rollback", &json!({ "instance": "blog" })));

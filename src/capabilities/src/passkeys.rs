@@ -280,16 +280,33 @@ impl Passkeys {
         body: &Value,
         user: Option<&str>,
     ) -> Result<Passkey> {
-        let challenge = directory(
-            env,
+        self.sign_in_finish_with_directory(purpose, body, user, async |op, args| {
+            directory(env, op, args).await
+        })
+        .await
+    }
+
+    /// Checks the finish body and verifies the passkey, using `call` for Directory operations.
+    pub async fn sign_in_finish_with_directory(
+        &self,
+        purpose: &str,
+        body: &Value,
+        user: Option<&str>,
+        call: impl AsyncFn(&str, Value) -> Result<Value>,
+    ) -> Result<Passkey> {
+        let challenge_id = arg(body, "challenge_id")?;
+        let assertion = body
+            .get("assertion")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| bad("`assertion` is required"))?;
+        let challenge = call(
             "challenge.take",
-            json!({ "id": arg(body, "challenge_id")?, "purpose": purpose }),
+            json!({ "id": challenge_id, "purpose": purpose }),
         )
         .await?;
-        let assertion: Assertion = serde_json::from_value(body["assertion"].clone())?;
-        let key: Option<Passkey> = serde_json::from_value(
-            directory(env, "passkey.get", json!({ "id": assertion.id })).await?,
-        )?;
+        let assertion: Assertion = serde_json::from_value(assertion.clone())?;
+        let key: Option<Passkey> =
+            serde_json::from_value(call("passkey.get", json!({ "id": assertion.id })).await?)?;
         let key = key
             .filter(|k| user.is_none_or(|u| k.user_id == u))
             .ok_or_else(|| bad("this passkey is not one this asks for"))?;
@@ -309,8 +326,7 @@ impl Passkeys {
             challenge.as_str().unwrap_or_default(),
             &rp,
         )?;
-        directory(
-            env,
+        call(
             "passkey.touch",
             json!({ "id": key.id, "sign_count": count }),
         )

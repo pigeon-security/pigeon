@@ -148,6 +148,117 @@ fn console_sign_in_and_a_write() {
     );
 }
 
+/// A bearer names the card approver but cannot answer their passkey challenge.
+#[test]
+fn core_card_approve_finish_requires_the_persons_passkey() {
+    use p256::ecdsa::SigningKey;
+    use pigeon_capabilities::console::write::{Step, digest, purpose, route};
+    use pigeon_capabilities::passkeys::Passkeys;
+    use pigeon_core::{approval, oauth::hash, webauthn::b64url};
+    use std::cell::Cell;
+
+    let passkeys = Passkeys {
+        host: "platform.pigeon.dev".into(),
+        site_name: "Pigeon".into(),
+    };
+    let (action, step) = route("/console/write/card-approve/finish").unwrap();
+    assert!(action.by_bearer);
+    assert_eq!(step, Step::Finish);
+    let mut body = json!({ "target": "c1", "change": {}, "challenge_id": "ch1" });
+    let target = action.target(&body["target"]).unwrap();
+    let change = action.change(&body["change"], step).unwrap();
+    let anchor = approval::purpose("c1", &hash("card contents"));
+    let purpose = purpose(
+        action,
+        &digest(
+            action,
+            "willow",
+            &target,
+            &action.bound(&change),
+            Some(&anchor),
+        ),
+    );
+
+    let key = SigningKey::random(&mut rand::rngs::OsRng);
+    let point = b64url(key.verifying_key().to_encoded_point(false).as_bytes());
+    let id = b64url(b"cred-1");
+    let challenge = b64url(b"card approval challenge");
+    let takes = Cell::new(0);
+    let touches = Cell::new(0);
+    let finish = |body: &Value| {
+        // The production verifier does everything except talk to the real Directory.
+        token_block_on(passkeys.sign_in_finish_with_directory(
+            &purpose,
+            body,
+            Some("willow"),
+            async |op, args| match op {
+                "challenge.take" => {
+                    assert_eq!(args, json!({ "id": "ch1", "purpose": purpose }));
+                    takes.set(takes.get() + 1);
+                    Ok(json!(challenge))
+                }
+                "passkey.get" => {
+                    assert_eq!(args, json!({ "id": id }));
+                    Ok(json!({
+                        "id": id, "user_id": "willow", "point": point, "sign_count": 0,
+                        "name": "Test passkey", "created_at": 0,
+                    }))
+                }
+                "passkey.touch" => {
+                    assert_eq!(args, json!({ "id": id, "sign_count": 1 }));
+                    touches.set(touches.get() + 1);
+                    Ok(Value::Null)
+                }
+                _ => panic!("unexpected Directory operation: {op}"),
+            },
+        ))
+    };
+
+    assert!(
+        finish(&body)
+            .unwrap_err()
+            .to_string()
+            .contains("`assertion` is required")
+    );
+    assert_eq!(
+        takes.get(),
+        0,
+        "unsigned finish leaves the challenge unused"
+    );
+    assert_eq!(touches.get(), 0);
+
+    let assertion = |signer: &SigningKey| {
+        let a = console_sign_in_and_a_write_assertion(
+            signer,
+            &challenge,
+            "https://platform.pigeon.dev",
+            false,
+        );
+        json!({
+            "id": a.id, "clientDataJSON": a.client_data,
+            "authenticatorData": a.authenticator_data, "signature": a.signature,
+        })
+    };
+    body["assertion"] = assertion(&SigningKey::random(&mut rand::rngs::OsRng));
+    assert!(
+        finish(&body)
+            .unwrap_err()
+            .to_string()
+            .contains("the signature does not verify")
+    );
+    assert_eq!(takes.get(), 1);
+    assert_eq!(
+        touches.get(),
+        0,
+        "the wrong signature does not advance the counter"
+    );
+
+    // The stub supplies a fresh challenge with the same contents for this independent attempt.
+    body["assertion"] = assertion(&key);
+    assert_eq!(finish(&body).unwrap().user_id, "willow");
+    assert_eq!(touches.get(), 1);
+}
+
 /// The email parser (`pigeon_email`): raw MIME in, a typed message and its blobs out. It covers
 /// headers kept in order, decoded subject and names, addresses with groups flattened, the
 /// bodies, attachments stored once by content, signals, a JSON round trip, and bad input
