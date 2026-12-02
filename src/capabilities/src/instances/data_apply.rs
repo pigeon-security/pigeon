@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use worker::{Env, Error, Method, Result};
 
 use super::data_ingest_runtime;
-use super::data_plan::{self, Artifact, DnsRecord, SeenData, SeenDestination};
+use super::data_plan::{self, Artifact, DnsRecord, SeenData, SeenDestination, SeenEmailRule};
 use super::home::Minter;
 use super::plan::{self, Ledger, Step};
 use super::record::Instance;
@@ -313,7 +313,24 @@ pub async fn observe(
     else {
         return Ok(seen);
     };
-    observe_mail(token, a, &domain, &mut seen).await?;
+    if let Some(zone) = data_plan::mail_zone(&domain, &instance.zones) {
+        if instance.shared_sites && !zone.eq_ignore_ascii_case(&domain) {
+            observe_subdomain_mail(token, a, zone, &domain, &mut seen).await?;
+            if seen.subdomain_routing_enabled
+                && crate::email::config(instance).is_some_and(|c| !c.destinations().is_empty())
+            {
+                let path = format!("/accounts/{a}/email/routing/addresses");
+                let addresses = mail_list(token, &path).await.map_err(|e| {
+                    bad(format!("Could not review forward destinations; check Email Routing Addresses Read or Write on the linked account: {e}"))
+                })?;
+                seen.destinations = addresses.iter().map(|row| {
+                    parse_destination(row).ok_or_else(|| bad("Cloudflare returned a forward destination without an email address; plan again"))
+                }).collect::<Result<Vec<_>>>()?;
+            }
+        } else if !instance.shared_sites && zone.eq_ignore_ascii_case(&domain) {
+            observe_mail(token, a, &domain, &mut seen).await?;
+        }
+    }
     Ok(seen)
 }
 
@@ -449,6 +466,335 @@ async fn observe_backup(
     Ok(())
 }
 
+/// Reads all pages of a Cloudflare list, refusing incomplete or inconsistent inventories.
+async fn mail_list(token: &str, path: &str) -> Result<Vec<Value>> {
+    let join = if path.contains('?') { '&' } else { '?' };
+    let mut rows = Vec::new();
+    let mut total = None;
+    for page in 1..=100_u64 {
+        let query = format!("{path}{join}page={page}&per_page=50");
+        let response =
+            pigeon_core::cloudflare::call_envelope(token, Method::Get, &query, &[], None).await?;
+        let info = &response["result_info"];
+        let invalid = || {
+            bad(format!(
+                "Cloudflare returned an incomplete or inconsistent list for {path}; plan again"
+            ))
+        };
+        let batch = response["result"].as_array().ok_or_else(invalid)?;
+        let count = batch.len() as u64;
+        let advertised = info["total_count"].as_u64().ok_or_else(invalid)?;
+        let size = info["per_page"]
+            .as_u64()
+            .filter(|size| *size > 0)
+            .ok_or_else(invalid)?;
+        if info["page"].as_u64() != Some(page)
+            || info["count"].as_u64() != Some(count)
+            || total.is_some_and(|old| old != advertised)
+            || (page - 1).checked_mul(size) != Some(rows.len() as u64)
+            || count != size.min(advertised.saturating_sub(rows.len() as u64))
+        {
+            return Err(invalid());
+        }
+        total = Some(advertised);
+        rows.extend(batch.iter().cloned());
+        if rows.len() as u64 == advertised {
+            return Ok(rows);
+        }
+    }
+    Err(bad(format!(
+        "Cloudflare's inventory for {path} exceeds the mail review limit"
+    )))
+}
+
+/// Observes a tenant's exact mail names, not the governing zone's routing or catch-all.
+async fn observe_subdomain_mail(
+    token: &str,
+    account: &str,
+    zone: &str,
+    domain: &str,
+    seen: &mut SeenData,
+) -> Result<()> {
+    if !super::record::dns_name(zone) || !super::record::dns_name(domain) {
+        return Err(bad(
+            "The tenant mail subdomain or its listed zone is not a valid DNS name",
+        ));
+    }
+    let zones = call(
+        token,
+        Method::Get,
+        &format!("/zones?account.id={account}&name={zone}"),
+        None,
+    )
+    .await
+    .map_err(|e| {
+        bad(format!(
+            "Could not look up {zone} for {domain}; check Zone Read on the linked account: {e}"
+        ))
+    })?;
+    let id = super::tenancy::evidence::exact_zone(account, zone, &zones)
+        .map_err(|e| bad(format!("Cannot verify the governing zone {zone} for {domain}; check the active zone and linked account: {e}")))?;
+    seen.zone = Some(zone.into());
+    seen.zone_id = Some(id.clone());
+
+    let suffix = format!("._domainkey.{domain}");
+    let dmarc = format!("_dmarc.{domain}");
+    let mut records = Vec::new();
+    for filter in [
+        format!("name.exact={domain}"),
+        format!("name.exact={dmarc}"),
+        format!("name.endswith={suffix}"),
+    ] {
+        let path = format!("/zones/{id}/dns_records?{filter}");
+        records.extend(mail_list(token, &path).await.map_err(|e| {
+            bad(format!("Could not review DNS for {domain} in {zone}; check the linked account has DNS Read: {e}"))
+        })?);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut dns_usable = true;
+    for record in &records {
+        let name = record["name"]
+            .as_str()
+            .ok_or_else(|| {
+                bad(format!(
+                    "Cloudflare returned a DNS record without a name in {zone}; plan again"
+                ))
+            })?
+            .to_ascii_lowercase();
+        let name = name.trim_end_matches('.');
+        if name != domain
+            && name != dmarc
+            && !name
+                .strip_suffix(&suffix)
+                .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+        {
+            continue;
+        }
+        if (name == domain && matches!(record["type"].as_str(), Some("NS" | "CNAME")))
+            || (name == domain
+                && record["type"] == "MX"
+                && !record["priority"]
+                    .as_u64()
+                    .is_some_and(|p| u16::try_from(p).is_ok()))
+            || record["meta"]["shadowed_by"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty())
+        {
+            dns_usable = false;
+        }
+        if let Some(kind @ ("MX" | "TXT" | "CNAME")) = record["type"].as_str() {
+            let (Some(record_id), Some(content)) =
+                (mail_id(&record["id"]), record["content"].as_str())
+            else {
+                return Err(bad(format!(
+                    "Cloudflare returned an incomplete mail DNS record for {name}; review DNS and plan again"
+                )));
+            };
+            if !ids.insert(record_id) {
+                return Err(bad(format!(
+                    "Cloudflare repeated a DNS record for {name}; plan again"
+                )));
+            }
+            seen.dns.push(DnsRecord {
+                id: record_id.into(),
+                name: name.into(),
+                kind: kind.into(),
+                content: content.into(),
+            });
+        } else if !record["type"].is_string() {
+            return Err(bad(format!(
+                "Cloudflare returned a DNS record without a type for {name}; plan again"
+            )));
+        }
+    }
+    seen.subdomain_routing_enabled = dns_usable && subdomain_mail_dns(domain, &suffix, &seen.dns);
+    if seen.subdomain_routing_enabled {
+        seen.email_rules = Some(literal_rules(token, &id).await.map_err(|e| {
+            bad(format!("Could not review all Email Routing rules in {zone}; check Email Routing Rules Read or Write on the linked zone: {e}"))
+        })?.0);
+    }
+    Ok(())
+}
+
+/// Join the quoted chunks in Cloudflare's DNS TXT representation (long DKIM keys
+/// are split at 255 bytes). Escaped or malformed values are not readiness evidence.
+fn mail_txt(raw: &str) -> Option<String> {
+    let mut raw = raw.trim();
+    if !raw.starts_with('"') {
+        return (!raw.contains(['"', '\\'])).then(|| raw.to_owned());
+    }
+    let mut value = String::new();
+    while !raw.is_empty() {
+        let (chunk, rest) = raw.strip_prefix('"')?.split_once('"')?;
+        if chunk.contains('\\') || chunk.len() > 255 {
+            return None;
+        }
+        value.push_str(chunk);
+        raw = rest.trim_start();
+    }
+    Some(value)
+}
+
+/// Require Cloudflare's three MX hosts, its SPF include, and its routing DKIM on
+/// this exact subdomain, as described in Cloudflare's Email Service domain docs.
+/// This is DNS evidence, not an apex status check or a mail delivery probe.
+fn subdomain_mail_dns(domain: &str, suffix: &str, dns: &[DnsRecord]) -> bool {
+    let mut mx: Vec<_> = dns
+        .iter()
+        .filter(|r| r.name == domain && r.kind == "MX")
+        .map(|r| r.content.trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    mx.sort_unstable();
+    if mx
+        != [
+            "route1.mx.cloudflare.net",
+            "route2.mx.cloudflare.net",
+            "route3.mx.cloudflare.net",
+        ]
+    {
+        return false;
+    }
+    let texts: Vec<_> = dns
+        .iter()
+        .filter(|r| r.name == domain && r.kind == "TXT")
+        .map(|r| mail_txt(&r.content))
+        .collect();
+    // Cloudflare supports merging positive include mechanisms into one SPF record.
+    let mut spf = texts.iter().flatten().filter_map(|txt| {
+        let mut terms = txt.split_ascii_whitespace();
+        terms
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("v=spf1"))
+            .then_some(terms)
+    });
+    let Some(policy) = spf.next() else {
+        return false;
+    };
+    let mut terms: Vec<_> = policy.collect();
+    if spf.next().is_some()
+        || !matches!(terms.pop(), Some("~all" | "-all"))
+        || terms
+            .iter()
+            .filter(|s| s.eq_ignore_ascii_case("include:_spf.mx.cloudflare.net"))
+            .count()
+            != 1
+        || !terms.iter().all(|s| {
+            s.to_ascii_lowercase()
+                .strip_prefix("include:")
+                .is_some_and(|name| {
+                    name == "_spf.mx.cloudflare.net"
+                        || name.split('.').all(|label| {
+                            !label.is_empty()
+                                && label
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                        })
+                })
+        })
+    {
+        return false;
+    }
+    dns.iter().any(|r| {
+        let Some(txt) = mail_txt(&r.content) else {
+            return false;
+        };
+        r.kind == "TXT"
+            && dns
+                .iter()
+                .filter(|other| other.name == r.name && other.kind == "TXT")
+                .count()
+                == 1
+            && r.name
+                .strip_suffix(suffix)
+                .and_then(|s| s.strip_prefix("cf"))
+                .and_then(|s| s.split_once('-'))
+                .is_some_and(|(year, selector)| {
+                    year.len() == 4
+                        && year.bytes().all(|b| b.is_ascii_digit())
+                        && !selector.is_empty()
+                        && selector.bytes().all(|b| b.is_ascii_digit())
+                })
+            && txt.split(';').next() == Some("v=DKIM1")
+            && txt.split(';').any(|part| {
+                part.trim().strip_prefix("p=").is_some_and(|key| {
+                    !key.is_empty()
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                })
+            })
+    })
+}
+
+fn mail_id(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Keep every literal matcher, including those in disabled rules or rules with other actions.
+fn parse_literal_rule(rule: &Value) -> Option<Vec<SeenEmailRule>> {
+    let id = mail_id(&rule["id"])?;
+    let enabled = rule["enabled"].as_bool()?;
+    let matchers = rule["matchers"].as_array()?;
+    if matchers.is_empty() {
+        return None;
+    }
+    let worker = match rule["actions"].as_array().map(Vec::as_slice) {
+        Some([action]) if action["type"] == "worker" && matchers.len() == 1 => {
+            match action["value"].as_array().map(Vec::as_slice) {
+                Some([target]) => target.as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let mut literal = Vec::new();
+    for matcher in matchers {
+        match matcher["type"].as_str()? {
+            "literal" if matcher["field"] == "to" => {
+                let address = matcher["value"].as_str()?;
+                let (local, domain) = address.split_once('@')?;
+                if local.is_empty()
+                    || domain.is_empty()
+                    || domain.contains('@')
+                    || address.chars().any(char::is_whitespace)
+                {
+                    return None;
+                }
+                literal.push(SeenEmailRule {
+                    id: id.into(),
+                    address: address.into(),
+                    enabled,
+                    worker: worker.clone(),
+                });
+            }
+            "all" => (),
+            _ => return None,
+        }
+    }
+    Some(literal)
+}
+
+async fn literal_rules(
+    token: &str,
+    zone_id: &str,
+) -> Result<(Vec<SeenEmailRule>, std::collections::BTreeSet<String>)> {
+    let mut rules = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    // The explicit zone endpoint accepts Email Routing Rules Read or Write. The
+    // separate account-wide list requires Email Routing Account Rules Read.
+    for row in mail_list(token, &format!("/zones/{zone_id}/email/routing/rules")).await? {
+        let id = mail_id(&row["id"]).ok_or_else(|| bad("Cloudflare returned an Email Routing rule without a valid ID; review the dashboard"))?;
+        let parsed = parse_literal_rule(&row).ok_or_else(|| bad("Cloudflare returned an unrecognized Email Routing rule; review the rules in the dashboard"))?;
+        if !ids.insert(id.to_ascii_lowercase()) {
+            return Err(bad("Cloudflare repeated an Email Routing rule; plan again"));
+        }
+        rules.extend(parsed);
+    }
+    Ok((rules, ids))
+}
+
 /// The email domain's zone, its mail records, Email Routing, the catch-all and the account's
 /// forward destinations.
 async fn observe_mail(token: &str, a: &str, domain: &str, seen: &mut SeenData) -> Result<()> {
@@ -499,6 +845,10 @@ async fn observe_mail(token: &str, a: &str, domain: &str, seen: &mut SeenData) -
             seen.catch_all_other = true;
         }
     }
+    observe_destinations(token, a, seen).await
+}
+
+async fn observe_destinations(token: &str, a: &str, seen: &mut SeenData) -> Result<()> {
     let addresses = call(
         token,
         Method::Get,
@@ -510,14 +860,16 @@ async fn observe_mail(token: &str, a: &str, domain: &str, seen: &mut SeenData) -
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|d| {
-            Some(SeenDestination {
-                email: d["email"].as_str()?.to_ascii_lowercase(),
-                verified: !d["verified"].is_null(),
-            })
-        })
+        .filter_map(parse_destination)
         .collect();
     Ok(())
+}
+
+fn parse_destination(row: &Value) -> Option<SeenDestination> {
+    Some(SeenDestination {
+        email: row["email"].as_str()?.to_ascii_lowercase(),
+        verified: !row["verified"].is_null(),
+    })
 }
 
 /// The records of Cloudflare's Email Routing DNS answer: a list, or one under `record` or
@@ -1023,6 +1375,11 @@ pub async fn run(
                 content,
                 ..
             } => {
+                if instance.shared_sites {
+                    return Err(bad(
+                        "Tenant mail does not delete DNS records; review them in the dashboard",
+                    ));
+                }
                 // Exactly the record shown: re-read it and delete only if it is unchanged.
                 let now = get(t, &format!("/zones/{zone_id}/dns_records/{id}")).await?;
                 let same = now.as_ref().is_some_and(|r| {
@@ -1045,6 +1402,11 @@ pub async fn run(
                 format!("deleted stale {kind} {name}")
             }
             Step::EnableEmailRouting { zone, zone_id, .. } => {
+                if instance.shared_sites {
+                    return Err(bad(
+                        "Onboard tenant mail in the Cloudflare dashboard, not with zone-wide enablement",
+                    ));
+                }
                 call(
                     t,
                     Method::Post,
@@ -1059,6 +1421,11 @@ pub async fn run(
                 zone_id,
                 worker,
             } => {
+                if instance.shared_sites {
+                    return Err(bad(
+                        "Tenant mail does not change the governing zone's catch-all",
+                    ));
+                }
                 call(
                     t,
                     Method::Put,
@@ -1072,6 +1439,67 @@ pub async fn run(
                 )
                 .await?;
                 format!("catch-all of {zone} sends to {worker}")
+            }
+            Step::CreateEmailRule {
+                zone,
+                zone_id,
+                domain,
+                address,
+                worker,
+            } => {
+                let config = crate::email::config(instance)
+                    .filter(|config| &config.domain == domain)
+                    .ok_or_else(|| bad("The tenant mail configuration changed; plan again"))?;
+                if !instance.shared_sites
+                    || zone.eq_ignore_ascii_case(domain)
+                    || data_plan::mail_zone(domain, &instance.zones) != Some(zone.as_str())
+                    || crate::data_store::worker(instance).as_deref() != Some(worker.as_str())
+                    || !config
+                        .addresses
+                        .iter()
+                        .any(|a| format!("{}@{domain}", a.local) == *address)
+                    || mail_id(&json!(zone_id)).is_none()
+                {
+                    return Err(bad(
+                        "The literal rule is outside the approved tenant mail configuration; plan again",
+                    ));
+                }
+                let (rules, existing_ids) = literal_rules(t, zone_id).await.map_err(|e| {
+                    bad(format!("Could not recheck the complete Email Routing rule list in {zone}; no rule was created: {e}"))
+                })?;
+                if rules
+                    .iter()
+                    .any(|r| r.address.eq_ignore_ascii_case(address))
+                {
+                    return Err(bad(format!(
+                        "A literal rule for {address} already exists in {zone}; review it in the dashboard and plan again"
+                    )));
+                }
+                let result = call(
+                    t,
+                    Method::Post,
+                    &format!("/zones/{zone_id}/email/routing/rules"),
+                    Some(&json!({
+                        "name": format!("pigeon: {address}"),
+                        "enabled": true,
+                        "matchers": [{ "type": "literal", "field": "to", "value": address }],
+                        "actions": [{ "type": "worker", "value": [worker] }],
+                    })),
+                )
+                .await?;
+                let id = parse_literal_rule(&result)
+                    .and_then(|rules| match rules.as_slice() {
+                        [rule] if rule.enabled && rule.address.eq_ignore_ascii_case(address)
+                            && rule.worker.as_deref() == Some(worker.as_str()) => Some(rule.id.clone()),
+                        _ => None,
+                    })
+                    .filter(|id| {
+                        !existing_ids.contains(&id.to_ascii_lowercase())
+                            && !ledger.email_rules.iter().any(|(z, prior)| z == zone_id && prior.eq_ignore_ascii_case(id))
+                    })
+                    .ok_or_else(|| bad(format!("Cloudflare did not confirm a new literal rule for {address} to {worker}; inspect the dashboard before planning again")))?;
+                ledger.email_rules.push((zone_id.clone(), id));
+                format!("literal rule {address} sends to {worker}")
             }
             Step::AddDestination { email } => {
                 call(

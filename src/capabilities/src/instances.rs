@@ -1170,6 +1170,22 @@ impl Instances {
         if crate::email::enabled(instance) {
             wanted.push(crate::email::NAME);
         }
+        // The link is not itself a one-zone credential. A tenant mail apply uses its
+        // account-token grant to mint a short-lived token for the approved routing rule.
+        if instance.shared_sites
+            && crate::email::enabled(instance)
+            && crate::linked::grants(granted.as_deref(), "account-api-tokens.write") == Some(false)
+        {
+            return Ok(data_plan::DataParts {
+                store: vec![plan::Step::Blocked {
+                    why: format!(
+                        "Re-link {} with Account API Tokens Write: tenant Email Routing needs a token scoped to the claimed hostname's zone.",
+                        instance.id
+                    ),
+                }],
+                ..Default::default()
+            });
+        }
         let refused: Vec<plan::Step> = wanted
             .iter()
             .filter_map(|c| {
@@ -1774,10 +1790,20 @@ impl Instances {
                     .bearer
                     .as_deref()
                     .ok_or_else(|| bad("the instance's account is not a linked one"))?;
+                // A linked bearer can span the whole account. Never use it to write a
+                // tenant's zone rules. Resolve the approved name to its exact zone ID
+                // again before minting, then discard the one-zone credential.
+                let scoped = if let plan::Step::CreateEmailRule { zone, zone_id, .. } = step
+                    && instance.shared_sites
+                {
+                    Some(tenant_mail_token(instance, &account.id, token, zone, zone_id).await?)
+                } else {
+                    None
+                };
                 let apply = data_apply::Apply {
                     env: cx.env,
                     parent: cx.account,
-                    token,
+                    token: scoped.as_ref().map_or(token, |m| &m.value),
                     account_id: &account.id,
                     secrets_store: &secrets_store,
                     built: built.as_ref(),
@@ -1785,8 +1811,14 @@ impl Instances {
                 };
                 let lines =
                     data_apply::run(&apply, instance, std::slice::from_ref(step), &mut l).await;
+                let revoked = if let Some(minted) = scoped {
+                    pigeon_core::tokens::revoke(token, &account.id, &minted.id).await
+                } else {
+                    Ok(())
+                };
                 keep_ledger(cx.env, id, &l).await?;
                 done.extend(lines?);
+                revoked.map_err(|_| bad("The tenant mail step succeeded but token revocation failed; the one-zone token expires in 5 minutes."))?;
                 continue;
             }
             let outcome = match step {
@@ -2129,6 +2161,45 @@ impl Instances {
     }
 }
 
+/// Mint a rule-writer for exactly the reviewed tenant zone. `Scoped::open` on a linked
+/// account would return its OAuth bearer without narrowing it.
+async fn tenant_mail_token(
+    instance: &Instance,
+    account: &str,
+    link: &str,
+    zone: &str,
+    zone_id: &str,
+) -> Result<pigeon_core::tokens::Minted> {
+    use pigeon_core::tokens::{self, MintRequest, Policy, Scope};
+    let domain = crate::email::domain(instance).ok_or_else(|| bad("No tenant mail domain."))?;
+    if !instance.shared_sites
+        || !record::dns_name(zone)
+        || !domain.ends_with(&format!(".{zone}"))
+        || data_plan::mail_zone(&domain, &instance.zones) != Some(zone)
+    {
+        return Err(bad(
+            "The tenant has not claimed a mail hostname in this zone.",
+        ));
+    }
+    let rows = pigeon_core::cloudflare::call(
+        link,
+        Method::Get,
+        &format!("/zones?account.id={account}&name={zone}"),
+        None,
+    )
+    .await?;
+    if tenancy::evidence::exact_zone(account, zone, &rows)? != zone_id {
+        return Err(bad("The mail hostname's zone changed; plan again."));
+    }
+    let policy = Policy::new(
+        Scope::Zones(vec![zone_id.into()]),
+        &["Email Routing Rules Write", "Zone Read"],
+    );
+    let mut request = MintRequest::new(&format!("tenant-mail-{}", instance.id), vec![policy]);
+    request.ttl_secs = 300;
+    tokens::mint(link, account, &request).await
+}
+
 /// Whether `step` is one of the data store's or email's (`data_apply::run` applies it). Its
 /// bucket is created as any bucket is.
 fn data_step(step: &plan::Step) -> bool {
@@ -2151,6 +2222,7 @@ fn data_step(step: &plan::Step) -> bool {
             | S::RevokePublisherToken { .. }
             | S::RemoveStaleDns { .. }
             | S::EnableEmailRouting { .. }
+            | S::CreateEmailRule { .. }
             | S::SetCatchAll { .. }
             | S::AddDestination { .. }
     )

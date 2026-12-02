@@ -1080,6 +1080,7 @@ pub const KEPT: &[(&str, &[&str])] = &[
         &["source_generations", "backblaze", "scaleway"],
     ),
     (crate::data_store::NAME, &["tier", "backup", "read"]),
+    (crate::email::NAME, &["domain"]),
 ];
 
 /// The settings fields (each the first part of a path under the capability's field) that

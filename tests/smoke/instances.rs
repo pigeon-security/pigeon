@@ -6642,6 +6642,148 @@ fn data_and_email_on_linked_instances() {
     );
 }
 
+/// Recorded Cloudflare answers for a shared-account mail subdomain. Zone-level settings and
+/// records are not evidence that the subdomain is ready, nor may its plan change them.
+#[test]
+fn core_tenant_mail_plans_literal_rules_without_touching_the_apex() {
+    use pigeon_capabilities::instances::{
+        data_plan::{DnsRecord, SeenData, data_steps},
+        plan::{Ledger, Step},
+        record::Instance,
+    };
+
+    const ZONE: &str = "pigeon.pizza";
+    const ZONE_ID: &str = "fixture-zone";
+    const DOMAIN: &str = "dawnajones.pigeon.pizza";
+    const ADDRESS: &str = "backblaze@dawnajones.pigeon.pizza";
+    const WORKER: &str = "dawnajones-data";
+    let dawn: Instance = serde_json::from_value(json!({
+        "id": "dawnajones", "title": "dawnajones",
+        "account": {"kind": "linked", "account_id": "a".repeat(32)},
+        "shared_sites": true, "zones": [ZONE],
+        "data": {"placement": "own_worker", "email": {
+            "domain": DOMAIN, "addresses": [{"local": "backblaze"}]
+        }}
+    }))
+    .unwrap();
+
+    let dns = |answer: serde_json::Value| -> Vec<DnsRecord> {
+        answer["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| DnsRecord {
+                id: row["id"].as_str().unwrap().into(),
+                name: row["name"].as_str().unwrap().into(),
+                kind: row["type"].as_str().unwrap().into(),
+                content: row["content"].as_str().unwrap().into(),
+            })
+            .collect()
+    };
+    // The zone says routing is enabled and already has an unrelated catch-all.
+    let routing = json!({"success": true, "result": {"enabled": true, "name": ZONE}});
+    let catch_all = json!({"success": true, "result": {"enabled": true,
+        "actions": [{"type": "worker", "value": ["apex-mail"]}],
+        "matchers": [{"type": "all"}]
+    }});
+    let missing = SeenData {
+        artifact: Some("a".repeat(64)),
+        zone_id: Some(ZONE_ID.into()),
+        zone: Some(ZONE.into()),
+        email_rules: Some(vec![]),
+        routing_enabled: routing["result"]["enabled"].as_bool().unwrap(),
+        catch_all: Some(
+            catch_all["result"]["actions"][0]["value"][0]
+                .as_str()
+                .unwrap()
+                .into(),
+        ),
+        dns: dns(json!({"success": true, "result": [
+            {"id": "apex-mx", "type": "MX", "name": ZONE, "content": "mx.apex.example"},
+            {"id": "apex-spf", "type": "TXT", "name": ZONE, "content": "v=spf1 include:spf.messagingengine.com ~all"}
+        ]})),
+        ..SeenData::default()
+    };
+    let planned = |seen: &SeenData| {
+        let steps = data_steps(&dawn, seen, &Ledger::default(), None);
+        assert!(
+            !steps.iter().any(|step| matches!(
+                step,
+                Step::EnableEmailRouting { .. }
+                    | Step::SetCatchAll { .. }
+                    | Step::RemoveStaleDns { .. }
+            )),
+            "{steps:?}"
+        );
+        steps
+    };
+    let literal_rules = |steps: &[Step]| -> Vec<serde_json::Value> {
+        steps
+            .iter()
+            .map(|step| serde_json::to_value(step).unwrap())
+            .filter(|step| step["step"] == "create_email_rule")
+            .collect()
+    };
+    let blocked = planned(&missing);
+    assert!(
+        blocked
+            .iter()
+            .any(|step| matches!(step, Step::Blocked { why }
+                if why.contains(DOMAIN) && why.to_ascii_lowercase().contains("subdomain")
+                    && !why.contains("mx.apex.example")
+            )),
+        "{blocked:?}"
+    );
+    assert!(literal_rules(&blocked).is_empty(), "{blocked:?}");
+
+    // After the operator configures the subdomain, its own Cloudflare MX is visible.
+    let mut ready = SeenData {
+        subdomain_routing_enabled: true,
+        ..missing.clone()
+    };
+    ready.dns.extend(dns(json!({"success": true, "result": [
+        {"id": "route1", "type": "MX", "name": DOMAIN, "content": "route1.mx.cloudflare.net"},
+        {"id": "route2", "type": "MX", "name": DOMAIN, "content": "route2.mx.cloudflare.net"},
+        {"id": "route3", "type": "MX", "name": DOMAIN, "content": "route3.mx.cloudflare.net"},
+        {"id": "spf", "type": "TXT", "name": DOMAIN, "content": "v=spf1 include:_spf.mx.cloudflare.net ~all"}
+    ]})));
+    let steps = planned(&ready);
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, Step::Blocked { .. } | Step::Conflict { .. })),
+        "{steps:?}"
+    );
+    let rules = literal_rules(&steps);
+    assert_eq!(rules.len(), 1, "{steps:?}");
+    for (field, expected) in [
+        ("zone", ZONE),
+        ("zone_id", ZONE_ID),
+        ("domain", DOMAIN),
+        ("address", ADDRESS),
+        ("worker", WORKER),
+    ] {
+        assert_eq!(rules[0][field], expected, "{field}: {}", rules[0]);
+    }
+    let mut without_apex = ready.clone();
+    without_apex.dns.retain(|row| row.name != ZONE);
+    without_apex.catch_all = None;
+    assert_eq!(planned(&without_apex), steps);
+
+    // A foreign MX at the exact subdomain blocks even beside Cloudflare's MX.
+    ready.dns.extend(dns(json!({"success": true, "result": [
+        {"id": "foreign", "type": "MX", "name": DOMAIN, "content": "mx.foreign.example"}
+    ]})));
+    let steps = planned(&ready);
+    assert!(
+        steps.iter().any(|step| matches!(step, Step::Blocked { why }
+            if why.contains(DOMAIN) && why.contains("mx.foreign.example")
+        )),
+        "{steps:?}"
+    );
+    assert!(literal_rules(&steps).is_empty(), "{steps:?}");
+}
+
 /// A Data store's saved address (`data_url:{instance}`) follows the account's workers.dev
 /// subdomain: when the owner renames the subdomain, the plan uploads the store's Worker again,
 /// which saves the new address; while it matches, or the subdomain could not be read, the

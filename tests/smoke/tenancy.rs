@@ -970,7 +970,7 @@ fn data_step(json: serde_json::Value) -> Step {
 /// its own Worker with its bucket and D1, plus MCP Federation, no site and no instance Worker.
 /// Its reservation covers exactly those three names, and only their writes pass, bound to them,
 /// with nothing account-wide (backup, ingest runtime, publisher, compute registries). Inline
-/// stores, email, backups and other capabilities stay outside a tenant's footprint.
+/// stores, backups and other capabilities stay outside a tenant's footprint.
 #[test]
 fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
     use pigeon_capabilities::instances::tenancy::{Group, Kind, profile_problem, resources};
@@ -1088,6 +1088,145 @@ fn shared_account_admits_a_data_only_tenant_with_exact_claims() {
             .iter()
             .all(|r| !resources(&dawn).contains(r))
     );
+}
+
+const MAIL_ZONE: &str = "pigeon.pizza";
+const MAIL_ZONE_ID: &str = "1234567890abcdef1234567890abcdef";
+const MAIL_DOMAIN: &str = "dawnajones.pigeon.pizza";
+const MAIL_ADDRESS: &str = "backblaze@dawnajones.pigeon.pizza";
+const MAIL_WORKER: &str = "dawnajones-data";
+
+fn mail_tenant(id: &str, domain: &str) -> Instance {
+    serde_json::from_value(json!({
+        "id": id,
+        "title": id,
+        "account": {"kind": "linked", "account_id": "a".repeat(32)},
+        "shared_sites": true,
+        "zones": [MAIL_ZONE],
+        "data": {
+            "placement": "own_worker",
+            "email": {"domain": domain, "addresses": [{"local": "backblaze"}]}
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn core_data_only_tenant_mail_claims_only_an_available_subdomain() {
+    use pigeon_capabilities::instances::{
+        record::{Rules, validate},
+        tenancy::Group,
+    };
+
+    let rules = Rules {
+        platform_zone: "pigeon.dev",
+        reserved_labels: &["platform".into()],
+        reserved_workers: &[],
+        platform_worker: "pigeon-platform",
+    };
+    let dawn = mail_tenant("dawnajones", MAIL_DOMAIN);
+    assert_eq!(validate(&dawn, &[], &rules), Vec::<String>::new());
+
+    // An explicit apex, the implicit first-zone apex, and a deceptive zone suffix all fail.
+    for refused in [
+        mail_tenant("dawnajones", MAIL_ZONE),
+        {
+            let mut implicit = dawn.clone();
+            implicit
+                .capabilities
+                .get_mut(pigeon_capabilities::email::NAME)
+                .unwrap()
+                .domain = None;
+            implicit
+        },
+        mail_tenant("dawnajones", "dawnajones.notpigeon.pizza"),
+    ] {
+        assert!(!validate(&refused, &[], &rules).is_empty(), "{refused:?}");
+    }
+    let mut reserved = mail_tenant("dawnajones", "platform.pigeon.dev");
+    reserved.zones = vec!["pigeon.dev".into()];
+    let problems = validate(&reserved, &[], &rules).join("\n");
+    assert!(problems.contains("platform.pigeon.dev"), "{problems}");
+
+    let sibling = mail_tenant("sibling", MAIL_DOMAIN);
+    assert_eq!(validate(&sibling, &[], &rules), Vec::<String>::new());
+    assert!(!validate(&dawn, std::slice::from_ref(&sibling), &rules).is_empty());
+
+    // A stale record must not get past the account's reservation either.
+    let mut group = Group::new("a".repeat(32));
+    group.admit("sibling", group.revision).unwrap();
+    group.admit("dawnajones", group.revision).unwrap();
+    let reviewed = group.prepare(&sibling, &[]).unwrap();
+    group.reserve(&sibling, &reviewed, "fixture").unwrap();
+    assert!(group.prepare(&dawn, &[]).is_err());
+}
+
+#[test]
+fn core_tenant_mail_permits_only_the_declared_literal_rule() {
+    use pigeon_capabilities::instances::tenancy::Group;
+
+    let dawn = mail_tenant("dawnajones", MAIL_DOMAIN);
+    let mut group = Group::new("a".repeat(32));
+    group.admit("dawnajones", group.revision).unwrap();
+    let rule = json!({"step": "create_email_rule", "zone": MAIL_ZONE, "zone_id": MAIL_ZONE_ID,
+        "domain": MAIL_DOMAIN, "address": MAIL_ADDRESS, "worker": MAIL_WORKER});
+    let literal = data_step(rule.clone());
+    assert!(literal.changes());
+    group.prepare(&dawn, &[literal]).unwrap();
+
+    for (field, value) in [
+        ("zone", "foreign.example"),
+        ("domain", "sibling.pigeon.pizza"),
+        ("address", "backblaze@sibling.pigeon.pizza"),
+        ("address", "unlisted@dawnajones.pigeon.pizza"),
+        ("address", "*@dawnajones.pigeon.pizza"),
+        ("worker", "sibling-data"),
+    ] {
+        let mut changed = rule.clone();
+        changed[field] = json!(value);
+        assert!(
+            group.prepare(&dawn, &[data_step(changed)]).is_err(),
+            "{field}: {value}"
+        );
+    }
+    group
+        .prepare(
+            &dawn,
+            &[Step::WriteEmailConfig {
+                database: MAIL_WORKER.into(),
+                digest: pigeon_capabilities::email::config(&dawn).unwrap().digest(),
+            }],
+        )
+        .unwrap();
+    for step in [
+        Step::WriteEmailConfig {
+            database: "sibling-data".into(),
+            digest: "fixture".into(),
+        },
+        Step::EnableEmailRouting {
+            zone: MAIL_ZONE.into(),
+            zone_id: MAIL_ZONE_ID.into(),
+            adds: vec![],
+        },
+        Step::SetCatchAll {
+            zone: MAIL_ZONE.into(),
+            zone_id: MAIL_ZONE_ID.into(),
+            worker: MAIL_WORKER.into(),
+        },
+        Step::RemoveStaleDns {
+            zone_id: MAIL_ZONE_ID.into(),
+            id: "existing".into(),
+            name: MAIL_DOMAIN.into(),
+            kind: "TXT".into(),
+            content: "fixture".into(),
+            why: "fixture".into(),
+        },
+    ] {
+        assert!(
+            group.prepare(&dawn, std::slice::from_ref(&step)).is_err(),
+            "{step:?}"
+        );
+    }
 }
 
 /// A shared account tenant with Jobs and DigitalOcean ingest (docs/plans/shared-tenant-ingest.md):

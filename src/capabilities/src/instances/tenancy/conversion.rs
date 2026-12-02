@@ -280,6 +280,11 @@ fn adopted(
         .as_mut()
         .ok_or("Missing incumbent ownership.")?;
     incumbent.adoption = Some(stamp);
+    incumbent.zone_names = provider
+        .zones
+        .iter()
+        .map(|zone| zone.name.clone())
+        .collect();
     incumbent.zones = provider
         .zones
         .iter()
@@ -647,6 +652,11 @@ impl Group {
             .ok_or("Missing incumbent ownership.")?;
         incumbent.record_version = record.version;
         incumbent.publisher_mint = super::super::data_mint::mints(record);
+        incumbent.zone_names = provider
+            .zones
+            .iter()
+            .map(|zone| zone.name.clone())
+            .collect();
         incumbent.zones = zones;
         incumbent.review = Some(stamp);
         group.advance()?;

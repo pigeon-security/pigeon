@@ -139,6 +139,17 @@ pub fn field_problems(record: &Instance) -> Vec<(String, String)> {
         return out;
     };
     match domain(record) {
+        Some(d) if record.shared_sites => {
+            let zone = crate::instances::data_plan::mail_zone(&d, &record.zones);
+            if s.domain.is_none()
+                || !crate::instances::record::dns_name(&d)
+                || zone.is_none_or(|zone| zone.eq_ignore_ascii_case(&d))
+                || d == "pigeon.dev"
+                || d.ends_with(".pigeon.dev")
+            {
+                out.push(("domain".into(), format!("Tenant email domain {d} must be strictly below a listed zone and outside pigeon.dev.")));
+            }
+        }
         None => out.push((
             "domain".into(),
             "Email needs a domain: the record has no zone.".into(),
@@ -148,6 +159,17 @@ pub fn field_problems(record: &Instance) -> Vec<(String, String)> {
             format!("Email's domain {d} is not one of the instance's zones."),
         )),
         Some(_) => {}
+    }
+    if record.shared_sites {
+        if s.addresses.is_empty() {
+            out.push((
+                "addresses".into(),
+                "Tenant email needs at least one listed address.".into(),
+            ));
+        }
+        if s.forward.as_ref().and_then(|f| f.scope) == Some(ForwardScope::All) {
+            out.push(("forward.scope".into(), "Tenant email can forward only listed addresses; a catch-all would affect the zone apex.".into()));
+        }
     }
     let mut seen = std::collections::BTreeSet::new();
     for (i, a) in s.addresses.iter().enumerate() {

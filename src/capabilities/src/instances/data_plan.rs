@@ -31,6 +31,33 @@ pub struct SeenDestination {
     pub verified: bool,
 }
 
+/// One exact recipient matcher and the rule carrying it. Include disabled and mixed-action
+/// rules so neither can be mistaken for an unused address.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct SeenEmailRule {
+    pub id: String,
+    pub address: String,
+    pub enabled: bool,
+    /// Set only for a single literal matcher and a single Worker action with one target.
+    pub worker: Option<String>,
+}
+
+/// The longest listed zone that equals `domain` or ends it at a DNS label boundary.
+pub fn mail_zone<'a>(domain: &str, zones: &'a [String]) -> Option<&'a str> {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    zones
+        .iter()
+        .map(String::as_str)
+        .filter_map(|name| {
+            let zone = name.trim_end_matches('.').to_ascii_lowercase();
+            (!zone.is_empty()
+                && (domain == zone || domain.strip_suffix(&zone).is_some_and(|p| p.ends_with('.'))))
+            .then_some((zone.len(), name))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, name)| name)
+}
+
 /// What the account has of the data store and the zone's mail, read before planning.
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeenData {
@@ -82,8 +109,18 @@ pub struct SeenData {
     pub mint_store: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_slots: Vec<String>,
-    /// The email domain's zone id, when it is in the account.
+    /// The governing zone id, when it is in the account.
     pub zone_id: Option<String>,
+    /// The governing zone name, needed when mail is on a subdomain of that zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// Whether Cloudflare reports routing active for this exact subdomain. A zone-wide
+    /// routing status is not evidence of subdomain routing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub subdomain_routing_enabled: bool,
+    /// Literal rules in the governing zone; `None` means the list was not read in full.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email_rules: Option<Vec<SeenEmailRule>>,
     /// The zone's records that matter to mail: MX, TXT and `_domainkey` CNAMEs.
     pub dns: Vec<DnsRecord>,
     pub routing_enabled: bool,
@@ -157,10 +194,18 @@ fn provider_of(text: &str) -> Option<&'static str> {
 /// records are stale (an apex SPF naming Fastmail or Proton, their DKIM selectors, Proton's
 /// verification TXT, a `_dmarc` reporting to either), which are kept.
 pub fn dns_review(zone: &str, records: &[DnsRecord]) -> DnsReview {
+    review_dns(zone, records, false)
+}
+
+fn review_dns(zone: &str, records: &[DnsRecord], subdomain: bool) -> DnsReview {
     let zone = zone.to_ascii_lowercase();
     let mut out = DnsReview::default();
     for r in records {
-        let name = r.name.to_ascii_lowercase();
+        let name = if subdomain {
+            r.name.trim_end_matches('.').to_ascii_lowercase()
+        } else {
+            r.name.to_ascii_lowercase()
+        };
         let kind = r.kind.to_ascii_uppercase();
         let content = r.content.trim().trim_matches('"').to_string();
         let lower = content.to_ascii_lowercase();
@@ -207,6 +252,26 @@ pub fn dns_review(zone: &str, records: &[DnsRecord]) -> DnsReview {
         }
     }
     out
+}
+
+/// Restrict a subdomain's review to its exact mail names, never its siblings, descendants or apex.
+pub fn subdomain_dns_review(domain: &str, records: &[DnsRecord]) -> DnsReview {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    let suffix = format!("._domainkey.{domain}");
+    let dmarc = format!("_dmarc.{domain}");
+    let records: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            let name = record.name.trim_end_matches('.').to_ascii_lowercase();
+            let exact = name == domain;
+            let selector = name
+                .strip_suffix(&suffix)
+                .is_some_and(|label| !label.is_empty() && !label.contains('.'));
+            exact || (!record.kind.eq_ignore_ascii_case("MX") && (name == dmarc || selector))
+        })
+        .cloned()
+        .collect();
+    review_dns(&domain, &records, true)
 }
 
 /// What turning Email Routing on does to the zone, one line per record Cloudflare names
@@ -270,6 +335,121 @@ pub fn data_worker_digest(
         spec["mail_import_audit"] = json!(bucket);
     }
     pigeon_core::oauth::hash(&spec.to_string())
+}
+
+/// Plan only literal recipients on a subdomain. The governing zone's routing and catch-all are
+/// deliberately not consulted. Cloudflare documents subdomain setup in the dashboard, not a
+/// subdomain-specific API contract for enabling it.
+fn subdomain_mail_steps(
+    config: &EmailConfig,
+    zone: &str,
+    worker: &str,
+    seen: &SeenData,
+    ledger: &Ledger,
+    steps: &mut Vec<Step>,
+) {
+    let domain = &config.domain;
+    if config.scope == pigeon_ingest::datastore::ForwardScope::All {
+        steps.push(Step::Blocked {
+            why: format!(
+                "Mail on {domain} supports only listed addresses, never a zone catch-all."
+            ),
+        });
+        return;
+    }
+    let Some(zone_id) = seen.zone_id.as_ref().filter(|id| !id.is_empty()) else {
+        steps.push(Step::Blocked {
+            why: format!("the governing zone {zone} for {domain} is not in the instance's account"),
+        });
+        return;
+    };
+    if !seen
+        .zone
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(zone))
+    {
+        steps.push(Step::Blocked {
+            why: format!("mail for {domain} was not observed in its governing zone {zone}"),
+        });
+        return;
+    }
+    let review = subdomain_dns_review(domain, &seen.dns);
+    if !review.foreign_mx.is_empty() {
+        let mx: Vec<_> = review
+            .foreign_mx
+            .iter()
+            .map(|r| r.content.as_str())
+            .collect();
+        steps.push(Step::Blocked {
+            why: format!(
+                "{domain} has MX records that are not Cloudflare's ({}); review them in {zone} \
+                 and remove them by hand only if you intend to switch mail providers",
+                mx.join(", ")
+            ),
+        });
+        return;
+    }
+    for (r, why) in review.stale.iter().chain(&review.kept) {
+        steps.push(Step::Ok {
+            what: format!("{} record", r.kind),
+            name: format!("{} ({why}, kept)", r.name),
+        });
+    }
+    if !seen.subdomain_routing_enabled {
+        steps.push(Step::Blocked {
+            why: format!(
+                "In the Cloudflare dashboard for {zone}, go to Email Routing → Settings → \
+                 Subdomains and add {domain}. Wait for DNS to propagate, then plan again. \
+                 Do not change the apex catch-all."
+            ),
+        });
+        return;
+    }
+    steps.push(Step::Ok {
+        what: "subdomain Email Routing".into(),
+        name: domain.clone(),
+    });
+    let Some(rules) = &seen.email_rules else {
+        steps.push(Step::Blocked {
+            why: format!(
+                "could not verify the complete list of literal rules for {domain} in {zone}"
+            ),
+        });
+        return;
+    };
+    let mut addresses: Vec<_> = config.addresses.iter().map(|a| &a.local).collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    for local in addresses {
+        let address = format!("{local}@{domain}");
+        let mut matches = rules
+            .iter()
+            .filter(|r| r.address.eq_ignore_ascii_case(&address));
+        steps.push(match (matches.next(), matches.next()) {
+            (None, _) => Step::CreateEmailRule {
+                zone: zone.into(),
+                zone_id: zone_id.clone(),
+                domain: domain.clone(),
+                address,
+                worker: worker.into(),
+            },
+            (Some(rule), None)
+                if rule.enabled
+                    && rule.worker.as_deref() == Some(worker)
+                    && !rule.id.is_empty()
+                    && ledger.email_rules.iter().any(|(z, id)| z == zone_id && id == &rule.id) =>
+            {
+                Step::Ok { what: "literal email rule".into(), name: address }
+            }
+            _ => Step::Conflict {
+                what: "literal email rule".into(),
+                name: address,
+                why: "an existing literal rule is unowned, duplicated, or not configured as expected; \
+                      pigeon will not overwrite or delete it".into(),
+            },
+        });
+    }
+    destination_steps(config, seen, steps);
 }
 
 /// What to do about the email domain's mail records and routing.
@@ -352,6 +532,10 @@ fn mail_steps(
             worker: worker.to_string(),
         },
     });
+    destination_steps(config, seen, steps);
+}
+
+fn destination_steps(config: &EmailConfig, seen: &SeenData, steps: &mut Vec<Step>) {
     for d in config.destinations() {
         match seen.destinations.iter().find(|s| s.email == d) {
             Some(s) if s.verified => steps.push(Step::Ok {
@@ -862,7 +1046,25 @@ pub fn data_parts(
                 name: name.clone(),
             });
         }
-        mail_steps(&config, &worker, seen, ledger, &mut steps);
+        match mail_zone(&config.domain, &instance.zones) {
+            Some(zone) if !zone.eq_ignore_ascii_case(&config.domain) && instance.shared_sites => {
+                subdomain_mail_steps(&config, zone, &worker, seen, ledger, &mut steps);
+            }
+            Some(zone) if zone.eq_ignore_ascii_case(&config.domain) && !instance.shared_sites => {
+                mail_steps(&config, &worker, seen, ledger, &mut steps);
+            }
+            _ => steps.push(Step::Blocked {
+                why: format!(
+                    "mail domain {} must be {} a listed zone",
+                    config.domain,
+                    if instance.shared_sites {
+                        "a subdomain of"
+                    } else {
+                        "the apex of"
+                    },
+                ),
+            }),
+        }
     }
     parts.rest = steps;
     parts

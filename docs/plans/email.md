@@ -183,6 +183,33 @@ Zone Settings Write. Its Workers-scripts write is used for exactly one script, t
 (`pigeon-data`), which must not be platform-owned; the plan refuses otherwise. This widens what
 home's plans may do and is the person's decision: see Follow-ups.
 
+## Shared tenant subdomains
+
+A shared tenant receives mail on a **hostname**, not on its parent zone. For the record v7
+edit and example address, see [shared Data tenants](shared-data-tenants.md#mail-on-a-tenant-hostname).
+The record must name at least one local part. Use `data.email.forward.scope: "listed"` or omit
+forwarding. A zone catch-all cannot express “all mail for just this tenant”.
+
+1. Link to the tenant's exact account. Keep the base link grants (including Zone Read and DNS
+   Write), Memberships Read for admission, and D1 Write for Data. Email's link grants are
+   Email Routing Rules Write, Email Routing Addresses Write and Zone Settings Write. A tenant
+   also needs Account API Tokens Write: apply mints a short-lived rules credential for the
+   one verified zone, not an account-wide rules writer. Keep existing ingest grants.
+2. Review the mail hostname's DNS first. A non-Cloudflare MX on **that hostname** blocks the
+   plan. Pigeon does not remove it. MX at the apex or at a sibling is not a reason to switch
+   providers there. Leave the apex DNS and catch-all alone.
+3. Follow Cloudflare's [subdomain onboarding](https://developers.cloudflare.com/email-service/configuration/subdomains/):
+   open the zone's **Email Routing → Settings → Subdomains** and add the tenant hostname.
+   Cloudflare adds its mail DNS records on that name. The documented routing-enable API is
+   zone-wide; pigeon does not call it with an undocumented subdomain parameter. If Cloudflare
+   requires an apex migration, stop and have the zone owner review it separately.
+4. After DNS propagates, review and approve the plan. Each listed address gets a literal
+   recipient rule to the tenant Data Worker. Existing rules aren't adopted or overwritten;
+   remove obsolete rules manually. If forwarding, verify any new destination using the link
+   Cloudflare sends it. Send a test message and check the listed mailbox in Email.
+
+This path never modifies the zone catch-all. Dedicated whole-zone routing is unchanged.
+
 ## Tools
 
 | Tool | Role | Does |

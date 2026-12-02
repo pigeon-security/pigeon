@@ -19,7 +19,7 @@ anything is planned.
   `data-ingest`);
 - it names a Worker and at least one site, or neither (then no redirects either);
 - its Data store, if any, runs in its own Worker (`{instance}-data`), with no backup, hand-made
-  multipart publisher, external read, email domain or addresses, or ingest Container runtime
+  multipart publisher, external read, or unapproved ingest Container runtime
   (the minted publisher, DigitalOcean ingest and Jobs are
   [shared-tenant-ingest.md](shared-tenant-ingest.md)).
 
@@ -32,6 +32,31 @@ import, ingest runtime, publisher or compute registry. Everything else stays ref
 Existing names are never adopted: the data plan already marks a bucket, database or Worker that
 pigeon did not create as a conflict, and the account reservation refuses a name a sibling owns.
 
+## Mail on a tenant hostname
+
+A tenant may add `data.email` to its existing `own_worker` Data store. The hostname must be
+strictly below a listed zone in the linked account, outside `pigeon.dev` and outside zones
+reserved to the incumbent. The first approved apply reserves the hostname as a `Domain`, just
+like a Sites or redirect hostname. Listing the parent zone does not reserve it. Siblings can
+use different hostnames in the same unreserved zone. A site and an instance Worker are not
+required.
+
+For `dawnajones` **edit record v7**, keeping the other fields (especially `data.placement`,
+`multipart_mint` and the ingest connections). Set `zones` to `["pigeon.pizza"]` and add this
+object at `data.email`, substituting the person's real forwarding address:
+
+```json
+{
+  "domain": "dawnajones.pigeon.pizza",
+  "addresses": [{ "local": "backblaze" }],
+  "forward": { "scope": "listed", "to": "person@example.com" }
+}
+```
+
+Only `backblaze@dawnajones.pigeon.pizza` gets a rule, to `dawnajones-data`. There is no tenant
+catch-all. See [Email: shared tenant subdomains](email.md#shared-tenant-subdomains) for the
+link grants and Cloudflare onboarding steps.
+
 ## Not yet
 
 Jobs, DigitalOcean ingest and the minted multipart publisher are built in
@@ -40,7 +65,7 @@ Jobs, DigitalOcean ingest and the minted multipart publisher are built in
 - **Scaleway on a Container.** Scaleway on a Scaleway Instance is
   [shared-tenant-scaleway.md](shared-tenant-scaleway.md); Backblaze in a Container on the
   tenant's own Data Worker is [shared-tenant-backblaze.md](shared-tenant-backblaze.md).
-- **Backup** (queues and a B2 key slot), **email** (a zone's Email Routing), historical mail
+- **Backup** (queues and a B2 key slot), **whole-zone email**, historical mail
   import, external read, a hand-made multipart publisher and the general Secrets capability.
 
 ## Steps for a tenant

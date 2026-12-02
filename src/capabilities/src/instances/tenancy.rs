@@ -53,6 +53,13 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
              Federation, Jobs and DigitalOcean, Scaleway or Backblaze ingest only.",
         );
     }
+    if crate::email::settings(record).is_some()
+        && (!crate::email::enabled(record) || !crate::email::field_problems(record).is_empty())
+    {
+        return Some(
+            "Shared tenant mail needs a valid Data email configuration on its own subdomain.",
+        );
+    }
     if let Some(reason) = data_problem(record) {
         return Some(reason);
     }
@@ -82,7 +89,8 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
 
 /// The catalogue capabilities a shared account tenant may enable
 /// (docs/plans/shared-data-tenants.md, docs/plans/shared-tenant-ingest.md).
-pub const TENANT_CAPABILITIES: [&str; 6] = [
+pub const TENANT_CAPABILITIES: [&str; 7] = [
+    crate::email::NAME,
     crate::data_store::NAME,
     crate::federation::NAME,
     crate::catalogue::JOBS,
@@ -101,7 +109,7 @@ pub const STORE: &str = "secrets-store";
 /// docs/plans/shared-tenant-ingest.md, docs/plans/shared-tenant-backblaze.md): the store in its
 /// own Worker, `{instance}-data`, with its bucket and D1, a minted multipart publisher and, for
 /// Backblaze connections, one ingest Container whose runner is pinned by digest in this
-/// account's registry. Nothing that needs a zone, a backup key or a hand-made publisher
+/// account's registry. No whole-zone mail, backup key or hand-made publisher
 /// credential.
 fn data_problem(record: &Instance) -> Option<&'static str> {
     let settings = crate::data_store::settings(record)?;
@@ -119,7 +127,7 @@ fn data_problem(record: &Instance) -> Option<&'static str> {
     {
         return Some(
             "A shared account tenant's Data store has no backup, hand-made multipart \
-             publisher or email.",
+             publisher, external read, or mail fields outside data.email.",
         );
     }
     // The runner image: one, pinned to a digest in this account's registry at a full revision
@@ -193,6 +201,9 @@ fn ingest_problem(record: &Instance) -> Option<&'static str> {
 /// Whether two claimed names overlap: equal, or, for Secrets Store slots, one namespace
 /// holding the other's name.
 pub fn overlaps(a: &Resource, b: &Resource) -> bool {
+    if a.kind == Kind::Domain && b.kind == Kind::Domain {
+        return a.id.eq_ignore_ascii_case(&b.id);
+    }
     let secret = |kind| matches!(kind, Kind::Secret | Kind::SecretPrefix);
     if !secret(a.kind) || !secret(b.kind) {
         return a == b;
@@ -407,6 +418,9 @@ pub struct Incumbent {
     pub review: Option<IncumbentReview>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub zones: BTreeSet<String>,
+    /// Retained zone names, so a tenant cannot reserve mail in them even on a no-op plan.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub zone_names: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -453,6 +467,11 @@ pub fn resources(record: &Instance) -> Vec<Resource> {
     }
     for redirect in &record.redirects {
         resources.insert(Resource::new(Kind::Domain, &redirect.host));
+    }
+    if record.shared_sites
+        && let Some(host) = crate::email::domain(record)
+    {
+        resources.insert(Resource::new(Kind::Domain, &host));
     }
     if record.shared_sites && crate::data_store::enabled(record) {
         let data = crate::data_store::store_name(record);
@@ -649,6 +668,12 @@ impl Group {
             adoption: None,
             review: None,
             zones: BTreeSet::new(),
+            zone_names: record
+                .zones
+                .iter()
+                .chain(&ledger.email_zones)
+                .cloned()
+                .collect(),
         });
         Ok(group)
     }
@@ -936,6 +961,31 @@ impl Group {
         let refused = |why: &str| Err(why.to_string());
         let store_ok = |store: &str| self.store_id().is_none_or(|id| id == store);
         match step {
+            // Mail is allowed only for the approved record, not merely because a name is in
+            // the proof (a Domain resource can also come from a Sites target).
+            Step::WriteEmailConfig { .. } | Step::CreateEmailRule { .. } | Step::AddDestination { .. } => {
+                let config = crate::email::config(record).ok_or("No tenant mail configuration.")?;
+                let owns = |kind, name| proof.resources.contains(&Resource::new(kind, name));
+                let store = crate::data_store::store_name(record);
+                let allowed = owns(Kind::Domain, &config.domain) && match step {
+                    Step::WriteEmailConfig { database, digest } => database == &store && owns(Kind::Database, database) && digest == &config.digest(),
+                    Step::CreateEmailRule { domain, address, worker, zone, zone_id } => {
+                        domain == &config.domain && worker == &store && owns(Kind::Worker, worker)
+                            && super::data_plan::mail_zone(domain, &record.zones) == Some(zone)
+                            && domain != zone && cloudflare_id(zone_id)
+                            && !self.incumbent.as_ref().is_some_and(|i| i.zones.contains(zone_id))
+                            && config.addresses.iter().any(|a| address == &format!("{}@{domain}", a.local))
+                    }
+                    Step::AddDestination { email } => config.destinations().contains(email),
+                    _ => false,
+                };
+                return if allowed { Ok(()) } else { refused("The mail step is outside the tenant's approved domain, addresses, Data Worker or zone.") };
+            }
+            Step::AttachDomain { hostname, .. } if crate::email::domain(record).as_ref() == Some(hostname)
+                && !record.sites.iter().flat_map(|s| &s.targets).any(|t| matches!(t, Target::Domain { hostname: h } | Target::PathMount {hostname: h, ..} if h == hostname))
+                && !record.redirects.iter().any(|r| r.host == *hostname) => {
+                return refused("A mail-only hostname is not a Sites attachment.");
+            }
             Step::CreateSecretsStore { name } => {
                 if self.store_id().is_some() {
                     return refused("The account's Secrets Store already exists.");
@@ -1058,6 +1108,26 @@ impl Group {
         }
         if self.active.is_some() {
             return Err("A shared Sites apply is already active in this account.".into());
+        }
+        if let Some(host) = crate::email::domain(record)
+            && let Some(incumbent) = &self.incumbent
+        {
+            if !incumbent.zones.is_empty() && incumbent.zone_names.is_empty() {
+                return Err(
+                    "Review the incumbent's retained zones before reserving a mail hostname."
+                        .into(),
+                );
+            }
+            if incumbent
+                .zone_names
+                .iter()
+                .any(|zone| host == *zone || host.ends_with(&format!(".{zone}")))
+            {
+                return Err(format!(
+                    "{host} belongs to a zone reserved to {}.",
+                    incumbent.instance
+                ));
+            }
         }
         let resources = resources(record);
         for resource in &resources {

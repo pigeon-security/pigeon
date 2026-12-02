@@ -65,6 +65,9 @@ pub struct Ledger {
     /// Zones pigeon turned Email Routing on for, and whose catch-all it set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub email_zones: Vec<String>,
+    /// Literal Email Routing rules pigeon created, as `(zone_id, rule_id)` pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub email_rules: Vec<(String, String)>,
     /// The multipart publisher token pigeon minted (`data.multipart_mint`): its id, never its
     /// value (docs/plans/multipart-enable.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +389,14 @@ pub enum Step {
         zone_id: String,
         worker: String,
     },
+    /// Create one literal recipient rule in the governing zone. Never replaces another rule.
+    CreateEmailRule {
+        zone: String,
+        zone_id: String,
+        domain: String,
+        address: String,
+        worker: String,
+    },
     /// Add a forward destination address to the account; Cloudflare emails it a link.
     AddDestination {
         email: String,
@@ -471,6 +482,7 @@ impl Step {
                 | Step::RemoveStaleDns { .. }
                 | Step::EnableEmailRouting { .. }
                 | Step::SetCatchAll { .. }
+                | Step::CreateEmailRule { .. }
                 | Step::AddDestination { .. }
                 | Step::UploadCapabilityWorker { .. }
                 | Step::EnableWorkersDev { .. }
@@ -1737,6 +1749,14 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
             )),
             Step::SetCatchAll { zone, worker, .. } => json!(format!(
                 "send every address @{zone} (the catch-all rule) to Worker {worker}"
+            )),
+            Step::CreateEmailRule {
+                zone,
+                address,
+                worker,
+                ..
+            } => json!(format!(
+                "create the literal rule for {address} in {zone} to send to Worker {worker}"
             )),
             Step::AddDestination { email } => json!(format!(
                 "add forward destination {email}; Cloudflare emails it a link, and forwarding                  to it waits until it is verified"

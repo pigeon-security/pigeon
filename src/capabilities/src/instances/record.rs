@@ -512,6 +512,7 @@ pub fn approval_problems(next: &Instance, stored: &[Instance]) -> Vec<String> {
 pub(crate) fn draft_problems(next: &Instance, stored: &[Instance], incumbent: bool) -> Vec<String> {
     let mut problems = Vec::new();
     check_home(next, stored, &mut problems);
+    check_mail_claims(next, stored, &mut problems);
     let current = stored.iter().find(|i| i.id == next.id);
     if crate::federation::changed(current, next) {
         problems.push(
@@ -1054,6 +1055,37 @@ fn site_hosts(instance: &Instance) -> Vec<String> {
         .collect()
 }
 
+/// Refuse competing record claims before apply. Shared tenants may list the same parent zone;
+/// a dedicated instance keeps its zones. The applied inventory also retains historical claims.
+fn check_mail_claims(instance: &Instance, others: &[Instance], problems: &mut Vec<String>) {
+    let tenant_mail = |i: &Instance| i.shared_sites.then(|| crate::email::domain(i)).flatten();
+    let uses = |i: &Instance, host: &str| {
+        tenant_mail(i).is_some_and(|m| m == host)
+            || site_hosts(i).iter().any(|h| h == host)
+            || i.sites.iter().any(|s| {
+                s.path_mount()
+                    .is_some_and(|(h, _)| h.eq_ignore_ascii_case(host))
+            })
+            || i.redirects
+                .iter()
+                .any(|r| r.host.eq_ignore_ascii_case(host))
+            || (!i.shared_sites && i.zones.iter().any(|z| in_zone(host, z)))
+    };
+    for other in others.iter().filter(|other| other.id != instance.id) {
+        if let Some(host) = tenant_mail(instance).filter(|h| uses(other, h)) {
+            problems.push(format!(
+                "Mail hostname {host} is already reserved by instance {}.",
+                other.id
+            ));
+        } else if let Some(host) = tenant_mail(other).filter(|h| uses(instance, h)) {
+            problems.push(format!(
+                "Instance {} already claims {host} for mail.",
+                other.id
+            ));
+        }
+    }
+}
+
 /// A redirect's `to` split into its host and the rest (path, empty or starting with `/`), or
 /// why it is not an absolute `https://` URL with a host, no user, query or fragment.
 pub fn redirect_target(to: &str) -> Result<(String, String), String> {
@@ -1224,6 +1256,7 @@ pub fn validate(instance: &Instance, others: &[Instance], rules: &Rules) -> Vec<
     check_account(instance, &mut problems);
     check_home(instance, others, &mut problems);
     check_zones(instance, rules, &mut problems);
+    check_mail_claims(instance, others, &mut problems);
     check_repo(instance, &mut problems);
     check_sites(instance, others, rules, &mut problems);
     check_home_hosts(instance, rules, &mut problems);

@@ -33,6 +33,17 @@ pub async fn call_with(
     extra: &[(&str, &str)],
     body: Option<(&str, Vec<u8>)>,
 ) -> Result<Value> {
+    Ok(call_envelope(token, method, path, extra, body).await?["result"].clone())
+}
+
+/// Fetches a Cloudflare response, retaining its pagination metadata as well as its result.
+pub async fn call_envelope(
+    token: &str,
+    method: Method,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: Option<(&str, Vec<u8>)>,
+) -> Result<Value> {
     let headers = Headers::new();
     for (name, value) in extra {
         headers.set(name, value)?;
@@ -73,7 +84,7 @@ pub async fn call_with(
     let v: Value = parsed
         .map_err(|e| Error::RustError(format!("{path}: {status}: the answer is not JSON: {e}")))?;
     if v["success"].as_bool() == Some(true) {
-        Ok(v["result"].clone())
+        Ok(v)
     } else {
         Err(Error::RustError(format!(
             "{path}: {status}: {}",
