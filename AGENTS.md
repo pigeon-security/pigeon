@@ -22,6 +22,12 @@ These notes are for coding agents such as Codex. The source of truth is Cloudfla
 - A change to `.pigeon/policy.toml` or `.claude/settings.json` waits for the person's passkey. A change under `ci/` (or to what the gate runs) waits for the person's delegate. Say so to the person; do not work around it.
 - If a landing is refused, read the reason. Never force-push to make a landing fit: the Lander rebases for you.
 
+## Public repo
+
+- `main` is mirrored to a public GitHub repository. Nothing that identifies an instance may enter it: no instance, person, account, bucket, connection or domain names, account ids, personal email addresses or personal object paths, in files or in commit messages.
+- Use generic placeholders only: `tenant-a`, `home-a`, `incumbent-a` for instances; `Person B` for people (`the owner` for the platform's owner); `example.test` for domains and `user@example.test` for addresses; `00000000000000000000000000000001`, `…0002` (or `<account-id>`) for account ids; `example-source-bucket`, `example-backup-bucket` for buckets; `example/takeout-2025-12-29/` for object paths.
+- `branch_push` and the Lander refuse a change whose added lines or new commit messages hold a match, naming `file:line (kind)` only. Call **`privacy_check`** (`{"branch": …}` or `{"bundle": …}`) to scan first. Its deny-list comes from the platform's records at runtime; never write it down. Commit authors are exempt.
+
 ## Never
 
 - Never call `deploy_token` or `source_token`, unless the person asks you for break-glass in so many words.

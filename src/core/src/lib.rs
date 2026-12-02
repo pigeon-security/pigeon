@@ -43,6 +43,7 @@ pub mod pack;
 pub mod patch;
 pub mod policy;
 pub mod policy_file;
+pub mod privacy;
 pub mod proxy_caller;
 pub mod queues;
 pub mod r2;

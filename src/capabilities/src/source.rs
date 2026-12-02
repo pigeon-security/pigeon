@@ -1,7 +1,9 @@
 //! The source repository in Cloudflare Artifacts: the repository itself (imported from a git
 //! remote when created), the queue its push events go to with the hosting Worker as consumer,
 //! and short-lived git tokens on demand. Coding agents write their branches here through MCP
-//! with `branch_push`, or with a `session_credential` through the git proxy ([`push`]).
+//! with `branch_push`, or with a `session_credential` through the git proxy ([`push`]);
+//! `privacy_check` scans a branch or a bundle for what must not enter the public repo
+//! ([`crate::privacy`]).
 
 pub mod push;
 pub mod read;
@@ -134,6 +136,82 @@ impl Source {
             .map_err(|e| hide(e, &session.remote.url));
         session.close().await;
         out
+    }
+
+    /// `privacy_check`: what a branch (against its merge base with main) or a bundle (against
+    /// its prerequisites) adds, scanned for instance-identifying text ([`crate::privacy`]).
+    /// Nothing is written; the answer names `file:line (kind)`, never the text or the deny-list.
+    async fn privacy_check(&self, cx: &Context<'_>, args: &Value) -> Result<Value> {
+        if cx.caller.is_none() {
+            return Err(Error::RustError("privacy_check needs a caller".into()));
+        }
+        let bundle = args["bundle"].as_str();
+        let branch = args["branch"].as_str();
+        let data = match (bundle, branch) {
+            (Some(b), None) => Some(pigeon_core::bundle::decode(b).map_err(Error::RustError)?),
+            (None, Some(_)) => None,
+            _ => {
+                return Err(Error::RustError("give either `branch` or `bundle`".into()));
+            }
+        };
+        let rules = crate::privacy::rules(cx.env).await?;
+        let session = Session::open(cx.account, &self.namespace, &self.repo, Access::Read).await?;
+        let out = self
+            .privacy_in(&session, branch, data.as_deref(), &rules)
+            .await
+            .map_err(|e| hide(e, &session.remote.url));
+        session.close().await;
+        out
+    }
+
+    /// The work of [`Source::privacy_check`] inside an open session.
+    async fn privacy_in(
+        &self,
+        session: &Session<'_>,
+        branch: Option<&str>,
+        bundle: Option<&[u8]>,
+        rules: &pigeon_core::privacy::Rules,
+    ) -> Result<Value> {
+        let remote = &session.remote;
+        let refs = git::refs(remote, "git-upload-pack").await?;
+        if let Some(data) = bundle {
+            let checked = push::read(data).map_err(Error::RustError)?;
+            let report = crate::privacy::scan_bundle(
+                remote,
+                &refs.caps,
+                checked.bundle.pack,
+                &checked.bundle.prerequisites,
+                &checked.tip,
+                rules,
+            )
+            .await?;
+            return Ok(crate::privacy::answer(&report, rules, &checked.tip));
+        }
+        let branch = patch::branch_ref(branch.unwrap_or_default()).map_err(Error::RustError)?;
+        let short = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+        let Some(tip) = refs.refs.get(&branch).cloned() else {
+            return Err(Error::RustError(format!("unknown branch `{short}`")));
+        };
+        let main_ref = format!("refs/heads/{}", self.default_branch);
+        let mut seen = match merge::see(session, &main_ref, &tip).await? {
+            Ok(seen) => seen,
+            Err(why) => return Err(Error::RustError(why)),
+        };
+        let base_whole = seen.base == seen.main;
+        let report = crate::privacy::scan_range(
+            remote,
+            &refs.caps,
+            &mut seen.objects,
+            &seen.base,
+            base_whole,
+            &tip,
+            rules,
+        )
+        .await?;
+        let mut out = crate::privacy::answer(&report, rules, &tip);
+        out["branch"] = json!(short);
+        out["base"] = json!(seen.base);
+        Ok(out)
     }
 
     /// The work of [`Source::branch_patch`] inside an open session.
@@ -349,6 +427,26 @@ impl Capability for Source {
                 }),
             },
             Tool {
+                name: "privacy_check",
+                description: "Read-only. Scan what a branch adds to main, or what a git bundle \
+                              adds to its base, for instance-identifying text before it enters \
+                              the public repo: names of instances, people, accounts, buckets, \
+                              connections and domains the platform holds (a deny-list derived at \
+                              runtime, never shown), 32-hex ids, email addresses and \
+                              personal-looking paths. Placeholders pass (tenant-a, home-a, \
+                              Person B, example.test, 0000…0001, example-*-bucket). Answers \
+                              `clean` and `findings`, each {file, line, kind}, never the matched \
+                              text. branch_push and the Lander refuse what it finds.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "branch": { "type": "string", "description": "A branch, scanned against its merge base with main." },
+                        "bundle": { "type": "string", "description": "A git bundle, standard base64, as branch_push takes it." }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            Tool {
                 name: "session_credential",
                 description: "Mint a short-lived git credential for pushes too large for \
                               branch_push. It reaches the git proxy only: it fetches the \
@@ -387,6 +485,7 @@ impl Capability for Source {
                     json!({ "revoked": id })
                 }
                 "branch_patch" => self.branch_patch(cx, args).await?,
+                "privacy_check" => self.privacy_check(cx, args).await?,
                 "branch_push" => {
                     push::branch_push(cx, &self.namespace, &self.repo, &self.default_branch, args)
                         .await?

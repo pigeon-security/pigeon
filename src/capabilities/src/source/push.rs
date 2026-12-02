@@ -15,9 +15,10 @@
 //! base64-encoded, and a branch. The bundle's pack is pushed to the repository as it is, so
 //! every commit keeps its id, author, message and trailers. It is refused when its base (its
 //! prerequisites) is not an ancestor of main or of the branch's tip, when it does not move the
-//! branch forward unless `force` is set, and when the policy does not allow the push
-//! (`session-branches`). Its answer names the new tip, which the agent passes to
-//! `land {branch, commit}`.
+//! branch forward unless `force` is set, when the policy does not allow the push
+//! (`session-branches`), and when the privacy check ([`crate::privacy`]) finds
+//! instance-identifying text in what it adds (named by `file:line`, never echoed). Its answer
+//! names the new tip, which the agent passes to `land {branch, commit}`.
 //!
 //! **`session_credential`** mints a proxy credential (`pgn_px_…`) that reaches `/git/` only:
 //! fetches of the repository, and pushes only under the app's namespace, for an hour by default
@@ -424,6 +425,23 @@ async fn push_in(
     })
     .await
     .map_err(bad)?;
+    // The public repo's boundary: nothing instance-identifying is written
+    // (crate::privacy), named by file and line, never by what matched.
+    if m != Move::Already {
+        let rules = crate::privacy::rules(cx.env).await?;
+        let report = crate::privacy::scan_bundle(
+            remote,
+            &fetch_caps,
+            c.bundle.pack,
+            &c.bundle.prerequisites,
+            &c.tip,
+            &rules,
+        )
+        .await?;
+        if let Some(why) = crate::privacy::refusal(&report) {
+            return Err(bad(format!("refused: {why}")));
+        }
+    }
     let actor = format!("{} for {}", who.app.label, who.person_name);
     let vars = pigeon_proxies::git_proxy::vars(main_ref, crate::land::state::PREFIX);
     let req = pigeon_core::policy_file::request(

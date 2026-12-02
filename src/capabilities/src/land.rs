@@ -2,7 +2,8 @@
 //! unless one is asked for. `land {branch}` answers at once, and the Lander's alarm checks the
 //! branch's tip is a fast-forward of `main` under `refs/heads/claude/` or `refs/heads/codex/`,
 //! the agents' namespaces ([`state::PREFIXES`]; a failed check ends it
-//! `refused`), then runs CI job `test` at it, waits for a person's passkey approval
+//! `refused`) and that what it adds holds nothing instance-identifying (the privacy gate,
+//! [`crate::privacy`]), then runs CI job `test` at it, waits for a person's passkey approval
 //! when the setting asks for one or the commit changes what the gate itself runs, moves `main`
 //! to it through the platform's own git path, and deploys each Worker it affects in that
 //! Worker's lane ([`lanes`]): the Worker's deploy job uploads it through the Cloudflare API
@@ -2613,6 +2614,16 @@ impl Lander {
         };
         let session = merge::Session::open(&account, &s.namespace, &s.repo, Access::Read).await?;
         let seen = merge::see(&session, &s.main, &tip).await;
+        // The public repo's boundary, a required gate: what the branch adds (each new commit's
+        // message and lines, and the net change) must hold nothing instance-identifying
+        // (crate::privacy). It runs here, in the platform, so it is not CI's to skip.
+        let (seen, privacy) = match seen {
+            Ok(Ok(mut seen)) => {
+                let privacy = self.privacy(&session, &mut seen, &tip).await;
+                (Ok(Ok(seen)), Some(privacy))
+            }
+            other => (other, None),
+        };
         session.close().await;
         let seen = match seen? {
             Ok(seen) => seen,
@@ -2621,6 +2632,10 @@ impl Lander {
                 return Ok(());
             }
         };
+        if let Some(why) = privacy.transpose()?.flatten() {
+            self.apply(&row, &Seen::CheckRefused, Some(&why))?;
+            return Ok(());
+        }
         // What the branch changed since its base on main decides what it needs: approvals for
         // the guarded paths among them, and no tests or deploy when they are docs alone.
         let changed = seen.changed_paths();
@@ -2731,6 +2746,31 @@ impl Lander {
             Box::pin(self.step(r)).await?;
         }
         Ok(())
+    }
+
+    /// The privacy gate's refusal of `tip`, seen against main as `seen`, if it has findings
+    /// ([`crate::privacy`]): `file:line (kind)` each, never the text.
+    async fn privacy(
+        &self,
+        session: &merge::Session<'_>,
+        seen: &mut merge::Seen,
+        tip: &str,
+    ) -> Result<Option<String>> {
+        let rules = crate::privacy::rules(&self.env).await?;
+        let caps = git::refs(&session.remote, "git-upload-pack").await?.caps;
+        let base_whole = seen.base == seen.main;
+        let base = seen.base.clone();
+        let report = crate::privacy::scan_range(
+            &session.remote,
+            &caps,
+            &mut seen.objects,
+            &base,
+            base_whole,
+            tip,
+            &rules,
+        )
+        .await?;
+        Ok(crate::privacy::refusal(&report))
     }
 
     /// Moves main to the landing's commit, holding the merge lock: by compare-and-swap when it

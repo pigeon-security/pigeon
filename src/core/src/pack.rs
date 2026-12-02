@@ -66,7 +66,15 @@ pub fn commits(pack: &[u8]) -> Result<Commits, String> {
 /// Every object in `pack`, deltas resolved where their base is in the pack. The pack is
 /// untrusted: anything malformed, or inflating past [`INFLATED_MAX`], is an error.
 pub fn objects(pack: &[u8]) -> Result<Objects, String> {
-    scan(pack, false, INFLATED_MAX)
+    scan(pack, false, INFLATED_MAX, None)
+}
+
+/// [`objects`] for a thin pack, such as a bundle's: a delta whose base is outside the pack is
+/// resolved against `outside` (objects the receiver already has, such as the bundle's
+/// prerequisites' trees and blobs) when the base is there. What `outside` holds is not copied
+/// into the answer; only the pack's own objects are.
+pub fn objects_with(pack: &[u8], outside: &Objects) -> Result<Objects, String> {
+    scan(pack, false, INFLATED_MAX, Some(outside))
 }
 
 /// How much all objects of a pack may inflate to when only commits are kept. This is
@@ -83,7 +91,7 @@ pub fn commit_parents(pack: &[u8]) -> Result<Commits, String> {
 
 /// [`commit_parents`] with the cap on what is kept given, so a test can use a small one.
 pub fn commit_parents_with(pack: &[u8], kept_max: usize) -> Result<Commits, String> {
-    let objects = scan(pack, true, kept_max)?;
+    let objects = scan(pack, true, kept_max, None)?;
     let mut parents_of = HashMap::new();
     for (id, (kind, data)) in &objects.by_id {
         if *kind == 1 {
@@ -97,8 +105,14 @@ pub fn commit_parents_with(pack: &[u8], kept_max: usize) -> Result<Commits, Stri
 }
 
 /// Reads `pack`, keeping every object, or with `only_commits` just commits and deltas on
-/// kept objects. At most `max` bytes are kept.
-fn scan(pack: &[u8], only_commits: bool, max: usize) -> Result<Objects, String> {
+/// kept objects. At most `max` bytes are kept. A delta on an object outside the pack is resolved
+/// against `outside` when it holds the base.
+fn scan(
+    pack: &[u8],
+    only_commits: bool,
+    max: usize,
+    outside: Option<&Objects>,
+) -> Result<Objects, String> {
     if pack.len() < 32 || pack.get(..4) != Some(b"PACK".as_slice()) {
         return Err(bad("no pack header"));
     }
@@ -212,15 +226,26 @@ fn scan(pack: &[u8], only_commits: bool, max: usize) -> Result<Objects, String> 
                 Base::Id(id) => by_id.get(id).copied(),
                 Base::None => None,
             };
-            let Some(j) = j.filter(|j| base_known(objects[*j].kind)) else {
-                continue;
+            let (kind, data) = match j.filter(|j| base_known(objects[*j].kind)) {
+                Some(j) => (
+                    objects[j].kind,
+                    apply_delta(&objects[j].data, &objects[i].data)?,
+                ),
+                None => {
+                    let found = match (&objects[i].base, outside) {
+                        (Base::Id(id), Some(o)) => o.by_id.get(id),
+                        _ => None,
+                    };
+                    let Some((kind, base)) = found.filter(|(k, _)| base_known(*k)) else {
+                        continue;
+                    };
+                    (*kind, apply_delta(base, &objects[i].data)?)
+                }
             };
-            let data = apply_delta(&objects[j].data, &objects[i].data)?;
             total = total
                 .checked_add(data.len())
                 .filter(|t| *t <= max)
                 .ok_or_else(|| bad("it inflates too large"))?;
-            let kind = objects[j].kind;
             let oid = id(kind, &data)?;
             by_id.insert(oid.clone(), i);
             let o = &mut objects[i];

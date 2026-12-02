@@ -69,6 +69,7 @@ Each check refuses with a clear reason, before anything is written:
 4. **The base.** The bundle must name at least one prerequisite, so `git bundle create <file> main` (the whole history) is refused. Its history from the tip may reach only the prerequisites it names. Each prerequisite must be `main`, an ancestor of `main`, or an ancestor of the branch's tip. This is read from the repository (commits only, `filter tree:0`).
 5. **Forward.** When the branch exists, the tip must descend from its current tip. Otherwise the push is refused unless `force: true`. A forced push is a rewrite, and only ever in the app's own namespace (check 1).
 6. **The policy.** The push is asked of the policy as `push_branch`, or `rewrite_branch` when forced (rule `session-branches`). The decision is kept, as `policy_check`'s are.
+7. **Privacy.** Each new commit's message and added lines, and the net change from the base, must hold nothing instance-identifying (`src/capabilities/src/privacy.rs`, AGENTS.md › Public repo). The refusal names `file:line (kind)`, never the text. The Lander runs the same scan when it checks a landing.
 
 The push itself is one ref update. The old tip, or none, is compare-and-swap, so a branch that moved in between is refused by Artifacts. A bundle already at the branch's tip pushes nothing.
 

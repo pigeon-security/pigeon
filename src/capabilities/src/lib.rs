@@ -42,6 +42,7 @@ pub mod observability;
 pub mod passkeys;
 pub mod policy;
 pub mod portal_oauth;
+pub mod privacy;
 pub mod proxy;
 pub mod public_host;
 pub mod remote;
