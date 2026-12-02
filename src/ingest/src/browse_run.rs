@@ -6,10 +6,16 @@ use crate::{
     archive::Flag, decide::Verdict, index::Statement, manifest::ManifestLine, metrics::Kind,
 };
 
-pub const MIGRATION: &str = "0009_data_browse_history";
+/// The original history projection migration, retained for existing databases.
+pub const LEGACY_MIGRATION: &str = "0009_data_browse_history";
+/// Rebuilds history from immutable manifest parts.
+pub const MIGRATION: &str = "0013_compact_browse_history";
+/// Replaces the drained legacy tables and their indexes with empty compact tables.
+pub const SCHEMA: &str = include_str!("browse_run.sql");
 pub const BACKFILL_PATH: &str = "/ingest/browse-backfill";
 pub const REPLAY_LINES: usize = 256;
-pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS browse_run_parts (\
+/// Original schema for databases created before the compact projection.
+pub const LEGACY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS browse_run_parts (\
     run TEXT NOT NULL, part INTEGER NOT NULL, lines INTEGER NOT NULL, invalid INTEGER NOT NULL, \
     PRIMARY KEY (run, part));\
     CREATE TABLE IF NOT EXISTS browse_run_entries (\
@@ -137,60 +143,109 @@ pub fn entry(cursor: Cursor, line: &ManifestLine, dry_run: bool) -> Value {
     })
 }
 
+/// Prepare an entry for insertion, with a byte range excluding the terminating LF (if any).
+/// The range may include a trailing CR, which is valid JSON whitespace.
+pub fn indexed_entry(
+    cursor: Cursor,
+    line: &ManifestLine,
+    dry_run: bool,
+    offset: u64,
+    length: usize,
+) -> Value {
+    let mut row = entry(cursor, line, dry_run);
+    let exact = |s: &str| path(s).len() == s.len() && !s.contains('\0');
+    row["_index"] = json!({
+        "offset": offset,
+        "length": length,
+        "full_paths": exact(&line.origin.account) && exact(&line.origin.bucket)
+            && exact(&line.origin.key) && line.member.as_ref().is_none_or(|m| exact(&m.path)),
+    });
+    row
+}
+
+/// List runs that mention a hash or sighting in a non-dry-run manifest.
 pub fn file_runs(id: &str, by_hash: bool, after: &str, limit: usize) -> Statement {
-    let key = if by_hash { "$.sha256" } else { "$.sighting" };
+    let key = if by_hash { "sha256" } else { "sighting" };
+    let lookup = if crate::browse_call::sha256(id) {
+        "unhex(?1)"
+    } else {
+        "?1"
+    };
     Statement {
         sql: format!(
-            "SELECT DISTINCT run FROM browse_run_entries
-             WHERE json_extract(entry, '{key}')=? AND run>? AND json_extract(entry, '$.dry_run')=0
-             ORDER BY run LIMIT ?"
+            "SELECT r.name AS run FROM (SELECT DISTINCT run FROM browse_history_entries
+             WHERE {key}={lookup} AND dry_run=0) h JOIN browse_run_names r ON r.id=h.run
+             WHERE r.name>?2 ORDER BY r.name LIMIT ?3"
         ),
         params: vec![json!(id), json!(after), json!(limit)],
     }
 }
 
+/// Read a page within one part, starting at the cursor (inclusive).
+/// Rows with no rendered entry carry the manifest range needed to reconstruct it.
+pub fn page(run: &str, cursor: Cursor, limit: usize) -> Statement {
+    Statement {
+        sql: include_str!("browse_run_page.sql").into(),
+        params: vec![
+            json!(run),
+            json!(cursor.part),
+            json!(cursor.line),
+            json!(limit),
+        ],
+    }
+}
+
+/// Index a complete live part, including a marker recording total and invalid lines.
 pub fn indexed_part(run: &str, part: u32, text: &str, dry_run: bool) -> Vec<Statement> {
     let mut entries = Vec::new();
     let mut invalid = 0;
     let mut lines = 0;
-    for (line, text) in text.lines().enumerate() {
+    let mut offset = 0;
+    for (line, raw) in text.split_inclusive('\n').enumerate() {
         if line == LIVE_LINES {
             // Larger files are browsed directly from their immutable manifest parts.
             return Vec::new();
         }
         lines += 1;
+        let text = raw.strip_suffix('\n').unwrap_or(raw);
         match serde_json::from_str::<ManifestLine>(text) {
-            Ok(value) => entries.push(entry(Cursor { part, line }, &value, dry_run)),
+            Ok(value) => entries.push(indexed_entry(
+                Cursor { part, line },
+                &value,
+                dry_run,
+                offset,
+                text.len(),
+            )),
             Err(_) => invalid += 1,
         }
+        offset += raw.len() as u64;
     }
     let mut statements = indexed_entries(run, part, &entries);
     statements.push(mark_part(run, part, lines, invalid));
     statements
 }
 
+/// Insert a slice produced by [`indexed_entry`]. Completed parts and existing rows win on retry.
 pub fn indexed_entries(run: &str, part: u32, entries: &[Value]) -> Vec<Statement> {
-    entries
-        .chunks(32)
-        .map(|chunk| Statement {
-            sql: "INSERT INTO browse_run_entries (run,part,line,verdict,reason,entry) \
-              SELECT ?1,?2,json_extract(value,'$.cursor.line'),json_extract(value,'$.verdict'),\
-              json_extract(value,'$.reason'),value FROM json_each(?3) \
-              WHERE NOT EXISTS (SELECT 1 FROM browse_run_parts WHERE run=?1 AND part=?2) \
-              ON CONFLICT DO NOTHING"
-                .into(),
+    let register = Statement {
+        sql: "INSERT INTO browse_run_names(name) VALUES (?) ON CONFLICT DO NOTHING".into(),
+        params: vec![json!(run)],
+    };
+    std::iter::once(register)
+        .chain(entries.chunks(32).map(|chunk| Statement {
+            sql: include_str!("browse_run_insert.sql").into(),
             params: vec![
                 json!(run),
                 json!(part),
                 json!(Value::Array(chunk.to_vec()).to_string()),
             ],
-        })
+        }))
         .collect()
 }
 
 pub fn mark_part(run: &str, part: u32, lines: usize, invalid: usize) -> Statement {
     Statement {
-        sql: "INSERT INTO browse_run_parts (run,part,lines,invalid) VALUES (?,?,?,?) ON CONFLICT DO NOTHING".into(),
+        sql: "INSERT INTO browse_history_parts (run,part,lines,invalid) VALUES (?,?,?,?) ON CONFLICT DO NOTHING".into(),
         params: vec![json!(run), json!(part), json!(lines), json!(invalid)],
     }
 }

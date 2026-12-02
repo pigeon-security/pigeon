@@ -66,3 +66,38 @@ threshold. Approve a new plan to resume a transient pause. Browse calls read dat
 Review the pinned ingest runtime and the existing Data and Jobs bindings
 in the plan. Finish this rollout before reserving a shared Sites migration
 stage, which limits incumbent Data Worker changes.
+
+### Compact run history (0013)
+
+The old `browse_run_entries` stored a rendered JSON response for every line.
+`browse_history_entries` stores the run number, cursor, digests and outcome
+fields instead. File lookups use partial indexes on the hash and sighting
+columns. Neither index contains dry-run rows. Run pages get the original
+names from `browse_entries` and `browse_nodes` when they match the manifest
+exactly. For a missing sighting, truncated path, or different name at the
+same archive position, the row points to the original line in the retained
+manifest. It does not invent a path or treat a dry run as a stored file.
+
+In a local SQLite `dbstat` comparison with 20,000 generated archive-member
+lines, a 50-character run name, long keys and two SHA-256 IDs per line, the
+old table and its indexes used about 1,389 bytes per line. The compact table
+used 152 bytes per line including its primary key; its two indexes used 95
+more. That's about 82% less **for history in this fixture**, not a measurement
+of the whole instance catalog.
+
+1. Verify the R2 manifest parts needed for replay still exist. Quiesce ingest
+   and leave backfill paused. Record `data_browse_stats` sizes and coverage.
+2. Review the instance's Data plan for the new Worker artifact and
+   `0013_compact_browse_history` on the **catalog**, not the split primary DB.
+   Owner approval and `instance_apply` are required. The migration retires
+   0009, drains only its two derived tables in bounded batches, then drops
+   them and their indexes before creating the replacement. If the batch
+   budget is reached, plan and approve again to continue. No payloads,
+   manifests, tree rows, or archive deletion records are removed.
+3. Check the installed Worker and catalog size before approving a fresh
+   `data_browse_backfill` plan. The old checkpoint and part markers do not
+   count as coverage of the new projection. Follow coverage as it advances;
+   compare an indexed run page (`replay:false`) against manifest replay and
+   check a known file's `runs` view. The 9 GB watermark is unchanged. If D1
+   still reports an allocated size at or above it, replay stays paused;
+   verify catalog capacity rather than assuming freed pages lowered that size.

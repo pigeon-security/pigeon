@@ -7,7 +7,9 @@ use pigeon_ingest::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use worker::{Bucket, Env, Response, Result};
+use worker::{Bucket, Env, Object, Range, Response, Result};
+
+use crate::fail;
 
 const MAX_PARTS_PER_PAGE: usize = 4;
 const MAX_PAGE_BYTES: usize = 512 * 1024;
@@ -66,6 +68,62 @@ pub(super) async fn apply_statements(env: &Env, statements: Vec<Statement>) -> R
     Ok(())
 }
 
+/// The tree omits some outcomes, and an archive position can have different names across
+/// runs. For those rows only, recover the exact line from the part already verified above.
+async fn manifest_entry(
+    part: &Object,
+    body: &mut Option<Vec<u8>>,
+    row: &Value,
+    cursor: Cursor,
+    dry_run: bool,
+    bucket: &Bucket,
+) -> Result<Value> {
+    let (offset, length) = row["manifest_offset"]
+        .as_u64()
+        .zip(row["manifest_length"].as_u64())
+        .filter(|(offset, len)| {
+            *len > 0
+                && offset
+                    .checked_add(*len)
+                    .is_some_and(|end| end <= part.size())
+        })
+        .ok_or_else(|| fail("invalid history manifest range"))?;
+    let line = if part.size() <= MAX_CONTROL {
+        // Even a page of 256 dry-run rows takes only one bucket read per part.
+        if body.is_none() {
+            *body = Some(
+                part.body()
+                    .ok_or_else(|| fail("manifest is unreadable"))?
+                    .bytes()
+                    .await?,
+            );
+        }
+        let raw = body
+            .as_deref()
+            .and_then(|bytes| bytes.get(offset as usize..(offset + length) as usize))
+            .ok_or_else(|| fail("history manifest range is missing"))?;
+        serde_json::from_slice(raw)?
+    } else {
+        // Older indexed parts can be larger than the limit for a full manifest read.
+        if length > MAX_CONTROL {
+            return Err(fail("history manifest line exceeds read limit"));
+        }
+        let selected = bucket
+            .get(part.key())
+            .range(Range::OffsetWithLength { offset, length })
+            .execute()
+            .await?
+            .ok_or_else(|| fail("history manifest is missing"))?;
+        let raw = selected
+            .body()
+            .ok_or_else(|| fail("manifest is unreadable"))?
+            .bytes()
+            .await?;
+        serde_json::from_slice(&raw)?
+    };
+    Ok(history::entry(cursor, &line, dry_run))
+}
+
 /// Read a verified run's immutable parts. The caller can resume after a sparse filter page
 /// with its cursor. This does not write either the manifest bucket or D1.
 pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
@@ -86,7 +144,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
     };
     let indexed = if ready(env).await.unwrap_or(false) {
         super::store::catalog_rows(env, &statement(
-            "SELECT COUNT(*) AS parts, COALESCE(SUM(lines),0) AS lines, COALESCE(SUM(invalid),0) AS invalid_lines FROM browse_run_parts WHERE run = ?",
+            "SELECT COUNT(*) AS parts, COALESCE(SUM(lines),0) AS lines, COALESCE(SUM(invalid),0) AS invalid_lines FROM browse_history_parts WHERE run = ?",
             vec![json!(run)],
         )).await?.into_iter().next()
     } else {
@@ -154,7 +212,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
             projected = super::store::catalog_rows(
                 env,
                 &statement(
-                    "SELECT lines,invalid FROM browse_run_parts WHERE run=? AND part=?",
+                    "SELECT lines,invalid FROM browse_history_parts WHERE run=? AND part=?",
                     vec![json!(run), json!(cursor.part)],
                 ),
             )
@@ -168,24 +226,25 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
                 resume = false;
                 break;
             };
-            let candidates = super::store::catalog_rows(env, &statement(
-                "SELECT line, entry FROM browse_run_entries WHERE run=? AND part=? AND line>=? ORDER BY line LIMIT ?",
-                vec![json!(run),json!(cursor.part),json!(cursor.line),json!(SCAN_LINES + 1)],
-            )).await?;
+            let candidates =
+                super::store::catalog_rows(env, &history::page(run, cursor, SCAN_LINES + 1))
+                    .await?;
+            let mut body = None;
             for candidate in candidates {
-                let Some(line) = candidate["line"].as_u64() else {
-                    continue;
-                };
-                let Some(entry) = candidate["entry"]
-                    .as_str()
-                    .and_then(|v| serde_json::from_str::<Value>(v).ok())
-                else {
-                    continue;
-                };
+                let line = candidate["line"]
+                    .as_u64()
+                    .ok_or_else(|| fail("invalid history cursor"))?;
                 cursor.line = line as usize;
                 if scanned >= SCAN_LINES || rows.len() >= limit {
                     break 'parts;
                 }
+                let entry = match candidate["entry"].as_str() {
+                    Some(text) => serde_json::from_str(text)?,
+                    None => {
+                        manifest_entry(&object, &mut body, &candidate, cursor, job.dry_run, &bucket)
+                            .await?
+                    }
+                };
                 scanned += 1;
                 if query.matches(&entry) {
                     bytes += entry.to_string().len();

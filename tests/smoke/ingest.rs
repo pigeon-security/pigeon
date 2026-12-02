@@ -6478,6 +6478,7 @@ fn data_browse_run_history_keeps_outcomes_and_archive_disposition_separate_from_
     assert!(history::part_of("ingest/runs/../manifest/00000003.jsonl").is_none());
 
     let db = index_db();
+    db.execute_batch(pigeon_ingest::browse::SCHEMA).unwrap();
     db.execute_batch(history::SCHEMA).unwrap();
     let first = rows.join("\n") + "\n{malformed}\n";
     for statement in history::indexed_part("live", 3, &first, false) {
@@ -6500,9 +6501,309 @@ fn data_browse_run_history_keeps_outcomes_and_archive_disposition_separate_from_
         sql_rows(&db, &history::file_runs(&line.id, false, "", 2)),
         expected
     );
-    assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM browse_run_entries"), 7);
-    assert_eq!(sql_count(&db, "SELECT invalid FROM browse_run_parts"), 1);
+    assert_eq!(
+        sql_count(&db, "SELECT COUNT(*) FROM browse_history_entries"),
+        7
+    );
+    assert_eq!(
+        sql_count(
+            &db,
+            "SELECT invalid FROM browse_history_parts WHERE run='live' AND part=3",
+        ),
+        1
+    );
     assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM index_blobs"), 0);
+}
+
+#[test]
+fn data_browse_compact_history_joins_paths_and_lists_file_runs() {
+    use pigeon_ingest::{browse, browse_run as history, manifest};
+    use serde_json::{Value, json};
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(browse::SCHEMA).unwrap();
+    db.execute_batch(history::SCHEMA).unwrap();
+
+    let plain = archive_case_line(
+        "a//plain.txt",
+        &[],
+        None,
+        &hash_of(0x11),
+        Verdict::Upload,
+        Reason::New,
+        false,
+        None,
+    );
+    let mut member = archive_case_line(
+        "a//archive.zip",
+        &[2, 7],
+        Some(&hash_of(0x22)),
+        &plain.sha256,
+        Verdict::Duplicate,
+        Reason::InR2,
+        false,
+        None,
+    );
+    member.member.as_mut().unwrap().path = "inner/é\".txt".into();
+    let lines = [plain, member];
+    let text = lines
+        .iter()
+        .map(|line| serde_json::to_string(line).unwrap() + "\n")
+        .collect::<String>();
+    for run in ["a-live", "b-live", "c-dry"] {
+        let dry = run == "c-dry";
+        let part = manifest::part_key(run, 3);
+        for statement in browse::apply_part(&part, &lines, dry)
+            .into_iter()
+            .chain(history::indexed_part(run, 3, &text, dry))
+        {
+            sql_run(&db, &statement);
+        }
+    }
+
+    // Fetch one row at a time so the SQL must honor both the cursor and the limit.
+    for (line, manifest_line) in lines.iter().enumerate() {
+        let cursor = history::Cursor { part: 3, line };
+        let rows = sql_rows(&db, &history::page("a-live", cursor, 1));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["line"], line);
+        let joined: Value = serde_json::from_str(rows[0]["entry"].as_str().unwrap()).unwrap();
+        assert_eq!(joined, history::entry(cursor, manifest_line, false));
+    }
+    assert!(
+        sql_rows(
+            &db,
+            &history::page("a-live", history::Cursor { part: 3, line: 2 }, 1),
+        )
+        .is_empty()
+    );
+
+    // Both sightings share a hash. The run listing must deduplicate and omit dry runs.
+    for (id, by_hash) in [
+        (lines[0].sha256.as_str(), true),
+        (lines[0].id.as_str(), false),
+        (lines[1].id.as_str(), false),
+    ] {
+        assert_eq!(
+            sql_rows(&db, &history::file_runs(id, by_hash, "", 5)),
+            [json!({"run":"a-live"}), json!({"run":"b-live"})]
+        );
+        assert_eq!(
+            sql_rows(&db, &history::file_runs(id, by_hash, "a-live", 1)),
+            [json!({"run":"b-live"})]
+        );
+    }
+}
+
+#[test]
+fn data_browse_compact_history_falls_back_to_exact_manifest_byte_ranges() {
+    use pigeon_ingest::{browse, browse_run as history, manifest};
+
+    let db = index_db();
+    db.execute_batch(browse::SCHEMA).unwrap();
+    db.execute_batch(history::SCHEMA).unwrap();
+    let mut original = archive_case_line(
+        "archive.zip",
+        &[4],
+        Some(&hash_of(0x23)),
+        &hash_of(0x24),
+        Verdict::Upload,
+        Reason::New,
+        false,
+        None,
+    );
+    original.member.as_mut().unwrap().path = "old/é.txt".into();
+    for statement in browse::apply_part(
+        &manifest::part_key("original", 0),
+        std::slice::from_ref(&original),
+        false,
+    ) {
+        sql_run(&db, &statement);
+    }
+    let mut changed = original;
+    changed.member.as_mut().unwrap().path = "new/雪.txt".into();
+    let mut missing = archive_case_line(
+        "missing/雪.txt",
+        &[],
+        None,
+        &hash_of(0x25),
+        Verdict::Failed,
+        Reason::Error,
+        false,
+        None,
+    );
+    let changed = serde_json::to_string(&changed).unwrap();
+    let failed = serde_json::to_string(&missing).unwrap();
+    missing.verdict = Verdict::Upload;
+    missing.reason = Reason::New;
+    let dry_upload = serde_json::to_string(&missing).unwrap();
+
+    for (run, dry, eol, first, last) in [
+        ("changed", false, "\r\n", &changed, &failed),
+        ("dry", true, "\n", &dry_upload, &dry_upload),
+    ] {
+        // An invalid physical line still occupies bytes and a line number.
+        let text = format!("{first}{eol}invalid-é{eol}{last}");
+        let part = 1;
+        let manifest_lines =
+            [first, last].map(|raw| serde_json::from_str::<ManifestLine>(raw).unwrap());
+        for statement in
+            browse::apply_part(&manifest::part_key(run, part.into()), &manifest_lines, dry)
+                .into_iter()
+                .chain(history::indexed_part(run, part, &text, dry))
+        {
+            sql_run(&db, &statement);
+        }
+        let rows = sql_rows(
+            &db,
+            &history::page(run, history::Cursor { part, line: 0 }, 10),
+        );
+        assert_eq!(rows.len(), 2);
+        let last_offset = first.len() + 2 * eol.len() + "invalid-é".len();
+        for (row, line, offset, raw, expected) in [
+            (&rows[0], 0, 0, first, &manifest_lines[0]),
+            (&rows[1], 2, last_offset, last, &manifest_lines[1]),
+        ] {
+            assert_eq!(row["line"], line);
+            assert!(row["entry"].is_null());
+            assert_eq!(row["manifest_offset"], offset);
+            let len = row["manifest_length"].as_u64().unwrap() as usize;
+            let slice = &text[offset..offset + len];
+            // CR may be left as JSON whitespace; the byte range must not include LF.
+            assert_eq!(slice.strip_suffix('\r').unwrap_or(slice), raw);
+            let recovered: ManifestLine = serde_json::from_str(slice).unwrap();
+            let cursor = history::Cursor { part, line };
+            assert_eq!(
+                history::entry(cursor, &recovered, dry),
+                history::entry(cursor, expected, dry)
+            );
+        }
+    }
+}
+
+#[test]
+fn data_browse_compact_history_upgrades_the_0009_catalog() {
+    use pigeon_ingest::{browse, browse_run as history, datastore};
+    use serde_json::json;
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute(datastore::MIGRATIONS_TABLE, []).unwrap();
+    let apply = |id| {
+        let migration = datastore::CATALOG_MIGRATIONS
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap();
+        for statement in datastore::migration_statements(migration, "now") {
+            sql_run(&db, &statement);
+        }
+    };
+    assert_eq!(history::LEGACY_MIGRATION, "0009_data_browse_history");
+    assert_eq!(history::MIGRATION, "0013_compact_browse_history");
+    apply(browse::MIGRATION);
+    let legacy = datastore::Migration {
+        id: history::LEGACY_MIGRATION,
+        sql: history::LEGACY_SCHEMA,
+    };
+    for statement in datastore::migration_statements(&legacy, "then") {
+        sql_run(&db, &statement);
+    }
+    let line = archive_case_line(
+        "old/catalog.txt",
+        &[],
+        None,
+        &hash_of(0x26),
+        Verdict::Upload,
+        Reason::New,
+        false,
+        None,
+    );
+    let entry = history::entry(history::Cursor::default(), &line, false);
+    db.execute(
+        "INSERT INTO browse_run_entries (run, part, line, verdict, reason, entry)
+         VALUES ('old', 0, 0, 'stored', 'new', ?)",
+        [entry.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO browse_run_parts VALUES ('old', 0, 1, 0)", [])
+        .unwrap();
+    assert_eq!(
+        sql_count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='browse_run_entries' AND sql LIKE '%json_extract%'"
+        ),
+        2
+    );
+
+    for table in ["browse_run_entries", "browse_run_parts"] {
+        let clear = datastore::legacy_clear(table, &[]).unwrap();
+        assert!(!sql_rows(&db, &clear.any).is_empty());
+        sql_run(&db, &clear.delete);
+        assert!(sql_rows(&db, &clear.any).is_empty());
+    }
+    db.execute(
+        "DELETE FROM migrations WHERE id=?",
+        [history::LEGACY_MIGRATION],
+    )
+    .unwrap();
+    apply(history::MIGRATION);
+    assert_eq!(
+        sql_rows(
+            &db,
+            &pigeon_ingest::index::Statement {
+                sql: "SELECT id FROM migrations WHERE id IN (?, ?) ORDER BY id".into(),
+                params: vec![json!(history::LEGACY_MIGRATION), json!(history::MIGRATION)],
+            },
+        ),
+        [json!({"id":history::MIGRATION})]
+    );
+    assert_eq!(
+        sql_count(&db, "SELECT COUNT(*) FROM browse_history_parts"),
+        0
+    );
+    assert_eq!(
+        sql_count(&db, "SELECT COUNT(*) FROM browse_history_entries"),
+        0
+    );
+    assert_eq!(
+        sql_count(
+            &db,
+            "SELECT COUNT(*) FROM pragma_table_info('browse_history_entries') WHERE name IN ('entry','origin','account','bucket','key','path','member_path','origin_account','origin_bucket','origin_key')"
+        ),
+        0
+    );
+    assert_eq!(
+        sql_count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='browse_history_entries' AND sql LIKE '%json_extract%'"
+        ),
+        0
+    );
+
+    assert_eq!(
+        sql_count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('browse_run_entries','browse_run_parts','browse_file_run_hash','browse_file_run_sighting')"
+        ),
+        0
+    );
+    // Replay the same part: the old marker must no longer suppress it.
+    let text = serde_json::to_string(&line).unwrap();
+    for statement in history::indexed_part("old", 0, &text, false) {
+        sql_run(&db, &statement);
+    }
+    assert_eq!(
+        sql_count(&db, "SELECT COUNT(*) FROM browse_history_parts"),
+        1
+    );
+    for (id, by_hash) in [(&line.sha256, true), (&line.id, false)] {
+        let mut query = history::file_runs(id, by_hash, "", 5);
+        assert_eq!(sql_rows(&db, &query), [json!({"run":"old"})]);
+        query.sql = format!("EXPLAIN QUERY PLAN {}", query.sql);
+        assert!(sql_rows(&db, &query).iter().any(|row| {
+            let detail = row["detail"].as_str().unwrap();
+            detail.contains("SEARCH") && detail.contains("INDEX")
+        }));
+    }
 }
 
 #[test]

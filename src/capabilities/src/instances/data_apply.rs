@@ -170,6 +170,40 @@ async fn legacy_delete(token: &str, account_id: &str, db: &str, s: &Statement) -
     }
 }
 
+/// Retire only 0009's replayable history. A stopped apply resumes on the next plan.
+/// The compact tables have different names: even two applies cannot erase rebuilt history.
+async fn drain_legacy_history(t: &str, acc: &str, db: &str) -> Result<()> {
+    d1(
+        t,
+        acc,
+        db,
+        &Statement {
+            sql: "DELETE FROM migrations WHERE id=?".into(),
+            params: vec![json!(pigeon_ingest::browse_run::LEGACY_MIGRATION)],
+        },
+    )
+    .await?;
+    let mut batches = 0;
+    for table in ["browse_run_entries", "browse_run_parts"] {
+        // Both 0009 tables have rowids. Their DROP statements follow in 0013.
+        let clear = datastore::legacy_clear(table, &[])
+            .ok_or_else(|| bad("unexpected legacy history table"))?;
+        if d1(t, acc, db, &clear.exists).await?.is_empty() {
+            continue;
+        }
+        while !d1(t, acc, db, &clear.any).await?.is_empty() {
+            if batches >= LEGACY_CLEAR_BATCHES {
+                return Err(bad(
+                    "cleared a batch budget of old history; plan the migration again to continue",
+                ));
+            }
+            legacy_delete(t, acc, db, &clear.delete).await?;
+            batches += 1;
+        }
+    }
+    Ok(())
+}
+
 async fn d1(token: &str, account_id: &str, db: &str, s: &Statement) -> Result<Vec<Value>> {
     let out = call(
         token,
@@ -612,6 +646,9 @@ pub async fn run(
                     .into_iter()
                     .filter(|m| migrations.iter().any(|id| id == m.id))
                 {
+                    if m.id == pigeon_ingest::browse_run::MIGRATION {
+                        drain_legacy_history(t, acc, &db).await?;
+                    }
                     for (position, s) in datastore::migration_statements(m, &at)
                         .into_iter()
                         .enumerate()

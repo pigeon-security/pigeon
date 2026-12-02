@@ -269,12 +269,12 @@ CREATE INDEX IF NOT EXISTS deliveries_outcome ON email_deliveries (outcome, at)"
         sql: crate::browse::SCHEMA,
     },
     Migration {
-        id: crate::browse_run::MIGRATION,
-        sql: crate::browse_run::SCHEMA,
-    },
-    Migration {
         id: crate::archive_delete::MIGRATION,
         sql: crate::archive_delete::SCHEMA,
+    },
+    Migration {
+        id: crate::browse_run::MIGRATION,
+        sql: crate::browse_run::SCHEMA,
     },
 ];
 
@@ -305,12 +305,12 @@ pub const CATALOG_MIGRATIONS: &[Migration] = &[
         sql: crate::browse::SCHEMA,
     },
     Migration {
-        id: crate::browse_run::MIGRATION,
-        sql: crate::browse_run::SCHEMA,
-    },
-    Migration {
         id: crate::archive_delete::EVIDENCE_MIGRATION,
         sql: crate::archive_delete::EVIDENCE_SCHEMA,
+    },
+    Migration {
+        id: crate::browse_run::MIGRATION,
+        sql: crate::browse_run::SCHEMA,
     },
 ];
 

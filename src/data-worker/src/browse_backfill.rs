@@ -14,8 +14,9 @@ use crate::{browse_run, fail, json_answer, store};
 /// Reserved DO identity outside the valid ingest run ID alphabet.
 pub(crate) const JOB: &str = "_browse-history-v1";
 pub(crate) const INTERNAL_PATH: &str = "/browse-backfill";
-const STORAGE_KEY: &str = "browse-history-v1";
-const CATALOG_STORAGE_KEY: &str = "browse-catalog-history-v1";
+// A compact projection starts at the first part, not at the checkpoint of the dropped table.
+const STORAGE_KEY: &str = "browse-history-v2";
+const CATALOG_STORAGE_KEY: &str = "browse-catalog-history-v2";
 const PREFIX: &str = "ingest/runs/";
 const RANGE_BYTES: u64 = 2 * 1024 * 1024;
 const TICK_MS: i64 = 2_000;
@@ -231,6 +232,9 @@ async fn discover(env: &Env, bucket: &Bucket, replay: &mut Replay) -> Result<()>
 }
 
 async fn step(env: &Env, replay: &mut Replay) -> Result<()> {
+    if !browse_run::ready(env).await? {
+        return Err(fail("Data history migration is not ready"));
+    }
     let bucket = env.bucket("DATA")?;
     if replay.active.is_none() {
         discover(env, &bucket, replay).await?;
@@ -275,21 +279,26 @@ async fn step(env: &Env, replay: &mut Replay) -> Result<()> {
     let mut typed = Vec::with_capacity(frames.len());
     let mut rows = Vec::with_capacity(frames.len());
     let mut invalid = 0;
+    let mut offset = part.offset;
     for (i, raw) in frames.iter().enumerate() {
         match serde_json::from_slice::<ManifestLine>(raw) {
             Ok(line) => {
-                rows.push(history::entry(
+                rows.push(history::indexed_entry(
                     Cursor {
                         part: seq,
                         line: part.line + i,
                     },
                     &line,
                     part.dry_run,
+                    offset,
+                    raw.len(),
                 ));
                 typed.push(line);
             }
             Err(_) => invalid += 1,
         }
+        // replay_frame strips the LF separator, not CR or other whitespace.
+        offset += raw.len() as u64 + 1;
     }
     let (mut statements, omitted) = browse::project_lines(&typed, part.dry_run);
     statements.extend(history::indexed_entries(run, seq, &rows));
