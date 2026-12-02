@@ -8413,3 +8413,163 @@ fn ingest_digitalocean_exact_key_scope_and_estimate() {
     );
     assert!(sample_size(&page, &json!({"size_bytes":72}), Some(2)).is_err());
 }
+
+/// A live exact-key DigitalOcean plan shaped like a real one: 14 keys on a named connection,
+/// the default s-4vcpu-8gb Droplet with a 256 GiB volume for 652 minutes, archives not kept and
+/// every stored ZIP reopened, inflation limited to 96 GiB a tree and 64 GiB a member, objects
+/// over 16 MiB skipped (no multipart publisher yet).
+fn delegable_plan() -> serde_json::Value {
+    use serde_json::json;
+    let keys: Vec<String> = (0..14)
+        .rev()
+        .map(|n| format!("vault/q3/part-{n:02}.zip"))
+        .collect();
+    json!({
+        "adapter": "digitalocean",
+        "job": {
+            "run": "0123456789abcdef0123456789abcdef",
+            "instance": "willowgraysen",
+            "source": {
+                "kind": "s3",
+                "account": "digitalocean:do-pvault-q3p1zt-b2-import",
+                "endpoint": "https://fra1.digitaloceanspaces.com",
+                "region": "fra1",
+                "bucket": "pvault",
+                "prefix": "vault/q3/",
+            },
+            "dest": {"endpoint": "https://acct.r2.cloudflarestorage.com", "bucket": "willowgraysen-data"},
+            "dry_run": false,
+            "keep_archives": false,
+            "fingerprints": false,
+            "limits": serde_json::to_value(Limits {
+                max_total_bytes: 96 << 30,
+                max_member_bytes: 64 << 30,
+                ..Limits::default()
+            })
+            .unwrap(),
+            "threads": 32,
+            "commit": "4a1631a16fd34c39c042d99925916d00bcd7fc2f",
+            "max_minutes": 652,
+            "skip_over": 16_777_216u64,
+            "keys": keys,
+            "reopen_kept_archives": "all",
+        },
+        "account": "acct",
+        "team": "team",
+        "revision": 7,
+        "audit_bucket": "willowgraysen-jobs-audit",
+        "volume_gib": 256,
+        "spool_bytes": 256u64 * (1 << 30) * 4 / 5,
+        "max_minutes": 652,
+        "bootstrap": "policy",
+        "connection": {"name": "do-pvault-q3p1zt-b2-import", "scope": "read", "generation": "g"},
+        "source_origin": "https://data.example",
+        "destination": {"origin": "https://data.example", "max_bytes": 1, "max_objects": 1},
+        "compute": {"pin": {"team": "t", "generation": "g"}, "origin": "https://data.example"},
+        "max_live_bytes": 752_000_000_000u64,
+    })
+}
+
+/// A plan's delegation facts (docs/plans/approval-delegation.md): exactly what a grant matches,
+/// read strictly from the approval's payload.
+#[test]
+fn ingest_digitalocean_delegation_facts() {
+    use pigeon_capabilities::ingest::delegation_facts;
+    let plan = delegable_plan();
+    let facts = delegation_facts(&plan).unwrap();
+    let mut keys: Vec<String> = (0..14)
+        .map(|n| format!("vault/q3/part-{n:02}.zip"))
+        .collect();
+    keys.sort();
+    assert_eq!(facts.adapter, "digitalocean");
+    assert_eq!(facts.instance, "willowgraysen");
+    assert_eq!(facts.connection, "do-pvault-q3p1zt-b2-import");
+    assert_eq!(facts.keys, Some(keys));
+    assert!(!facts.dry_run && !facts.keep_archives);
+    assert_eq!(facts.reopen_kept_archives.as_deref(), Some("all"));
+    assert_eq!(facts.max_live_bytes, Some(752_000_000_000));
+    assert_eq!(facts.max_minutes, Some(652));
+    assert!(!facts.continuation && !facts.extras, "{facts:?}");
+    assert_eq!(facts.archive_inflated_gib, Some(96));
+    assert_eq!(facts.archive_member_gib, Some(64));
+    assert_eq!(facts.skip_over, Some(16_777_216));
+    assert_eq!(facts.scratch_gib, Some(256));
+    // $0.071/hour for 652 minutes, and 256 GiB at $0.10 a GiB-month for as long.
+    let expected = 0.071 * 652.0 / 60.0 + 0.1 * 256.0 * 652.0 / 60.0 / 730.0;
+    assert!(
+        (facts.usd_bound - expected).abs() < 1e-9,
+        "{}",
+        facts.usd_bound
+    );
+    assert!((facts.usd_bound - 1.15).abs() < 0.01);
+
+    // Unknown fields are refused, at the top or inside the job.
+    for path in [&[][..], &["job"][..], &["destination"][..]] {
+        let mut odd = plan.clone();
+        let mut at = &mut odd;
+        for field in path {
+            at = &mut at[*field];
+        }
+        at["extra"] = serde_json::json!(true);
+        assert!(delegation_facts(&odd).is_err(), "{path:?}");
+    }
+    let mut odd = plan.clone();
+    odd["adapter"] = "scaleway".into();
+    assert!(delegation_facts(&odd).is_err());
+
+    // A plan made before the live cap was recorded reads as no cap.
+    let mut old = plan.clone();
+    old.as_object_mut().unwrap().remove("max_live_bytes");
+    assert_eq!(delegation_facts(&old).unwrap().max_live_bytes, None);
+
+    // The plan's default inflation limits for its scratch read as None; no skip reads as None.
+    let mut plain = plan.clone();
+    plain["job"]["limits"] = serde_json::to_value(Limits::default()).unwrap();
+    plain["job"].as_object_mut().unwrap().remove("skip_over");
+    let facts = delegation_facts(&plain).unwrap();
+    assert_eq!(
+        (
+            facts.archive_inflated_gib,
+            facts.archive_member_gib,
+            facts.skip_over
+        ),
+        (None, None, None)
+    );
+    assert!(!facts.extras);
+
+    // Anything outside the delegable shape sets `extras`.
+    let local = {
+        let mut local = plan.clone();
+        local["scratch"] = "local".into();
+        delegation_facts(&local).unwrap()
+    };
+    assert!(local.extras && local.scratch_gib.is_none());
+    let outside = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut changed = plan.clone();
+        edit(&mut changed);
+        delegation_facts(&changed).unwrap().extras
+    };
+    assert!(outside(&|p| {
+        p["job"].as_object_mut().unwrap().remove("keys");
+    }));
+    assert!(outside(&|p| p["job"]["revalidate"] = true.into()));
+    assert!(outside(&|p| p["job"]["only_over"] = 1.into()));
+    assert!(outside(&|p| p["job"]["fingerprints"] = true.into()));
+    assert!(outside(&|p| p["job"]["limits"]["max_depth"] = 5.into()));
+    assert!(outside(&|p| p["job"]["limits"]["max_entries"] = 7.into()));
+    assert!(outside(&|p| p["job"]["limits"]["max_ratio"] = 7.into()));
+    assert!(outside(&|p| p["job"]["limits"]["ratio_floor"] = 7.into()));
+    assert!(outside(
+        &|p| p["job"]["limits"]["max_total_bytes"] = (1u64 << 30 | 1).into()
+    ));
+    assert!(outside(&|p| {
+        p["size"] = serde_json::json!({"slug": "s-8vcpu-16gb", "vcpus": 8,
+            "memory_mib": 16384, "disk_gb": 320, "usd_hourly": 0.143});
+    }));
+    assert!(outside(&|p| {
+        p["job"]["shard"] = serde_json::json!({"index": 0, "count": 2, "parent": "r"});
+    }));
+    assert!(outside(&|p| {
+        p.as_object_mut().unwrap().remove("destination");
+    }));
+}

@@ -26,6 +26,7 @@ pub mod throughput;
 
 pub const NAME: &str = "data-ingest";
 pub use declaration::OPTIONS;
+pub use digitalocean::delegation_facts;
 
 /// The `console::write::ACTIONS` ids this capability's `write_check`, `write_probe` and
 /// `write_make` handle; any other is refused. The smoke suite checks every credential a
@@ -197,13 +198,6 @@ use crate::instances::{self, record::AccountRef};
 use crate::passkeys::Passkeys;
 use crate::users::directory;
 use crate::{Call, Capability, Context, Slot, arg, to_value, unknown};
-
-// STUB (delegation Package A): Package B replaces this with the real reader of a plan's payload.
-pub fn delegation_facts(
-    _: &Value,
-) -> std::result::Result<pigeon_core::approval_grant::IngestFacts, String> {
-    Err("not yet".into())
-}
 
 /// The approval kind of a run.
 pub const KIND: &str = "ingest_run";
