@@ -1277,3 +1277,78 @@ fn timeline_passes_its_range_to_the_producers() {
     assert!(!reaches(from - LONGEST_MS - 1, Some(from)));
     assert_eq!(LONGEST_MS, 2 * 86_400_000);
 }
+
+/// A delegation to grant (`approval_grant`, docs/plans/approval-delegation.md) waits for the
+/// person's passkey on Needs you like any approval. `approvals_list` lists it under `grants`, never
+/// `other`, and the timeline pins only what `pending_rows` turns into rows: it must turn grants
+/// into rows too, or the console's Needs you says "nothing waits for your passkey" while the
+/// grant waits (the bug of 2 December). Pinned on its instance, asked by its grantee, with Deny
+/// and Approve with passkey; `app_inbox` keeps it for that instance, so the card draws its lines.
+#[test]
+fn timeline_pins_a_delegation_grant_waiting_for_the_passkey() {
+    use pigeon_capabilities::approvals;
+    use pigeon_capabilities::console::ops::inbox_for;
+    use pigeon_core::approval::{self, Kind};
+    use pigeon_core::approval_grant as ag;
+
+    let kind = Kind::Other(ag::KIND.into());
+    let payload = json!({ "tool": "data_ingest_plan", "instance": "notes" });
+    let digest = approval::payload_digest(&kind, "notes", &payload);
+    let grant = approval::new(
+        "grant-1".into(),
+        kind,
+        "notes".into(),
+        digest,
+        json!({ "grantee": "Cloudflare MCP Portal", "instance": "notes", "tool": "data_ingest_plan",
+                "uses": 2, "until_ms": T0 + 8 * H, "lines": ["Only on notes"] }),
+        payload,
+        "svc-portal".into(),
+        Some("u-sample".into()),
+        T0,
+    );
+    let listing = approvals::listing(std::slice::from_ref(&grant));
+    assert_eq!(listing["other"], json!([]));
+    assert_eq!(listing["grants"][0]["id"], "grant-1");
+
+    // All spaces and the grant's own space both pin it; another space does not.
+    for (scope, want) in [(None, 1), (Some("notes"), 1), (Some("docs"), 0)] {
+        let listed = match scope {
+            Some(s) => inbox_for(listing.clone(), s, false),
+            None => listing.clone(),
+        };
+        assert_eq!(
+            listed["grants"].as_array().unwrap().len(),
+            want,
+            "{scope:?}"
+        );
+        let mut rows = pending_rows(&listed, "home");
+        for row in &mut rows {
+            add_actions(row, &access(), Some("home"));
+        }
+        let (pinned, rest) = split_pinned(rows);
+        assert!(rest.is_empty());
+        assert_eq!(pinned.len(), want, "{scope:?}");
+        if want == 0 {
+            continue;
+        }
+        let row = &pinned[0];
+        assert_eq!(row.kind, "approval");
+        assert_eq!(row.state, "pending");
+        assert_eq!(row.instance, "notes");
+        assert_eq!(row.links["approval"], "grant-1");
+        assert_eq!(row.by.as_deref(), Some("Cloudflare MCP Portal"));
+        assert_eq!(row.subtitle.as_deref(), Some("Delegation"));
+        assert_eq!(
+            row.title,
+            "Let Cloudflare MCP Portal approve data_ingest_plan on notes"
+        );
+        let acts: Vec<(&str, &Value)> = row.actions.iter().map(|a| (a.action, &a.target)).collect();
+        assert_eq!(
+            acts,
+            [
+                ("approval-approve", &json!("grant-1")),
+                ("approval-deny", &json!("grant-1"))
+            ]
+        );
+    }
+}

@@ -691,7 +691,10 @@ pub fn pending_rows(listing: &Value, home: &str) -> Vec<Row> {
         );
         row.subtitle = subtitle;
         row.live = true;
-        row.by = text(&item["caller"]).or_else(|| text(&item["caller"]["name"]));
+        // A grant names no caller: it is asked by its grantee.
+        row.by = text(&item["caller"])
+            .or_else(|| text(&item["caller"]["name"]))
+            .or_else(|| text(&item["grantee"]));
         if let Some(e) = item["expires_ms"].as_i64() {
             row.fact("Expires", e.to_string());
         }
@@ -717,6 +720,12 @@ pub fn pending_rows(listing: &Value, home: &str) -> Vec<Row> {
             o["summary"]["instance"].as_str(),
             text(&o["kind"]).map(|k| k.replace('_', " ")),
         );
+    }
+    // A delegation to grant (docs/plans/approval-delegation.md) waits for the passkey like the
+    // rest: `approvals_list` keeps it out of `other`, so it is pinned from `grants`, asked by
+    // its grantee.
+    for g in list(listing, "grants") {
+        push(g, g["instance"].as_str(), Some("Delegation".into()));
     }
     out
 }
