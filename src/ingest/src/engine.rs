@@ -50,6 +50,10 @@ pub trait Source: Sync {
     /// One page of objects after `after` (exclusive; ListObjectsV2 `start-after`), or the page
     /// `token` continues. Keys come in ascending byte order.
     fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error>;
+    /// Metadata for this exact key, or `None` when the source has no such object.
+    fn head_object(&self, _key: &str) -> Result<Option<Object>, Error> {
+        Err(Error::NotBuilt("source HEAD"))
+    }
     /// The object's bytes, streamed.
     fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error>;
     /// Diagnostics provided by sources with separate URL-signing and download phases.
@@ -312,6 +316,7 @@ struct Resuming<'s> {
     size: u64,
     clock: &'s dyn Clock,
     watch: &'s crate::watch::Watch,
+    exact: bool,
     inner: Paced<'s, Box<dyn Read + Send>>,
     offset: u64,
     resumes: u32,
@@ -332,6 +337,7 @@ impl<'s> Resuming<'s> {
             size,
             clock: r.clock,
             watch,
+            exact: r.job.keys.is_some(),
             inner: Paced::new(r.source.open(key)?, r.clock),
             offset: 0,
             resumes: 0,
@@ -349,11 +355,17 @@ impl<'s> Resuming<'s> {
         match self.source.open_at(self.key, self.offset) {
             Ok(stream) => {
                 self.resumes += 1;
+                let detail = if self.exact {
+                    String::new()
+                } else {
+                    format!(
+                        ": {}",
+                        crate::managed_destination::safe_detail(&why.to_string())
+                    )
+                };
                 self.watch.log(&format!(
-                    "a source read of a {}-byte file carries on from byte {} after: {}",
-                    self.size,
-                    self.offset,
-                    crate::managed_destination::safe_detail(&why.to_string())
+                    "a source read of a {}-byte file carries on from byte {} after a read error{detail}",
+                    self.size, self.offset
                 ));
                 self.inner = Paced::new(stream, self.clock);
                 self.opened_at = self.offset;
@@ -954,9 +966,8 @@ fn source_of(job: &JobSpec) -> (&str, &str) {
 /// The objects of `objects` the index knows unchanged (same key, ETag and size as a stored
 /// sighting), by key: asked in batches, one round trip each. None when the job revalidates, or
 /// after [`INDEX_STRIKES`] failed lookups in a row; a failed batch knows nothing, so its objects
-/// are read as before (docs/plans/ingest-retry.md). With `reopen_kept_archives`, a zip kept whole
-/// ([`Known::kept_whole`]) is not among them: its key goes to `sh.reopen`, to be read and opened
-/// again.
+/// are read as before (docs/plans/ingest-retry.md). ZIPs selected by `reopen_kept_archives`
+/// go to `sh.reopen` instead, to be read and opened again.
 fn known_of<'o>(
     r: &Run<'_>,
     sh: &Shared,
@@ -987,8 +998,7 @@ fn known_of<'o>(
                     else {
                         continue;
                     };
-                    if r.job.reopen_kept_archives && k.kept_whole() {
-                        // Kept whole by an earlier run: read and opened again.
+                    if k.reopens(r.job.reopen_kept_archives) {
                         if let Ok(mut keys) = sh.reopen.lock() {
                             keys.insert(o.key.clone());
                         }
@@ -1929,12 +1939,141 @@ fn worker(
     }
 }
 
-/// A listing page with what the index knows of its unchanged objects, from the lister thread.
-type Listed = Result<(Page, HashMap<String, Known>), Error>;
+const HEAD_MISSING: &str = "the exact source object is missing";
+const HEAD_MISMATCH: &str = "source HEAD returned a different object";
+const HEAD_FAILED: &str = "source HEAD failed";
 
-/// Objects handed to the pool to read, by sequence number, with their result once read, and
-/// what the index knows of an unchanged one (not read).
-type Reading = BTreeMap<u64, (Object, Option<Result<Staged, Error>>, Option<Known>)>;
+/// An object to ingest, or an exact key whose HEAD failed before it could be read.
+struct Candidate {
+    object: Object,
+    head_error: Option<Error>,
+}
+
+/// The next page of candidates and what the index knows of its unchanged objects.
+type Listed = Result<(Vec<Candidate>, HashMap<String, Known>), Error>;
+
+/// The source of candidates. Only a listing run has a provider cursor.
+struct Input<'a> {
+    after: Option<&'a str>,
+    exact: Option<std::vec::IntoIter<&'a str>>,
+    token: Option<String>,
+    done: bool,
+}
+
+impl<'a> Input<'a> {
+    fn new(job: &'a JobSpec, after: Option<&'a str>) -> Self {
+        let exact = job.keys.as_ref().map(|keys| {
+            let mut keys: Vec<&str> = keys
+                .iter()
+                .map(String::as_str)
+                .filter(|key| after.is_none_or(|a| *key > a) && crate::shard::takes(job, key))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys.into_iter()
+        });
+        Self {
+            after,
+            exact,
+            token: None,
+            done: false,
+        }
+    }
+
+    fn next(&mut self, r: &Run<'_>, sh: &Shared) -> Option<Listed> {
+        let candidates = if let Some(keys) = &mut self.exact {
+            if r.stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            let key = keys.next()?;
+            let head = sh.timed(r, Stage::List, 0, || {
+                unpanicked("the source HEAD", || r.source.head_object(key))
+            });
+            let candidate = match head {
+                Ok(Some(object)) if object.key == key => Candidate {
+                    object,
+                    head_error: None,
+                },
+                other => Candidate {
+                    object: Object {
+                        key: key.into(),
+                        size: 0,
+                        etag: None,
+                        modified: None,
+                    },
+                    head_error: Some(Error::Source(
+                        match other {
+                            Ok(None) => HEAD_MISSING,
+                            Ok(Some(_)) => HEAD_MISMATCH,
+                            Err(_) => HEAD_FAILED,
+                        }
+                        .into(),
+                    )),
+                },
+            };
+            vec![candidate]
+        } else {
+            if self.done {
+                return None;
+            }
+            let page = retry(|| {
+                sh.timed(r, Stage::List, 0, || {
+                    r.source.list(self.after, self.token.as_deref())
+                })
+            });
+            let page = match page {
+                Ok(page) => page,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            };
+            self.token = page.next;
+            self.done = self.token.is_none()
+                || page
+                    .objects
+                    .last()
+                    .is_some_and(|o| r.job.past_last_key(&o.key));
+            page.objects
+                .into_iter()
+                .filter(|o| wanted(r, self.after, o))
+                .map(|object| Candidate {
+                    object,
+                    head_error: None,
+                })
+                .collect()
+        };
+        Some(Ok(Self::prepare(r, sh, candidates)))
+    }
+
+    fn prepare(
+        r: &Run<'_>,
+        sh: &Shared,
+        candidates: Vec<Candidate>,
+    ) -> (Vec<Candidate>, HashMap<String, Known>) {
+        let objects = || {
+            candidates
+                .iter()
+                .filter(|o| o.head_error.is_none())
+                .map(|o| &o.object)
+        };
+        let known = known_of(r, sh, objects());
+        links_of(r, sh, objects(), &known);
+        (candidates, known)
+    }
+}
+
+/// How a candidate reached the coordinator: still being read, skipped without reading, failed
+/// before it could be read, or with the result of reading it.
+enum ReadState {
+    Waiting,
+    Skipped(Flag),
+    HeadFailed(Error),
+    Staged(Result<Staged, Error>),
+}
+
+/// Objects in the coordinator's backlog, by sequence number.
+type Reading = BTreeMap<u64, (Object, ReadState, Option<Known>)>;
 
 /// The objects holding a worker's resources (docs/plans/ingest-head-of-line.md): sent to be
 /// read, read and waiting for their decision (bytes in memory or the spool), or uploading.
@@ -2315,9 +2454,29 @@ impl<'r, 'a> Engine<'r, 'a> {
         }
     }
 
+    fn error_text(&self, e: &Error) -> String {
+        if self.r.job.keys.is_none() {
+            return e.to_string();
+        }
+        // Provider and I/O errors can contain an object path, even in encoded form.
+        match e {
+            Error::Source(s)
+                if matches!(s.as_str(), HEAD_MISSING | HEAD_MISMATCH | HEAD_FAILED) =>
+            {
+                e.to_string()
+            }
+            Error::Source(_) => "source: the object could not be read".into(),
+            Error::Dest(_) => "destination: the operation failed".into(),
+            Error::Io(_) => "local i/o: the operation failed".into(),
+            Error::Archive(_) => "the archive could not be read".into(),
+            Error::Config(_) | Error::NotBuilt(_) => "the ingest operation is unavailable".into(),
+            Error::Exists | Error::Exhausted => e.to_string(),
+        }
+    }
+
     /// Keeps a `Failed` line: never a duplicate.
     fn fail(&mut self, item: &Item<'_>, m: Option<&Metrics>, flags: Vec<Flag>, e: Error) -> usize {
-        let msg = e.to_string();
+        let msg = self.error_text(&e);
         self.last_error = Some(msg.clone());
         // No object name: keys can be personal (docs/plans/ingest-stall.md).
         self.sh.watch.log(&format!(
@@ -2578,7 +2737,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 self.exhausted = true;
             }
             Err(e) => {
-                let msg = e.to_string();
+                let msg = self.error_text(&e);
                 self.last_error = Some(msg.clone());
                 self.sh
                     .watch
@@ -3290,7 +3449,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                     _ => None,
                 })
                 .chain(flow.reading.values().filter_map(|(_, s, _)| match s {
-                    Some(Ok(staged)) => Some(&staged.metrics.sha256),
+                    ReadState::Staged(Ok(staged)) => Some(&staged.metrics.sha256),
                     _ => None,
                 }))
                 .collect();
@@ -3309,7 +3468,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                     _ => None,
                 });
             let listed = flow.reading.values().filter_map(|(_, s, _)| match s {
-                Some(Ok(staged)) => Some(&staged.metrics.sha256),
+                ReadState::Staged(Ok(staged)) => Some(&staged.metrics.sha256),
                 _ => None,
             });
             for sha in members.chain(listed) {
@@ -3649,40 +3808,31 @@ impl<'r, 'a> Engine<'r, 'a> {
                 self.drain(&mut flow.pending)?;
                 continue;
             }
-            let (waits, unanswered) = match entry.get().1.as_ref() {
-                None => break,
-                Some(Err(_)) => (false, false),
-                Some(Ok(staged)) => {
+            let (waits, unanswered) = match &entry.get().1 {
+                ReadState::Waiting => break,
+                ReadState::Staged(Ok(staged)) => {
                     let sha = &staged.metrics.sha256;
                     (
                         flow.uploading.contains_key(sha),
                         !self.known(sha) && !flow.hints.contains_key(sha),
                     )
                 }
+                _ => (false, false),
             };
             // The same blob is uploading: its result decides whether this one is canonical.
             // A first sighting waits for its existence answer.
             if waits || unanswered {
                 break;
             }
-            let (obj, staged, _) = entry.remove();
-            let Some(staged) = staged else { break };
-            let unread = if too_large(self.r, obj.size) {
-                Some(Flag::TooLarge)
-            } else if self.sh.transformed(self.r, &obj.key) {
-                Some(Flag::Transformed)
-            } else {
-                None
-            };
-            if let Some(flag) = unread {
-                let skipped = Outcome::Skipped(vec![flag]);
-                flow.pending
-                    .push_back(Pending::plain(seq, obj, 0, skipped, Upload::None));
-                self.drain(&mut flow.pending)?;
-                continue;
-            }
-            match staged {
-                Ok(staged) => {
+            let (obj, state, _) = entry.remove();
+            match state {
+                ReadState::Waiting => break,
+                ReadState::Skipped(flag) => {
+                    let skipped = Outcome::Skipped(vec![flag]);
+                    flow.pending
+                        .push_back(Pending::plain(seq, obj, 0, skipped, Upload::None));
+                }
+                ReadState::Staged(Ok(staged)) => {
                     let bytes_read = staged.metrics.size;
                     let sha = staged.metrics.sha256.clone();
                     let reopen = Some(obj.key.clone());
@@ -3717,7 +3867,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                         });
                     }
                 }
-                Err(e) => {
+                ReadState::Staged(Err(e)) | ReadState::HeadFailed(e) => {
                     flow.slots.release(seq);
                     let failed = Outcome::Failed(None, Vec::new(), e);
                     flow.pending
@@ -3817,8 +3967,7 @@ impl<'r, 'a> Engine<'r, 'a> {
     ) -> Result<bool, Error> {
         let r = self.r;
         let stages = &self.sh.stages;
-        let after = self.after_key.clone();
-        let mut queue: VecDeque<(Object, Option<Known>)> = VecDeque::new();
+        let mut queue = VecDeque::new();
         let mut listing = true;
         let mut first = true;
         let mut list_error = None;
@@ -3865,21 +4014,15 @@ impl<'r, 'a> Engine<'r, 'a> {
                     pages.try_recv()
                 };
                 match got {
-                    Ok(Ok((page, mut known))) => {
+                    Ok(Ok((candidates, mut known))) => {
                         if first {
                             first = false;
                             self.status(RunState::Running);
                         }
-                        // A shard takes only its own keys (docs/plans/ingest-bytes.md).
-                        queue.extend(
-                            page.objects
-                                .into_iter()
-                                .filter(|o| wanted(r, after.as_deref(), o))
-                                .map(|o| {
-                                    let k = known.remove(&o.key);
-                                    (o, k)
-                                }),
-                        );
+                        queue.extend(candidates.into_iter().map(|candidate| {
+                            let k = known.remove(&candidate.object.key);
+                            (candidate, k)
+                        }));
                     }
                     // Objects listed before the failure are still finished, as serially.
                     Ok(Err(e)) => {
@@ -3892,20 +4035,29 @@ impl<'r, 'a> Engine<'r, 'a> {
             }
             // Into the backlog: an unchanged or too-large object needs no read.
             while !stopping && flow.reading.len() + flow.pending.len() < backlog {
-                let Some((obj, known)) = queue.pop_front() else {
+                let Some((
+                    Candidate {
+                        object: obj,
+                        head_error,
+                    },
+                    known,
+                )) = queue.pop_front()
+                else {
                     break;
                 };
-                let cheap =
-                    known.is_some() || too_large(r, obj.size) || self.sh.transformed(r, &obj.key);
-                if cheap {
-                    flow.reading.insert(
-                        next_seq,
-                        (obj, Some(Err(Error::Io("not read".into()))), known),
-                    );
+                let state = if let Some(e) = head_error {
+                    ReadState::HeadFailed(e)
+                } else if known.is_some() {
+                    ReadState::Waiting // Already decided by the index.
+                } else if too_large(r, obj.size) {
+                    ReadState::Skipped(Flag::TooLarge)
+                } else if self.sh.transformed(r, &obj.key) {
+                    ReadState::Skipped(Flag::Transformed)
                 } else {
-                    flow.reading.insert(next_seq, (obj, None, None));
                     unsent.push_back(next_seq);
-                }
+                    ReadState::Waiting
+                };
+                flow.reading.insert(next_seq, (obj, state, known));
                 next_seq += 1;
             }
             // To the pool, in listing order, while the window (and, for a large object, the
@@ -4020,7 +4172,7 @@ impl<'r, 'a> Engine<'r, 'a> {
                 match d {
                     Done::Staged { seq, result } => {
                         if let Some(entry) = flow.reading.get_mut(&seq) {
-                            entry.1 = Some(result);
+                            entry.1 = ReadState::Staged(result);
                         }
                     }
                     Done::Put { id, result, file } => self.put_done(&mut flow, id, result, file)?,
@@ -4078,46 +4230,10 @@ impl<'r, 'a> Engine<'r, 'a> {
             }
             drop(done_tx);
             scope.spawn(move || {
-                let mut token: Option<String> = None;
-                loop {
-                    let page = retry(|| {
-                        sh.timed(r, Stage::List, 0, || {
-                            r.source.list(after.as_deref(), token.as_deref())
-                        })
-                    });
-                    let next = page.as_ref().ok().and_then(|p| p.next.clone());
-                    let failed = page.is_err();
-                    // Every key this run takes is listed: no need to list further.
-                    let past = page.as_ref().is_ok_and(|p| {
-                        p.objects
-                            .last()
-                            .is_some_and(|o| r.job.past_last_key(&o.key))
-                    });
-                    // The index lookups for this page, off the coordinator.
-                    let page = page.map(|p| {
-                        let known = known_of(
-                            r,
-                            sh,
-                            p.objects.iter().filter(|o| wanted(r, after.as_deref(), o)),
-                        );
-                        links_of(
-                            r,
-                            sh,
-                            p.objects.iter().filter(|o| wanted(r, after.as_deref(), o)),
-                            &known,
-                        );
-                        (p, known)
-                    });
-                    if page_tx.send(page).is_err()
-                        || failed
-                        || past
-                        || r.stop.load(Ordering::SeqCst)
-                    {
+                let mut input = Input::new(r.job, after.as_deref());
+                while let Some(page) = input.next(r, sh) {
+                    if page_tx.send(page).is_err() || r.stop.load(Ordering::SeqCst) {
                         return;
-                    }
-                    match next {
-                        Some(t) => token = Some(t),
-                        None => return,
                     }
                 }
             });
@@ -4293,7 +4409,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             }) {
                 Ok(()) => true,
                 Err(e) => {
-                    failed = Some(e.to_string());
+                    failed = Some(self.error_text(&e));
                     false
                 }
             }
@@ -4312,62 +4428,36 @@ impl<'r, 'a> Engine<'r, 'a> {
             return self.drive_parallel(threads);
         }
         let after = self.after_key.clone();
-        let mut token: Option<String> = None;
+        let mut input = Input::new(r.job, after.as_deref());
         let mut first = true;
-        loop {
-            let page = retry(|| {
-                self.sh.timed(r, Stage::List, 0, || {
-                    r.source.list(after.as_deref(), token.as_deref())
-                })
-            })?;
+        while let Some(page) = input.next(r, self.sh) {
+            let (candidates, known) = page?;
             if first {
                 first = false;
                 self.status(RunState::Running);
             }
-            let known = known_of(
-                r,
-                self.sh,
-                page.objects
-                    .iter()
-                    .filter(|o| wanted(r, after.as_deref(), o)),
-            );
-            links_of(
-                r,
-                self.sh,
-                page.objects
-                    .iter()
-                    .filter(|o| wanted(r, after.as_deref(), o)),
-                &known,
-            );
-            for obj in &page.objects {
+            for Candidate {
+                object: obj,
+                head_error,
+            } in candidates
+            {
                 if r.stop.load(Ordering::SeqCst) {
                     return Ok(true);
                 }
-                if !wanted(r, after.as_deref(), obj) {
-                    continue;
-                }
-                match known.get(&obj.key) {
-                    Some(k) => self.object_unchanged(obj, k),
-                    None => self.object(obj),
+                if let Some(e) = head_error {
+                    self.object_staged(&obj, Err(e));
+                } else if let Some(k) = known.get(&obj.key) {
+                    self.object_unchanged(&obj, k);
+                } else {
+                    self.object(&obj);
                 }
                 if self.exhausted {
                     return Ok(true);
                 }
                 self.after_object()?;
             }
-            // Every key this run takes is listed: no need to list further.
-            if page
-                .objects
-                .last()
-                .is_some_and(|o| r.job.past_last_key(&o.key))
-            {
-                return Ok(r.stop.load(Ordering::SeqCst));
-            }
-            match page.next {
-                Some(t) => token = Some(t),
-                None => return Ok(r.stop.load(Ordering::SeqCst)),
-            }
         }
+        Ok(r.stop.load(Ordering::SeqCst))
     }
 
     /// The report for the state the run ended in.
@@ -4427,8 +4517,9 @@ impl<'r, 'a> Engine<'r, 'a> {
     /// effort: the run has failed already.
     fn fail_run(&mut self, err: &Error, last: bool) {
         let r = self.r;
-        self.last_error = Some(err.to_string());
-        self.sh.watch.log(&format!("the run failed: {err}"));
+        let message = self.error_text(err);
+        self.sh.watch.log(&format!("the run failed: {message}"));
+        self.last_error = Some(message);
         if !self.control_failed && self.checkpoint().is_err() {
             self.sh
                 .watch
@@ -4519,6 +4610,10 @@ pub fn run_last(run: &Run<'_>) -> Result<Report, Error> {
 
 /// [`run`], and when `last`, [`run_last`].
 fn session(run: &Run<'_>, last: bool) -> Result<Report, Error> {
+    run.job
+        .reopen_kept_archives
+        .validate(run.job.keep_archives)
+        .map_err(|why| Error::Config(why.into()))?;
     let started = run.clock.now_ms();
     let checkpoint = retry_control(run.clock, || {
         run.dest.get_object(&checkpoint_key(&run.job.run))

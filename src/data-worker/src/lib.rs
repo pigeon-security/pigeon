@@ -122,6 +122,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Post, pigeon_ingest::source_credentials::READY_PATH) => {
             source_credentials::verify(&mut req, &env).await
         }
+        (Method::Post, pigeon_ingest::source_credentials::HEAD_SAMPLE_PATH) => {
+            source_credentials::head_sample(&mut req, &env).await
+        }
         (Method::Post, pigeon_ingest::managed_destination::PATH) => {
             managed_dest::fetch(&mut req, &env).await
         }

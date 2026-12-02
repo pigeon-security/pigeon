@@ -88,6 +88,62 @@ pub struct DestSpec {
     pub bucket: String,
 }
 
+/// Which previously stored ZIPs to reopen instead of recording them unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReopenKeptArchives {
+    /// Leave stored ZIPs unchanged (the default).
+    #[default]
+    Off,
+    /// Reopen only ZIPs flagged as not opened completely.
+    Incomplete,
+    /// Reopen stored ZIPs even if they were opened completely.
+    All,
+}
+
+impl ReopenKeptArchives {
+    fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+
+    /// Check this mode against the effective archive retention setting.
+    pub fn validate(self, keep_archives: bool) -> Result<(), &'static str> {
+        if self == Self::All && keep_archives {
+            Err("reopen_kept_archives \"all\" requires keep_archives false")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Serialize for ReopenKeptArchives {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Incomplete => serializer.serialize_bool(true),
+            Self::All => serializer.serialize_str("all"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReopenKeptArchives {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Bool(bool),
+            Text(String),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Bool(false) => Ok(Self::Off),
+            Wire::Bool(true) => Ok(Self::Incomplete),
+            Wire::Text(s) if s == "all" => Ok(Self::All),
+            Wire::Text(_) => Err(serde::de::Error::custom(
+                "reopen_kept_archives must be true, false, or \"all\"",
+            )),
+        }
+    }
+}
+
 /// Everything a runner needs except its keys. Written to `job.json`; never holds a secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {
@@ -135,6 +191,9 @@ pub struct JobSpec {
     /// [`fenced`] `resume`, so a runner that predates it lists nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_keys: Option<Vec<String>>,
+    /// Read exactly these keys without listing the source. An empty set reads nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
     /// Read and hash every object even when the index says it is unchanged (same key, ETag and
     /// size as a stored sighting; docs/plans/ingest-retry.md).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -144,13 +203,12 @@ pub struct JobSpec {
     /// None for older jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_links: Option<crate::transform_links::TransformLinks>,
-    /// Read and open again a listed zip that an earlier run stored whole without opening it
-    /// completely (its stored sighting flagged `not_opened`, `over_spool`, `over_scratch`,
-    /// `bomb_suspect` or `too_many_entries`), instead of recording it `unchanged`; with
-    /// `keep_archives` false one now opened completely is recorded `not_kept`, with
-    /// [`ManifestLine::extracted`] (docs/plans/ingest.md 13.2). False for older jobs.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reopen_kept_archives: bool,
+    /// Reopen listed ZIPs instead of recording them unchanged: `true` selects those flagged
+    /// as not opened completely; `"all"` selects any stored ZIP and requires `keep_archives`
+    /// false. An archive now opened completely and not kept gets [`ManifestLine::extracted`].
+    /// False for older jobs.
+    #[serde(default, skip_serializing_if = "ReopenKeptArchives::is_off")]
+    pub reopen_kept_archives: ReopenKeptArchives,
 }
 
 /// One shard of a sharded run: the keys whose [`crate::shard::shard_of`] is `index` of `count`.
@@ -216,10 +274,10 @@ impl JobSpec {
                 .is_some_and(|keys| keys.last().is_none_or(|last| last.as_str() <= key))
     }
 
-    /// Whether this run picks up chosen objects from the start (`only_over` or `only_keys`), so
-    /// its [`fenced`] resume is not a place to resume from.
+    /// Whether this run picks up chosen objects from the start, so a [`fenced`] resume is not
+    /// a place to resume from.
     pub fn picks_up(&self) -> bool {
-        self.only_over.is_some() || self.only_keys.is_some()
+        self.only_over.is_some() || self.only_keys.is_some() || self.keys.is_some()
     }
 
     /// When the runner started at `started_ms` should stop itself: five minutes or a tenth of

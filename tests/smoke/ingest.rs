@@ -254,9 +254,10 @@ fn job(run_id: &str, dry: bool, threads: u32) -> JobSpec {
         shard: None,
         only_over: None,
         only_keys: None,
+        keys: None,
         revalidate: false,
         transform_links: None,
-        reopen_kept_archives: false,
+        reopen_kept_archives: Default::default(),
     }
 }
 
@@ -280,6 +281,98 @@ fn go_until(job: &JobSpec, source: &dyn Source, dest: &MemDest, stop: &AtomicBoo
     assert!(report.timings.is_some(), "every report has its timings");
     report.timings = None;
     report
+}
+
+#[test]
+fn ingest_exact_keys_without_listing_and_resume() {
+    struct Exact {
+        objects: BTreeMap<String, Vec<u8>>,
+        heads: Mutex<Vec<String>>,
+        gets: Mutex<Vec<String>>,
+    }
+
+    impl Source for Exact {
+        fn list(&self, _: Option<&str>, _: Option<&str>) -> Result<Page, Error> {
+            panic!("an exact-key run must not list")
+        }
+
+        fn head_object(&self, key: &str) -> Result<Option<Object>, Error> {
+            self.heads.lock().unwrap().push(key.into());
+            if key == "c-private-error" {
+                return Err(Error::Source(format!("cannot HEAD {key}")));
+            }
+            Ok(self.objects.get(key).map(|bytes| Object {
+                key: key.into(),
+                size: bytes.len() as u64,
+                etag: None,
+                modified: None,
+            }))
+        }
+
+        fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+            self.gets.lock().unwrap().push(key.into());
+            Ok(Box::new(Cursor::new(self.objects[key].clone())))
+        }
+    }
+
+    for threads in [1, 4] {
+        let source = Exact {
+            objects: ["a", "d", "unlisted"]
+                .map(|key| (key.into(), b"same bytes".to_vec()))
+                .into(),
+            heads: Mutex::default(),
+            gets: Mutex::default(),
+        };
+        let dest = MemDest::default();
+        let mut job = job("exact", false, threads);
+        job.keys = Some(
+            ["d", "c-private-error", "b-missing", "a"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let report = go(&job, &source, &dest);
+        assert_eq!(report.state, pigeon_ingest::manifest::RunState::Done);
+        assert_eq!(report.counters.failed, 2);
+        assert_eq!(report.counters.uploaded, 1);
+        assert_eq!(report.counters.duplicates, 1);
+        assert_eq!(
+            *source.heads.lock().unwrap(),
+            ["a", "b-missing", "c-private-error", "d"]
+        );
+        source.gets.lock().unwrap().sort();
+        assert_eq!(*source.gets.lock().unwrap(), ["a", "d"]);
+        let lines = dest.lines(&job.run);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| l.origin.key.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b-missing", "c-private-error", "d"]
+        );
+        assert_eq!(lines[0].sha256, lines[3].sha256);
+        assert_ne!(lines[0].id, lines[3].id);
+        assert_eq!(report.failures.len(), 2);
+        assert!(
+            report.failures[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("missing")
+        );
+        assert_eq!(
+            report.failures[1].error.as_deref(),
+            Some("source: source HEAD failed")
+        );
+
+        let checkpoint: Checkpoint =
+            serde_json::from_slice(&dest.get(&checkpoint_key(&job.run)).unwrap()).unwrap();
+        assert_eq!(checkpoint.after_key.as_deref(), Some("d"));
+        source.heads.lock().unwrap().clear();
+        source.gets.lock().unwrap().clear();
+        go(&job, &source, &dest);
+        assert!(source.heads.lock().unwrap().is_empty());
+        assert!(source.gets.lock().unwrap().is_empty());
+    }
 }
 
 fn metrics(b: &[u8]) -> Metrics {
@@ -4674,6 +4767,7 @@ fn ingest_scaleway_connection_runs_on_the_container_when_asked() {
         run: job.run.clone(),
         reference: reference.clone(),
         prefix: "transfer/canary/".into(),
+        keys: None,
         issued_ms: 1,
         expires_ms: 2,
     };
@@ -7740,4 +7834,63 @@ fn ingest_plan_card_checks_connection_and_multipart() {
     }
     let unreachable = plan_multipart(Err("The Data Worker has no approved HTTPS origin.".into()));
     assert_eq!(unreachable.unwrap().status, Status::Warn);
+}
+
+/// Exact scopes are explicit, bounded and stable across a continuation. No prefix-wide
+/// estimate or caller-supplied total can replace the bytes returned by HEAD.
+#[test]
+fn ingest_digitalocean_exact_key_scope_and_estimate() {
+    use pigeon_capabilities::ingest::digitalocean::{MAX_KEYS, key_scope, sample_size};
+    use pigeon_core::s3::{Listing, Object};
+    use serde_json::json;
+    let chosen = json!({"keys":["p/z", "p/a"]});
+    let keys = key_scope(&chosen, "p/", None).unwrap();
+    assert_eq!(keys, Some(vec!["p/a".into(), "p/z".into()]));
+    for field in ["prefix", "continue", "only"] {
+        let mut args = chosen.clone();
+        args[field] = json!("p/");
+        assert!(key_scope(&args, "p/", None).is_err());
+    }
+    for bad in [
+        json!([]),
+        json!(null),
+        json!([3]),
+        json!([""]),
+        json!(["elsewhere/z"]),
+        json!(["p/z", "p/z"]),
+        json!(["p/../z"]),
+        json!(vec!["p/k"; MAX_KEYS + 1]),
+        json!(
+            (0..20)
+                .map(|i| format!("p/{i}{}", "z".repeat(980)))
+                .collect::<Vec<_>>()
+        ),
+    ] {
+        assert!(key_scope(&json!({"keys":bad}), "p/", None).is_err());
+    }
+    let mut j = job("prior", false, 1);
+    j.keys = keys.clone();
+    assert_eq!(
+        key_scope(&json!({"continue":"prior"}), "p/", Some(&j)).unwrap(),
+        keys
+    );
+    assert!(key_scope(&json!({"continue":"prior", "prefix":"p/"}), "p/", Some(&j)).is_err());
+    assert!(key_scope(&json!({}), "p/narrow/", Some(&j)).is_err());
+    let page = Listing {
+        objects: vec![Object {
+            key: "p/z".into(),
+            size: 73,
+            etag: "etag".into(),
+            last_modified: String::new(),
+        }],
+        prefixes: vec![],
+        next: None,
+    };
+    let (bytes, objects, extrapolated, summary) = sample_size(&page, &chosen, Some(2)).unwrap();
+    assert_eq!((bytes, objects, extrapolated), (73, 1, false));
+    assert_eq!(
+        summary,
+        json!({"keys":2,"objects":1,"bytes":73,"missing_keys":1,"first_page_only":false})
+    );
+    assert!(sample_size(&page, &json!({"size_bytes":72}), Some(2)).is_err());
 }

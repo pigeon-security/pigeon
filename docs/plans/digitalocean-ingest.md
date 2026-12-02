@@ -46,7 +46,18 @@ stored whole without opening them completely, instead of skipping them as unchan
 `keep_archives: false` one now opened completely is recorded `not_kept` with its `extracted`
 proof, its blob left in R2 (ingest.md 13.2). It needs the Data Worker built with it (an
 instance apply); an older one reopens nothing.
-A continuation keeps its run's `keep_archives` and depth unless given.
+Use `reopen_kept_archives: "all"` with `keep_archives: false` to reopen stored ZIPs even
+when an earlier run opened them completely. The boolean `true` still reopens only
+incompletely opened ZIPs. A continuation inherits its run's retention, reopen mode and depth
+unless given overrides.
+
+On DigitalOcean, `keys` selects exact source objects instead of listing a prefix. Give 1–1,000
+distinct keys within the approved binding (at most 12 KiB of compact JSON); omit `prefix`,
+`continue` and `only`. The plan HEADs each key. Its byte estimate and live cap use the
+measured sizes, not the size of the bucket. The approval shows the count, bytes present and
+missing count; the private job binds the actual list. The runner HEADs the keys again. A
+missing object gets a failed manifest line, not a prefix search. To continue, give the run id
+alone: its key list and checkpoint carry forward. See the [two-location Takeout example](data-delete-archives.md#two-location-takeout-run).
 
 `size` picks the Droplet: the default `s-4vcpu-8gb`, or one of the Basic Premium Intel sizes
 `s-2vcpu-8gb-160gb-intel`, `s-4vcpu-8gb-240gb-intel`, `s-4vcpu-16gb-320gb-intel`,

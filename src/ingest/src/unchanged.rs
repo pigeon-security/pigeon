@@ -13,16 +13,15 @@
 //! Backblaze B2 or S3 multipart upload) an opaque id that is not a content hash. `revalidate`
 //! re-reads and re-hashes everything.
 //!
-//! One exception, opt-in: with `reopen_kept_archives` a sighting whose stored line says its zip
-//! was kept whole without being opened completely ([`Known::kept_whole`]) is not unchanged; the
-//! object is read and opened again under the run's limits (docs/plans/ingest.md 13.2).
+//! One exception, opt-in: a ZIP selected by `reopen_kept_archives` is read and opened again
+//! under the run's limits instead of being recorded unchanged.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::archive::Flag;
 use crate::index::{MAX_PARAMS, Statement};
-use crate::manifest::{Origin, line_id};
+use crate::manifest::{Origin, ReopenKeptArchives, line_id};
 use crate::metrics::Kind;
 
 /// Most keys in one `sightings-many` request.
@@ -47,9 +46,17 @@ pub struct Known {
 }
 
 impl Known {
+    /// Whether this stored ZIP is selected by the job's reopen mode.
+    pub fn reopens(&self, mode: ReopenKeptArchives) -> bool {
+        match mode {
+            ReopenKeptArchives::Off => false,
+            ReopenKeptArchives::Incomplete => self.kept_whole(),
+            ReopenKeptArchives::All => self.mime == "application/zip",
+        }
+    }
+
     /// Whether the sighting is a zip an earlier run kept whole without opening it completely
-    /// ([`Flag::reopens`]): what a run with `reopen_kept_archives` reads and opens again instead
-    /// of recording it `unchanged` (docs/plans/ingest.md 13.2).
+    /// ([`Flag::reopens`]).
     pub fn kept_whole(&self) -> bool {
         self.mime == "application/zip" && self.flags.iter().any(|f| f.reopens())
     }

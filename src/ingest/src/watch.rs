@@ -223,8 +223,8 @@ impl Watch {
         let written = serde_json::to_vec(&report)
             .map_err(|e| Error::Io(e.to_string()))
             .and_then(|body| dest.put_object(&report_key(run), &body, "application/json"));
-        if let Err(e) = written {
-            self.log(&format!("the failed report was not written: {e}"));
+        if written.is_err() {
+            self.log("the failed report was not written");
         }
         Ok(status)
     }

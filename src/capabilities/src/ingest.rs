@@ -88,6 +88,7 @@ const DATA_TOOLS: [crate::instances::tools::Registration; 10] = [
             "source",
             "connection",
             "prefix",
+            "keys",
             "size_bytes",
             "objects",
             "continue",
@@ -646,9 +647,19 @@ impl Ingest {
         if connection.is_none() {
             scaleway_source::host_arg(None, args).map_err(bad)?;
         }
+        if args.get("keys").is_some()
+            && ["prefix", "continue", "only"]
+                .iter()
+                .any(|field| args.get(field).is_some())
+        {
+            return Err(bad("keys cannot be combined with prefix, continue or only"));
+        }
         let named_scaleway = match connection {
             Some(name) if record.capabilities.contains_key(NAME) => {
                 let binding = connections::binding(&record, name)?;
+                if args.get("keys").is_some() && binding.provider() != "digitalocean" {
+                    return Err(bad("keys is for DigitalOcean Spaces connections only"));
+                }
                 let run_host =
                     scaleway_source::record_host(&record, Some(binding.provider()), args)
                         .map_err(bad)?;
@@ -689,6 +700,12 @@ impl Ingest {
             Some(_) => return Err(bad("enable Data Ingest before using a named connection")),
             None => None,
         };
+        if args.get("keys").is_some()
+            && (!record.capabilities.contains_key(NAME)
+                || !matches!(args["source"].as_str(), None | Some("digitalocean")))
+        {
+            return Err(bad("keys is for DigitalOcean Spaces connections only"));
+        }
         let managed = if record.capabilities.contains_key(NAME) {
             if named_scaleway.is_none() && args["source"] == "backblaze" {
                 return backblaze::plan(self, cx, &record, args).await;
@@ -1955,6 +1972,7 @@ impl Capability for Ingest {
                     "host": { "type": "string", "enum": ["scaleway", "cloudflare"], "description": "Scaleway connections only: where the run executes. \"scaleway\" (the default) is a Scaleway Instance in the bucket's region; \"cloudflare\" is the instance's Cloudflare Container (the Backblaze runner image), reading Scaleway over the internet: Scaleway egress is billed and scratch is 16 GiB, not 200 GB. With \"cloudflare\" the Container options (shards, continue, only, revalidate) apply." },
                     "bucket": { "type": "string", "description": "The source bucket (a declared legacy target only)." },
                     "prefix": { "type": "string" },
+                    "keys": { "type": "array", "minItems": 1, "maxItems": digitalocean::MAX_KEYS, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 1024 }, "description": "DigitalOcean only: HEAD and process just these exact object keys within the approved scope. At most 12 KiB of compact JSON. Omit prefix, continue and only; object and byte totals are measured. A continuation keeps the key list." },
                     "dry_run": { "type": "boolean", "description": "Default true: decide and record, copy nothing." },
                     "keep_archives": { "type": "boolean", "description": "Default true: keep each ZIP container whole besides its extracted members. DigitalOcean connections accept false: a ZIP opened completely, every member stored or already held, is not kept; any other is kept whole. A continuation keeps its run's setting unless given." },
                     "fingerprints": { "type": "boolean", "description": "Default false." },
@@ -1974,7 +1992,7 @@ impl Capability for Ingest {
                     "archive_inflated_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP tree, bounded by scratch space; a ZIP may always inflate to 4 times its own size." },
                     "archive_member_gib": { "type": "integer", "description": "Maximum inflated GiB per ZIP member." },
                     "archive_depth": { "type": "integer", "description": "DigitalOcean only: how deep nested ZIPs are opened, 1 to 20 (default 3, or the continued run's); deeper ones are kept whole." },
-                    "reopen_kept_archives": { "type": "boolean", "description": "DigitalOcean only: read and open again each ZIP an earlier run stored whole without opening it completely (not opened, too large for scratch, bomb suspect, too many entries) instead of skipping it as unchanged. With keep_archives false one now opened completely is recorded not_kept with an `extracted` proof. Default false, or the continued run's." },
+                    "reopen_kept_archives": { "anyOf": [{ "type": "boolean" }, { "type": "string", "enum": ["all"] }], "description": "DigitalOcean only: true reopens stored ZIPs flagged as not opened completely, instead of skipping them as unchanged. \"all\" also reopens stored ZIPs that were opened completely; requires keep_archives false. With keep_archives false a ZIP now opened completely is recorded not_kept with an `extracted` proof. Default false, or the continued run's." },
                 }),
                 &["instance"],
             ),

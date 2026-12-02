@@ -422,6 +422,7 @@ fn grant_and_bound(prefix: &str) -> (wire::RunGrant, wire::Bound) {
         run: "run".into(),
         reference: reference.clone(),
         prefix: prefix.into(),
+        keys: None,
         issued_ms: 0,
         expires_ms: 60_000,
     };
@@ -462,6 +463,7 @@ fn fake_source_worker(
         let read: wire::Read = serde_json::from_slice(&call.body).unwrap();
         let op = match &read {
             wire::Read::List { .. } => "list",
+            wire::Read::Head { .. } => "head",
             wire::Read::Get { .. } => "get",
             wire::Read::GetMany { .. } => "get_many",
         };
@@ -505,6 +507,19 @@ fn fake_source_worker(
                 let listing = s3::parse_list_objects(&xml).unwrap();
                 (200, serde_json::to_string(&listing).unwrap())
             }
+            wire::Read::Head { key } => match wire::key_refusal(&grant, &bound, &key) {
+                Some(code) => refuse(code),
+                None => {
+                    let state = objects.lock().unwrap();
+                    let object = state.objects.get(&key).map(|object| s3::Object {
+                        key,
+                        size: object.bytes.len() as u64,
+                        etag: "e".into(),
+                        last_modified: "2026-12-01T00:00:00.000Z".into(),
+                    });
+                    (200, serde_json::to_string(&object).unwrap())
+                }
+            },
             wire::Read::Get { key } => match wire::key_refusal(&grant, &bound, &key) {
                 Some(code) => refuse(code),
                 None => (200, json!({ "url": sign(&key) }).to_string()),

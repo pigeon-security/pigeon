@@ -118,9 +118,10 @@ pub fn job_spec(i: &JobInputs<'_>) -> JobSpec {
         shard: None,
         only_over: None,
         only_keys: None,
+        keys: None,
         revalidate: false,
         transform_links: None,
-        reopen_kept_archives: false,
+        reopen_kept_archives: Default::default(),
     }
 }
 

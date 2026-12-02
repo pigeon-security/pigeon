@@ -77,6 +77,48 @@ impl Source for S3Source {
         })
     }
 
+    fn head_object(&self, key: &str) -> Result<Option<Object>, Error> {
+        use pigeon_ingest::source_credentials::read_key_refusal;
+
+        if key.is_empty() || !key.starts_with(&self.prefix) || read_key_refusal(key).is_some() {
+            return Err(Error::Source(
+                "source HEAD key is invalid or outside the prefix".into(),
+            ));
+        }
+        let path = object_path(&self.client.bucket, key);
+        let res = self.retry.run(Some(key), || {
+            match self
+                .client
+                .call("HEAD", &path, &[], &[], EMPTY_SHA256, Body::Empty)
+            {
+                Ok(res) => Ok(Some(res)),
+                Err(f) if f.status == Some(404) => Ok(None),
+                Err(f) => Err(f.for_source(|_| "source HEAD request failed".into())),
+            }
+        })?;
+        let Some(res) = res else { return Ok(None) };
+        if res.status() != 200 {
+            return Err(Error::Source("unexpected source HEAD status".into()));
+        }
+        let size = res
+            .header("content-length")
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| Error::Source("source HEAD has no valid content length".into()))?;
+        let header = |name| {
+            res.header(name)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Some(Object {
+            key: key.into(),
+            size,
+            etag: header("etag")
+                .map(|value| value.trim_matches('"').to_owned())
+                .filter(|value| !value.is_empty()),
+            modified: header("last-modified"),
+        }))
+    }
+
     fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
         let path = object_path(&self.client.bucket, key);
         let res = self.get(Some(key), &path, &[], &[], &format!("cannot read {key}"))?;

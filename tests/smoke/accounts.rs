@@ -2884,3 +2884,71 @@ fn linked_relink_checks_the_pending_link() {
     assert!(page.contains("&lt;Example&gt;"));
     assert!(page.contains("href=\"/app/blog#card-c1\""));
 }
+#[test]
+fn core_spaces_head_metadata_matches_listing() {
+    use pigeon_core::s3;
+
+    let listing = s3::parse_list_objects(
+        "<ListBucketResult><Contents><Key>approved/a+% &amp; b</Key>\
+         <Size>5000000001</Size><ETag>&quot;abc-2&quot;</ETag>\
+         <LastModified>2026-12-01T00:00:00.000Z</LastModified>\
+         </Contents></ListBucketResult>",
+    )
+    .unwrap();
+    let key = "approved/a+% & b";
+    let object = s3::parse_head_object(
+        key,
+        "5000000001",
+        "\"abc-2\"",
+        "Tue, 01 Dec 2026 00:00:00 GMT",
+    )
+    .unwrap();
+    assert_eq!(object, listing.objects[0]);
+    assert_eq!(
+        s3::object_path("bucket", key),
+        "/bucket/approved/a%2B%25%20%26%20b"
+    );
+    for invalid in ["", "18446744073709551616", "+7", "4, 4"] {
+        let error = s3::parse_head_object(key, invalid, "abc", "Tue, 01 Dec 2026 00:00:00 GMT")
+            .unwrap_err();
+        assert!(!error.to_string().contains(key));
+    }
+    assert!(s3::parse_head_object(key, "0", "abc", "bad date").is_err());
+    assert!(s3::parse_head_object(key, "0", "", "Tue, 01 Dec 2026 00:00:00 GMT").is_err());
+    assert_eq!(
+        s3::parse_head_object(key, "0", "abc", "Tue, 01 Dec 2026 00:00:00 GMT")
+            .unwrap()
+            .size,
+        0,
+    );
+}
+
+#[test]
+fn data_worker_spaces_head_wire_is_not_list_readiness() {
+    use pigeon_core::s3;
+    use pigeon_ingest::source_credentials as wire;
+    use serde_json::json;
+
+    let key = "approved/Icon\r";
+    assert_eq!(wire::scoped_key_refusal("approved/", key), None);
+    assert_eq!(
+        wire::scoped_key_refusal("approved/", "elsewhere"),
+        Some("outside_prefix")
+    );
+    assert_eq!(
+        wire::scoped_key_refusal("approved/", "approved/../other"),
+        Some("dot_segment")
+    );
+    let read = wire::Read::Head { key: key.into() };
+    let value = serde_json::to_value(&read).unwrap();
+    assert_eq!(value, json!({"op": "head", "key": key}));
+    assert_eq!(serde_json::from_value::<wire::Read>(value).unwrap(), read);
+    assert_eq!(serde_json::to_string(&None::<s3::Object>).unwrap(), "null");
+    assert_ne!(wire::HEAD_SAMPLE_PATH, wire::READY_PATH);
+    for old in [
+        json!({"objects": [], "prefixes": [], "next": null}),
+        json!({"instance": "instance", "source_pin": {}, "read_access": true, "runner_read": 1}),
+    ] {
+        assert!(serde_json::from_value::<wire::HeadSampleReply<s3::Object>>(old).is_err());
+    }
+}

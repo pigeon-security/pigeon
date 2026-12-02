@@ -75,6 +75,34 @@ pub struct Verify {
     pub prefix: Option<String>,
 }
 
+/// Signed exact-key sampling and HEAD readiness; older Workers have no route here.
+pub const HEAD_SAMPLE_PATH: &str = "/ingest/source/head-sample";
+/// Version of the HEAD sample and runner HEAD contracts.
+pub const HEAD_VERSION: u32 = 1;
+/// Limit each sample RPC to well below the Data Worker's subrequest limit.
+pub const HEAD_SAMPLE_KEYS: usize = 24;
+/// Leave room in the sample body for the instance and pinned source reference.
+pub const HEAD_SAMPLE_KEY_JSON: usize = REQUEST_MAX - 1024;
+
+/// Exact keys to sample. An empty array checks HEAD support and the bound credential only.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeadSample {
+    pub instance: String,
+    pub reference: Reference,
+    pub keys: Vec<String>,
+}
+
+/// Versioned response for exact-key sampling; it cannot be confused with a LIST result.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeadSampleReply<T> {
+    pub head_version: u32,
+    pub instance: String,
+    pub reference: Reference,
+    pub objects: Vec<T>,
+}
+
 pub const RUN_PATH: &str = "/ingest/source/read";
 pub const RUN_ENV: &str = "INGEST_MANAGED_SOURCE";
 pub const RUN_MAX_MS: i64 = super::managed_destination::MAX_GRANT_MS;
@@ -97,6 +125,9 @@ pub struct RunGrant {
     pub run: String,
     pub reference: Reference,
     pub prefix: String,
+    /// Optional sorted exact scope. A grant with this list cannot list or read other keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
     pub issued_ms: i64,
     pub expires_ms: i64,
 }
@@ -114,12 +145,23 @@ impl RunGrant {
             && self.expires_ms.saturating_sub(self.issued_ms) <= RUN_MAX_MS
     }
 
-    /// Keep read authority fixed to both the deployed configuration and the approved run prefix.
+    /// Is the approved source reference and prefix still deployed?
+    pub fn within(&self, bound: &Bound) -> bool {
+        self.reference == bound.reference && self.prefix.starts_with(&bound.prefix)
+    }
+
+    /// Does the deployed binding and the run scope allow this object?
     pub fn permits(&self, bound: &Bound, key: &str) -> bool {
-        self.reference == bound.reference
-            && self.prefix.starts_with(&bound.prefix)
+        self.within(bound)
             && key.starts_with(&self.prefix)
             && read_key_refusal(key).is_none()
+            && self.contains_key(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.keys
+            .as_ref()
+            .is_none_or(|keys| keys.binary_search_by(|k| k.as_str().cmp(key)).is_ok())
     }
 
     pub fn get_lifetime(&self, now: i64) -> Option<u32> {
@@ -166,13 +208,19 @@ pub fn read_key_refusal(key: &str) -> Option<&'static str> {
 /// short reason code it answers with HTTP 403 (never the key), or none when it signs it. The
 /// same check as [`RunGrant::permits`], with the reason said.
 pub fn key_refusal(grant: &RunGrant, bound: &Bound, key: &str) -> Option<&'static str> {
-    if grant.reference != bound.reference || !grant.prefix.starts_with(&bound.prefix) {
+    if !grant.within(bound) {
         return Some("source_scope_changed");
     }
+    scoped_key_refusal(&grant.prefix, key)
+        .or_else(|| (!grant.contains_key(key)).then_some("outside_keys"))
+}
+
+/// Check a read key against an already approved prefix, without exposing the key in a refusal.
+pub fn scoped_key_refusal(prefix: &str, key: &str) -> Option<&'static str> {
     if key.is_empty() {
         return Some("empty_key");
     }
-    read_key_refusal(key).or_else(|| (!key.starts_with(&grant.prefix)).then_some("outside_prefix"))
+    read_key_refusal(key).or_else(|| (!key.starts_with(prefix)).then_some("outside_prefix"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -181,6 +229,9 @@ pub enum Read {
     List {
         after: Option<String>,
         cursor: Option<String>,
+    },
+    Head {
+        key: String,
     },
     Get {
         key: String,
@@ -236,7 +287,8 @@ pub fn issue(grant: &RunGrant, key: &[u8], now: i64) -> Option<String> {
     }
     let body = super::managed_destination::hex(&serde_json::to_vec(grant).ok()?);
     let signature = super::managed_destination::hex(&signed(key, &body)?.finalize().into_bytes());
-    Some(format!("{body}.{signature}"))
+    let token = format!("{body}.{signature}");
+    (token.len() <= REQUEST_MAX).then_some(token)
 }
 
 pub fn authenticate(token: &str, key: &[u8], instance: &str, now: i64) -> Option<RunGrant> {

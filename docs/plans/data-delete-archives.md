@@ -147,6 +147,44 @@ is null.
 4. Review with `data_archive_delete_plan`, page by page. Actual archive deletion
    requires its own owner approval.
 
+### Two-location Takeout run
+
+For willowgraysen, one live run must account for **both** source locations of each of the
+seven ZIP blobs. Use the 14 full object keys from the owner's saved manifest, not seven
+basenames, a guessed prefix or two separate runs. For example, given the old run's top-level
+manifest lines in `kept.jsonl` and the seven reviewed SHA-256 strings in `hashes.json`,
+prepare the private argument list locally:
+
+```sh
+jq -sc --slurpfile wanted hashes.json '
+  [.[] | select(.member == null and (.sha256 as $h | $wanted[0] | index($h) != null))]
+  | group_by(.sha256) | map(map(.origin.key) | unique)
+  | if length == 7 and all(.[]; length == 2) and (flatten | unique | length) == 14
+    then flatten else error("expected seven hashes, each at two distinct source keys") end
+' kept.jsonl > keys.json
+```
+
+Inspect the 14 entries against the two source locations. The following builds the arguments
+for the **owner's** `data_ingest_plan` call, without calling any tool. Supply `cap` as the
+owner's reviewed live byte ceiling (in bytes, for all 14 objects). Adjust scratch and archive
+limits to the largest ZIP and member; a 32 GiB volume cannot walk a 54 GB ZIP.
+
+```sh
+jq -n --slurpfile k keys.json --argjson cap "$cap" '{
+  instance:"willowgraysen", connection:"do-pvault-q3p1zt-b2-import", keys:$k[0],
+  dry_run:false, keep_archives:false, reopen_kept_archives:"all",
+  scratch:"volume", scratch_gib:256, archive_inflated_gib:96, archive_member_gib:64,
+  max_live_bytes:$cap
+}'
+```
+
+Check that the plan says 14 keys, none missing, the expected measured bytes and multipart
+available. Inspect the cost, deadline and archive limits before approving. On completion,
+review the **new** run with `data_archive_delete_plan`. Each eligible hash needs both sighting
+IDs covered and a complete extraction marker; the second location may say `not_kept` /
+`seen_in_run`. A failed extraction or an unaccounted-for sighting is not evidence. The ingest
+itself deletes nothing; actual deletion needs a separate owner approval.
+
 ## Risks and open questions
 
 - A later run over the same source with `keep_archives: true` stores the zips again (the

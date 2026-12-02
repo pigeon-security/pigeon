@@ -275,7 +275,7 @@ impl Retrier {
         }
     }
 
-    fn log_throttled(&self, now: u64, why: &Error, wait: u64) {
+    fn log_throttled(&self, now: u64, wait: u64) {
         let last = self.last_log.load(Ordering::Relaxed);
         if (last == 0 || now >= last.saturating_add(LOG_EVERY_MS))
             && self
@@ -285,7 +285,7 @@ impl Retrier {
         {
             let s = self.stats();
             println!(
-                "ingest runner: the {what} is throttling ({why}); {what} requests pause about \
+                "ingest runner: the {what} is throttling; {what} requests pause about \
                  {wait} ms and are tried again ({} retries, {} gave up so far)",
                 s.retries,
                 s.gave_up,
@@ -341,7 +341,7 @@ impl Retrier {
                 self.throttled.fetch_add(1, Ordering::Relaxed);
                 let until = now.saturating_add(wait.min(self.policy.shared_pause_ms));
                 self.paused_until.fetch_max(until, Ordering::Relaxed);
-                self.log_throttled(now, &failure.error, wait);
+                self.log_throttled(now, wait);
             }
             self.retries.fetch_add(1, Ordering::Relaxed);
             self.wait_ms.fetch_add(wait, Ordering::Relaxed);

@@ -6931,9 +6931,10 @@ fn scaleway_canary_job() -> pigeon_ingest::manifest::JobSpec {
         shard: None,
         only_over: None,
         only_keys: None,
+        keys: None,
         revalidate: false,
         transform_links: None,
-        reopen_kept_archives: false,
+        reopen_kept_archives: Default::default(),
     }
 }
 

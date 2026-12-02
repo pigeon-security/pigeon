@@ -5617,6 +5617,7 @@ fn owned_source_grant_limits_reference_prefix_object_and_duration() {
         run: "a".repeat(32),
         reference,
         prefix: "archives/2025/".into(),
+        keys: None,
         issued_ms: 10_000,
         expires_ms: 130_000,
     };
@@ -5633,6 +5634,20 @@ fn owned_source_grant_limits_reference_prefix_object_and_duration() {
     assert!(grant.permits(&bound, "archives/2025/index.zip"));
     assert!(!grant.permits(&bound, "archives/index.zip"));
     assert!(!grant.permits(&bound, "archives/2025/../index.zip"));
+    let exact = RunGrant {
+        keys: Some(vec!["archives/2025/index.zip".into()]),
+        ..grant.clone()
+    };
+    let token = source::issue(&exact, key, 10_000).unwrap();
+    assert_eq!(
+        source::authenticate(&token, key, "linked", 70_000),
+        Some(exact.clone())
+    );
+    assert!(exact.permits(&bound, "archives/2025/index.zip"));
+    assert_eq!(
+        source::key_refusal(&exact, &bound, "archives/2025/other.zip"),
+        Some("outside_keys")
+    );
     let mut changed = bound;
     changed.reference.generation = "N".repeat(43);
     assert!(!grant.permits(&changed, "archives/2025/index.zip"));

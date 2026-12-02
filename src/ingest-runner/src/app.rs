@@ -173,6 +173,7 @@ pub fn run_job(
     let stop_at = job.stop_at_ms(SystemClock.now_ms());
     let finished = AtomicBool::new(false);
     let watch = Arc::new(Watch::new(SystemClock.now_ms(), true));
+    let exact = job.keys.is_some();
     {
         // A panic anywhere is a log line (kept for the failed status), not only stderr: the
         // engine answers it as a failed file and carries on (docs/plans/ingest-stall.md).
@@ -183,6 +184,10 @@ pub fn run_job(
                 .location()
                 .map(|l| format!(" at {}:{}", l.file(), l.line()))
                 .unwrap_or_default();
+            if exact {
+                watch.log(&format!("a thread panicked{at}"));
+                return;
+            }
             let message = info
                 .payload()
                 .downcast_ref::<&str>()
@@ -217,7 +222,7 @@ pub fn run_job(
         }
         {
             let (finished, watch, dest, run_id) = (&finished, &watch, dest.as_ref(), &job.run);
-            scope.spawn(move || monitor(watch, dest, run_id, finished));
+            scope.spawn(move || monitor(watch, dest, run_id, finished, exact));
         }
         // The runner's session is its run's last: a failed one writes its report too.
         let report = run_last(&Run {
@@ -232,7 +237,13 @@ pub fn run_job(
         finished.store(true, Ordering::SeqCst);
         report
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        if exact {
+            "the exact-key ingest run failed".into()
+        } else {
+            e.to_string()
+        }
+    })?;
     watch.log(&format!("run ended {:?}", report.state));
     Ok(report.state)
 }
@@ -245,7 +256,7 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(60);
 /// for [`watch::STALL_MS`], it writes the run's terminal `failed` status itself and ends the
 /// process with exit code 1: a thread stuck inside the engine would otherwise keep the run
 /// `running`, idle, until its deadline.
-fn monitor(watch: &Watch, dest: &dyn Dest, run: &str, finished: &AtomicBool) {
+fn monitor(watch: &Watch, dest: &dyn Dest, run: &str, finished: &AtomicBool, exact: bool) {
     let mut last_line = std::time::Instant::now();
     while !finished.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_secs(1));
@@ -260,6 +271,9 @@ fn monitor(watch: &Watch, dest: &dyn Dest, run: &str, finished: &AtomicBool) {
         if let Some(why) = watch.stalled(now, watch::STALL_MS) {
             match watch.fail_stalled(dest, run, now, &why) {
                 Ok(_) => eprintln!("ingest runner: {why}; the run is failed"),
+                Err(_) if exact => {
+                    eprintln!("ingest runner: {why}; its failed status was not written")
+                }
                 Err(e) => eprintln!("ingest runner: {why}; its failed status was not written: {e}"),
             }
             std::process::exit(1);

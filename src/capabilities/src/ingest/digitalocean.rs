@@ -16,7 +16,7 @@ use pigeon_ingest::{
     archive::Limits,
     audit::{Cleanup, PipelineCounts, PipelineKind, PipelineOutcome, PipelineTerminal},
     estimate::{self, Host},
-    manifest::{self, DestSpec, JobSpec, Report, RunState, SourceSpec, Status},
+    manifest::{self, DestSpec, JobSpec, ReopenKeptArchives, Report, RunState, SourceSpec, Status},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -455,9 +455,95 @@ fn plan_policy(plan: &Planned) -> String {
     bootstrap_policy(plan.size_slug(), plan.scratch)
 }
 
-fn sample_size(listing: &s3::Listing, args: &Value) -> Result<(u64, u64, bool, Value)> {
+/// Most source keys in one DigitalOcean job. Bound their encoded size too: the signed
+/// source grant and the Droplet's INGEST_JOB environment variable both carry the list.
+pub const MAX_KEYS: usize = 1000;
+const MAX_KEYS_JSON: usize = 12 * 1024;
+
+/// The sorted, distinct object keys of an exact-key job, including one being continued.
+pub fn key_scope(
+    args: &Value,
+    prefix: &str,
+    prior: Option<&JobSpec>,
+) -> Result<Option<Vec<String>>> {
+    use pigeon_ingest::source_credentials::scoped_key_refusal;
+    let mut keys = match args.get("keys") {
+        Some(value) => {
+            let items = value
+                .as_array()
+                .filter(|items| (1..=MAX_KEYS).contains(&items.len()))
+                .ok_or_else(|| bad("keys must be an array of 1 to 1000 object keys"))?;
+            if ["prefix", "continue", "only"]
+                .iter()
+                .any(|field| args.get(field).is_some())
+            {
+                return Err(bad("keys cannot be combined with prefix, continue or only"));
+            }
+            items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| bad("keys must contain only strings"))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        None => match prior.and_then(|p| p.keys.clone()) {
+            Some(keys) if args.get("prefix").is_none() => keys,
+            Some(_) => return Err(bad("a continuation keeps the exact key list; omit prefix")),
+            None => return Ok(None),
+        },
+    };
+    if prior.is_some_and(|job| job.only_keys.is_some() || job.only_over.is_some()) {
+        return Err(bad("an exact key run cannot be combined with only"));
+    }
+    if !(1..=MAX_KEYS).contains(&keys.len()) || serde_json::to_vec(&keys)?.len() > MAX_KEYS_JSON {
+        return Err(bad(
+            "the key list may hold at most 1000 keys and 12 KiB of compact JSON",
+        ));
+    }
+    if keys.iter().any(|k| scoped_key_refusal(prefix, k).is_some()) {
+        return Err(bad(
+            "each key must be a readable object key within the approved Spaces prefix",
+        ));
+    }
+    keys.sort_unstable();
+    if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(bad("keys must be distinct"));
+    }
+    Ok(Some(keys))
+}
+
+/// Bytes, object count and estimate basis. An exact-key HEAD set is never extrapolated.
+pub fn sample_size(
+    listing: &s3::Listing,
+    args: &Value,
+    key_count: Option<usize>,
+) -> Result<(u64, u64, bool, Value)> {
     let count = listing.objects.len() as u64;
-    let bytes = listing.objects.iter().map(|row| row.size).sum::<u64>();
+    let bytes = listing
+        .objects
+        .iter()
+        .try_fold(0_u64, |n, row| n.checked_add(row.size))
+        .ok_or_else(|| bad("source byte count overflow"))?;
+    if let Some(n) = key_count {
+        if n < listing.objects.len() || listing.next.is_some() {
+            return Err(bad("incomplete or invalid exact-key HEAD results"));
+        }
+        for (arg, actual) in [("objects", count), ("size_bytes", bytes)] {
+            if args.get(arg).is_some_and(|v| v.as_u64() != Some(actual)) {
+                return Err(bad(format!(
+                    "{arg} differs from the exact key measurements; omit it"
+                )));
+            }
+        }
+        return Ok((
+            bytes,
+            count,
+            false,
+            json!({"keys":n,"objects":count,"bytes":bytes,"missing_keys":n - listing.objects.len(),"first_page_only":false}),
+        ));
+    }
     let (total, objects, extrapolated) = estimate::totals(
         count,
         bytes,
@@ -611,6 +697,12 @@ pub(super) async fn plan(
         }
         None => prefix,
     };
+    if !spaces::allows_prefix(&binding.prefix, prefix) {
+        return Err(bad(
+            "the continued prefix is outside the approved Spaces binding",
+        ));
+    }
+    let keys = key_scope(args, prefix, continued.as_ref().map(|(job, _)| job))?;
     // Transform links (docs/plans/transform-links.md): named here, or kept from the continued run.
     let transform_links = match args.get("transform_links").filter(|v| !v.is_null()) {
         Some(arg) => super::transform_links_arg(cx.env, &record.id, arg).await?,
@@ -646,7 +738,11 @@ pub(super) async fn plan(
     )?;
     let (keep_archives, archive_depth) =
         archive_options(args, continued.as_ref().map(|(prior, _)| prior))?;
-    let reopen_kept_archives = reopen_option(args, continued.as_ref().map(|(prior, _)| prior))?;
+    let reopen_kept_archives = reopen_option(
+        args,
+        continued.as_ref().map(|(prior, _)| prior),
+        keep_archives,
+    )?;
     let limits = Limits {
         max_depth: u32::from(archive_depth),
         max_total_bytes: u64::from(inflated_gib) << 30,
@@ -671,12 +767,17 @@ pub(super) async fn plan(
                     "This prefix cannot be read with the owning-account source transport.",
                 ));
             }
-            let origin = connections::owned_origin(cx.env, record, &pin).await?;
-            (
-                connections::owned_sample(cx.env, record, &pin, prefix).await,
-                Some(pin),
-                Some(origin),
-            )
+            let (sample, origin) = match keys.as_deref() {
+                Some(keys) => (
+                    connections::owned_key_sample(cx.env, record, &pin, keys).await,
+                    connections::source_origin_url(cx.env, record).await?,
+                ),
+                None => (
+                    connections::owned_sample(cx.env, record, &pin, prefix).await,
+                    connections::owned_origin(cx.env, record, &pin).await?,
+                ),
+            };
+            (sample, Some(pin), Some(origin))
         } else {
             return Ok(unready(
                 vec!["Stage the owning-account Spaces key and apply its Data Worker plan before starting a named run.".into()],
@@ -686,7 +787,10 @@ pub(super) async fn plan(
         }
     } else {
         (
-            spaces::ingest_sample(record, cx.env, prefix).await,
+            match keys.as_deref() {
+                Some(keys) => spaces::ingest_key_sample(record, cx.env, keys).await,
+                None => spaces::ingest_sample(record, cx.env, prefix).await,
+            },
             None,
             None,
         )
@@ -695,9 +799,10 @@ pub(super) async fn plan(
     let mut sampled_listing = None;
     let (mut est, sample) = match sample {
         Ok(listing) => {
-            let (bytes, objects, extrapolated, sample) = sample_size(&listing, args)?;
+            let (bytes, objects, extrapolated, sample) =
+                sample_size(&listing, args, keys.as_ref().map(Vec::len))?;
             sampled_listing = Some(listing);
-            if sample["objects"] == 0 {
+            if keys.is_none() && sample["objects"] == 0 {
                 missing.push("The chosen Spaces prefix contains no objects.".into());
             }
             let planned = throughput::plan_estimate(
@@ -724,6 +829,10 @@ pub(super) async fn plan(
                 }
             }
             (est, sample)
+        }
+        Err(_) if keys.is_some() => {
+            missing.push("Pigeon could not HEAD the requested Spaces keys. For a named connection, apply the Data Worker with exact-key support first.".into());
+            (Value::Null, Value::Null)
         }
         Err(_) => {
             missing.push(
@@ -761,6 +870,15 @@ pub(super) async fn plan(
     }
     if bucket.name == audit_bucket {
         missing.push("The data and Jobs audit buckets must be distinct.".into());
+    }
+    // Legacy destinations do not issue a managed grant. Still check an exact-key
+    // live run against the requested cap, using the measured byte count.
+    if connection.is_none()
+        && keys.is_some()
+        && let Some(listing) = &sampled_listing
+        && let Err(why) = throughput::live(args, dry_run, listing, true)?
+    {
+        missing.push(why);
     }
     let mut live = None;
     let destination = if connection.is_some() {
@@ -871,8 +989,14 @@ pub(super) async fn plan(
         est["droplet_usd_hourly"] = json!(usd_hourly);
     }
     let commit = match super::Ingest::commit(args) {
-        Ok(commit) if source_origin.is_some() && option_env!("PIGEON_COMMIT") != Some(&commit) => {
-            missing.push("Use this deployed revision for an owning-account Spaces runner.".into());
+        Ok(commit)
+            if (source_origin.is_some() || keys.is_some())
+                && option_env!("PIGEON_COMMIT") != Some(&commit) =>
+        {
+            missing.push(
+                "Use this deployed revision for an owning-account or exact-key Spaces runner."
+                    .into(),
+            );
             None
         }
         Ok(commit) => Some(commit),
@@ -920,6 +1044,7 @@ pub(super) async fn plan(
         only_keys: continued
             .as_ref()
             .and_then(|(prior, _)| prior.only_keys.clone()),
+        keys,
         revalidate: continued
             .as_ref()
             .is_some_and(|(prior, _)| prior.revalidate),
@@ -984,12 +1109,24 @@ pub(super) async fn plan(
             "Delete the owned Droplet, its local scratch with it. Confirm absence and export terminal audit."
         }
     };
+    let source_line = match &approval.job.keys {
+        Some(keys) => format!(
+            "Read only {} exact Spaces keys ({} bytes present, {} missing at plan time); no prefix listing.",
+            keys.len(),
+            sample["bytes"],
+            sample["missing_keys"]
+        ),
+        None => format!(
+            "Read Spaces {} in {} under prefix {}.",
+            binding.bucket, binding.region, prefix
+        ),
+    };
     let mut summary = json!({
         "instance": record.id,
         "size": approval.size_slug(),
         "scratch": sizing.scratch,
         "plan":[
-            format!("Read Spaces {} in {} under prefix {}.",binding.bucket,binding.region,prefix),
+            source_line,
             format!("Run one {size_line} Droplet on {} with {scratch_line} for at most {} minutes before cleanup.",provider::IMAGE,max_minutes),
             format!("Build commit {} and write run records to {}.",approval.job.commit,approval.job.dest.bucket),
             format!("Limit ZIP inflation to {inflated_gib} GiB or {} times the ZIP's own size per archive tree, whichever is more, and {member_gib} GiB per member, opening ZIPs nested up to {archive_depth} levels deep.", pigeon_ingest::archive::EXPANSION_FACTOR),
@@ -1012,7 +1149,15 @@ pub(super) async fn plan(
             plan.push(json!(throughput::time_line(&planned)));
         }
         if let Some((_, resume)) = &continued {
-            plan.insert(0, json!(throughput::continue_line(resume)));
+            let line = if approval.job.keys.is_some() {
+                format!(
+                    "Continue run {} from its checkpoint with the same exact key list.",
+                    resume.run
+                )
+            } else {
+                throughput::continue_line(resume)
+            };
+            plan.insert(0, json!(line));
         }
         if let Some(allowed) = &live {
             plan.extend(allowed.notes.iter().map(|note| json!(note)));
@@ -1020,8 +1165,8 @@ pub(super) async fn plan(
         if let Some(option) = &approval.job.transform_links {
             plan.push(json!(pigeon_ingest::transform_links::plan_line(option)));
         }
-        if approval.job.reopen_kept_archives {
-            plan.push(json!(REOPEN_LINE));
+        if let Some(line) = reopen_line(approval.job.reopen_kept_archives) {
+            plan.push(json!(line));
         }
     }
     if let Some(reviewed) = &approval.destination {
@@ -1048,11 +1193,28 @@ pub(super) async fn plan(
         "payload":payload,"caller_id":caller.user.id,"approver_id":person.id,"pending_ms":super::PENDING_MS,
     })).await?;
     Ok(json!({
-        "applies":true,"job":approval.job,"estimate":est,"sample":sample,"plan":summary["plan"],
+        "applies":true,"job":review_job(&approval.job)?,"estimate":est,"sample":sample,"plan":summary["plan"],
         "size":approval.size_slug(),"scratch":approval.scratch,"spool_bytes":approval.spool_bytes,
         "approval":made["record"]["id"],"waits_until_ms":made["record"]["expires_ms"],
         "note":"Passkey approval starts the scheduled run once. Follow it with approvals_status and data_ingest_status.",
     }))
+}
+
+/// Object names belong in the private job, not the plan response or the Jobs view.
+fn review_job(job: &JobSpec) -> Result<Value> {
+    let mut view = serde_json::to_value(job)?;
+    if let (Some(keys), Some(fields)) = (&job.keys, view.as_object_mut()) {
+        fields.remove("keys");
+        fields.insert("key_count".into(), json!(keys.len()));
+        if let Some(checkpoint) = fields
+            .get_mut("resume")
+            .and_then(|r| r["checkpoint"].as_object_mut())
+        {
+            checkpoint.remove("after_key");
+            checkpoint.remove("inside");
+        }
+    }
+    Ok(view)
 }
 
 /// The deepest ZIP nesting a plan may open (`archive_depth`).
@@ -1081,20 +1243,36 @@ pub fn archive_options(args: &Value, prior: Option<&JobSpec>) -> Result<(bool, u
     Ok((keep_archives, archive_depth))
 }
 
-/// A plan's `reopen_kept_archives` (docs/plans/ingest.md 13.2): true reads and opens again each
-/// ZIP an earlier run stored whole without opening it completely (flagged `not_opened`,
-/// `over_spool`, `over_scratch`, `bomb_suspect` or `too_many_entries`), instead of skipping it
-/// as unchanged. Default false; a continuation of `prior` keeps its setting unless given.
-pub fn reopen_option(args: &Value, prior: Option<&JobSpec>) -> Result<bool> {
-    match args.get("reopen_kept_archives") {
-        None | Some(Value::Null) => Ok(prior.is_some_and(|p| p.reopen_kept_archives)),
-        Some(reopen) => reopen
-            .as_bool()
-            .ok_or_else(|| bad("reopen_kept_archives must be true or false")),
+/// Read the reopen mode, inheriting it on continuation unless overridden, and check it against
+/// the effective `keep_archives` setting.
+pub fn reopen_option(
+    args: &Value,
+    prior: Option<&JobSpec>,
+    keep_archives: bool,
+) -> Result<ReopenKeptArchives> {
+    let mode = match args.get("reopen_kept_archives") {
+        None | Some(Value::Null) => {
+            prior.map_or(ReopenKeptArchives::Off, |p| p.reopen_kept_archives)
+        }
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| bad("reopen_kept_archives must be true, false, or \"all\""))?,
+    };
+    mode.validate(keep_archives).map_err(bad)?;
+    Ok(mode)
+}
+
+/// Explain which ZIPs will be reopened in the approval plan.
+pub fn reopen_line(mode: ReopenKeptArchives) -> Option<&'static str> {
+    match mode {
+        ReopenKeptArchives::Off => None,
+        ReopenKeptArchives::Incomplete => Some(REOPEN_LINE),
+        ReopenKeptArchives::All => Some(
+            "Read and open again every listed ZIP with a matching stored sighting, including ZIPs opened completely before, rather than skipping them as unchanged. Record ZIPs opened completely as not kept, with extraction proof; leave their existing blobs in R2.",
+        ),
     }
 }
 
-/// The plan line of a run with `reopen_kept_archives`.
+/// The plan line of a run with `reopen_kept_archives: true`.
 pub const REOPEN_LINE: &str = "Read and open again each ZIP an earlier run stored whole without opening it completely (not opened, too large for scratch, a suspected bomb or too many entries), rather than skipping it as unchanged; with keep_archives false one now opened completely is recorded not kept, its blob left in R2. Needs a Data Worker that reports those flags (apply the instance plan first); an older one reopens nothing.";
 
 /// The plan line for `keep_archives` (docs/plans/ingest.md 13.2).
@@ -1170,6 +1348,10 @@ pub(super) async fn start(
     args: &Value,
 ) -> Result<Value> {
     let p: Planned = serde_json::from_value(approval["payload"].clone())?;
+    p.job
+        .reopen_kept_archives
+        .validate(p.job.keep_archives)
+        .map_err(bad)?;
     let caller = cx
         .caller
         .ok_or_else(|| bad("Starting requires a known caller."))?;
@@ -1216,6 +1398,11 @@ pub(super) async fn start(
         }
     };
     match (&p.connection, p.source_origin.as_deref()) {
+        (Some(pin), Some(origin)) if p.job.keys.is_some() => {
+            if connections::owned_key_origin(env, &record, pin).await? != origin {
+                return Err(bad("The approved owning Data Worker changed. Plan again."));
+            }
+        }
         (Some(pin), Some(origin))
             if connections::owned_origin(env, &record, pin).await? == origin => {}
         (_, None) => {
@@ -1414,7 +1601,7 @@ pub(crate) async fn facts(
                 ),
             };
             let facts = crate::jobs::IngestFacts {
-                job: Some(serde_json::to_value(&job.plan.job)?),
+                job: Some(review_job(&job.plan.job)?),
                 deadline_ms: Some(job.deadline_ms as i64),
                 audit_status: Some(job.audit),
                 stage: word(serde_json::to_value(job.stage)?),

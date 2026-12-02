@@ -476,6 +476,36 @@ pub struct Object {
     pub last_modified: String,
 }
 
+/// Read HEAD metadata in the same form as the provider's ListObjectsV2 object.
+/// Content-Length is the stored size, not the length of the empty HEAD response body.
+pub fn parse_head_object(
+    key: &str,
+    content_length: &str,
+    etag: &str,
+    last_modified: &str,
+) -> Result<Object> {
+    let invalid = || Error::RustError("the provider returned invalid object metadata".into());
+    let size = content_length
+        .parse::<u64>()
+        .ok()
+        .filter(|_| content_length.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(invalid)?;
+    let etag = etag.replace('"', "");
+    if etag.is_empty() || etag.len() > 1024 {
+        return Err(invalid());
+    }
+    let last_modified = chrono::DateTime::parse_from_rfc2822(last_modified)
+        .map_err(|_| invalid())?
+        .to_utc()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    Ok(Object {
+        key: key.into(),
+        size,
+        etag,
+        last_modified,
+    })
+}
+
 /// One page of ListObjectsV2.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Listing {
@@ -555,6 +585,73 @@ pub fn list_objects_query(
 }
 
 // ---- the network ----
+
+/// Fetch object metadata with a signed HEAD. Callers must validate the approved
+/// endpoint, bucket and key before constructing the path. Only a 404 is absence.
+pub async fn head_object(
+    endpoint: &Endpoint,
+    bucket: &str,
+    key: &str,
+    keys: &Keys,
+) -> Result<Option<Object>> {
+    // Request construction and fetch errors can contain the signed URL. Do not pass them on.
+    let unavailable = || Error::RustError("the provider HEAD request failed".into());
+    let path = object_path(bucket, key);
+    let date = amz_date(worker::js_sys::Date::now());
+    let signed = sign("HEAD", endpoint, &path, &[], &[], EMPTY_SHA256, keys, &date);
+    let headers = Headers::new();
+    for (name, value) in signed.iter().filter(|(name, _)| name != "host") {
+        headers.set(name, value).map_err(|_| unavailable())?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Head)
+        .with_headers(headers)
+        .with_redirect(RequestRedirect::Manual)
+        .with_cache(worker::CacheMode::NoStore);
+    let url = format!("{}{path}", endpoint.base);
+    let request = Request::new_with_init(&url, &init).map_err(|_| unavailable())?;
+    let response = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    match response.status_code() {
+        404 => Ok(None),
+        200 => {
+            let header = |name| {
+                response.headers().get(name).ok().flatten().ok_or_else(|| {
+                    Error::RustError("the provider HEAD omitted required metadata".into())
+                })
+            };
+            parse_head_object(
+                key,
+                &header("content-length")?,
+                &header("etag")?,
+                &header("last-modified")?,
+            )
+            .map(Some)
+        }
+        status => Err(Error::RustError(format!(
+            "the provider refused HEAD ({status})"
+        ))),
+    }
+}
+
+/// Sample already validated keys, in order, without letting one request use all the Worker's
+/// outbound connections. Missing objects are omitted; any other error fails the sample.
+pub async fn head_objects(
+    endpoint: &Endpoint,
+    bucket: &str,
+    wanted: &[String],
+    keys: &Keys,
+) -> Result<Vec<Object>> {
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    let objects: Vec<Option<Object>> = stream::iter(wanted)
+        .map(|key| head_object(endpoint, bucket, key, keys))
+        .buffered(6)
+        .try_collect()
+        .await?;
+    Ok(objects.into_iter().flatten().collect())
+}
 
 /// Sends a signed request and answers the response. A status of 400 or more becomes an error
 /// from [`parse_error`]. Only GET and HEAD are signed here: the body is empty.

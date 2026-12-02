@@ -5,7 +5,7 @@
 
 use super::*;
 use pigeon_ingest::archive::{EXPANSION_FACTOR, Flag};
-use pigeon_ingest::manifest::{Extracted, RunState};
+use pigeon_ingest::manifest::{Extracted, ReopenKeptArchives, RunState};
 use pigeon_ingest::unchanged::{Known, parse_flags};
 
 const KIB: u64 = 1024;
@@ -402,7 +402,7 @@ fn ingest_reopens_archives_kept_whole_only_when_asked() {
         // Asked, archives not kept.
         let mut reopen = plain.clone();
         reopen.run = "reopen".into();
-        reopen.reopen_kept_archives = true;
+        reopen.reopen_kept_archives = ReopenKeptArchives::Incomplete;
         let (report, opened, lines, dest) = reopen_run(&reopen);
         assert_eq!(
             opened,
@@ -490,42 +490,427 @@ fn ingest_reopens_archives_kept_whole_only_when_asked() {
     assert_eq!(runs[0], runs[1], "serial and parallel decide the same");
 }
 
-/// The DigitalOcean plan's `reopen_kept_archives`: false by default, true or false accepted,
-/// anything else refused, a continuation keeps its run's setting unless given; the job, which
-/// the approval's payload carries whole, says it only when set, so plans made before it hash the
-/// same.
+/// Reopen two fully extracted, kept ZIPs and check the deletion judge against the real
+/// manifests, index, and evidence projection. Boolean true still skips both.
+#[test]
+fn ingest_reopens_all_kept_zips_with_reviewable_evidence() {
+    use pigeon_ingest::archive_delete::{
+        RunFacts, blob_facts, judge, judge_run, projected_parts, with_projection,
+    };
+    use pigeon_ingest::manifest::{checkpoint_key, report_key, status_key};
+
+    let keys = ["a.zip", "b.zip"];
+    let source = MemSource {
+        objs: keys
+            .iter()
+            .map(|key| {
+                (
+                    key.to_string(),
+                    zip_with(&[("file.txt", key.as_bytes(), false)]),
+                )
+            })
+            .collect(),
+        page: 2,
+        jitter_us: 0,
+    };
+    let tagged = Tagged {
+        inner: &source,
+        etags: keys
+            .iter()
+            .map(|key| (key.to_string(), "v1".into()))
+            .collect(),
+        opened: Mutex::new(Vec::new()),
+    };
+    for threads in [1, 4] {
+        let dest = Indexed {
+            dest: MemDest::default(),
+            db: Mutex::new(index_db()),
+            broken: false,
+            asked: AtomicU64::new(0),
+        };
+        let first = job("kept", false, threads);
+        let report = go_indexed(&first, &tagged, &dest);
+        assert_eq!(report.state, RunState::Done);
+        let kept = dest.dest.lines(&first.run);
+        for key in keys {
+            let top = top_line(&kept, key);
+            assert_eq!(top.verdict, Verdict::Upload);
+            assert!(top.flags.is_empty());
+            let members = members_of(&kept, key);
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].verdict, Verdict::Upload);
+        }
+        index_run(
+            &dest.db.lock().unwrap(),
+            &dest.dest,
+            &first.run,
+            false,
+            false,
+        );
+        tagged.opened.lock().unwrap().clear();
+        let puts = dest.dest.blob_puts.load(Ordering::SeqCst);
+
+        let mut again = job("incomplete", false, threads);
+        again.keep_archives = false;
+        again.reopen_kept_archives = ReopenKeptArchives::Incomplete;
+        let report = go_indexed(&again, &tagged, &dest);
+        assert_eq!(report.counters.unchanged, 2);
+        assert!(tagged.opened.lock().unwrap().is_empty());
+
+        again.run = "all".into();
+        again.reopen_kept_archives = ReopenKeptArchives::All;
+        let report = go_indexed(&again, &tagged, &dest);
+        assert_eq!(report.state, RunState::Done);
+        assert_eq!(report.counters.archives_not_kept, 2);
+        let mut opened = std::mem::take(&mut *tagged.opened.lock().unwrap());
+        opened.sort();
+        assert_eq!(opened, keys);
+        assert_eq!(dest.dest.blob_puts.load(Ordering::SeqCst), puts);
+        let lines = dest.dest.lines(&again.run);
+
+        let store = ArchiveStore::new();
+        for j in [&first, &again] {
+            for (seq, key) in dest.dest.part_keys(&j.run).iter().enumerate() {
+                let text = String::from_utf8(dest.dest.get(key).unwrap()).unwrap();
+                let part: Vec<ManifestLine> = text
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                store.index(j, seq as u64, &part);
+            }
+        }
+        let checkpoint: Checkpoint =
+            serde_json::from_slice(&dest.dest.get(&checkpoint_key(&again.run)).unwrap()).unwrap();
+        let rows = sql_rows(&store.catalog, &projected_parts(&again.run, checkpoint.seq));
+        let facts = with_projection(
+            RunFacts {
+                instance: again.instance.clone(),
+                run: again.run.clone(),
+                job: Some(again.clone()),
+                status: serde_json::from_slice(&dest.dest.get(&status_key(&again.run)).unwrap())
+                    .unwrap(),
+                report: serde_json::from_slice(&dest.dest.get(&report_key(&again.run)).unwrap())
+                    .unwrap(),
+                checkpoint: Some(checkpoint.clone()),
+                ..RunFacts::default()
+            },
+            &rows,
+        );
+        let run = judge_run(&facts).unwrap();
+        assert_eq!(run.parts, checkpoint.seq);
+        for key in keys {
+            let top = top_line(&lines, key);
+            assert_eq!(
+                (top.verdict, top.reason),
+                (Verdict::NotKept, Reason::Extracted)
+            );
+            assert_eq!(
+                top.extracted,
+                Some(Extracted {
+                    members: 1,
+                    member_bytes: key.len() as u64,
+                    reopened: true,
+                })
+            );
+            assert_eq!(top.r2_key, None);
+            assert!(dest.dest.get(&blob_key(&top.sha256)).is_some());
+            let blob =
+                crate::core::token_block_on(blob_facts(&store, &again.run, &top.sha256)).unwrap();
+            assert_eq!((blob.covered, blob.sightings), (1, 1));
+            let evidence = judge(&run, &blob).unwrap();
+            assert!(evidence.reopened);
+            assert_eq!(evidence.sightings, vec![top.id]);
+        }
+    }
+}
+
+/// Validate the DigitalOcean option after resolving continuation defaults, and check the job
+/// JSON bound to approval: old plans retain their boolean representation.
 #[test]
 fn ingest_digitalocean_plan_reopen_kept_archives() {
-    use pigeon_capabilities::ingest::digitalocean::{REOPEN_LINE, reopen_option};
-    assert!(!reopen_option(&serde_json::json!({}), None).unwrap());
-    assert!(!reopen_option(&serde_json::json!({"reopen_kept_archives": null}), None).unwrap());
-    assert!(reopen_option(&serde_json::json!({"reopen_kept_archives": true}), None).unwrap());
-    assert!(!reopen_option(&serde_json::json!({"reopen_kept_archives": false}), None).unwrap());
-    for bad in [
-        serde_json::json!({"reopen_kept_archives": "yes"}),
-        serde_json::json!({"reopen_kept_archives": 1}),
+    use ReopenKeptArchives::{All, Incomplete, Off};
+    use pigeon_capabilities::ingest::digitalocean::{archive_options, reopen_line, reopen_option};
+    use serde_json::{Value, json};
+
+    let parse = |args: Value, prior: Option<&JobSpec>| {
+        let (keep, _) = archive_options(&args, prior).unwrap();
+        reopen_option(&args, prior, keep)
+    };
+    assert_eq!(parse(json!({}), None).unwrap(), Off);
+    assert_eq!(
+        parse(json!({"reopen_kept_archives": null}), None).unwrap(),
+        Off
+    );
+    assert_eq!(
+        parse(json!({"reopen_kept_archives": false}), None).unwrap(),
+        Off
+    );
+    assert_eq!(
+        parse(json!({"reopen_kept_archives": true}), None).unwrap(),
+        Incomplete
+    );
+    for value in [
+        json!("yes"),
+        json!("true"),
+        json!("All"),
+        json!(1),
+        json!(["all"]),
+        json!({"all": null}),
     ] {
-        assert!(reopen_option(&bad, None).is_err(), "{bad}");
+        assert!(matches!(
+            parse(json!({"reopen_kept_archives": value}), None),
+            Err(worker::Error::RustError(why)) if why == "reopen_kept_archives must be true, false, or \"all\""
+        ));
     }
+    let all = json!({"reopen_kept_archives": "all", "keep_archives": false});
+    assert_eq!(parse(all, None).unwrap(), All);
+    let incompatible = "reopen_kept_archives \"all\" requires keep_archives false";
+    for keep in [json!({}), json!({"keep_archives": true})] {
+        let mut args = keep;
+        args["reopen_kept_archives"] = json!("all");
+        assert!(
+            matches!(parse(args, None), Err(worker::Error::RustError(why)) if why == incompatible)
+        );
+    }
+
     let mut prior = job("prior", false, 4);
-    prior.reopen_kept_archives = true;
-    assert!(reopen_option(&serde_json::json!({}), Some(&prior)).unwrap());
-    assert!(
-        !reopen_option(
-            &serde_json::json!({"reopen_kept_archives": false}),
+    prior.reopen_kept_archives = Incomplete;
+    assert_eq!(parse(json!({}), Some(&prior)).unwrap(), Incomplete);
+    prior.reopen_kept_archives = All;
+    prior.keep_archives = false;
+    assert_eq!(parse(json!({}), Some(&prior)).unwrap(), All);
+    assert_eq!(
+        parse(json!({"reopen_kept_archives": null}), Some(&prior)).unwrap(),
+        All
+    );
+    assert!(matches!(
+        parse(json!({"keep_archives": true}), Some(&prior)),
+        Err(worker::Error::RustError(why)) if why == incompatible
+    ));
+    assert_eq!(
+        parse(
+            json!({"keep_archives": true, "reopen_kept_archives": false}),
             Some(&prior)
         )
-        .unwrap()
+        .unwrap(),
+        Off
     );
-    assert!(REOPEN_LINE.contains("open again"));
+    assert!(reopen_line(Off).is_none());
+    assert!(
+        reopen_line(Incomplete)
+            .unwrap()
+            .contains("without opening it completely")
+    );
+    assert!(
+        reopen_line(All)
+            .unwrap()
+            .contains("including ZIPs opened completely")
+    );
 
-    // Bound into the approval: the job carries it, and only when set.
-    let on = serde_json::to_value(&prior).unwrap();
-    assert_eq!(on["reopen_kept_archives"], true);
-    let off = serde_json::to_value(job("off", false, 4)).unwrap();
-    assert!(off.get("reopen_kept_archives").is_none());
-    let back: JobSpec = serde_json::from_value(off).unwrap();
-    assert!(!back.reopen_kept_archives);
-    let back: JobSpec = serde_json::from_value(on).unwrap();
-    assert!(back.reopen_kept_archives);
+    let field = "reopen_kept_archives";
+    for (mode, wire) in [
+        (Off, None),
+        (Incomplete, Some(json!(true))),
+        (All, Some(json!("all"))),
+    ] {
+        prior.reopen_kept_archives = mode;
+        let payload = serde_json::to_value(&prior).unwrap();
+        assert_eq!(payload.get(field), wire.as_ref());
+        assert_eq!(serde_json::from_value::<JobSpec>(payload).unwrap(), prior);
+    }
+    let mut old = serde_json::to_value(job("old", false, 4)).unwrap();
+    old[field] = json!(false);
+    let back: JobSpec = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(back.reopen_kept_archives, Off);
+    for value in [
+        json!(null),
+        json!("false"),
+        json!({"all": null}),
+        json!(["all"]),
+    ] {
+        old[field] = value;
+        assert!(serde_json::from_value::<JobSpec>(old.clone()).is_err());
+    }
+}
+/// The old run lists the source; the exact-key runs must use HEAD instead.
+struct ExactReopenSource<'a> {
+    tagged: Tagged<'a>,
+    exact: bool,
+}
+
+impl Source for ExactReopenSource<'_> {
+    fn list(&self, after: Option<&str>, token: Option<&str>) -> Result<Page, Error> {
+        assert!(!self.exact, "an exact-key run must not list the source");
+        self.tagged.list(after, token)
+    }
+
+    fn head_object(&self, key: &str) -> Result<Option<Object>, Error> {
+        Ok(self.tagged.inner.objs.get(key).map(|bytes| Object {
+            key: key.into(),
+            size: bytes.len() as u64,
+            etag: self.tagged.etags.get(key).cloned(),
+            modified: None,
+        }))
+    }
+
+    fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
+        self.tagged.open(key)
+    }
+}
+
+/// A fully opened archive was kept at two source keys. Deletion review needs both sightings
+/// to be not kept in the new run, but one complete reopened extraction suffices.
+#[test]
+fn ingest_exact_keys_reopen_fully_opened_archive_for_delete_review() {
+    use pigeon_ingest::archive_delete::{self, Review, RunFacts};
+    use pigeon_ingest::manifest::status_key;
+    use serde_json::json;
+
+    let keys = ["synthetic/copy-a.zip", "synthetic/copy-b.zip"];
+    let payloads = [b"first member\n".as_slice(), b"second member\n".as_slice()];
+    let bytes = zip_with(&[
+        ("one.txt", payloads[0], false),
+        ("two.txt", payloads[1], false),
+    ]);
+    let source = MemSource {
+        objs: keys
+            .into_iter()
+            .map(|key| (key.into(), bytes.clone()))
+            .collect(),
+        page: 2,
+        jitter_us: 0,
+    };
+
+    // Give each case the same starting index and blobs, with no evidence from the other case.
+    for selected in [&keys[..], &keys[..1]] {
+        let mut source = ExactReopenSource {
+            tagged: Tagged {
+                inner: &source,
+                etags: keys
+                    .into_iter()
+                    .map(|key| (key.into(), "\"v1\"".into()))
+                    .collect(),
+                opened: Mutex::new(Vec::new()),
+            },
+            exact: false,
+        };
+        let dest = Indexed {
+            dest: MemDest::default(),
+            db: Mutex::new(index_db()),
+            broken: false,
+            asked: AtomicU64::new(0),
+        };
+        let store = ArchiveStore::new();
+        let mut old = job("kept", false, 2);
+        old.keep_archives = true;
+        let report = go_indexed(&old, &source, &dest);
+        assert_eq!(report.state, RunState::Done);
+        assert_eq!(report.counters.failed, 0);
+        let old_lines = dest.dest.lines(&old.run);
+        let kept = top_line(&old_lines, keys[0]);
+        let other = top_line(&old_lines, keys[1]);
+        assert_eq!(kept.verdict, Verdict::Upload);
+        assert_eq!(other.verdict, Verdict::Duplicate);
+        assert_eq!(other.sha256, kept.sha256);
+        assert!(kept.flags.is_empty(), "{:?}", kept.flags);
+        assert_eq!(members_of(&old_lines, keys[0]).len(), payloads.len());
+        assert_nothing_lost(&old_lines, &dest.dest, false);
+        index_run(&dest.db.lock().unwrap(), &dest.dest, &old.run, false, false);
+        index_run(&store.db, &dest.dest, &old.run, false, false);
+
+        source.exact = true;
+        let mut reopen = job("exact-reopen", false, 2);
+        reopen.keep_archives = false;
+        reopen.keys = Some(selected.iter().map(|key| (*key).into()).collect());
+        let mut spec = serde_json::to_value(reopen).unwrap();
+        spec["reopen_kept_archives"] = json!("all");
+        let reopen: JobSpec = serde_json::from_value(spec).unwrap();
+        let report = go_indexed(&reopen, &source, &dest);
+        assert_eq!(report.state, RunState::Done);
+        assert_eq!(report.counters.failed, 0);
+        let lines = dest.dest.lines(&reopen.run);
+        let tops: Vec<_> = lines.iter().filter(|line| line.member.is_none()).collect();
+        assert_eq!(tops.len(), selected.len());
+        for key in selected {
+            let top = top_line(&lines, key);
+            assert_eq!(top.verdict, Verdict::NotKept, "{key}");
+            assert_eq!(top.sha256, kept.sha256);
+        }
+        let extracted = tops
+            .iter()
+            .find(|line| {
+                line.reason == Reason::Extracted
+                    && line.extracted.as_ref().is_some_and(|x| x.reopened)
+            })
+            .expect("at least one complete reopened extraction");
+        let members = members_of(&lines, &extracted.origin.key);
+        assert_eq!(members.len(), payloads.len());
+        for (member, payload) in members.iter().zip(payloads) {
+            assert_eq!(archive_delete::member_class(member), 2);
+            assert_eq!(
+                dest.dest.get(&blob_key(&member.sha256)).as_deref(),
+                Some(payload)
+            );
+        }
+
+        let checkpoint: Checkpoint =
+            serde_json::from_slice(&dest.dest.get(&checkpoint_key(&reopen.run)).unwrap()).unwrap();
+        for seq in 0..checkpoint.seq {
+            let key = pigeon_ingest::manifest::part_key(&reopen.run, seq);
+            let body = String::from_utf8(dest.dest.get(&key).unwrap()).unwrap();
+            let part: Vec<ManifestLine> = body
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            store.index(&reopen, seq, &part);
+        }
+        let archive = blob_key(&kept.sha256);
+        assert_eq!(dest.dest.get(&archive).as_deref(), Some(bytes.as_slice()));
+        store
+            .objs
+            .borrow_mut()
+            .insert(archive, (kept.size, Some(kept.sha256.clone())));
+        let facts = RunFacts {
+            instance: reopen.instance.clone(),
+            run: reopen.run.clone(),
+            job: Some(reopen.clone()),
+            status: Some(
+                serde_json::from_slice(&dest.dest.get(&status_key(&reopen.run)).unwrap()).unwrap(),
+            ),
+            report: Some(report),
+            checkpoint: Some(checkpoint.clone()),
+            projected: 0,
+            invalid: 0,
+        };
+        let rows = sql_rows(
+            &store.catalog,
+            &archive_delete::projected_parts(&reopen.run, checkpoint.seq),
+        );
+        let facts = archive_delete::with_projection(facts, &rows);
+        let answer = archive_review(
+            &store,
+            &facts,
+            Review {
+                run: reopen.run,
+                ..Review::default()
+            },
+        );
+        assert!(answer["run_refused"].is_null(), "{answer}");
+        if selected.len() == keys.len() {
+            assert_eq!(answer["refused"], json!([]), "{answer}");
+            assert_eq!(answer["eligible"].as_array().unwrap().len(), 1, "{answer}");
+            let eligible = &answer["eligible"][0];
+            assert_eq!(eligible["sha256"], kept.sha256.as_str());
+            assert_eq!(eligible["evidence"]["reopened"], true);
+            assert_eq!(eligible["evidence"]["members"], payloads.len());
+            let mut sightings = [kept.id, other.id];
+            sightings.sort();
+            assert_eq!(eligible["evidence"]["sightings"], json!(sightings));
+        } else {
+            assert_eq!(answer["eligible"], json!([]), "{answer}");
+            assert_eq!(answer["refused"].as_array().unwrap().len(), 1, "{answer}");
+            assert_eq!(answer["refused"][0]["sha256"], kept.sha256.as_str());
+            assert_eq!(answer["refused"][0]["reason"], "referenced_elsewhere");
+        }
+    }
 }

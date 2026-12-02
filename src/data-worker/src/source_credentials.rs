@@ -133,6 +133,82 @@ pub(crate) async fn verify(req: &mut Request, env: &Env) -> Result<Response> {
     }
 }
 
+/// Approve a Spaces origin and path before signing any HEAD on it.
+fn head_endpoint(bound: &Bound) -> Option<s3::Endpoint> {
+    if bound.provider != "digitalocean" {
+        return None;
+    }
+    pigeon_cloud::digitalocean_spaces::Binding {
+        region: bound.region.clone(),
+        bucket: bound.bucket.clone(),
+        prefix: bound.prefix.clone(),
+    }
+    .validate()
+    .ok()?;
+    Some(s3::Endpoint {
+        base: bound.endpoint()?,
+        region: bound.region.clone(),
+    })
+}
+
+/// Sample only the requested objects. No listing or LIST-shaped probe is needed.
+pub(crate) async fn head_sample(req: &mut Request, env: &Env) -> Result<Response> {
+    let Some(signature) = req.headers().get(protocol::SIGNATURE_HEADER)? else {
+        return Response::error("not found", 404);
+    };
+    let Some(body) = crate::managed_dest::bounded_body(req, wire::REQUEST_MAX as u64).await? else {
+        return Response::error("invalid source request length", 400);
+    };
+    let key = env.secret("DATA_KEY")?.to_string();
+    if protocol::verify(
+        &signature,
+        "POST",
+        wire::HEAD_SAMPLE_PATH,
+        &body,
+        key.as_bytes(),
+        crate::now_ms(),
+    )
+    .is_err()
+    {
+        return Response::error("not found", 404);
+    }
+    let Ok(request) = serde_json::from_slice::<wire::HeadSample>(&body) else {
+        return Response::error("invalid source HEAD sample", 400);
+    };
+    if request.instance != env.var("INSTANCE")?.to_string() {
+        return Response::error("not found", 404);
+    }
+    if request.keys.len() > wire::HEAD_SAMPLE_KEYS {
+        return Response::error("too many keys in the source HEAD sample", 400);
+    }
+    let (bound, keys) = match open_coded(env, &request.reference).await {
+        Ok(source) => source,
+        Err((status, code)) => return refuse(status, code, "the source credential is unavailable"),
+    };
+    let Some(endpoint) = head_endpoint(&bound) else {
+        return Response::error("invalid Spaces source binding", 409);
+    };
+    if let Some(code) = request
+        .keys
+        .iter()
+        .find_map(|key| wire::scoped_key_refusal(&bound.prefix, key))
+    {
+        return refuse(403, code, "an object key in the sample cannot be signed");
+    }
+    let objects = match s3::head_objects(&endpoint, &bound.bucket, &request.keys, &keys).await {
+        Ok(objects) => objects,
+        Err(e) => return refuse(502, "source_head_failed", &e.to_string()),
+    };
+    let mut response = Response::from_json(&wire::HeadSampleReply {
+        head_version: wire::HEAD_VERSION,
+        instance: request.instance,
+        reference: request.reference,
+        objects,
+    })?;
+    response.headers_mut().set("cache-control", "no-store")?;
+    Ok(response)
+}
+
 async fn list(
     endpoint: &s3::Endpoint,
     path: &str,
@@ -211,7 +287,7 @@ pub(crate) async fn runner_read(req: &mut Request, env: &Env) -> Result<Response
             );
         }
     };
-    if !grant.permits(&bound, &grant.prefix) {
+    if !grant.within(&bound) {
         return refuse(409, "source_scope_changed", "source scope changed");
     }
     let Some(base) = bound.endpoint() else {
@@ -223,6 +299,13 @@ pub(crate) async fn runner_read(req: &mut Request, env: &Env) -> Result<Response
     };
     match read {
         wire::Read::List { after, cursor } => {
+            if grant.keys.is_some() {
+                return refuse(
+                    403,
+                    "outside_keys",
+                    "an exact-key run cannot list the bucket",
+                );
+            }
             if after
                 .as_deref()
                 .is_some_and(|key| !grant.permits(&bound, key))
@@ -254,6 +337,21 @@ pub(crate) async fn runner_read(req: &mut Request, env: &Env) -> Result<Response
                 }
                 _ => Response::error("the provider did not return a scoped listing", 502),
             }
+        }
+        wire::Read::Head { key } => {
+            if let Some(code) = wire::key_refusal(&grant, &bound, &key) {
+                return refuse(403, code, "the object key cannot be signed");
+            }
+            let Some(endpoint) = head_endpoint(&bound) else {
+                return Response::error("invalid Spaces source binding", 409);
+            };
+            let object = match s3::head_object(&endpoint, &bound.bucket, &key, &keys).await {
+                Ok(object) => object,
+                Err(e) => return refuse(502, "source_head_failed", &e.to_string()),
+            };
+            let mut response = Response::from_json(&object)?;
+            response.headers_mut().set("cache-control", "no-store")?;
+            Ok(response)
         }
         wire::Read::Get { key } => {
             if let Some(code) = wire::key_refusal(&grant, &bound, &key) {

@@ -401,6 +401,115 @@ pub async fn owned_sample(
         .map_err(|_| super::bad("The owning Data Worker returned an invalid source listing."))
 }
 
+/// Sample just the supplied keys under the pinned Spaces binding. Missing objects are omitted.
+pub async fn owned_key_sample(
+    env: &Env,
+    record: &Instance,
+    pin: &Pin,
+    keys: &[String],
+) -> Result<s3::Listing> {
+    let bound = owned_head_binding(record, pin)?;
+    if let Some(code) = keys
+        .iter()
+        .find_map(|key| source_credentials::scoped_key_refusal(&bound.prefix, key))
+    {
+        return Err(super::bad(format!("A source key cannot be read ({code}).")));
+    }
+    let (origin, key) = owned_head_reach(env, record).await?;
+    let mut objects = Vec::new();
+    let mut rest = keys;
+    // Also send the empty batch: this checks the Worker version and bound credential.
+    loop {
+        let mut count = 0;
+        let mut bytes = 2; // Array brackets.
+        for name in rest.iter().take(source_credentials::HEAD_SAMPLE_KEYS) {
+            // JSON control escapes can use up to six bytes per input byte.
+            let encoded = serde_json::to_string(name)?.len() + 1; // Include the comma.
+            if bytes + encoded > source_credentials::HEAD_SAMPLE_KEY_JSON {
+                break;
+            }
+            bytes += encoded;
+            count += 1;
+        }
+        let (batch, remaining) = rest.split_at(count);
+        objects.extend(owned_head_post(&origin, &key, record, pin, batch).await?);
+        if remaining.is_empty() {
+            break;
+        }
+        rest = remaining;
+    }
+    Ok(s3::Listing {
+        objects,
+        prefixes: Vec::new(),
+        next: None,
+    })
+}
+
+/// Check exact-key support and the pinned credential without probing the source bucket.
+pub async fn owned_key_origin(env: &Env, record: &Instance, pin: &Pin) -> Result<String> {
+    owned_head_binding(record, pin)?;
+    let (origin, key) = owned_head_reach(env, record).await?;
+    owned_head_post(&origin, &key, record, pin, &[]).await?;
+    Ok(origin)
+}
+
+fn owned_head_binding(record: &Instance, pin: &Pin) -> Result<Bound> {
+    owned_binding(record, &pin.name)?
+        .filter(|bound| &bound.reference == pin && bound.provider == "digitalocean")
+        .ok_or_else(|| super::bad("The owning-account Spaces scope or generation changed."))
+}
+
+async fn owned_head_reach(env: &Env, record: &Instance) -> Result<(String, String)> {
+    let (origin, key) = crate::data_store::reach(env, record).await?;
+    if !pigeon_ingest::managed_destination::valid_origin(&origin) {
+        return Err(super::bad("The owning Data Worker's origin is invalid."));
+    }
+    Ok((origin, key))
+}
+
+async fn owned_head_post(
+    origin: &str,
+    key: &str,
+    record: &Instance,
+    pin: &Pin,
+    batch: &[String],
+) -> Result<Vec<s3::Object>> {
+    let body = serde_json::to_value(source_credentials::HeadSample {
+        instance: record.id.clone(),
+        reference: pin.clone(),
+        keys: batch.to_vec(),
+    })?;
+    if body.to_string().len() > source_credentials::REQUEST_MAX {
+        return Err(super::bad(
+            "The source HEAD batch exceeds its request limit.",
+        ));
+    }
+    let text = super::net::data_post(
+        origin,
+        source_credentials::HEAD_SAMPLE_PATH,
+        key,
+        super::now_ms(),
+        &body,
+    )
+    .await
+    .map_err(|_| super::bad("The owning Data Worker could not check Spaces HEAD access. Apply its current Data plan and check the source credential."))?;
+    let invalid = || super::bad("The owning Data Worker returned an invalid source HEAD sample.");
+    let reply: source_credentials::HeadSampleReply<s3::Object> =
+        serde_json::from_str(&text).map_err(|_| invalid())?;
+    let mut requested = batch.iter();
+    if reply.head_version != source_credentials::HEAD_VERSION
+        || reply.instance != record.id
+        || &reply.reference != pin
+        || !reply
+            .objects
+            .iter()
+            .all(|object| requested.any(|key| *key == object.key))
+    {
+        return Err(invalid());
+    }
+    Ok(reply.objects)
+}
+
 /// Check the source protocol before a provider can issue a paid run approval.
 pub async fn owned_origin(env: &Env, record: &Instance, reference: &Pin) -> Result<String> {
     let checked = owned_read(env, record, reference, None).await?;
@@ -410,6 +519,11 @@ pub async fn owned_origin(env: &Env, record: &Instance, reference: &Pin) -> Resu
             "Apply the Data plan with owning-account runner support.",
         ));
     }
+    source_origin_url(env, record).await
+}
+
+/// The owning Data Worker's HTTPS origin. An exact-key plan probes it by HEAD, not LIST.
+pub(super) async fn source_origin_url(env: &Env, record: &Instance) -> Result<String> {
     let (url, _) = crate::data_store::reach(env, record).await?;
     if !pigeon_ingest::managed_destination::valid_origin(&url) {
         return Err(super::bad("The owning Data Worker's origin is invalid."));
@@ -457,6 +571,7 @@ pub async fn owned_runner(
         run: job.run.clone(),
         reference: reference.clone(),
         prefix: prefix.clone(),
+        keys: job.keys.clone(),
         issued_ms: now,
         expires_ms: deadline_ms,
     };

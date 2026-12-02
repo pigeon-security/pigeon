@@ -305,6 +305,32 @@ pub(crate) async fn ingest_sample(
     s3::parse_list_objects(&response.text().await?)
 }
 
+/// Read metadata for each supplied key in the approved Spaces binding, without LIST.
+pub async fn ingest_key_sample(
+    record: &Instance,
+    env: &Env,
+    keys: &[String],
+) -> Result<s3::Listing> {
+    let binding = required(record)?;
+    if let Some(code) = keys
+        .iter()
+        .find_map(|key| pigeon_ingest::source_credentials::scoped_key_refusal(&binding.prefix, key))
+    {
+        return Err(bad(&format!("a Spaces key cannot be read ({code})")));
+    }
+    let credential = open_keys(record, env, binding).await?;
+    let endpoint = s3::Endpoint {
+        base: format!("https://{}.digitaloceanspaces.com", binding.region),
+        region: binding.region.clone(),
+    };
+    let objects = s3::head_objects(&endpoint, &binding.bucket, keys, &credential).await?;
+    Ok(s3::Listing {
+        objects,
+        prefixes: Vec::new(),
+        next: None,
+    })
+}
+
 /// The card checks of a Spaces key (A3): its format, then the team's API token and
 /// DigitalOcean's answer for the key: its exact read grant on the bucket and a bounded listing
 /// of the approved prefix. Stores nothing.

@@ -2448,9 +2448,10 @@ fn ingest_engine_dedupes_resumes_and_opens_zips() {
         shard: None,
         only_over: None,
         only_keys: None,
+        keys: None,
         revalidate: false,
         transform_links: None,
-        reopen_kept_archives: false,
+        reopen_kept_archives: Default::default(),
     };
 
     // Verify passes the right bytes and fails on a short, long or changed stream.

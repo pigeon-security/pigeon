@@ -243,6 +243,24 @@ impl Source for ManagedSource {
         })
     }
 
+    fn head_object(&self, key: &str) -> Result<Option<Object>, Error> {
+        let body = self.read(&wire::Read::Head { key: key.into() })?;
+        let object: Option<s3::Object> = serde_json::from_slice(&body)
+            .map_err(|_| Error::Source("invalid Data Worker source HEAD response".into()))?;
+        match object {
+            Some(object) if object.key == key => Ok(Some(Object {
+                key: object.key,
+                size: object.size,
+                etag: Some(object.etag).filter(|value| !value.is_empty()),
+                modified: Some(object.last_modified).filter(|value| !value.is_empty()),
+            })),
+            Some(_) => Err(Error::Source(
+                "source HEAD returned a different object".into(),
+            )),
+            None => Ok(None),
+        }
+    }
+
     fn open(&self, key: &str) -> Result<Box<dyn Read + Send>, Error> {
         self.open_at(key, 0)
     }

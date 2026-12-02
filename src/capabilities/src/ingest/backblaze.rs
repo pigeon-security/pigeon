@@ -892,8 +892,9 @@ pub(crate) async fn plan(
         resume: continued.map(|(_, resume)| resume),
         skip_over: live.and_then(|allowed| allowed.skip_over),
         shard: kept_shard,
+        keys: None,
         transform_links: None,
-        reopen_kept_archives: false,
+        reopen_kept_archives: Default::default(),
     };
     Ingest::check_current(env, record).await?;
     let payload = payload(&job, &resolved.execution);
