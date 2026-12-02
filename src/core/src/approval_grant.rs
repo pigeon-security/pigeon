@@ -10,8 +10,12 @@
 /// - `usd_bound`: Droplet and volume cost if the run lasts until `max_minutes`.
 /// - `extras`: the plan uses something outside the delegable shape (a prefix listing, a
 ///   pick-up of only some keys or only large objects, a shard, revalidate, transform links,
-///   skipped large objects, non-default archive limits, fingerprints, a non-default size or
-///   local scratch, no named connection or no managed destination grant).
+///   fingerprints, archive depth or entry or ratio limits other than the defaults, a
+///   non-default size or local scratch, no named connection or no managed destination grant).
+/// - `archive_inflated_gib`, `archive_member_gib`: the per-tree and per-member inflation
+///   limits in GiB; None when the plan's default for its scratch.
+/// - `skip_over`: objects over this many bytes are skipped (no multipart publisher).
+/// - `scratch_gib`: the scratch volume's size in GiB; None for local scratch.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IngestFacts {
     pub adapter: String,
@@ -26,4 +30,8 @@ pub struct IngestFacts {
     pub max_minutes: Option<u16>,
     pub continuation: bool,
     pub extras: bool,
+    pub archive_inflated_gib: Option<u32>,
+    pub archive_member_gib: Option<u32>,
+    pub skip_over: Option<u64>,
+    pub scratch_gib: Option<u32>,
 }

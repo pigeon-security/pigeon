@@ -632,16 +632,19 @@ fn bound(record: &Instance, plan: &Planned) -> bool {
 ///
 /// `usd_bound` is what the plan's estimate calls `compute_and_volume_at_deadline_usd`: the
 /// Droplet's hourly rate for `max_minutes`, and the volume's for as long when scratch is a
-/// volume. `extras` is set when the plan reaches outside the delegable shape:
+/// volume. `archive_inflated_gib` and `archive_member_gib` are the job's `max_total_bytes` and
+/// `max_member_bytes` in GiB, None when they are what `plan` makes by default for the scratch;
+/// `skip_over` is the job's; `scratch_gib` is the volume's size, None for local scratch.
+/// `extras` is set when the plan reaches outside the delegable shape:
 /// - no exact key list (a prefix listing);
 /// - `only_over` or `only_keys` (a pick-up of only large objects or of failed keys);
 /// - `shard` (one shard of a sharded run);
 /// - `revalidate` (rereads unchanged objects);
 /// - `transform_links` (named or kept from a continued run);
-/// - `skip_over` (large objects skipped as `too_large`: no multipart publisher);
 /// - `fingerprints`;
-/// - archive limits other than those a plan makes by default for its scratch (an
-///   `archive_depth`, `archive_inflated_gib` or `archive_member_gib` override);
+/// - archive limits other than the defaults, apart from the inflation limits, which are
+///   reported (an `archive_depth` override, or other entry or ratio limits), or an inflation
+///   limit that is not a whole number of GiB;
 /// - a Droplet size other than the default, or scratch on the Droplet's own disk;
 /// - no named connection, or no managed destination grant bounding the writes.
 pub fn delegation_facts(payload: &Value) -> std::result::Result<IngestFacts, String> {
@@ -682,15 +685,34 @@ pub fn delegation_facts(payload: &Value) -> std::result::Result<IngestFacts, Str
         keys.dedup();
         keys
     });
+    let gib = |bytes: u64, default: u64| -> (Option<u32>, bool) {
+        if bytes == default {
+            (None, true)
+        } else {
+            // Not a whole number of GiB, or past u32: outside what a plan makes.
+            let given = u32::try_from(bytes >> 30).ok();
+            (given, given.is_some() && bytes.is_multiple_of(1 << 30))
+        }
+    };
+    let (archive_inflated_gib, inflated_whole) =
+        gib(job.limits.max_total_bytes, default_limits.max_total_bytes);
+    let (archive_member_gib, member_whole) =
+        gib(job.limits.max_member_bytes, default_limits.max_member_bytes);
+    let other_limits = Limits {
+        max_total_bytes: default_limits.max_total_bytes,
+        max_member_bytes: default_limits.max_member_bytes,
+        ..job.limits.clone()
+    };
     let extras = keys.is_none()
         || job.only_over.is_some()
         || job.only_keys.is_some()
         || job.shard.is_some()
         || job.revalidate
         || job.transform_links.is_some()
-        || job.skip_over.is_some()
         || job.fingerprints
-        || job.limits != default_limits
+        || other_limits != default_limits
+        || !inflated_whole
+        || !member_whole
         || planned.size.is_some()
         || !planned.scratch.is_volume()
         || planned.connection.is_none()
@@ -717,6 +739,13 @@ pub fn delegation_facts(payload: &Value) -> std::result::Result<IngestFacts, Str
         max_minutes: Some(planned.max_minutes),
         continuation: job.resume.is_some(),
         extras,
+        archive_inflated_gib,
+        archive_member_gib,
+        skip_over: job.skip_over,
+        scratch_gib: planned
+            .scratch
+            .is_volume()
+            .then_some(u32::from(planned.volume_gib)),
     })
 }
 
