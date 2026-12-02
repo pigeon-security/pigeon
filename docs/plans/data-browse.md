@@ -90,10 +90,17 @@ of the whole instance catalog.
 2. Review the instance's Data plan for the new Worker artifact and
    `0013_compact_browse_history` on the **catalog**, not the split primary DB.
    Owner approval and `instance_apply` are required. The migration retires
-   0009, drains only its two derived tables in bounded batches, then drops
-   them and their indexes before creating the replacement. If the batch
-   budget is reached, plan and approve again to continue. No payloads,
-   manifests, tree rows, or archive deletion records are removed.
+   0009 (its `migrations` row goes first, so no 0009 reader or writer is
+   left), drops the two JSON-expression indexes on `browse_run_entries`
+   (otherwise every deleted row also evaluates `json_extract` and updates
+   both), drains only its two derived tables in bounded batches of 5,000
+   rows with a 750 ms pause after each, then drops them before creating the
+   replacement. Every statement of the drain and of 0013 is safe to repeat:
+   when D1 answers 7429 ("overloaded … within a 10 second window", or a
+   reset) it waits 2 s, 4 s, … 30 s and tries again, six times, instead of
+   failing the apply. If the batch budget (400 batches) is reached, plan
+   and approve again to continue. No payloads, manifests, tree rows, or
+   archive deletion records are removed.
 3. Check the installed Worker and catalog size before approving a fresh
    `data_browse_backfill` plan. The old checkpoint and part markers do not
    count as coverage of the new projection. Follow coverage as it advances;

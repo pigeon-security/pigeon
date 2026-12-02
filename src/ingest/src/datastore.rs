@@ -393,6 +393,107 @@ pub fn d1_busy(error: &str) -> bool {
     error.contains("\"code\":7429") || error.contains(": 429:")
 }
 
+/// The most delete batches one catalog cleanup apply runs before it asks for another plan, so an
+/// apply stays well inside a request's time: 400 × [`LEGACY_CLEAR_BATCH`] rows.
+pub const LEGACY_CLEAR_BATCHES: usize = 400;
+
+/// The pause after each cleanup delete, so a run of deletes stays under D1's per-database
+/// resource window (7429 "overloaded … within a 10 second window").
+pub const LEGACY_CLEAR_PAUSE_MS: u64 = 750;
+
+/// How many times one cleanup statement waits and tries again after D1 answers that it is
+/// overloaded or reset (7429), with a growing pause (2 s, 4 s, … 30 s at most).
+pub const LEGACY_CLEAR_RETRIES: u32 = 6;
+
+/// The JSON-expression indexes 0009 built on `browse_run_entries`. They are derived, 0013 drops
+/// them with the table, and nothing reads them once 0009's migration row is gone, so the drain
+/// drops them before its first delete: otherwise every deleted row also evaluates `json_extract`
+/// and updates both.
+pub const LEGACY_HISTORY_INDEXES: &[&str] = &["browse_file_run_hash", "browse_file_run_sighting"];
+
+/// A D1 database as the paced cleanup sees it: one query, and a pause. The apply answers the
+/// account's D1 and the Workers runtime's timer; the smoke suite a recorded database.
+pub trait PacedD1 {
+    /// Runs `s` and answers its rows, or the error's text.
+    fn query(&self, s: &Statement)
+    -> impl std::future::Future<Output = Result<Vec<Value>, String>>;
+    /// Waits `ms` milliseconds.
+    fn pause(&self, ms: u64) -> impl std::future::Future<Output = ()>;
+}
+
+/// One cleanup statement, paced: it waits and tries again while D1 says the database is
+/// overloaded or was reset ([`d1_busy`], up to [`LEGACY_CLEAR_RETRIES`] times), and pauses
+/// `after_ms` after succeeding. Any other error is answered at once. Only for statements that are
+/// safe to repeat: probes, bounded deletes, `IF [NOT] EXISTS` schema changes.
+pub async fn d1_paced<D: PacedD1>(
+    db: &D,
+    s: &Statement,
+    after_ms: u64,
+) -> Result<Vec<Value>, String> {
+    let mut tries = 0;
+    loop {
+        match db.query(s).await {
+            Ok(rows) => {
+                if after_ms > 0 {
+                    db.pause(after_ms).await;
+                }
+                return Ok(rows);
+            }
+            Err(error) if tries < LEGACY_CLEAR_RETRIES && d1_busy(&error) => {
+                tries += 1;
+                db.pause((1_000u64 << tries).min(30_000)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Retires 0009's replayable history before 0013 runs: deletes its migration row (so a 0009
+/// writer's `ready` stops), drops [`LEGACY_HISTORY_INDEXES`], then empties `browse_run_entries`
+/// and `browse_run_parts` in paced batches of [`LEGACY_CLEAR_BATCH`], at most `budget` of them.
+/// Every statement goes through [`d1_paced`] and is safe to repeat, so a drain that stops (the
+/// budget, an error) resumes where it was on the next plan. 0013's own statements drop the empty
+/// tables. The compact tables have other names: even two applies cannot erase rebuilt history.
+pub async fn drain_legacy_history<D: PacedD1>(db: &D, budget: usize) -> Result<(), String> {
+    let plain = |sql: String| Statement {
+        sql,
+        params: Vec::new(),
+    };
+    d1_paced(
+        db,
+        &Statement {
+            sql: "DELETE FROM migrations WHERE id=?".into(),
+            params: vec![json!(crate::browse_run::LEGACY_MIGRATION)],
+        },
+        0,
+    )
+    .await?;
+    let mut batches = 0;
+    for table in ["browse_run_entries", "browse_run_parts"] {
+        // Both 0009 tables have rowids.
+        let clear = legacy_clear(table, &[]).ok_or("unexpected legacy history table")?;
+        if d1_paced(db, &clear.exists, 0).await?.is_empty() {
+            continue;
+        }
+        if table == "browse_run_entries" {
+            for index in LEGACY_HISTORY_INDEXES {
+                d1_paced(db, &plain(format!("DROP INDEX IF EXISTS {index}")), 0).await?;
+            }
+        }
+        while !d1_paced(db, &clear.any, 0).await?.is_empty() {
+            if batches >= budget {
+                return Err(format!(
+                    "cleared {batches} batches of old history; plan the migration again to \
+                     continue"
+                ));
+            }
+            d1_paced(db, &clear.delete, LEGACY_CLEAR_PAUSE_MS).await?;
+            batches += 1;
+        }
+    }
+    Ok(())
+}
+
 /// The query for a table's primary key columns, in key order (`name` per row).
 pub fn primary_key_query(table: &str) -> Statement {
     Statement {

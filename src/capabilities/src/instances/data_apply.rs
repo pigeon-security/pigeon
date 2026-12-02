@@ -135,75 +135,45 @@ pub async fn zone_id(token: &str, account_id: &str, domain: &str) -> Result<Opti
         .map(str::to_string))
 }
 
-/// Runs one D1 query and answers its rows.
-/// The most delete batches one catalog cleanup apply runs before it asks for another plan, so an
-/// apply stays well inside a request's time: 400 × [`datastore::LEGACY_CLEAR_BATCH`] rows.
-const LEGACY_CLEAR_BATCHES: usize = 400;
+/// The account's D1 database `db`, for [`datastore::d1_paced`]: its pauses are the runtime's timer.
+struct AccountD1<'a> {
+    token: &'a str,
+    account_id: &'a str,
+    db: &'a str,
+}
 
-/// The pause after each cleanup delete, so a run of deletes stays under D1's per-database
-/// resource window (7429 "overloaded … within a 10 second window").
-const LEGACY_CLEAR_PAUSE_MS: u64 = 750;
+impl datastore::PacedD1 for AccountD1<'_> {
+    async fn query(&self, s: &Statement) -> std::result::Result<Vec<Value>, String> {
+        d1(self.token, self.account_id, self.db, s)
+            .await
+            .map_err(|error| error.to_string())
+    }
 
-/// How many times one cleanup delete waits and tries again after D1 answers that it is
-/// overloaded or reset (7429), with a growing pause (2 s, 4 s, … 30 s at most).
-const LEGACY_CLEAR_RETRIES: u32 = 6;
-
-/// One cleanup delete, paced: it pauses after succeeding, and waits and tries again while D1
-/// says the database is overloaded or was reset. The delete is safe to repeat.
-async fn legacy_delete(token: &str, account_id: &str, db: &str, s: &Statement) -> Result<()> {
-    let pause = |ms: u64| worker::Delay::from(std::time::Duration::from_millis(ms));
-    let mut tries = 0;
-    loop {
-        match d1(token, account_id, db, s).await {
-            Ok(_) => {
-                pause(LEGACY_CLEAR_PAUSE_MS).await;
-                return Ok(());
-            }
-            Err(error)
-                if tries < LEGACY_CLEAR_RETRIES && datastore::d1_busy(&error.to_string()) =>
-            {
-                tries += 1;
-                pause((1_000u64 << tries).min(30_000)).await;
-            }
-            Err(error) => return Err(error),
-        }
+    fn pause(&self, ms: u64) -> impl Future<Output = ()> {
+        worker::Delay::from(std::time::Duration::from_millis(ms))
     }
 }
 
-/// Retire only 0009's replayable history. A stopped apply resumes on the next plan.
-/// The compact tables have different names: even two applies cannot erase rebuilt history.
-async fn drain_legacy_history(t: &str, acc: &str, db: &str) -> Result<()> {
-    d1(
-        t,
-        acc,
+/// One cleanup statement through [`datastore::d1_paced`]: it waits and tries again while D1 says
+/// the database is overloaded or reset (7429), and pauses `after_ms` after succeeding.
+async fn d1_paced(
+    token: &str,
+    account_id: &str,
+    db: &str,
+    s: &Statement,
+    after_ms: u64,
+) -> Result<Vec<Value>> {
+    let account = AccountD1 {
+        token,
+        account_id,
         db,
-        &Statement {
-            sql: "DELETE FROM migrations WHERE id=?".into(),
-            params: vec![json!(pigeon_ingest::browse_run::LEGACY_MIGRATION)],
-        },
-    )
-    .await?;
-    let mut batches = 0;
-    for table in ["browse_run_entries", "browse_run_parts"] {
-        // Both 0009 tables have rowids. Their DROP statements follow in 0013.
-        let clear = datastore::legacy_clear(table, &[])
-            .ok_or_else(|| bad("unexpected legacy history table"))?;
-        if d1(t, acc, db, &clear.exists).await?.is_empty() {
-            continue;
-        }
-        while !d1(t, acc, db, &clear.any).await?.is_empty() {
-            if batches >= LEGACY_CLEAR_BATCHES {
-                return Err(bad(
-                    "cleared a batch budget of old history; plan the migration again to continue",
-                ));
-            }
-            legacy_delete(t, acc, db, &clear.delete).await?;
-            batches += 1;
-        }
-    }
-    Ok(())
+    };
+    datastore::d1_paced(&account, s, after_ms)
+        .await
+        .map_err(bad)
 }
 
+/// Runs one D1 query and answers its rows.
 async fn d1(token: &str, account_id: &str, db: &str, s: &Statement) -> Result<Vec<Value>> {
     let out = call(
         token,
@@ -998,14 +968,29 @@ pub async fn run(
                     .into_iter()
                     .filter(|m| migrations.iter().any(|id| id == m.id))
                 {
-                    if m.id == pigeon_ingest::browse_run::MIGRATION {
-                        drain_legacy_history(t, acc, &db).await?;
+                    // 0013 runs on a multi-GB catalog right after its drain has used D1's
+                    // resource window: its statements (all safe to repeat) wait out a 7429.
+                    let compact = m.id == pigeon_ingest::browse_run::MIGRATION;
+                    if compact {
+                        let catalog = AccountD1 {
+                            token: t,
+                            account_id: acc,
+                            db: &db,
+                        };
+                        datastore::drain_legacy_history(&catalog, datastore::LEGACY_CLEAR_BATCHES)
+                            .await
+                            .map_err(bad)?;
                     }
                     for (position, s) in datastore::migration_statements(m, &at)
                         .into_iter()
                         .enumerate()
                     {
-                        d1(t, acc, &db, &s).await.map_err(|error| {
+                        let ran = if compact {
+                            d1_paced(t, acc, &db, &s, 0).await
+                        } else {
+                            d1(t, acc, &db, &s).await
+                        };
+                        ran.map_err(|error| {
                             bad(format!(
                                 "migration {} statement {}: {error}",
                                 m.id,
@@ -1054,35 +1039,40 @@ pub async fn run(
                              plan the cleanup again to continue"
                         ))
                     };
-                    let pk: Vec<String> = d1(t, acc, db, &datastore::primary_key_query(table))
-                        .await
-                        .map_err(failed)?
-                        .iter()
-                        .filter_map(|row| row["name"].as_str().map(str::to_string))
-                        .collect();
+                    let pk: Vec<String> =
+                        d1_paced(t, acc, db, &datastore::primary_key_query(table), 0)
+                            .await
+                            .map_err(failed)?
+                            .iter()
+                            .filter_map(|row| row["name"].as_str().map(str::to_string))
+                            .collect();
                     let clear = datastore::legacy_clear(table, &pk).ok_or_else(|| {
                         bad("the approved catalog cleanup names an unexpected table or key")
                     })?;
-                    if d1(t, acc, db, &clear.exists)
+                    if d1_paced(t, acc, db, &clear.exists, 0)
                         .await
                         .map_err(failed)?
                         .is_empty()
                     {
                         continue;
                     }
-                    while !d1(t, acc, db, &clear.any).await.map_err(failed)?.is_empty() {
-                        if batches >= LEGACY_CLEAR_BATCHES {
+                    while !d1_paced(t, acc, db, &clear.any, 0)
+                        .await
+                        .map_err(failed)?
+                        .is_empty()
+                    {
+                        if batches >= datastore::LEGACY_CLEAR_BATCHES {
                             return Err(bad(format!(
                                 "cleared {batches} batches of derived rows; plan the cleanup again \
                                  to continue with {table}"
                             )));
                         }
-                        legacy_delete(t, acc, db, &clear.delete)
+                        d1_paced(t, acc, db, &clear.delete, datastore::LEGACY_CLEAR_PAUSE_MS)
                             .await
                             .map_err(failed)?;
                         batches += 1;
                     }
-                    d1(t, acc, db, &clear.drop).await.map_err(failed)?;
+                    d1_paced(t, acc, db, &clear.drop, 0).await.map_err(failed)?;
                 }
                 format!(
                     "dropped {} derived tables, rebuildable from retained manifests",

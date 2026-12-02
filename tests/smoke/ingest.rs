@@ -7876,6 +7876,224 @@ fn legacy_catalog_cleanup_retries_only_a_busy_d1() {
     ));
 }
 
+/// A recorded catalog D1 for the paced 0009 drain: an in-memory SQLite that answers 7429 to the
+/// statements in `busy` once each (before running them), and records every statement it ran and
+/// every pause it was asked for.
+struct BusyD1 {
+    db: rusqlite::Connection,
+    busy: std::cell::RefCell<Vec<String>>,
+    ran: std::cell::RefCell<Vec<String>>,
+    pauses: std::cell::RefCell<Vec<u64>>,
+}
+
+impl pigeon_ingest::datastore::PacedD1 for BusyD1 {
+    fn query(
+        &self,
+        s: &pigeon_ingest::index::Statement,
+    ) -> impl std::future::Future<Output = Result<Vec<serde_json::Value>, String>> {
+        let mut busy = self.busy.borrow_mut();
+        let answer = if let Some(at) = busy.iter().position(|b| s.sql.starts_with(b.as_str())) {
+            busy.remove(at);
+            Err(r#"/accounts/a/d1/database/d/query: 429: [{"code":7429,"message":"D1 DB is overloaded. Too many resources consumed within a 10 second window."}]"#.to_string())
+        } else if s.sql.starts_with("SELECT") {
+            self.ran.borrow_mut().push(s.sql.clone());
+            Ok(sql_rows(&self.db, s))
+        } else {
+            self.ran.borrow_mut().push(s.sql.clone());
+            sql_run(&self.db, s);
+            Ok(Vec::new())
+        };
+        std::future::ready(answer)
+    }
+
+    fn pause(&self, ms: u64) -> impl std::future::Future<Output = ()> {
+        self.pauses.borrow_mut().push(ms);
+        std::future::ready(())
+    }
+}
+
+/// 0013's drain on a catalog D1 that runs out of its 10-second window: a 7429 on a probe, on the
+/// index drop and on a delete each waits and tries again instead of failing the apply; the
+/// JSON-expression indexes go before the first delete and after 0009's migration row; a budget
+/// stop resumes on the next apply; the whole drain, and 0013 after it, repeat as no-ops; a
+/// statement error is never retried, and a database that stays busy fails after its retries.
+#[test]
+fn legacy_history_drain_waits_out_a_busy_d1() {
+    use crate::core::token_block_on as run;
+    use pigeon_ingest::browse_run as history;
+    use pigeon_ingest::datastore::{
+        self, LEGACY_CLEAR_BATCH, LEGACY_CLEAR_PAUSE_MS, LEGACY_CLEAR_RETRIES,
+        LEGACY_HISTORY_INDEXES, drain_legacy_history,
+    };
+    let d1 = BusyD1 {
+        db: rusqlite::Connection::open_in_memory().unwrap(),
+        busy: Default::default(),
+        ran: Default::default(),
+        pauses: Default::default(),
+    };
+    let db = &d1.db;
+    db.execute(datastore::MIGRATIONS_TABLE, []).unwrap();
+    let legacy = datastore::Migration {
+        id: history::LEGACY_MIGRATION,
+        sql: history::LEGACY_SCHEMA,
+    };
+    for statement in datastore::migration_statements(&legacy, "then") {
+        sql_run(db, &statement);
+    }
+    let rows = LEGACY_CLEAR_BATCH + 3;
+    let tx = db.unchecked_transaction().unwrap();
+    for n in 0..rows {
+        tx.execute(
+            "INSERT INTO browse_run_entries (run, part, line, verdict, reason, entry)
+             VALUES ('old', 0, ?1, 'stored', 'new', ?2)",
+            rusqlite::params![
+                n as i64,
+                serde_json::json!({"sha256": format!("h{n}"), "sighting": format!("s{n}"), "dry_run": 0})
+                    .to_string()
+            ],
+        )
+        .unwrap();
+    }
+    tx.execute("INSERT INTO browse_run_parts VALUES ('old', 0, 1, 0)", [])
+        .unwrap();
+    tx.commit().unwrap();
+    let indexes = "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN \
+                   ('browse_file_run_hash','browse_file_run_sighting')";
+    assert_eq!(sql_count(db, indexes), 2);
+
+    // D1 is busy for a probe, an index drop and a delete, once each.
+    *d1.busy.borrow_mut() = vec![
+        "SELECT 1 FROM browse_run_entries LIMIT 1".into(),
+        "DROP INDEX IF EXISTS browse_file_run_sighting".into(),
+        "DELETE FROM browse_run_entries".into(),
+    ];
+    // A budget of one batch stops part way, asking for another plan.
+    let stopped = run(drain_legacy_history(&d1, 1)).unwrap_err();
+    assert!(stopped.contains("plan the migration again"), "{stopped}");
+    assert_eq!(sql_count(db, "SELECT COUNT(*) FROM browse_run_entries"), 3);
+    let ran = d1.ran.borrow().clone();
+    assert_eq!(ran[0], "DELETE FROM migrations WHERE id=?");
+    let first_delete = ran
+        .iter()
+        .position(|s| s.starts_with("DELETE FROM browse_run_entries"))
+        .unwrap();
+    for index in LEGACY_HISTORY_INDEXES {
+        let dropped = ran
+            .iter()
+            .position(|s| s == &format!("DROP INDEX IF EXISTS {index}"))
+            .unwrap();
+        assert!(0 < dropped && dropped < first_delete, "{ran:?}");
+    }
+    assert_eq!(sql_count(db, indexes), 0);
+    assert_eq!(
+        sql_count(
+            db,
+            "SELECT COUNT(*) FROM migrations WHERE id='0009_data_browse_history'"
+        ),
+        0
+    );
+    assert!(d1.busy.borrow().is_empty(), "every busy answer was retried");
+    // Three 7429s, each waited out with the first back-off; the one delete paced after.
+    let pauses = d1.pauses.borrow().clone();
+    assert_eq!(
+        pauses.iter().filter(|&&p| p == 2_000).count(),
+        3,
+        "{pauses:?}"
+    );
+    assert_eq!(
+        pauses
+            .iter()
+            .filter(|&&p| p == LEGACY_CLEAR_PAUSE_MS)
+            .count(),
+        1
+    );
+
+    // The next apply finishes the drain, busy or not, then 0013 runs.
+    d1.busy
+        .borrow_mut()
+        .push("SELECT 1 FROM browse_run_parts LIMIT 1".into());
+    run(drain_legacy_history(&d1, datastore::LEGACY_CLEAR_BATCHES)).unwrap();
+    assert_eq!(sql_count(db, "SELECT COUNT(*) FROM browse_run_entries"), 0);
+    assert_eq!(sql_count(db, "SELECT COUNT(*) FROM browse_run_parts"), 0);
+    // A repeat deletes nothing.
+    d1.ran.borrow_mut().clear();
+    run(drain_legacy_history(&d1, 0)).unwrap();
+    assert!(
+        !d1.ran
+            .borrow()
+            .iter()
+            .any(|s| s.starts_with("DELETE FROM browse_run")),
+        "{:?}",
+        d1.ran.borrow()
+    );
+    let compact = datastore::CATALOG_MIGRATIONS
+        .iter()
+        .find(|m| m.id == history::MIGRATION)
+        .unwrap();
+    for statement in datastore::migration_statements(compact, "now") {
+        run(datastore::d1_paced(&d1, &statement, 0)).unwrap();
+    }
+    assert_eq!(
+        sql_count(
+            db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN \
+             ('browse_run_entries','browse_run_parts','browse_file_run_hash','browse_file_run_sighting')"
+        ),
+        0
+    );
+    // After 0013 the drain finds no old tables and runs no index drop or delete.
+    d1.ran.borrow_mut().clear();
+    run(drain_legacy_history(&d1, 0)).unwrap();
+    assert!(
+        d1.ran
+            .borrow()
+            .iter()
+            .all(|s| s.starts_with("SELECT") || s.starts_with("DELETE FROM migrations")),
+        "{:?}",
+        d1.ran.borrow()
+    );
+
+    // A statement error is answered at once, without a retry or a pause.
+    d1.pauses.borrow_mut().clear();
+    let broken = pigeon_ingest::index::Statement {
+        sql: "SELECT 1 FROM no_such_table_here".into(),
+        params: Vec::new(),
+    };
+    struct Refusing<'a>(&'a BusyD1, std::cell::Cell<u32>);
+    impl pigeon_ingest::datastore::PacedD1 for Refusing<'_> {
+        fn query(
+            &self,
+            s: &pigeon_ingest::index::Statement,
+        ) -> impl std::future::Future<Output = Result<Vec<serde_json::Value>, String>> {
+            self.1.set(self.1.get() + 1);
+            std::future::ready(if s.sql.contains("no_such_table") {
+                Err(r#"query: 400: [{"code":7500,"message":"no such table"}]"#.to_string())
+            } else {
+                Err(r#"query: 429: [{"code":7429,"message":"D1 DB is overloaded."}]"#.to_string())
+            })
+        }
+        fn pause(&self, ms: u64) -> impl std::future::Future<Output = ()> {
+            self.0.pause(ms)
+        }
+    }
+    let refusing = Refusing(&d1, Default::default());
+    assert!(run(datastore::d1_paced(&refusing, &broken, 0)).is_err());
+    assert_eq!(refusing.1.get(), 1);
+    assert!(d1.pauses.borrow().is_empty());
+    // A database that stays busy fails after its retries, its waits capped at 30 s.
+    let probe = pigeon_ingest::index::Statement {
+        sql: "SELECT 1".into(),
+        params: Vec::new(),
+    };
+    let error = run(datastore::d1_paced(&refusing, &probe, 0)).unwrap_err();
+    assert!(datastore::d1_busy(&error));
+    assert_eq!(refusing.1.get(), 1 + 1 + LEGACY_CLEAR_RETRIES);
+    assert_eq!(
+        *d1.pauses.borrow(),
+        [2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+    );
+}
+
 /// A refused key check names the provider's HTTP status and S3 error code (and a redirect's
 /// region), never the message text, the key or a listing.
 #[test]
