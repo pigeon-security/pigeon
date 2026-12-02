@@ -18,6 +18,9 @@ use worker::{Error, Result};
 
 use crate::Context;
 use crate::membership::{Access, Role};
+use crate::row_text::{
+    approval_failure, clip_line, detail_line, first_line, line, provider_failure,
+};
 
 /// The list's tool name.
 pub const LIST: &str = "timeline_list";
@@ -120,6 +123,9 @@ pub struct Row {
     /// discard) in place of the generic approve and deny.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card: Option<crate::cards::View>,
+    /// A fixed Activity key for failed approval execution.
+    #[serde(skip)]
+    approval_failure: Option<&'static str>,
     /// The source's own id, such as a run's or a landing's.
     #[serde(skip)]
     pub source: String,
@@ -167,6 +173,7 @@ impl Row {
             actions: Vec::new(),
             links: BTreeMap::new(),
             card: None,
+            approval_failure: None,
             source: source.to_string(),
             live: false,
         }
@@ -181,6 +188,11 @@ impl Row {
 
     /// Sets `at_ms` to the newest time in the thread, and orders the children oldest first.
     fn settle(&mut self) {
+        self.subtitle = self
+            .subtitle
+            .as_deref()
+            .and_then(line)
+            .and_then(|s| clip_line(s, 160));
         self.children
             .sort_by(|a, b| (a.started_ms, &a.id).cmp(&(b.started_ms, &b.id)));
         let mut at = self.started_ms.max(self.ended_ms.unwrap_or(i64::MIN));
@@ -232,12 +244,6 @@ fn text(v: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-fn first_line(v: &Value, n: usize) -> Option<String> {
-    let s = v.as_str()?;
-    let line = s.lines().map(str::trim).find(|l| !l.is_empty())?;
-    Some(line.chars().take(n).collect())
 }
 
 fn short(sha: &str) -> String {
@@ -392,7 +398,7 @@ fn ingest_row(instance: &str, job: &Value) -> Row {
         None => format!("{provider} {machine}"),
     };
     row.fact("Compute", compute.trim());
-    if let Some(o) = text(&job["outcome"]) {
+    if let Some(o) = detail_line(&job["outcome"], 160) {
         row.fact("Outcome", o);
     }
     if let Some(rev) = job["revision"].as_str() {
@@ -512,7 +518,8 @@ fn landing_row(home: &str, l: &Value, jobs: &[&Value]) -> Row {
         .as_i64()
         .or_else(|| st.filter(|s| s.terminal()).map(|_| updated));
     row.at_ms = updated.max(started);
-    row.subtitle = first_line(&l["detail"], 160);
+    // land_list already redacted and clipped this detail before returning its compact row.
+    row.subtitle = text(&l["detail"]);
     row.by = text(&l["by"]);
     if let Some(commit) = l["commit"].as_str() {
         row.fact("Commit", short(commit));
@@ -554,7 +561,7 @@ fn ci_row(home: &str, j: &Value) -> Row {
     if let Some(n) = j["attempt"].as_i64().filter(|n| *n > 1) {
         row.fact("Attempt", n.to_string());
     }
-    if let Some(d) = first_line(&j["detail"], 160) {
+    if let Some(d) = detail_line(&j["detail"], 160) {
         row.fact("Detail", d);
     }
     if let Some(c) = j["commit"].as_str() {
@@ -641,7 +648,7 @@ fn agent_row(home: &str, r: &Value) -> Row {
     );
     row.ended_ms = r["ended_at"].as_i64();
     row.live = row.ended_ms.is_none();
-    row.subtitle = first_line(&r["step"], 120);
+    row.subtitle = detail_line(&r["step"], 120);
     let spent = &r["spent"];
     row.usd = dollars(&spent["total_cost"]).or_else(|| spent["cost_usd"].as_f64());
     if let Some(role) = text(&r["role"]) {
@@ -756,7 +763,17 @@ pub fn card_rows(views: &[crate::cards::View]) -> Vec<Row> {
             row.live = true;
             row.fact("Expires", v.expires_ms.to_string());
             row.links.insert("card", v.id.clone());
-            row.card = Some(v.clone());
+            let mut card = v.clone();
+            for key in ["error", "summary"] {
+                if let Some(reason) = card.outcome[key]
+                    .as_str()
+                    .and_then(line)
+                    .and_then(provider_failure)
+                {
+                    card.outcome[key] = json!(format!("Provider request failed ({reason})."));
+                }
+            }
+            row.card = Some(card);
             row.settle();
             row
         })
@@ -764,15 +781,15 @@ pub fn card_rows(views: &[crate::cards::View]) -> Vec<Row> {
 }
 
 /// The `recent` items of an `approvals_list` answer (what ran on approval in the last day) in
-/// the shape of `approvals::decided_for`, for while that is not there: each `used`, no run.
+/// the shape of `approvals::decided_for`, for while that is not there. Older items omit state.
 pub fn decided_from_recent(listing: &Value) -> Vec<Value> {
     list(listing, "recent")
         .iter()
         .map(|r| {
             json!({
                 "id": r["id"], "kind": r["kind"], "subject": r["subject"],
-                "instance": r["instance"], "state": "used", "tool": r["tool"],
-                "status": r["status"], "summary": r["summary"], "error": r["error"],
+                "instance": r["instance"], "state": r["state"].as_str().unwrap_or("used"), "tool": r["tool"],
+                "title": r["title"], "status": r["status"], "summary": r["summary"], "error": r["error"],
                 "decided_ms": r["decided_ms"].as_i64().or_else(|| r["started_ms"].as_i64()),
                 "run": r["run"], "next": r["next"],
             })
@@ -787,11 +804,23 @@ pub fn decided_rows(decided: &[Value], home: &str) -> Vec<(Option<String>, Row)>
         .iter()
         .filter_map(|d| {
             let id = d["id"].as_str()?;
-            let state = d["state"].as_str().unwrap_or("used");
-            let what = text(&d["tool"])
-                .or_else(|| text(&d["subject"]))
-                .unwrap_or_else(|| "a request".into());
-            let verb = match state {
+            let decision = d["state"].as_str().unwrap_or("used");
+            let outcome = text(&d["status"]);
+            // Subjects may be run IDs. Keep identifiers in links and attachment keys, not copy.
+            let subject = d["subject"].as_str().filter(|_| d["kind"] == "ingest_run");
+            let ids = [Some(id), d["run"].as_str(), subject];
+            let safe = |s: &str| {
+                !ids.iter()
+                    .flatten()
+                    .any(|id| !id.is_empty() && s.contains(id))
+            };
+            let display = |key, limit| {
+                let v: &Value = &d[key];
+                v.as_str().and_then(line).filter(|s| safe(s))?;
+                detail_line(v, limit)
+            };
+            let title = display("title", 120);
+            let verb = match decision {
                 "approved" | "used" => "Approved",
                 "denied" => "Denied",
                 "expired" => "Expired",
@@ -803,20 +832,24 @@ pub fn decided_rows(decided: &[Value], home: &str) -> Vec<(Option<String>, Row)>
                 "approval",
                 id,
                 d["instance"].as_str().unwrap_or(home),
-                format!("{verb} {what}"),
-                state,
+                title.clone().unwrap_or_else(|| format!("{verb} request")),
+                decision,
                 at,
             );
             row.ended_ms = Some(at);
-            row.subtitle = text(&d["summary"]).map(|s| s.chars().take(160).collect());
-            if let Some(t) = text(&d["tool"]) {
+            row.subtitle = if outcome.as_deref() == Some("failed") {
+                let (subtitle, key) = approval_failure(&d["error"]);
+                row.approval_failure = Some(key);
+                Some(subtitle)
+            } else {
+                display("summary", 160).filter(|s| title.as_ref() != Some(s))
+            };
+            if let Some(t) = text(&d["tool"]).filter(|s| safe(s)) {
                 row.fact("Tool", t);
             }
-            if let Some(s) = text(&d["status"]) {
-                row.fact("Outcome", s);
-            }
-            if let Some(e) = first_line(&d["error"], 160) {
-                row.fact("Error", e);
+            if let Some(status) = outcome {
+                row.tone = tone(&status);
+                row.fact("Outcome", status);
             }
             row.links.insert("approval", id.to_string());
             row.settle();
@@ -1226,12 +1259,100 @@ pub fn days_between(from_ms: i64, to_ms: i64) -> Vec<String> {
     out
 }
 
-/// Per group: its count, and the spans (threads that last) and events (moments) the activity
-/// chart draws, from the top-level rows.
-pub fn summary_groups(rows: &[Row]) -> Value {
+const BREAKDOWN_LIMIT: usize = 8;
+
+#[derive(Default)]
+struct Breakdown<'a> {
+    by_outcome: BTreeMap<&'a str, usize>,
+    by_space: BTreeMap<&'a str, usize>,
+    by_tool: BTreeMap<&'a str, usize>,
+    failure_reasons: BTreeMap<&'a str, usize>,
+}
+
+fn ranked(counts: BTreeMap<&str, usize>) -> Value {
+    let mut entries: Vec<_> = counts.into_iter().collect();
+    entries.sort_unstable_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+    json!(
+        entries
+            .into_iter()
+            .take(BREAKDOWN_LIMIT)
+            .map(|(key, count)| { json!({ "key": key, "count": count }) })
+            .collect::<Vec<_>>()
+    )
+}
+
+fn fact_value<'a>(row: &'a Row, name: &str) -> Option<&'a str> {
+    row.facts
+        .iter()
+        .find(|(label, value)| label == name && !value.is_empty())
+        .map(|(_, value)| value.as_str())
+}
+
+// Only decided approvals put a structured execution status in the Outcome fact.
+// Ingest uses that fact for formatted detail, not a state.
+fn summary_outcome(row: &Row) -> &str {
+    if row.kind == "approval"
+        && let Some(status @ ("running" | "done" | "failed")) = fact_value(row, "Outcome")
+    {
+        return status;
+    }
+    &row.state
+}
+
+/// Only structured status codes can name a reason for rows other than failed approvals.
+fn failure_reason(outcome: &str) -> Option<&'static str> {
+    match outcome {
+        "failed" | "error" | "gone" | "broken" => Some("failed"),
+        "timed_out" => Some("timed_out"),
+        "over_budget" | "stopped_at_cap" => Some("limit_reached"),
+        "test_failed" => Some("tests_failed"),
+        "deploy_failed" => Some("deploy_failed"),
+        "refused" | "merge_refused" | "rebase_refused" => Some("refused"),
+        _ => None,
+    }
+}
+
+/// Keep the chart's top-level thread counts, spans and events. Breakdowns count individual
+/// records, including folded runs and approvals, once per space and row id in the range.
+pub fn summary_groups(rows: &[Row], from: i64, to: i64) -> Value {
+    let mut breakdowns: BTreeMap<&str, Breakdown<'_>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<_> = rows.iter().rev().collect();
+    while let Some(r) = pending.pop() {
+        pending.extend(r.approved_by.as_deref());
+        pending.extend(r.children.iter().rev());
+        // at_ms is also the thread's sort key. A newer child must not pull an old,
+        // finished record into the breakdown.
+        let end = r.ended_ms.or_else(|| (!r.live).then_some(r.started_ms));
+        if r.started_ms > to || end.is_some_and(|end| end < from) {
+            continue;
+        }
+        if !seen.insert((r.instance.as_str(), r.id.as_str())) {
+            continue;
+        }
+        let b = breakdowns.entry(r.group).or_default();
+        let outcome = summary_outcome(r);
+        let tool = fact_value(r, "Tool").unwrap_or(r.kind);
+        *b.by_outcome.entry(outcome).or_default() += 1;
+        *b.by_space.entry(&r.instance).or_default() += 1;
+        *b.by_tool.entry(tool).or_default() += 1;
+        let reason = match (r.kind, outcome) {
+            ("approval", "failed") => r.approval_failure.or(Some("failed")),
+            ("card", "failed") => Some("check_failed"),
+            _ => failure_reason(outcome).or_else(|| failure_reason(&r.state)),
+        };
+        if let Some(reason) = reason {
+            *b.failure_reasons.entry(reason).or_default() += 1;
+        }
+    }
+
     let mut out = Map::new();
     for g in GROUPS {
-        let mine: Vec<&Row> = rows.iter().filter(|r| r.group == *g).collect();
+        let mine: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.group == *g && r.overlaps(from, to))
+            .collect();
+        let b = breakdowns.remove(g).unwrap_or_default();
         let (spans, events): (Vec<&Row>, Vec<&Row>) = mine
             .iter()
             .partition(|r| matches!(r.kind, "ingest" | "landing" | "agent_run" | "ci_job"));
@@ -1245,10 +1366,43 @@ pub fn summary_groups(rows: &[Row]) -> Value {
                 "events": events.iter().map(|r| json!({
                     "id": r.id, "at_ms": r.at_ms, "tone": r.tone,
                 })).collect::<Vec<_>>(),
+                "breakdown": {
+                    "by_outcome": ranked(b.by_outcome),
+                    "by_space": ranked(b.by_space),
+                    "by_tool": ranked(b.by_tool),
+                    "failure_reasons": ranked(b.failure_reasons),
+                },
             }),
         );
     }
     Value::Object(out)
+}
+
+/// Group keys affected by the reported source gaps. The per-space fallback for Data
+/// does not use stored rollups, so it does not depend on cost_daily.
+pub fn summary_incomplete(unavailable: &[Value], data_from_cost: bool) -> Vec<&'static str> {
+    let mut groups = BTreeSet::new();
+    for u in unavailable {
+        let source = u["source"].as_str().unwrap_or_default();
+        let source = source.split_once(" (").map_or(source, |(name, _)| name);
+        let affected: &[&str] = match source {
+            "spaces" | "instance_record" => &["sites", "data"],
+            crate::jobs::LIST => &["data"],
+            "site_releases" => &["sites"],
+            "ci_jobs" | "land_list" | "ai_agents_status" => &["platform"],
+            "approvals_list" | "app_cards" | "approvals" => &["appr"],
+            "cost_daily" | "stored rollups" if data_from_cost => COST_GROUPS,
+            "cost_daily" | "stored rollups" | "billable usage" => &["sites", "platform"],
+            "AI Gateway" | "agent roles" | "Anthropic" | "model cost" => &["platform"],
+            _ => &[],
+        };
+        groups.extend(affected.iter().copied());
+    }
+    GROUPS
+        .iter()
+        .copied()
+        .filter(|g| groups.contains(g))
+        .collect()
 }
 
 fn round6(x: f64) -> f64 {
@@ -1445,15 +1599,38 @@ async fn gather(
 
     // Per space: the records, to know which spaces have ingest and a site.
     let (read, over) = instances.split_at(instances.len().min(MAX_SPACES));
-    let records = futures_util::future::join_all(read.iter().map(|id| async move {
-        (
-            id.clone(),
-            crate::instances::one(cx.env, id).await.ok().flatten(),
-        )
-    }));
-    let records = within(SOURCE_MS, async { Ok(records.await) })
-        .await
-        .unwrap_or_default();
+    let mut unavailable = Vec::new();
+    let records = if wants("data") || wants("sites") {
+        let reads = futures_util::future::join_all(
+            read.iter()
+                .map(|id| async move { (id.clone(), crate::instances::one(cx.env, id).await) }),
+        );
+        match within(SOURCE_MS, async { Ok(reads.await) }).await {
+            Ok(records) => records
+                .into_iter()
+                .filter_map(|(id, record)| match record {
+                    Ok(Some(record)) => Some((id, record)),
+                    Ok(None) => {
+                        unavailable.push(missing(
+                            &format!("instance_record ({id})"),
+                            "no approved record",
+                        ));
+                        None
+                    }
+                    Err(e) => {
+                        unavailable.push(missing(&format!("instance_record ({id})"), e));
+                        None
+                    }
+                })
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                unavailable.push(missing("instance_record", e));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let since = since.filter(|s| *s > 0);
     let bound = |tool: &str, extra: Value| -> Vec<(String, Value)> {
         records
@@ -1461,7 +1638,7 @@ async fn gather(
             .filter_map(|(id, rec)| {
                 let extra = narrowed(tool, extra.clone(), since, operator(&access, id));
                 let args =
-                    crate::instances::tools::bind_global(id, rec.as_ref(), tool, &extra).ok()?;
+                    crate::instances::tools::bind_global(id, Some(rec), tool, &extra).ok()?;
                 Some((id.clone(), args))
             })
             .collect()
@@ -1526,8 +1703,7 @@ async fn gather(
     )
     .await;
 
-    let mut unavailable = Vec::new();
-    if !over.is_empty() {
+    if !over.is_empty() && (wants("data") || wants("sites")) {
         unavailable.push(missing(
             "spaces",
             format!(
@@ -1684,7 +1860,10 @@ async fn timeline_summary(cx: &Context<'_>, args: &Value) -> Result<Value> {
             v = within(SOURCE_MS, crate::dispatch(cx, "cost_daily", &ask(second))).await;
         }
         match v {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                unavailable.extend(list(&v["unavailable"], "").iter().cloned());
+                Some(v)
+            }
             Err(e) => {
                 unavailable.push(missing("cost_daily", e));
                 None
@@ -1693,17 +1872,14 @@ async fn timeline_summary(cx: &Context<'_>, args: &Value) -> Result<Value> {
     } else {
         None
     };
-    let rows: Vec<Row> = g
-        .rows
-        .into_iter()
-        .filter(|r| r.overlaps(from, to))
-        .collect();
     let from = if range == "all" {
         let stored = cost
             .as_ref()
             .and_then(|c| c["stored_from"].as_str())
             .and_then(day_ms);
-        rows.iter()
+        g.rows
+            .iter()
+            .filter(|r| r.overlaps(from, to))
             .map(|r| r.started_ms)
             .filter(|t| *t > 0)
             .chain(stored)
@@ -1712,6 +1888,12 @@ async fn timeline_summary(cx: &Context<'_>, args: &Value) -> Result<Value> {
     } else {
         from
     };
+    let groups = summary_groups(&g.rows, from, to);
+    let rows: Vec<_> = g
+        .rows
+        .into_iter()
+        .filter(|r| r.overlaps(from, to))
+        .collect();
     let days = days_between(from, to);
     let scope = CostScope {
         platform,
@@ -1722,7 +1904,8 @@ async fn timeline_summary(cx: &Context<'_>, args: &Value) -> Result<Value> {
         "from_ms": from,
         "to_ms": to,
         "days": days,
-        "groups": summary_groups(&rows),
+        "groups": groups,
+        "incomplete": summary_incomplete(&unavailable, scope.data_from_cost),
         "cost": cost_summary(cost.as_ref(), &days, &rows, scope),
         "unavailable": unavailable,
     }))

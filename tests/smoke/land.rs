@@ -1629,7 +1629,7 @@ fn core_land_compact_rows_and_events() {
     assert_eq!(c["updated_at"], 5);
     assert_eq!(c["finished_at"], Value::Null);
     let long = digest::compact(&json!({ "detail": "y".repeat(500) }), false);
-    assert_eq!(long["detail"].as_str().unwrap().chars().count(), 160);
+    assert_eq!(long["detail"], "…");
 
     let full = json!({
         "id": "a", "branch": "refs/heads/b", "state": "landed",

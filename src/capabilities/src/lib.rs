@@ -44,6 +44,7 @@ pub mod portal_oauth;
 pub mod proxy;
 pub mod public_host;
 pub mod remote;
+mod row_text;
 pub mod secrets;
 pub mod site;
 pub mod site_passkeys;

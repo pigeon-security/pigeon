@@ -267,7 +267,7 @@ fn timeline_attaches_the_approval_that_started_a_run() {
     assert_eq!(by.tone, "ok");
     assert_eq!(rows[1].id, "approval:apr-2");
     assert_eq!(rows[1].instance, "home", "no instance: the home space");
-    assert_eq!(rows[1].title, "Denied secrets_request");
+    assert_eq!(rows[1].title, "Denied request");
     assert_eq!(rows[1].tone, "stop");
 
     // Until `decided_for` is there: `recent`, each used.
@@ -424,6 +424,167 @@ fn timeline_maps_states_to_tones() {
     ] {
         assert_eq!(tone(state), want, "{state}");
     }
+}
+
+#[test]
+fn timeline_projects_decided_approval_titles_and_outcomes() {
+    // A stored plan can fail after the approval has been used. Exercise the same
+    // claim/finish and projection that feed the live timeline.
+    use pigeon_core::approval::{Record, claim, finish};
+    let mut plan: Record = serde_json::from_value(json!({
+        "id": "apr-private", "kind": "ingest_run", "subject": "run-private", "digest": "d",
+        "summary": {"title": "Import the photo archive"}, "payload": {},
+        "caller_id": "c", "state": "approved", "created_ms": T0, "expires_ms": T0 + H,
+        "decided_ms": T0,
+    }))
+    .unwrap();
+    claim(&mut plan, "data_ingest_start", T0).unwrap();
+    plan.state = pigeon_core::approval::State::Used;
+    assert!(finish(
+        &mut plan,
+        Err(
+            "HTTP 403: <Code>AccessDenied</Code><Message>Bearer secret for apr-private</Message>\nrun-private"
+        ),
+        None,
+        None,
+        T0 + 1
+    ));
+    let d = pigeon_capabilities::approvals::decided_item(&plan);
+    let (_, failed) = decided_rows(&[d], "home").pop().unwrap();
+    assert_eq!(failed.title, "Import the photo archive");
+    assert_eq!((&*failed.state, failed.tone), ("used", "bad"));
+    assert_eq!(
+        failed.subtitle.as_deref(),
+        Some("Execution failed (HTTP 403: AccessDenied).")
+    );
+    assert_eq!(
+        failed.facts,
+        [
+            ("Tool".into(), "data_ingest_start".into()),
+            ("Outcome".into(), "failed".into())
+        ]
+    );
+    assert_eq!(failed.links["approval"], "apr-private");
+
+    use pigeon_capabilities::approvals::{decided_item, listing, recent_item};
+    use pigeon_core::approval::State;
+
+    let mut linked: Record = serde_json::from_value(json!({
+        "id": "apr-linked", "kind": "linked_plan", "subject": "dawnajones", "digest": "d",
+        "summary": {}, "payload": {}, "caller_id": "c", "state": "pending",
+        "created_ms": T0 - 1, "expires_ms": T0 + H, "decided_ms": T0,
+    }))
+    .unwrap();
+    assert_eq!(
+        listing(std::slice::from_ref(&linked))["plans"][0]["plain"],
+        "Apply the plan for dawnajones"
+    );
+    linked.state = State::Approved;
+    claim(&mut linked, "instance_apply", T0).unwrap();
+    let (_, running) = decided_rows(&[decided_item(&linked)], "home")
+        .pop()
+        .unwrap();
+    assert_eq!(running.title, "Apply the plan for dawnajones");
+    assert_eq!((&*running.state, running.tone), ("approved", "run"));
+    assert_eq!(
+        running.facts.last().unwrap(),
+        &("Outcome".into(), "running".into())
+    );
+    let recent = decided_from_recent(&json!({ "recent": [recent_item(&linked, &[])] }));
+    assert_eq!(recent[0]["state"], "approved");
+
+    linked.state = State::Used;
+    let error = worker::Error::RustError(format!(
+        "/accounts/account-private/workers/scripts/script-private: 403: {}\nHTTP 500: private",
+        json!([
+            {"code": 10000, "message": "resource-private: code 45678"},
+            {"code": "98765", "message": "not a numeric code"},
+            {"code": 10001, "message": "denied"},
+        ])
+    ));
+    assert!(finish(
+        &mut linked,
+        Err(&error.to_string()),
+        None,
+        None,
+        T0 + 1
+    ));
+    let (_, failed) = decided_rows(&[decided_item(&linked)], "home")
+        .pop()
+        .unwrap();
+    let wire = serde_json::to_value(&failed).unwrap();
+    check_row(&wire);
+    assert_eq!(wire["title"], "Apply the plan for dawnajones");
+    assert_eq!(wire["state"], "used");
+    assert_eq!(wire["tone"], "bad");
+    assert_eq!(
+        wire["subtitle"],
+        "Execution failed (HTTP 403: 10000, 10001)."
+    );
+
+    let rows = decided_rows(
+        &[
+            json!({"id": "apr-legacy", "kind": "ingest_run", "subject": "run-private",
+               "state": "denied", "title": "Plan run-private", "summary": "Went to run-private"}),
+            json!({"id": "apr-long", "title": "site deployment", "state": "used", "status": "done",
+               "summary": format!("\n{}deploy tomorrow\nprivate details", "café ".repeat(31))}),
+            json!({"id": "apr-unknown", "state": "approved", "status": "failed",
+               "error": "token=[secret]\nHTTP 403: AccessDenied"}),
+        ],
+        "home",
+    );
+    assert_eq!(rows[0].1.title, "Denied request");
+    assert!(rows[0].1.subtitle.is_none());
+    assert_eq!((&*rows[1].1.state, rows[1].1.tone), ("used", "ok"));
+    assert_eq!((&*rows[2].1.state, rows[2].1.tone), ("approved", "bad"));
+    assert_eq!(
+        rows[1].1.subtitle.as_deref(),
+        Some(format!("{}…", "café ".repeat(31).trim_end()).as_str())
+    );
+    assert_eq!(
+        rows[2].1.subtitle.as_deref(),
+        Some("Execution failed. See the approval for details.")
+    );
+}
+
+#[test]
+fn timeline_keeps_useful_landing_detail_without_provider_bodies_or_split_words() {
+    let why = format!(
+        "Cannot replay the commit: {}",
+        "conflict in café.rs; ".repeat(5)
+    );
+    // land_list compacts first: check the subtitle after the same producer and adapter as live.
+    let landings = [
+        json!({"id": "rebase", "state": "rebase_refused", "detail": format!("{why}{}\nmore", "x".repeat(200))}),
+        json!({"id": "word", "state": "rebase_refused", "detail": "é".repeat(161)}),
+        json!({"id": "provider", "state": "deploy_failed", "detail": format!(
+            "retrying: /zones/{}/dns_records/private: 403: [{{\"code\":81057,\"message\":\"private\"}}]", "secret".repeat(30))}),
+    ].map(|row| pigeon_capabilities::land::digest::compact(&row, false));
+    let rows = landing_rows(
+        "home",
+        &json!({"landings": landings}),
+        &json!({"jobs": [
+            {"id": "ci-1", "landing": "provider", "job": "deploy", "state": "failed",
+              "detail": "/accounts/private/workers/scripts/private: 502: the answer is not JSON: private"},
+        ]}),
+    );
+    assert_eq!(rows[0].tone, "bad");
+    assert_eq!(
+        rows[0].subtitle.as_deref(),
+        Some(format!("{}…", why.trim_end()).as_str())
+    );
+    assert_eq!(rows[1].subtitle.as_deref(), Some("…"));
+    assert_eq!(
+        rows[2].subtitle.as_deref(),
+        Some("Provider request failed (HTTP 403: 81057).")
+    );
+    assert_eq!(
+        rows[2].children[0].facts,
+        [(
+            "Detail".into(),
+            "Provider request failed (HTTP 502).".into()
+        )]
+    );
 }
 
 fn sample_rows() -> Vec<Row> {
@@ -645,7 +806,7 @@ fn timeline_summary_groups_activity_and_cost() {
     assert_eq!(cost_range("31d"), ("31d", "all"));
 
     let rows = sample_rows();
-    let groups = summary_groups(&rows);
+    let groups = summary_groups(&rows, 0, now);
     assert_eq!(groups["sites"]["count"], 2);
     assert_eq!(groups["sites"]["events"].as_array().unwrap().len(), 2);
     assert_eq!(groups["data"]["spans"][0]["id"], "ingest:run-a");
@@ -709,6 +870,210 @@ fn timeline_summary_groups_activity_and_cost() {
     assert_eq!(c["per_space"], true);
 }
 
+#[test]
+fn timeline_summary_counts_nested_records_in_their_group_and_range() {
+    let mut rows = ingest_rows(
+        "notes",
+        &json!({ "jobs": [
+        job("old", "copy", None, "failed", T0 - H, Some(T0 - 1)),
+        job("new", "continuation", Some("old"), "done", T0, Some(T0 + H)),
+    ] }),
+    );
+    let decided = decided_rows(
+        &[json!({
+            "id": "apr-failed", "instance": "notes", "run": "new", "state": "used",
+            "decided_ms": T0, "tool": "data_ingest_start", "status": "failed",
+            "error": "Source listing refused: HTTP 403: AccessDenied, private provider payload"
+        })],
+        "home",
+    );
+    let duplicate = decided[0].1.clone();
+    attach(&mut rows, decided, &BTreeMap::new());
+    let tally = |key, count| json!({ "key": key, "count": count });
+    let groups = summary_groups(&rows, T0, T0 + H);
+    assert_eq!(groups["data"]["count"], 1, "the chart still counts threads");
+    assert_eq!(
+        groups["data"]["breakdown"]["by_outcome"],
+        json!([tally("done", 1)])
+    );
+    assert_eq!(groups["data"]["breakdown"]["failure_reasons"], json!([]));
+    assert_eq!(
+        groups["appr"]["count"], 0,
+        "attached approvals are not chart events"
+    );
+    assert_eq!(
+        groups["appr"]["breakdown"],
+        json!({
+            "by_outcome": [tally("failed", 1)], "by_space": [tally("notes", 1)],
+            "by_tool": [tally("data_ingest_start", 1)], "failure_reasons": [tally("permission_denied", 1)],
+        })
+    );
+    assert!(!groups.to_string().contains("private provider payload"));
+    rows.push(duplicate);
+    let repeated = summary_groups(&rows, T0, T0 + H);
+    assert_eq!(repeated["appr"]["breakdown"], groups["appr"]["breakdown"]);
+}
+
+#[test]
+fn timeline_summary_uses_states_and_safe_approval_reasons() {
+    let mut ok = job("ok", "copy", None, "done", T0, Some(T0 + H));
+    ok["outcome"] = json!("failed"); // Display detail is not a state, even if it looks like one.
+    let mut failed = job("bad", "copy", None, "failed", T0, Some(T0 + H));
+    failed["outcome"] = json!("private ingest detail");
+    let mut rows = ingest_rows("notes", &json!({ "jobs": [ok, failed] }));
+    let decided: Vec<_> = [
+        ("success", "done", "HTTP 403: AccessDenied"),
+        ("unknown_status", "private status", "HTTP 403: AccessDenied"),
+        (
+            "permission",
+            "failed",
+            "HTTP 403: AccessDenied private folder",
+        ),
+        (
+            "interrupted",
+            "failed",
+            "interrupted while running: private step",
+        ),
+        (
+            "provider",
+            "failed",
+            "/accounts/private: 502: [{\"code\":123,\"message\":\"private\"}]",
+        ),
+        ("limited", "failed", "HTTP 429: SlowDown"),
+        ("missing", "failed", "HTTP 404: NoSuchBucket"),
+        ("timeout", "failed", "HTTP 504"),
+        ("unknown", "failed", "private message"),
+    ]
+    .into_iter()
+    .map(|(id, status, error)| {
+        json!({
+            "id": id, "instance": "notes", "state": "used", "status": status,
+            "decided_ms": T0, "error": error,
+        })
+    })
+    .collect();
+    attach(&mut rows, decided_rows(&decided, "home"), &BTreeMap::new());
+    let groups = summary_groups(&rows, T0, T0 + H);
+    let tally = |key, count| json!({ "key": key, "count": count });
+    assert_eq!(
+        groups["data"]["breakdown"]["by_outcome"],
+        json!([tally("done", 1), tally("failed", 1)])
+    );
+    assert_eq!(
+        groups["data"]["breakdown"]["failure_reasons"],
+        json!([tally("failed", 1)])
+    );
+    assert_eq!(
+        groups["appr"]["breakdown"]["by_outcome"],
+        json!([tally("failed", 7), tally("done", 1), tally("used", 1)])
+    );
+    assert_eq!(
+        groups["appr"]["breakdown"]["failure_reasons"],
+        json!([
+            tally("failed", 1),
+            tally("interrupted", 1),
+            tally("permission_denied", 1),
+            tally("provider_error", 1),
+            tally("rate_limited", 1),
+            tally("resource_not_found", 1),
+            tally("timed_out", 1),
+        ])
+    );
+    assert!(!groups.to_string().contains("private"));
+    for r in rows.iter().filter(|r| r.kind == "approval") {
+        assert!(r.facts.iter().all(|(key, _)| key != "Error"));
+        assert!(!r.subtitle.as_deref().unwrap_or("").contains("private"));
+    }
+}
+
+#[test]
+fn timeline_summary_limits_and_ranks_breakdowns_and_marks_source_gaps() {
+    let mut rows = Vec::new();
+    for n in (0..10).rev() {
+        let space = format!("space-{n}");
+        rows.extend(ingest_rows(
+            &space,
+            &json!({ "jobs": [
+            job("shared", "copy", None, "done", T0, Some(T0 + H)),
+        ] }),
+        ));
+    }
+    rows.extend(ingest_rows(
+        "space-9",
+        &json!({ "jobs": [
+        job("other", "copy", None, "done", T0, Some(T0 + H)),
+    ] }),
+    ));
+    let groups = summary_groups(&rows, T0, T0 + H);
+    let spaces = groups["data"]["breakdown"]["by_space"].as_array().unwrap();
+    assert_eq!(spaces.len(), 8);
+    assert_eq!(spaces[0], json!({ "key": "space-9", "count": 2 }));
+    for n in 0..7 {
+        assert_eq!(
+            spaces[n + 1],
+            json!({ "key": format!("space-{n}"), "count": 1 })
+        );
+    }
+    rows.reverse();
+    assert_eq!(
+        summary_groups(&rows, T0, T0 + H)["data"]["breakdown"],
+        groups["data"]["breakdown"]
+    );
+
+    let gap = |source| json!({ "source": source, "why": "sample" });
+    use timeline::summary_incomplete;
+    assert!(summary_incomplete(&[], true).is_empty());
+    assert_eq!(
+        summary_incomplete(&[gap("jobs_list (notes)"), gap("jobs_list (home)")], true),
+        ["data"]
+    );
+    assert_eq!(
+        summary_incomplete(
+            &[gap("approvals (decided)"), gap("app_cards"), gap("ci_jobs")],
+            false
+        ),
+        ["platform", "appr"]
+    );
+    assert_eq!(
+        summary_incomplete(&[gap("spaces"), gap("instance_record (notes)")], false),
+        ["sites", "data"]
+    );
+    assert_eq!(
+        summary_incomplete(&[gap("site_releases (notes)")], false),
+        ["sites"]
+    );
+    for source in ["approvals_list", "approvals (decided)", "app_cards"] {
+        assert_eq!(summary_incomplete(&[gap(source)], true), ["appr"]);
+    }
+    for source in [
+        "ci_jobs",
+        "land_list",
+        "ai_agents_status",
+        "AI Gateway",
+        "agent roles",
+        "Anthropic",
+        "model cost",
+    ] {
+        assert_eq!(summary_incomplete(&[gap(source)], true), ["platform"]);
+    }
+    assert_eq!(
+        summary_incomplete(&[gap("billable usage")], true),
+        ["sites", "platform"]
+    );
+    assert_eq!(
+        summary_incomplete(&[gap("cost_daily")], true),
+        timeline::COST_GROUPS
+    );
+    assert_eq!(
+        summary_incomplete(&[gap("cost_daily")], false),
+        ["sites", "platform"]
+    );
+    assert_eq!(
+        summary_incomplete(&[gap("stored rollups")], true),
+        timeline::COST_GROUPS
+    );
+}
+
 /// The contract's keys of a Row.
 const ROW_KEYS: [&str; 18] = [
     "id",
@@ -738,10 +1103,20 @@ fn check_row(r: &Value) {
     let kind = r["kind"].as_str().unwrap();
     assert!(timeline::GROUPS.contains(&r["group"].as_str().unwrap()));
     assert!(r["id"].as_str().unwrap().starts_with(&format!("{kind}:")));
-    assert_eq!(r["tone"], tone(r["state"].as_str().unwrap()), "{}", r["id"]);
-    for f in r["facts"].as_array().unwrap() {
+    let facts = r["facts"].as_array().unwrap();
+    for f in facts {
         assert_eq!(f.as_array().unwrap().len(), 2);
     }
+    let state = r["state"].as_str().unwrap();
+    let status = if kind == "approval" {
+        facts
+            .iter()
+            .find(|f| f[0] == "Outcome")
+            .and_then(|f| f[1].as_str())
+    } else {
+        None
+    };
+    assert_eq!(r["tone"], tone(status.unwrap_or(state)), "{}", r["id"]);
     for a in r["actions"].as_array().unwrap() {
         let w = action(a["action"].as_str().unwrap()).expect("a real write");
         w.target(&a["target"]).unwrap();
@@ -756,7 +1131,7 @@ fn check_row(r: &Value) {
     }
 }
 
-/// The recorded answers are in the contract's shape, with tones from their states and actions
+/// The recorded answers are in the contract's shape, with tones from their outcomes or states and actions
 /// each a real write with a target and change that write accepts; the adapters' rows have
 /// exactly the contract's keys.
 #[test]
@@ -797,10 +1172,47 @@ fn timeline_fixtures_follow_the_contract() {
         "to_ms",
         "days",
         "groups",
+        "incomplete",
         "cost",
         "unavailable",
     ] {
         assert!(summary.get(k).is_some(), "timeline_summary: {k}");
+    }
+    assert_eq!(
+        summary["incomplete"],
+        json!(timeline::summary_incomplete(
+            summary["unavailable"].as_array().unwrap(),
+            true,
+        ))
+    );
+    let approvals = &summary["groups"]["appr"];
+    let events = approvals["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["id"] == "approval:apr-91aa" && e["tone"] == "bad")
+    );
+    assert!(
+        !events.iter().any(|e| e["id"] == "approval:apr-7d2f"),
+        "the success is attached"
+    );
+    assert!(
+        approvals["breakdown"]["failure_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({ "key": "permission_denied", "count": 1 }))
+    );
+    for group in timeline::GROUPS {
+        for dim in ["by_outcome", "by_space", "by_tool", "failure_reasons"] {
+            let entries = summary["groups"][group]["breakdown"][dim]
+                .as_array()
+                .unwrap();
+            assert!(entries.len() <= 8);
+            for e in entries {
+                assert!(e["key"].is_string());
+                assert!(e["count"].as_u64().unwrap() > 0);
+            }
+        }
     }
     for k in [
         "total",

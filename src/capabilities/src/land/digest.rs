@@ -36,7 +36,7 @@ pub fn compact(row: &Value, incident: bool) -> Value {
         "state": row["state"],
         "workers": row["workers"],
         "incident": incident,
-        "detail": one_line(row["detail"].as_str().unwrap_or_default(), 160),
+        "detail": crate::row_text::detail_line(&row["detail"], 160).unwrap_or_default(),
         "by": row["by"],
         "test_job": row["test_job"],
         "created_at": row["created_at"],

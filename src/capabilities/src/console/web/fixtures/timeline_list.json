@@ -796,7 +796,7 @@
         "group": "appr",
         "kind": "approval",
         "instance": "home",
-        "title": "Approved data_ingest_start",
+        "title": "Start the ingest run",
         "subtitle": "Start ingest of archive-2026 into notes",
         "state": "used",
         "tone": "ok",
@@ -869,20 +869,24 @@
       "id": "approval:apr-91aa",
       "group": "appr",
       "kind": "approval",
-      "instance": "home",
-      "title": "Denied secrets_request",
-      "subtitle": "Ask for EXAMPLE_TOKEN",
-      "state": "denied",
-      "tone": "stop",
-      "started_ms": 1795982400000,
+      "instance": "notes",
+      "title": "Start the ingest run",
+      "subtitle": "Execution failed (HTTP 403: AccessDenied).",
+      "state": "used",
+      "tone": "bad",
+      "started_ms": 1795982460000,
       "ended_ms": 1795982460000,
       "at_ms": 1795982460000,
       "usd": null,
-      "by": "Robin Example",
+      "by": null,
       "facts": [
         [
           "Tool",
-          "secrets_request"
+          "data_ingest_start"
+        ],
+        [
+          "Outcome",
+          "failed"
         ]
       ],
       "children": [],

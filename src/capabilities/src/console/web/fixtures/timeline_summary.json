@@ -32,7 +32,36 @@
           "at_ms": 1795874400000,
           "tone": "ok"
         }
-      ]
+      ],
+      "breakdown": {
+        "by_outcome": [
+          {
+            "key": "live",
+            "count": 2
+          },
+          {
+            "key": "superseded",
+            "count": 1
+          }
+        ],
+        "by_space": [
+          {
+            "key": "docs",
+            "count": 2
+          },
+          {
+            "key": "blog",
+            "count": 1
+          }
+        ],
+        "by_tool": [
+          {
+            "key": "release",
+            "count": 3
+          }
+        ],
+        "failure_reasons": []
+      }
     },
     "data": {
       "count": 1,
@@ -44,7 +73,28 @@
           "tone": "ok"
         }
       ],
-      "events": []
+      "events": [],
+      "breakdown": {
+        "by_outcome": [
+          {
+            "key": "done",
+            "count": 2
+          }
+        ],
+        "by_space": [
+          {
+            "key": "notes",
+            "count": 2
+          }
+        ],
+        "by_tool": [
+          {
+            "key": "ingest",
+            "count": 2
+          }
+        ],
+        "failure_reasons": []
+      }
     },
     "platform": {
       "count": 5,
@@ -80,23 +130,176 @@
           "tone": "run"
         }
       ],
-      "events": []
+      "events": [],
+      "breakdown": {
+        "by_outcome": [
+          {
+            "key": "done",
+            "count": 1
+          },
+          {
+            "key": "landed",
+            "count": 1
+          },
+          {
+            "key": "running",
+            "count": 1
+          },
+          {
+            "key": "succeeded",
+            "count": 1
+          },
+          {
+            "key": "test_failed",
+            "count": 1
+          },
+          {
+            "key": "testing",
+            "count": 1
+          }
+        ],
+        "by_space": [
+          {
+            "key": "home",
+            "count": 6
+          }
+        ],
+        "by_tool": [
+          {
+            "key": "landing",
+            "count": 3
+          },
+          {
+            "key": "agent_run",
+            "count": 2
+          },
+          {
+            "key": "ci_job",
+            "count": 1
+          }
+        ],
+        "failure_reasons": [
+          {
+            "key": "tests_failed",
+            "count": 1
+          }
+        ]
+      }
     },
     "appr": {
-      "count": 2,
+      "count": 7,
       "spans": [],
       "events": [
         {
-          "id": "approval:apr-7d2f",
-          "at_ms": 1796032920000,
-          "tone": "ok"
+          "id": "approval:apr-c0de",
+          "at_ms": 1796126040000,
+          "tone": "warn"
+        },
+        {
+          "id": "card:crd_ingest0000000000000005",
+          "at_ms": 1796100240000,
+          "tone": "warn"
+        },
+        {
+          "id": "card:crd_relink000000000000002",
+          "at_ms": 1796100180000,
+          "tone": "warn"
+        },
+        {
+          "id": "card:crd_b2key00000000000001",
+          "at_ms": 1796100000000,
+          "tone": "bad"
+        },
+        {
+          "id": "card:crd_fed00000000000000004",
+          "at_ms": 1796099580000,
+          "tone": "warn"
+        },
+        {
+          "id": "card:crd_dokey00000000000003",
+          "at_ms": 1796098740000,
+          "tone": "warn"
         },
         {
           "id": "approval:apr-91aa",
           "at_ms": 1795982460000,
-          "tone": "stop"
+          "tone": "bad"
         }
-      ]
+      ],
+      "breakdown": {
+        "by_outcome": [
+          {
+            "key": "draft",
+            "count": 2
+          },
+          {
+            "key": "failed",
+            "count": 2
+          },
+          {
+            "key": "pending",
+            "count": 1
+          },
+          {
+            "key": "ready",
+            "count": 1
+          },
+          {
+            "key": "used",
+            "count": 1
+          },
+          {
+            "key": "waiting",
+            "count": 1
+          }
+        ],
+        "by_space": [
+          {
+            "key": "dawnajones",
+            "count": 4
+          },
+          {
+            "key": "docs",
+            "count": 1
+          },
+          {
+            "key": "home",
+            "count": 1
+          },
+          {
+            "key": "notes",
+            "count": 1
+          },
+          {
+            "key": "pigeon.dev",
+            "count": 1
+          }
+        ],
+        "by_tool": [
+          {
+            "key": "card",
+            "count": 5
+          },
+          {
+            "key": "data_ingest_start",
+            "count": 2
+          },
+          {
+            "key": "approval",
+            "count": 1
+          }
+        ],
+        "failure_reasons": [
+          {
+            "key": "check_failed",
+            "count": 1
+          },
+          {
+            "key": "permission_denied",
+            "count": 1
+          }
+        ]
+      }
     }
   },
   "cost": {
@@ -148,5 +351,8 @@
       "source": "model cost",
       "why": "ANTHROPIC_ADMIN_KEY is not set (made up)"
     }
+  ],
+  "incomplete": [
+    "platform"
   ]
 }

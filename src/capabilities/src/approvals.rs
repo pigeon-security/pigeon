@@ -703,30 +703,10 @@ pub fn listing(open: &[Record]) -> Value {
         })
     };
     let drafts: Vec<Value> = pending(ApprovalKind::InstanceDraft)
-        .map(|r| item(r, format!("Save the changes to instance {}", r.subject)))
+        .map(|r| item(r, plain_draft(r)))
         .collect();
     let plans: Vec<Value> = pending(ApprovalKind::LinkedPlan)
-        .map(|r| {
-            item(
-                r,
-                if r.summary["retire"] == true {
-                    format!("Retire {}: remove what pigeon made for it", r.subject)
-                } else if r.summary["rename"] == true {
-                    format!(
-                        "Rename the home instance {} to {}",
-                        r.subject,
-                        r.summary["to"].as_str().unwrap_or_default()
-                    )
-                } else if crate::instances::sites_migration::is_stage(&r.payload) {
-                    format!(
-                        "Stage the {} site in a second Cloudflare account",
-                        r.subject
-                    )
-                } else {
-                    format!("Apply the plan for {}", r.subject)
-                },
-            )
-        })
+        .map(|r| item(r, plain_plan(r)))
         .collect();
     // Approval cards are approved on Home (`app_cards`), not here: listed under `cards` with
     // their title only, so a list that offers approve never offers it for one.
@@ -769,6 +749,29 @@ pub fn listing(open: &[Record]) -> Value {
     json!({ "calls": calls, "drafts": drafts, "plans": plans, "other": other, "cards": cards })
 }
 
+fn plain_draft(r: &Record) -> String {
+    format!("Save the changes to instance {}", r.subject)
+}
+
+fn plain_plan(r: &Record) -> String {
+    if r.summary["retire"] == true {
+        format!("Retire {}: remove what pigeon made for it", r.subject)
+    } else if r.summary["rename"] == true {
+        format!(
+            "Rename the home instance {} to {}",
+            r.subject,
+            r.summary["to"].as_str().unwrap_or_default()
+        )
+    } else if crate::instances::sites_migration::is_stage(&r.payload) {
+        format!(
+            "Stage the {} site in a second Cloudflare account",
+            r.subject
+        )
+    } else {
+        format!("Apply the plan for {}", r.subject)
+    }
+}
+
 /// One plain sentence saying what approving the tool call `tool` with `args` does, for the
 /// caller named in `acting_for` (a name, or null).
 pub fn plain_call(tool: &str, args: &Value, acting_for: &Value) -> String {
@@ -779,6 +782,17 @@ pub fn plain_call(tool: &str, args: &Value, acting_for: &Value) -> String {
     let text = |k: &str| args[k].as_str().unwrap_or("?").to_string();
     match tool {
         "source_token" => format!("Give a source token to {who}"),
+        "site_deploy" => args["instance"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(
+                || "Deploy the site".into(),
+                |s| format!("Deploy the site for {s}"),
+            ),
+        "data_ingest_start" => "Start the ingest run".into(),
+        "secrets_request" | "session_credential" | "oauth_issue_token" => {
+            format!("Request a credential for {who}")
+        }
         "setup_platform" => "Set up the platform".to_string(),
         "users_remove" => format!("Remove user {}", text("id")),
         "users_admin" => match args["admin"].as_bool() {
@@ -1134,6 +1148,38 @@ pub async fn recent_for(env: &Env, person: &User, open: &[Record]) -> Result<Vec
         .collect())
 }
 
+/// What the person decided, independent of whether execution reached a tool.
+fn decided_title(r: &Record) -> Option<String> {
+    if let Some(title) = r.summary["title"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(title.into());
+    }
+    let has_subject = !r.subject.trim().is_empty();
+    let title = match &r.kind {
+        ApprovalKind::InstanceDraft if has_subject => return Some(plain_draft(r)),
+        ApprovalKind::LinkedPlan if has_subject => return Some(plain_plan(r)),
+        ApprovalKind::ToolCall if has_subject => {
+            return Some(plain_call(
+                &r.subject,
+                &r.summary["args"],
+                &r.summary["acting_for"],
+            ));
+        }
+        ApprovalKind::Other(kind) => match kind.as_str() {
+            crate::ingest::KIND if r.payload["job"]["dry_run"] == true => "Ingest dry run",
+            crate::ingest::KIND if r.payload["job"]["resume"].is_object() => "Ingest continuation",
+            crate::ingest::KIND => "Ingest plan",
+            crate::delegates::KIND => "App cleanup plan",
+            crate::portal_oauth::KIND => "Sign-in redirect changes",
+            "observability_monitors" => "Monitor changes",
+            "cloud_change" => "Cloud changes",
+            pigeon_ingest::archive_delete::KIND => "Archive deletion plan",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(title.into())
+}
+
 /// One item of `recent`: the outcome without the answer, which stays with its caller's own
 /// `approvals_status`; and whether the next approval still waits (in `open`). Pure.
 pub fn recent_item(r: &Record, open: &[Record]) -> Option<Value> {
@@ -1146,6 +1192,8 @@ pub fn recent_item(r: &Record, open: &[Record]) -> Option<Value> {
     view["id"] = json!(r.id);
     view["kind"] = json!(r.kind.name());
     view["subject"] = json!(r.subject);
+    view["title"] = json!(decided_title(r));
+    view["state"] = json!(r.state.name());
     view["instance"] = json!(crate::instances::manifest::approval_instance(r));
     view["next_waits"] = json!(waiting);
     view["decided_ms"] = json!(r.decided_ms);
@@ -1178,6 +1226,7 @@ pub fn decided_item(r: &Record) -> Value {
         },
         "instance": crate::instances::manifest::approval_instance(r),
         "state": r.state.name(),
+        "title": decided_title(r),
         // What ran, else the tool a tool call asked for; null for a draft or plan not run.
         "tool": o.map(|o| o.tool.clone()).or_else(|| {
             (r.kind == ApprovalKind::ToolCall).then(|| r.subject.clone())
@@ -1219,7 +1268,7 @@ pub fn decided(records: &[Record], since_ms: i64) -> Vec<Value> {
 
 /// The approvals `person` may see that were decided at or after `since_ms` (kept 31 days): theirs
 /// to approve, about an instance they are an operator or owner of, newest first. Each is
-/// `{id, kind, subject, instance, state, tool, status, summary, error, next, decided_ms, run}`.
+/// `{id, kind, subject, instance, state, title, tool, status, summary, error, next, decided_ms, run}`.
 pub async fn decided_for(env: &Env, person: &User, since_ms: i64) -> Result<Vec<Value>> {
     let got = directory(env, "approval.decided", json!({ "since_ms": since_ms })).await?;
     let all: Vec<Record> = serde_json::from_value(got["decided"].clone()).unwrap_or_default();
