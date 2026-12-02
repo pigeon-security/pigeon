@@ -310,6 +310,30 @@ async fn source_slot(
     Ok(first.map(|secret| secret["id"].as_str().unwrap_or_default().to_string()))
 }
 
+/// Reads the account's workers.dev subdomain and the store's saved address into `seen`, which
+/// the plan compares (`data_plan::reach_moved`), once the store has a Worker to reach. When
+/// either read fails it keeps neither, and the plan proposes nothing for the address.
+pub async fn observe_reach(
+    env: &Env,
+    token: &str,
+    account_id: &str,
+    instance: &Instance,
+    seen: &mut SeenData,
+) {
+    if !seen.worker_exists && !crate::data_store::inline(instance) {
+        return;
+    }
+    let key = crate::data_store::url_setting(&instance.id);
+    let (Ok(subdomain), Ok(saved)) = (
+        account_subdomain(token, account_id).await,
+        directory(env, "setting.get", json!({ "key": key })).await,
+    ) else {
+        return;
+    };
+    seen.account_subdomain = Some(subdomain);
+    seen.data_url = saved.as_str().map(str::to_string);
+}
+
 fn queue_id<'a>(queues: &'a Value, name: &str) -> Option<&'a str> {
     queues
         .as_array()?

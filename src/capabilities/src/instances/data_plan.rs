@@ -100,6 +100,29 @@ pub struct SeenData {
     /// `None` when it was not looked at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs_audit_bucket: Option<bool>,
+    /// The account's workers.dev subdomain now, read beside the store's Worker; `None` when it
+    /// (or the saved address) could not be read, and the plan then leaves the address alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_subdomain: Option<String>,
+    /// The address core reaches the store at (`data_url:{instance}`), if one is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+}
+
+/// Why the store's Worker `worker` must be uploaded again for core to reach it: the saved
+/// address is missing, or is not its workers.dev address on the account's subdomain now (the
+/// upload saves it again). `None` when it matches, or when the subdomain was not read.
+pub fn reach_moved(seen: &SeenData, worker: &str) -> Option<String> {
+    let url = super::plan::upstream_for(worker, seen.account_subdomain.as_deref()?);
+    match seen.data_url.as_deref() {
+        Some(saved) if saved == url => None,
+        Some(_) => Some(format!(
+            "The account's workers.dev address changed; re-upload to point core at {url}."
+        )),
+        None => Some(format!(
+            "Core has no saved address for the data store; re-upload to point core at {url}."
+        )),
+    }
 }
 
 /// What the DNS review found.
@@ -551,6 +574,7 @@ pub fn data_parts(
                 backup_config: backup_config.clone(),
                 mail_import,
                 mail_import_audit: mail_import_audit.clone(),
+                reach: reach_moved(seen, &worker),
             });
         }
         Some(artifact) => {
@@ -643,7 +667,8 @@ pub fn data_parts(
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, d)| d.as_str());
-            let upload = |replaces| Step::UploadDataWorker {
+            let reach = reach_moved(seen, &name);
+            let upload = |replaces, reason| Step::UploadDataWorker {
                 name: name.clone(),
                 artifact: artifact.clone(),
                 bucket: name.clone(),
@@ -658,6 +683,7 @@ pub fn data_parts(
                 digitalocean_compute: seen.digitalocean_compute.clone().map(Box::new),
                 module: module.clone(),
                 replaces,
+                reason,
             };
             if publisher.is_some() {
                 steps.push(if seen.multipart_lifecycle {
@@ -672,19 +698,20 @@ pub fn data_parts(
                 });
             }
             steps.push(match (seen.worker_exists, uploaded) {
-                (false, _) => upload(false),
+                (false, _) => upload(false, None),
                 (true, Some(d))
                     if d == module
                         && (catalog.is_none()
                             || (seen.catalog.is_some() && seen.catalog == seen.bound_catalog))
-                        && (ingest_runtime.is_none() || seen.ingest_container) =>
+                        && (ingest_runtime.is_none() || seen.ingest_container)
+                        && reach.is_none() =>
                 {
                     Step::Ok {
                         what: "data Worker".into(),
                         name: name.clone(),
                     }
                 }
-                (true, Some(_)) => upload(true),
+                (true, Some(_)) => upload(true, reach),
                 (true, None) => Step::Conflict {
                     what: "worker".into(),
                     name: name.clone(),

@@ -180,6 +180,10 @@ pub enum Step {
         /// otherwise, so plans without an inline store read as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<InlineData>,
+        /// Why it is uploaded again when nothing else about it changed, such as the store's
+        /// address having moved (`data_plan::reach_moved`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mounts: Vec<super::site_mount::Mount>,
     },
@@ -296,6 +300,10 @@ pub enum Step {
         digitalocean_compute: Option<Box<crate::ingest::digitalocean_compute::Registry>>,
         module: String,
         replaces: bool,
+        /// Why it is uploaded again when nothing else about it changed, such as the store's
+        /// address having moved (`data_plan::reach_moved`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Write the email handler's configuration row (its digest) into the store's D1.
     WriteEmailConfig {
@@ -399,6 +407,10 @@ pub struct InlineData {
     pub mail_import: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_import_audit: Option<String>,
+    /// Why the instance Worker must be uploaded again for core to reach the store
+    /// (`data_plan::reach_moved`). Never serialized, so it stays out of the Worker's digest.
+    #[serde(skip)]
+    pub reach: Option<String>,
 }
 
 /// The module that composes the instance Worker with an inline data store: the site module and
@@ -910,6 +922,7 @@ fn wanted_site(
     let module = with_redirects(Some(&module), redirects.as_deref());
     let module = with_services(&module, &services(instance));
     let module = with_mounts(with_inline(&module, data), mounts);
+    let reach = data.and_then(|d| d.reach.clone());
     let uploaded = ledger
         .workers
         .iter()
@@ -926,8 +939,9 @@ fn wanted_site(
             redirects: redirects.clone(),
             data: data.cloned(),
             mounts: mounts.to_vec(),
+            reason: None,
         },
-        (true, Some(d)) if d == module => Step::Ok {
+        (true, Some(d)) if d == module && reach.is_none() => Step::Ok {
             what: "worker".into(),
             name: worker.into(),
         },
@@ -941,6 +955,7 @@ fn wanted_site(
             redirects: redirects.clone(),
             data: data.cloned(),
             mounts: mounts.to_vec(),
+            reason: reach,
         },
         (true, None) => Step::Conflict {
             what: "worker".into(),
@@ -1134,7 +1149,8 @@ fn redirect_only(
         .iter()
         .find(|(n, _)| n == worker)
         .map(|(_, d)| d.as_str());
-    let upload = |replaces: bool| Step::UploadWorker {
+    let reach = data.and_then(|d| d.reach.clone());
+    let upload = |replaces: bool, reason: Option<String>| Step::UploadWorker {
         name: worker.into(),
         bucket: None,
         jurisdiction: None,
@@ -1144,14 +1160,15 @@ fn redirect_only(
         redirects: Some(map.clone()),
         data: data.cloned(),
         mounts: mounts.to_vec(),
+        reason,
     };
     let mut steps = vec![match (seen.worker_exists, uploaded) {
-        (false, _) => upload(false),
-        (true, Some(d)) if d == module => Step::Ok {
+        (false, _) => upload(false, None),
+        (true, Some(d)) if d == module && reach.is_none() => Step::Ok {
             what: "worker".into(),
             name: worker.into(),
         },
-        (true, Some(_)) => upload(true),
+        (true, Some(_)) => upload(true, reach),
         (true, None) => Step::Conflict {
             what: "worker".into(),
             name: worker.into(),
@@ -1495,8 +1512,10 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 redirects,
                 data,
                 mounts,
+                reason,
                 ..
             } => {
+                let because = reason.as_deref().map(|r| format!(". {r}")).unwrap_or_default();
                 let inline = data
                     .as_ref()
                     .map(|d| {
@@ -1513,7 +1532,8 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                                 .unwrap_or_default()
                         )
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    + &because;
                 let verb = if *replaces { "update" } else { "upload" };
                 let hosts = redirects
                     .as_deref()
@@ -1627,9 +1647,10 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 mail_import_audit,
                 publisher,
                 replaces,
+                reason,
                 ..
             } => json!(format!(
-                "{} data Worker {name} from build {artifact}, reading bucket {bucket} as DATA and                  D1 {database} as DB{}{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests",
+                "{} data Worker {name} from build {artifact}, reading bucket {bucket} as DATA and                  D1 {database} as DB{}{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests{}",
                 if *replaces { "update" } else { "upload" },
                 catalog.as_deref().map(|d| format!(" and D1 {d} as CATALOG")).unwrap_or_default(),
                 backup
@@ -1647,6 +1668,7 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 publisher.as_ref()
                     .map(|p| format!(", binding Secrets Store slot {} for multipart publishing to {}", p.slot, p.bucket))
                     .unwrap_or_default(),
+                reason.as_deref().map(|r| format!(". {r}")).unwrap_or_default(),
             )),
             Step::WriteEmailConfig { database, digest } => json!(format!(
                 "write the email handler's configuration (mailboxes and forwarding from the                  record, digest {}) into D1 {database}",

@@ -1244,6 +1244,7 @@ impl Instances {
                 &e.to_string(),
             ))
         })?;
+        data_apply::observe_reach(cx.env, token, &account.id, instance, &mut seen).await;
         if catalog_cleanup {
             let store = data_plan::catalog_cleanup(instance, &seen, kept);
             if store.iter().any(plan::Step::changes) {
@@ -1364,7 +1365,7 @@ impl Instances {
         let kept = ledger(cx.env, &instance.id).await?;
         let b = built.as_ref();
         let steps = data_apply::with_token(cx.account, &zone_id, |token| async move {
-            let seen = data_apply::observe(
+            let mut seen = data_apply::observe(
                 &token,
                 &cx.account.id,
                 &cx.account.secrets_store,
@@ -1373,6 +1374,7 @@ impl Instances {
                 None,
             )
             .await?;
+            data_apply::observe_reach(cx.env, &token, &cx.account.id, instance, &mut seen).await;
             Ok(data_plan::data_steps(
                 instance,
                 &seen,

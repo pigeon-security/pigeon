@@ -3092,6 +3092,7 @@ fn instance_retire_removes_only_what_pigeon_made() {
             redirects: None,
             data: None,
             mounts: Vec::new(),
+            reason: None,
         },
         ApplyStep::AttachDomain {
             hostname: "canary.example".into(),
@@ -3952,6 +3953,7 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
             redirects: None,
             data: None,
             mounts: Vec::new(),
+            reason: None,
         },
         Step::EnableWorkersDev {
             name: "landing".into(),
@@ -6399,6 +6401,7 @@ fn data_and_email_on_linked_instances() {
         backup_config: None,
         mail_import: false,
         mail_import_audit: None,
+        reach: None,
     };
     assert_eq!(parts.inline.as_ref(), Some(&inline));
     let mut with_mail = noisy.clone();
@@ -6637,6 +6640,189 @@ fn data_and_email_on_linked_instances() {
         line.contains("add MX noisypigeon.com") && line.contains("already there"),
         "{line}"
     );
+}
+
+/// A Data store's saved address (`data_url:{instance}`) follows the account's workers.dev
+/// subdomain: when the owner renames the subdomain, the plan uploads the store's Worker again,
+/// which saves the new address; while it matches, or the subdomain could not be read, the
+/// Worker reads as unchanged. Both placements: in a Worker of its own (dawnajones) and inline
+/// in the instance Worker (noisypigeon).
+#[test]
+fn data_url_follows_the_account_workers_dev_subdomain() {
+    use pigeon_capabilities::instances::data_plan::{SeenData, data_parts, reach_moved};
+    use pigeon_capabilities::instances::plan::{
+        Ledger, Observed, Step, describe, plan_with, record as ledger_record, with_inline,
+    };
+    use pigeon_capabilities::instances::record::Instance;
+
+    let fresh = SeenData {
+        artifact: Some("a".repeat(64)),
+        ..Default::default()
+    };
+
+    // Its own Worker: uploaded once, then read back with the address saved on `old`.
+    let dawna: Instance = serde_json::from_value(json!({
+        "id": "dawnajones", "title": "dawnajones",
+        "account": { "kind": "linked", "account_id": "45017763d00a05ee9ff3aaaa15f05145" },
+        "zones": [], "worker": "dawnajones",
+        "capabilities": { "data": { "placement": "own_worker" } }
+    }))
+    .unwrap();
+    let mut ledger = Ledger::default();
+    for s in &data_parts(&dawna, &fresh, &Ledger::default(), None).store {
+        ledger_record(&mut ledger, s);
+    }
+    let there = SeenData {
+        bucket_exists: true,
+        database: Some("db".into()),
+        catalog: Some("catalog".into()),
+        bound_catalog: Some("catalog".into()),
+        worker_exists: true,
+        account_subdomain: Some("old".into()),
+        data_url: Some("https://dawnajones-data.old.workers.dev".into()),
+        ..fresh.clone()
+    };
+    let worker_step = |seen: &SeenData| {
+        data_parts(&dawna, seen, &ledger, None)
+            .store
+            .into_iter()
+            .find(|s| match s {
+                Step::Ok { what, name } => what == "data Worker" && name == "dawnajones-data",
+                Step::UploadDataWorker { name, .. } => name == "dawnajones-data",
+                _ => false,
+            })
+            .unwrap()
+    };
+    let unchanged = Step::Ok {
+        what: "data Worker".into(),
+        name: "dawnajones-data".into(),
+    };
+    assert_eq!(worker_step(&there), unchanged);
+    assert_eq!(reach_moved(&there, "dawnajones-data"), None);
+
+    // The subdomain was renamed: upload again, saying why, to the new address.
+    let renamed = SeenData {
+        account_subdomain: Some("new".into()),
+        ..there.clone()
+    };
+    let step = worker_step(&renamed);
+    let Step::UploadDataWorker {
+        replaces: true,
+        reason: Some(reason),
+        ..
+    } = &step
+    else {
+        panic!("{step:?}");
+    };
+    assert_eq!(
+        reason,
+        "The account's workers.dev address changed; re-upload to point core at \
+         https://dawnajones-data.new.workers.dev."
+    );
+    assert!(
+        describe(std::slice::from_ref(&step))[0]
+            .as_str()
+            .unwrap()
+            .ends_with(reason.as_str())
+    );
+    // Once uploaded, the address is saved again and the Worker reads as unchanged.
+    let mut after = ledger.clone();
+    ledger_record(&mut after, &step);
+    assert_eq!(after, ledger);
+    let saved = SeenData {
+        data_url: Some("https://dawnajones-data.new.workers.dev".into()),
+        ..renamed.clone()
+    };
+    assert_eq!(worker_step(&saved), unchanged);
+    // No address saved: upload again too.
+    let missing = SeenData {
+        data_url: None,
+        ..there.clone()
+    };
+    assert!(matches!(
+        worker_step(&missing),
+        Step::UploadDataWorker { reason: Some(r), .. } if r.starts_with("Core has no saved address")
+    ));
+    // The subdomain could not be read: as today, unchanged.
+    let unread = SeenData {
+        account_subdomain: None,
+        data_url: None,
+        ..there.clone()
+    };
+    assert_eq!(worker_step(&unread), unchanged);
+
+    // Inline in the instance Worker: its upload carries the reason, and the reason stays out
+    // of the Worker's digest.
+    let noisy: Instance = serde_json::from_value(json!({
+        "id": "noisypigeon", "title": "noisypigeon",
+        "account": { "kind": "linked", "account_id": "45017763d00a05ee9ff3aaaa15f05145" },
+        "zones": ["noisypigeon.com"], "worker": "noisypigeon",
+        "sites": [{ "name": "blog", "bucket": "noisypigeon-site", "jurisdiction": "eu",
+            "targets": [{ "kind": "domain", "hostname": "noisypigeon.com" }] }],
+        "capabilities": { "data": { "placement": "inline" } }
+    }))
+    .unwrap();
+    let inline_seen = SeenData {
+        account_subdomain: Some("old".into()),
+        data_url: Some("https://noisypigeon.old.workers.dev".into()),
+        ..fresh.clone()
+    };
+    let inline = data_parts(&noisy, &inline_seen, &Ledger::default(), None)
+        .inline
+        .unwrap();
+    assert_eq!(inline.reach, None);
+    let moved = data_parts(
+        &noisy,
+        &SeenData {
+            account_subdomain: Some("new".into()),
+            ..inline_seen.clone()
+        },
+        &Ledger::default(),
+        None,
+    )
+    .inline
+    .unwrap();
+    assert!(moved.reach.is_some());
+    assert_eq!(
+        with_inline("site", Some(&moved)),
+        with_inline("site", Some(&inline))
+    );
+    let observed = Observed {
+        account_id: "45017763d00a05ee9ff3aaaa15f05145".into(),
+        mount_buckets: Vec::new(),
+        applied_mounts: Vec::new(),
+        bucket_exists: true,
+        worker_exists: false,
+        workers_dev: None,
+        account_subdomain: Some("new".into()),
+        domains: vec![],
+        subdomains: vec![],
+    };
+    let mut l = Ledger::default();
+    for s in plan_with(&noisy, &observed, &Ledger::default(), None, Some(&inline)) {
+        ledger_record(&mut l, &s);
+    }
+    let up = Observed {
+        worker_exists: true,
+        workers_dev: Some(true),
+        ..observed
+    };
+    let worker = |data| {
+        plan_with(&noisy, &up, &l, None, Some(data))
+            .into_iter()
+            .find(|s| match s {
+                Step::Ok { what, name } => what == "worker" && name == "noisypigeon",
+                Step::UploadWorker { name, .. } => name == "noisypigeon",
+                _ => false,
+            })
+            .unwrap()
+    };
+    assert!(matches!(worker(&inline), Step::Ok { .. }));
+    assert!(matches!(
+        worker(&moved),
+        Step::UploadWorker { replaces: true, reason: Some(r), .. }
+            if r.ends_with("https://noisypigeon.new.workers.dev.")
+    ));
 }
 
 #[test]
