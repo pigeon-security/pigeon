@@ -595,7 +595,7 @@ fn ingest_a_file_larger_than_the_spool_uploads_through_concurrent_multipart() {
 }
 
 /// A source whose every whole-object read slows to a trickle after `after` bytes (a byte per
-/// read, a few milliseconds apart: never a read timeout, never done), as the two willowgraysen
+/// read, a few milliseconds apart: never a read timeout, never done), as the two home-a
 /// runs saw on the same giant file. With `ranged`, a read from an offset goes at full speed.
 struct Trickle<'a> {
     inner: &'a MemSource,

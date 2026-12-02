@@ -10,7 +10,7 @@
       "id": "tools",
       "label": "Tools served",
       "status": "ok",
-      "text": "dawnajones serves every picked tool at its pinned version."
+      "text": "tenant-a serves every picked tool at its pinned version."
     },
     {
       "id": "read-only",

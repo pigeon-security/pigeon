@@ -111,7 +111,7 @@ pub struct Observed {
 /// A Subdomain target's hostname in the platform's zone, as the platform's account has it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct SeenSubdomain {
-    /// Such as `noisypigeon.pigeon.dev`.
+    /// Such as `incumbent-a.pigeon.dev`.
     pub hostname: String,
     /// The platform zone's id, when it is found.
     pub zone_id: Option<String>,

@@ -9,24 +9,24 @@ fn instances_are_data_a_person_approves() {
     };
     use pigeon_capabilities::instances::template;
 
-    // The noisypigeon record as the person will approve it: a linked account, its zone, and the
-    // blog with a preview, the zone (off until the cutover) and the subdomain `noisypigeon`.
-    let mut noisy: Instance = serde_json::from_value(template()).unwrap();
-    noisy.id = "noisypigeon".into();
-    noisy.sites[0].bucket = "noisypigeon-site".into();
-    noisy.worker = Some("noisypigeon".into());
-    noisy.title = "noisypigeon".into();
-    noisy.zones = vec!["noisypigeon.com".into()];
-    noisy.sites[0].build = Some("workloads/noisypigeon.com/blog".into());
-    noisy.sites[0].targets = vec![
+    // The incumbent-a record as the person will approve it: a linked account, its zone, and the
+    // blog with a preview, the zone (off until the cutover) and the subdomain `incumbent-a`.
+    let mut incumbent: Instance = serde_json::from_value(template()).unwrap();
+    incumbent.id = "incumbent-a".into();
+    incumbent.sites[0].bucket = "incumbent-a-site".into();
+    incumbent.worker = Some("incumbent-a".into());
+    incumbent.title = "incumbent-a".into();
+    incumbent.zones = vec!["incumbent-a.test".into()];
+    incumbent.sites[0].build = Some("workloads/incumbent-a.test/blog".into());
+    incumbent.sites[0].targets = vec![
         Target::Preview,
         Target::Zone {
-            hostname: "noisypigeon.com".into(),
-            route: "noisypigeon.com/*".into(),
+            hostname: "incumbent-a.test".into(),
+            route: "incumbent-a.test/*".into(),
             enabled: false,
         },
         Target::Subdomain {
-            label: "noisypigeon".into(),
+            label: "incumbent-a".into(),
         },
     ];
     let platform: Instance = serde_json::from_value(json!({
@@ -52,18 +52,18 @@ fn instances_are_data_a_person_approves() {
         platform_worker: "pigeon-platform",
     };
     assert_eq!(
-        validate(&noisy, std::slice::from_ref(&platform), &rules),
+        validate(&incumbent, std::slice::from_ref(&platform), &rules),
         Vec::<String>::new()
     );
     assert_eq!(
-        validate(&platform, &[noisy.clone()], &rules),
+        validate(&platform, &[incumbent.clone()], &rules),
         Vec::<String>::new()
     );
 
     // What pigeon may be given is checked: its own names, hostnames in the instance's zones,
     // no platform hostnames, no subdomain taken twice, no unknown fields.
     let refused = |change: &dyn Fn(&mut Instance), why: &str| {
-        let mut bad = noisy.clone();
+        let mut bad = incumbent.clone();
         change(&mut bad);
         let problems = validate(&bad, std::slice::from_ref(&platform), &rules);
         assert!(
@@ -73,24 +73,24 @@ fn instances_are_data_a_person_approves() {
     };
     // The bucket is named after the instance, like its Worker; another name needs the
     // person's approved override, and no two instances share one.
-    assert_eq!(noisy.sites[0].bucket, "noisypigeon-site");
+    assert_eq!(incumbent.sites[0].bucket, "incumbent-a-site");
     assert_eq!(
-        record::bucket_for(&noisy).as_deref(),
-        Some("noisypigeon-site")
+        record::bucket_for(&incumbent).as_deref(),
+        Some("incumbent-a-site")
     );
     refused(
-        &|i| i.sites[0].bucket = "blog-noisypigeon-com".into(),
-        "should be \"noisypigeon-site\"",
+        &|i| i.sites[0].bucket = "blog-incumbent-a-com".into(),
+        "should be \"incumbent-a-site\"",
     );
-    let mut kept = noisy.clone();
-    kept.sites[0].bucket = "blog-noisypigeon-com".into();
+    let mut kept = incumbent.clone();
+    kept.sites[0].bucket = "blog-incumbent-a-com".into();
     kept.sites[0].bucket_override = true;
     assert_eq!(
         validate(&kept, std::slice::from_ref(&platform), &rules),
         Vec::<String>::new(),
         "an approved override"
     );
-    let mut foo = noisy.clone();
+    let mut foo = incumbent.clone();
     foo.id = "foo".into();
     foo.zones.clear();
     foo.worker = Some("foo".into());
@@ -103,21 +103,21 @@ fn instances_are_data_a_person_approves() {
         "a subdomain-only instance"
     );
     let mut same_bucket = foo.clone();
-    same_bucket.sites[0].bucket = "noisypigeon-site".into();
+    same_bucket.sites[0].bucket = "incumbent-a-site".into();
     same_bucket.sites[0].bucket_override = true;
-    let problems = validate(&same_bucket, std::slice::from_ref(&noisy), &rules);
+    let problems = validate(&same_bucket, std::slice::from_ref(&incumbent), &rules);
     assert!(
         problems
             .iter()
-            .any(|p| p.contains("already used by instance noisypigeon")),
+            .any(|p| p.contains("already used by instance incumbent-a")),
         "{problems:?}"
     );
     // One Worker per instance, named after its zone (or its subdomain when it has no zone),
     // never the platform's own or another instance's.
-    assert_eq!(noisy.worker.as_deref(), Some("noisypigeon"));
+    assert_eq!(incumbent.worker.as_deref(), Some("incumbent-a"));
     refused(
         &|i| i.worker = Some("my-worker".into()),
-        "should be \"noisypigeon\"",
+        "should be \"incumbent-a\"",
     );
     refused(&|i| i.worker = None, "worker is missing");
     refused(
@@ -163,15 +163,15 @@ fn instances_are_data_a_person_approves() {
         "relative path",
     );
     let mut taken = platform.clone();
-    taken.sites = noisy.sites.clone();
+    taken.sites = incumbent.sites.clone();
     taken.sites[0].targets = vec![Target::Subdomain {
-        label: "noisypigeon".into(),
+        label: "incumbent-a".into(),
     }];
-    let problems = validate(&taken, &[noisy.clone()], &rules);
+    let problems = validate(&taken, &[incumbent.clone()], &rules);
     assert!(
         problems
             .iter()
-            .any(|p| p.contains("already used by instance noisypigeon")),
+            .any(|p| p.contains("already used by instance incumbent-a")),
         "{problems:?}"
     );
     let unknown = json!({ "id": "x", "title": "x", "account": { "kind": "home" }, "extra": 1 });
@@ -181,14 +181,14 @@ fn instances_are_data_a_person_approves() {
     );
 
     // The person sees exactly what changes, and the approval names the record and its hash.
-    let mut on = noisy.clone();
+    let mut on = incumbent.clone();
     on.sites[0].targets[1] = Target::Zone {
-        hostname: "noisypigeon.com".into(),
-        route: "noisypigeon.com/*".into(),
+        hostname: "incumbent-a.test".into(),
+        route: "incumbent-a.test/*".into(),
         enabled: true,
     };
     on.version = 7;
-    let changes = diff(Some(&noisy), &on);
+    let changes = diff(Some(&incumbent), &on);
     assert_eq!(changes.len(), 1, "the version is not a change: {changes:?}");
     assert_eq!(changes[0].path, "sites[0].targets[1].enabled");
     assert_eq!(
@@ -196,16 +196,16 @@ fn instances_are_data_a_person_approves() {
         (json!(false), json!(true))
     );
     assert!(
-        diff(None, &noisy).len() > 10,
+        diff(None, &incumbent).len() > 10,
         "a new record lists every value"
     );
     // A capability turned on with no settings (`{"data": {}}`, every setting at its default)
     // is a change, not "nothing changes".
-    let mut data_on = noisy.clone();
+    let mut data_on = incumbent.clone();
     data_on
         .capabilities
         .insert("data".into(), serde_json::from_value(json!({})).unwrap());
-    let changes = diff(Some(&noisy), &data_on);
+    let changes = diff(Some(&incumbent), &data_on);
     assert_eq!(changes.len(), 1, "{changes:?}");
     assert_eq!(changes[0].path, "data");
     assert_eq!(
@@ -246,31 +246,31 @@ fn instances_are_data_a_person_approves() {
     let changes = diff(Some(&addressed), &mail_on);
     assert_eq!(changes.len(), 1, "{changes:?}");
     assert_eq!(changes[0].path, "data.email.addresses[0].local");
-    assert_ne!(record::digest(&noisy), record::digest(&on));
+    assert_ne!(record::digest(&incumbent), record::digest(&on));
 
     // An agent's proposal is a draft bound to the record and the version it was made from;
     // approving applies it only while the instance is still at that version.
     use pigeon_core::approval::{self as appr, Kind, State};
     let payload = json!({ "record": on, "base_version": 3 });
-    let digest = appr::payload_digest(&Kind::InstanceDraft, "noisypigeon", &payload);
+    let digest = appr::payload_digest(&Kind::InstanceDraft, "incumbent-a", &payload);
     let moved = json!({ "record": on, "base_version": 4 });
     assert_ne!(
         digest,
-        appr::payload_digest(&Kind::InstanceDraft, "noisypigeon", &moved)
+        appr::payload_digest(&Kind::InstanceDraft, "incumbent-a", &moved)
     );
     assert!(Kind::InstanceDraft.applies_on_approve());
     let mut draft = appr::new(
         "d1".into(),
         Kind::InstanceDraft,
-        "noisypigeon".into(),
+        "incumbent-a".into(),
         digest.clone(),
         json!({ "changes": changes }),
         payload,
         "agent".into(),
-        Some("willow".into()),
+        Some("person-a".into()),
         0,
     );
-    appr::decide(&mut draft, true, &digest, "willow", 1).unwrap();
+    appr::decide(&mut draft, true, &digest, "person-a", 1).unwrap();
     assert_eq!(draft.state, State::Approved);
     assert!(
         !appr::stale_draft(&mut draft.clone(), 3, 3),
@@ -283,11 +283,11 @@ fn instances_are_data_a_person_approves() {
     assert_eq!(draft.state, State::Expired);
 
     // The subdomain is served by host, from the data alone.
-    let all = [platform, noisy];
-    let (i, site) = site_for_host(&all, "NoisyPigeon.pigeon.dev", "pigeon.dev").unwrap();
-    assert_eq!((i.id.as_str(), site.name.as_str()), ("noisypigeon", "blog"));
+    let all = [platform, incumbent];
+    let (i, site) = site_for_host(&all, "Incumbent-A.pigeon.dev", "pigeon.dev").unwrap();
+    assert_eq!((i.id.as_str(), site.name.as_str()), ("incumbent-a", "blog"));
     assert!(site_for_host(&all, "platform.pigeon.dev", "pigeon.dev").is_none());
-    assert!(site_for_host(&all, "noisypigeon.pigeon.dev.evil.com", "pigeon.dev").is_none());
+    assert!(site_for_host(&all, "incumbent-a.pigeon.dev.evil.com", "pigeon.dev").is_none());
 }
 
 /// Instance pins: a record carries `pins` (absent when empty, so old records digest as before),
@@ -2048,13 +2048,13 @@ fn instance_plans_touch_only_what_pigeon_made() {
     use pigeon_capabilities::instances::record::Instance;
 
     let inst: Instance = serde_json::from_value(json!({
-        "id": "noisypigeon", "title": "noisypigeon",
+        "id": "incumbent-a", "title": "incumbent-a",
         "account": { "kind": "linked", "account_id": "a".repeat(32) },
-        "zones": ["noisypigeon.com"], "worker": "noisypigeon",
-        "sites": [{ "name": "blog", "bucket": "noisypigeon-site", "jurisdiction": "eu",
+        "zones": ["incumbent-a.test"], "worker": "incumbent-a",
+        "sites": [{ "name": "blog", "bucket": "incumbent-a-site", "jurisdiction": "eu",
             "build": ".pigeon/site.toml",
             "targets": [{ "kind": "preview" },
-                { "kind": "zone", "hostname": "noisypigeon.com", "route": "noisypigeon.com/*", "enabled": false }] }],
+                { "kind": "zone", "hostname": "incumbent-a.test", "route": "incumbent-a.test/*", "enabled": false }] }],
         "version": 2
     }))
     .unwrap();
@@ -2096,7 +2096,7 @@ fn instance_plans_touch_only_what_pigeon_made() {
     for s in &first {
         record(&mut l, s);
     }
-    assert_eq!(l.buckets, ["noisypigeon-site"]);
+    assert_eq!(l.buckets, ["incumbent-a-site"]);
     let again = plan(&inst, &seen(true, true, Some(true), Some("np")), &l, None);
     assert_eq!(tags(&again), ["ok", "ok", "ok"]);
     assert!(again.iter().all(|s| !s.changes()));
@@ -2113,10 +2113,10 @@ fn instance_plans_touch_only_what_pigeon_made() {
 
     // pigeon's Worker with an older module: an update, not a conflict.
     let mut old = l.clone();
-    old.workers = vec![("noisypigeon".into(), "older".into())];
+    old.workers = vec![("incumbent-a".into(), "older".into())];
     let upd = plan(&inst, &seen(true, true, Some(true), Some("np")), &old, None);
     assert!(matches!(&upd[1], Step::UploadWorker { replaces: true, .. }));
-    assert_ne!(module_digest("noisypigeon-site", Some("eu")), "older");
+    assert_ne!(module_digest("incumbent-a-site", Some("eu")), "older");
 
     // No workers.dev subdomain on the account: blocked, for the person.
     let blocked = plan(&inst, &seen(false, false, None, None), &empty, None);
@@ -2126,24 +2126,25 @@ fn instance_plans_touch_only_what_pigeon_made() {
     // unchanged; another Worker's is a conflict.
     let mut with_domain = inst.clone();
     with_domain.sites[0].targets.push(
-        serde_json::from_value(json!({ "kind": "domain", "hostname": "noisypigeon.com" })).unwrap(),
+        serde_json::from_value(json!({ "kind": "domain", "hostname": "incumbent-a.test" }))
+            .unwrap(),
     );
     let mut o = seen(true, true, Some(true), Some("np"));
     o.domains = vec![SeenDomain {
-        hostname: "noisypigeon.com".into(),
+        hostname: "incumbent-a.test".into(),
         zone_id: Some("z1".into()),
         service: None,
     }];
     let d = plan(&with_domain, &o, &l, None);
     assert!(matches!(d.last(), Some(Step::AttachDomain { zone_id, .. }) if zone_id == "z1"));
-    o.domains[0].service = Some("noisypigeon".into());
+    o.domains[0].service = Some("incumbent-a".into());
     // Served by pigeon's Worker but missing from the ledger: adopted, then unchanged.
     assert!(matches!(
         plan(&with_domain, &o, &l, None).last(),
-        Some(Step::AdoptDomain { hostname, .. }) if hostname == "noisypigeon.com"
+        Some(Step::AdoptDomain { hostname, .. }) if hostname == "incumbent-a.test"
     ));
     let mut recorded = l.clone();
-    recorded.domains = vec!["noisypigeon.com".into()];
+    recorded.domains = vec!["incumbent-a.test".into()];
     assert!(matches!(
         plan(&with_domain, &o, &recorded, None).last(),
         Some(Step::Ok { .. })
@@ -2151,7 +2152,7 @@ fn instance_plans_touch_only_what_pigeon_made() {
     o.domains[0].service = Some("someone-else".into());
     assert!(plan(&with_domain, &o, &l, None).last().unwrap().stops());
     o.domains[0] = SeenDomain {
-        hostname: "noisypigeon.com".into(),
+        hostname: "incumbent-a.test".into(),
         zone_id: None,
         service: None,
     };
@@ -2165,13 +2166,13 @@ fn instance_plans_touch_only_what_pigeon_made() {
     let mut gh = inst.clone();
     gh.repo = Some(
         serde_json::from_value(
-            json!({ "kind": "github", "full_name": "noisypigeon/noisypigeon", "installation": 7 }),
+            json!({ "kind": "github", "full_name": "example-owner/incumbent-a", "installation": 7 }),
         )
         .unwrap(),
     );
     let records = vec![gh];
-    assert!(instance_for(&records, "NoisyPigeon/noisypigeon", 7).is_some());
-    assert!(instance_for(&records, "noisypigeon/noisypigeon", 8).is_none());
+    assert!(instance_for(&records, "Example-Owner/incumbent-a", 7).is_some());
+    assert!(instance_for(&records, "example-owner/incumbent-a", 8).is_none());
     assert!(instance_for(&records, "someone/else", 7).is_none());
 
     // A push-started deploy runs when pending, or when its run was cut off (its lease is
@@ -2194,14 +2195,14 @@ fn instance_plans_touch_only_what_pigeon_made() {
     use pigeon_capabilities::instances::plan::{SeenSubdomain, upstream_for};
     let mut sub = seen(true, true, Some(true), Some("np"));
     sub.subdomains = vec![SeenSubdomain {
-        hostname: "noisypigeon.pigeon.dev".into(),
+        hostname: "incumbent-a.pigeon.dev".into(),
         zone_id: Some("zp".into()),
         worker: "pigeon-sites".into(),
         service: None,
         upstream: None,
     }];
-    let up = upstream_for("noisypigeon", "np");
-    assert_eq!(up, "https://noisypigeon.np.workers.dev");
+    let up = upstream_for("incumbent-a", "np");
+    assert_eq!(up, "https://incumbent-a.np.workers.dev");
     assert!(matches!(plan(&inst, &sub, &l, None).last(),
         Some(Step::AttachSubdomain { upstream, worker, .. })
             if *upstream == up && worker == "pigeon-sites"));
@@ -2366,7 +2367,7 @@ fn core_versions_semver_pins_and_upgrades() {
     let back: Component = serde_json::from_value(wire).unwrap();
     assert_eq!(back, blog);
 
-    // Pins: the person's example, as noisypigeon and willowgraysen would pin.
+    // Pins: the person's example, as incumbent-a and home-a would pin.
     let sites = Component::began("sites", Kind::Capability)
         .entry("1.2.3", "Deploy records.")
         .breaking(
@@ -2380,12 +2381,12 @@ fn core_versions_semver_pins_and_upgrades() {
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect()
     };
-    let noisy = pins(&[("sites", "=1.2.3"), ("blog", "=2.0.1")]);
-    let willow = pins(&[("sites", "2.0"), ("blog", "3")]);
-    assert!(pin_problems(&noisy, &carried).is_empty());
-    assert!(pin_problems(&willow, &carried).is_empty());
+    let incumbent = pins(&[("sites", "=1.2.3"), ("blog", "=2.0.1")]);
+    let home_a = pins(&[("sites", "2.0"), ("blog", "3")]);
+    assert!(pin_problems(&incumbent, &carried).is_empty());
+    assert!(pin_problems(&home_a, &carried).is_empty());
 
-    let st = pin_status(&noisy, &carried);
+    let st = pin_status(&incumbent, &carried);
     assert_eq!(st.len(), 2);
     assert_eq!(st[0].component, "blog", "in name order");
     assert_eq!(st[0].state, PinState::Ok);
@@ -2399,7 +2400,7 @@ fn core_versions_semver_pins_and_upgrades() {
     assert_eq!(st[1].work.len(), 1);
     assert_eq!(st[1].work[0].version, "2.0.0");
     assert!(st[1].note.contains("refuse"));
-    let st = pin_status(&willow, &carried);
+    let st = pin_status(&home_a, &carried);
     assert!(st.iter().all(|s| s.state == PinState::Ok));
     assert_eq!(st[0].selected.as_deref(), Some("3.0.0"));
 
@@ -2420,7 +2421,7 @@ fn core_versions_semver_pins_and_upgrades() {
     assert_eq!(st[1].state, PinState::Unknown);
 
     // Upgrades: what each pin needs to reach the newest version, breaking work oldest first.
-    let up = upgrade(&noisy, &carried);
+    let up = upgrade(&incumbent, &carried);
     assert_eq!(up.len(), 2);
     assert_eq!(up[0].component, "blog");
     assert_eq!(up[0].from.as_deref(), Some("2.0.1"));
@@ -2439,7 +2440,7 @@ fn core_versions_semver_pins_and_upgrades() {
     assert_eq!(up[1].from, None, "held: nothing served allows =1.2.3");
     assert_eq!(up[1].work[0].version, "2.0.0");
     assert!(
-        upgrade(&willow, &carried).is_empty(),
+        upgrade(&home_a, &carried).is_empty(),
         "already on the newest"
     );
     let old = pins(&[("blog", "^1")]);
@@ -2568,7 +2569,7 @@ fn core_ingest_plans_hosts_and_estimates() {
     let scw_acct = Account::scaleway("archive", "fr-par");
     let b2_acct = Account::backblaze("old", "us-west-004");
     let cap = Ingest {
-        targets: vec![Target::new("willowgraysen")],
+        targets: vec![Target::new("home-a")],
         accounts: vec![do_acct.clone(), scw_acct.clone(), b2_acct.clone()],
         passkeys: Passkeys {
             host: "example.test".into(),
@@ -2599,15 +2600,15 @@ fn core_ingest_plans_hosts_and_estimates() {
     assert_eq!(
         slots,
         [
-            "INGEST_R2_WILLOWGRAYSEN",
-            "INGEST_SCALEWAY_SOURCE_WILLOWGRAYSEN",
-            "INGEST_SCALEWAY_COMPUTE_WILLOWGRAYSEN",
-            "INGEST_B2_WILLOWGRAYSEN",
+            "INGEST_R2_HOME_A",
+            "INGEST_SCALEWAY_SOURCE_HOME_A",
+            "INGEST_SCALEWAY_COMPUTE_HOME_A",
+            "INGEST_B2_HASH_644736424432587956522D6D4D664866",
             "INGEST_HOST_DIGITALOCEAN_LEGACY",
             "INGEST_HOST_SCALEWAY_ARCHIVE"
         ]
     );
-    assert_eq!(Target::new("willowgraysen").bucket, "willowgraysen-data");
+    assert_eq!(Target::new("home-a").bucket, "home-a-data");
 
     // Host choice.
     assert_eq!(hosts::host_for(Provider::DigitalOcean), Host::DigitalOcean);
@@ -2621,11 +2622,11 @@ fn core_ingest_plans_hosts_and_estimates() {
     assert!(!hosts::is_commit("main"));
     let inputs = |account: &Account, dry_run: bool, commit: &str| {
         hosts::job_spec(&hosts::JobInputs {
-            instance: "willowgraysen",
+            instance: "home-a",
             account,
             bucket: "photos",
             prefix: "",
-            dest_bucket: "willowgraysen-data",
+            dest_bucket: "home-a-data",
             account_id: &"a".repeat(32),
             dry_run,
             keep_archives: true,
@@ -3389,11 +3390,11 @@ fn home_instance_guard_rails() {
     }))
     .unwrap();
     let linked: Instance = serde_json::from_value(json!({
-        "id": "noisypigeon", "title": "noisypigeon",
+        "id": "incumbent-a", "title": "incumbent-a",
         "account": { "kind": "linked", "account_id": "a".repeat(32) },
-        "zones": ["noisypigeon.com"], "worker": "noisypigeon",
-        "sites": [{ "name": "blog", "bucket": "noisypigeon-site",
-            "targets": [{ "kind": "preview" }, { "kind": "domain", "hostname": "noisypigeon.com" }] }],
+        "zones": ["incumbent-a.test"], "worker": "incumbent-a",
+        "sites": [{ "name": "blog", "bucket": "incumbent-a-site",
+            "targets": [{ "kind": "preview" }, { "kind": "domain", "hostname": "incumbent-a.test" }] }],
         "version": 1
     }))
     .unwrap();
@@ -3590,7 +3591,7 @@ fn home_instance_guard_rails() {
     // Linked instances plan exactly as before, whatever set is passed.
     let linked_seen = Observed {
         account_id: "a".repeat(32),
-        domains: vec![domain("noisypigeon.com")],
+        domains: vec![domain("incumbent-a.test")],
         subdomains: vec![],
         ..seen.clone()
     };
@@ -3716,11 +3717,11 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
     assert_eq!(stored["platform"]["host"], "platform.pigeon.dev");
     assert_eq!(stored["sites"][0]["template"], "landing@1");
     let linked_json = json!({
-        "id": "noisypigeon", "title": "noisypigeon",
+        "id": "incumbent-a", "title": "incumbent-a",
         "account": { "kind": "linked", "account_id": "a".repeat(32) },
-        "zones": ["noisypigeon.com"], "worker": "noisypigeon",
-        "sites": [{ "name": "blog", "bucket": "noisypigeon-site",
-            "targets": [{ "kind": "preview" }, { "kind": "domain", "hostname": "noisypigeon.com" }] }],
+        "zones": ["incumbent-a.test"], "worker": "incumbent-a",
+        "sites": [{ "name": "blog", "bucket": "incumbent-a-site",
+            "targets": [{ "kind": "preview" }, { "kind": "domain", "hostname": "incumbent-a.test" }] }],
         "version": 1
     });
     let linked: Instance = serde_json::from_value(linked_json).unwrap();
@@ -4121,7 +4122,7 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
         workers_dev: Some(false),
         account_subdomain: Some("np".into()),
         domains: vec![SeenDomain {
-            hostname: "noisypigeon.com".into(),
+            hostname: "incumbent-a.test".into(),
             zone_id: Some("z".into()),
             service: None,
         }],
@@ -4131,7 +4132,7 @@ fn home_instance_plans_and_applies_with_a_minted_token() {
     assert_eq!(linked_steps, plan(&linked, &linked_seen, &l, Some(&owned)));
     assert!(platform_owned(&linked, &rules).is_none());
     assert!(linked_steps.iter().any(
-        |s| matches!(s, Step::AttachDomain { hostname, .. } if hostname == "noisypigeon.com")
+        |s| matches!(s, Step::AttachDomain { hostname, .. } if hostname == "incumbent-a.test")
     ));
     assert!(
         linked_steps
@@ -4315,12 +4316,12 @@ fn home_site_publishes_from_artifacts_with_a_minted_token() {
             .any(|p| p == "Publishing names an unknown site: nope.")
     );
     let linked: Instance = serde_json::from_value(json!({
-        "id": "noisypigeon", "title": "noisypigeon",
+        "id": "incumbent-a", "title": "incumbent-a",
         "account": { "kind": "linked", "account_id": "a".repeat(32) },
-        "zones": ["noisypigeon.com"], "worker": "noisypigeon",
+        "zones": ["incumbent-a.test"], "worker": "incumbent-a",
         "repo": { "kind": "artifacts", "namespace": "np", "repo": "site" },
-        "sites": [{ "name": "blog", "bucket": "noisypigeon-site",
-            "targets": [{ "kind": "domain", "hostname": "noisypigeon.com" }] }],
+        "sites": [{ "name": "blog", "bucket": "incumbent-a-site",
+            "targets": [{ "kind": "domain", "hostname": "incumbent-a.test" }] }],
         "publishing": { "state": "enabled", "site": "blog" },
         "version": 1
     }))
@@ -4561,8 +4562,8 @@ description = "An example page."
     .to_vec();
     branding[1].1 = include_bytes!("../../site/content/index.toml").to_vec();
     branding.push((
-        "static/story/willow.webp".into(),
-        include_bytes!("../../site/static/story/willow.webp").to_vec(),
+        "static/story/photo.webp".into(),
+        include_bytes!("../../site/static/story/photo.webp").to_vec(),
     ));
     let Build::Ready(b) = build_as(branding.clone(), &commit, "branding@1", None).unwrap() else {
         panic!("a branding page builds when the record names branding@1")
@@ -4790,7 +4791,7 @@ description = "An example page."
     assert_eq!(live(&state), staged.release);
     // A release of another target, an unknown one or no release id is refused; `live` stays.
     let elsewhere = Owner {
-        instance: "noisypigeon",
+        instance: "incumbent-a",
         ..owner
     };
     for (release_id, who, why) in [
@@ -4936,7 +4937,7 @@ fn home_id_rename_r1() {
     assert_eq!((FROM, TO), ("pigeon-security/platform", "pigeon.dev"));
     assert_eq!(rename::alias_of(FROM), Some(TO));
     assert_eq!(rename::renamed_from(TO), Some(FROM));
-    assert_eq!(rename::alias_of("noisypigeon"), None);
+    assert_eq!(rename::alias_of("incumbent-a"), None);
 
     // The home record as it is: version 4, its zone, the landing site and publishing.
     let home_json = json!({
@@ -4954,9 +4955,9 @@ fn home_id_rename_r1() {
     });
     let home: Instance = serde_json::from_value(home_json).unwrap();
     let linked: Instance = serde_json::from_value(json!({
-        "id": "noisypigeon", "title": "noisypigeon",
+        "id": "incumbent-a", "title": "incumbent-a",
         "account": { "kind": "linked", "account_id": "a".repeat(32) },
-        "zones": ["noisypigeon.com"], "version": 1
+        "zones": ["incumbent-a.test"], "version": 1
     }))
     .unwrap();
 
@@ -4988,10 +4989,10 @@ fn home_id_rename_r1() {
     not_a_zone.id = "example.com".into();
     assert!(id_problems(&not_a_zone)[0].contains("one of the home instance's zones"));
     let mut dotted_linked = linked.clone();
-    dotted_linked.id = "noisypigeon.com".into();
+    dotted_linked.id = "incumbent-a.test".into();
     assert!(id_problems(&dotted_linked)[0].contains("only the home instance"));
     let mut linked_slash = linked.clone();
-    linked_slash.id = "noisy/pigeon".into();
+    linked_slash.id = "incumbent/pigeon".into();
     assert_eq!(id_problems(&linked_slash), Vec::<String>::new());
     for bad in ["pigeon..dev", "pigeon.dev/x", ".pigeon.dev", "Pigeon.dev"] {
         let mut r = renamed.clone();
@@ -5027,25 +5028,25 @@ fn home_id_rename_r1() {
         store.settings.borrow_mut().insert(k.into(), v);
     };
     put(&key(FROM), serde_json::to_string(&home).unwrap());
-    put(&key("noisypigeon"), serde_json::to_string(&linked).unwrap());
-    put(INDEX, json!([FROM, "noisypigeon"]).to_string());
+    put(&key("incumbent-a"), serde_json::to_string(&linked).unwrap());
+    put(INDEX, json!([FROM, "incumbent-a"]).to_string());
     put(
         &format!("ledger:{FROM}"),
         r#"{"buckets":["pigeon-platform-site"]}"#.into(),
     );
     put(
-        "ledger:noisypigeon",
-        r#"{"buckets":["noisypigeon-site"]}"#.into(),
+        "ledger:incumbent-a",
+        r#"{"buckets":["incumbent-a-site"]}"#.into(),
     );
     store.approval("draft-old", FROM, "pending", false);
     store.approval("plan-old", FROM, "approved", false);
     store.approval("used-old", FROM, "used", false);
-    store.approval("noisy", "noisypigeon", "pending", false);
+    store.approval("incumbent", "incumbent-a", "pending", false);
     store.approval("rename-1", FROM, "pending", true);
     *store.jobs.borrow_mut() = vec![
         Some(FROM.into()),
         Some(FROM.into()),
-        Some("noisypigeon".into()),
+        Some("incumbent-a".into()),
         None,
         Some(FROM.into()),
     ];
@@ -5054,7 +5055,7 @@ fn home_id_rename_r1() {
     // ---- Before the migration nothing reads differently.
     assert_eq!(block(resolve(&store, FROM)).unwrap(), None);
     let reads = store.reads.get();
-    assert_eq!(block(resolve(&store, "noisypigeon")).unwrap(), None);
+    assert_eq!(block(resolve(&store, "incumbent-a")).unwrap(), None);
     assert_eq!(
         store.reads.get(),
         reads,
@@ -5127,13 +5128,13 @@ fn home_id_rename_r1() {
     let settings = store.settings.borrow().clone();
     let moved: Instance = serde_json::from_str(&settings[&key(TO)]).unwrap();
     assert_eq!(moved, renamed);
-    assert_eq!(settings[INDEX], json!(["noisypigeon", TO]).to_string());
+    assert_eq!(settings[INDEX], json!(["incumbent-a", TO]).to_string());
     assert_eq!(
         settings[&format!("ledger:{TO}")],
         r#"{"buckets":["pigeon-platform-site"]}"#
     );
     assert!(!settings.contains_key(&format!("ledger:{FROM}")));
-    assert!(settings.contains_key("ledger:noisypigeon"));
+    assert!(settings.contains_key("ledger:incumbent-a"));
     let tomb: Tombstone = serde_json::from_str(&settings[&key(FROM)]).unwrap();
     assert_eq!(
         tomb,
@@ -5152,14 +5153,14 @@ fn home_id_rename_r1() {
     assert!(!settings[INDEX].contains(FROM));
     // CI jobs are re-attributed; others' are not.
     assert_eq!((store.jobs_of(FROM), store.jobs_of(TO)), (0, 3));
-    assert_eq!(store.jobs_of("noisypigeon"), 1);
+    assert_eq!(store.jobs_of("incumbent-a"), 1);
     // Open approvals naming the old id expired; the used one, others' and the rename's own kept.
     let (state, note) = store.state_of("draft-old");
     assert_eq!(state, "expired");
     assert!(note.unwrap().contains("renamed"));
     assert_eq!(store.state_of("plan-old").0, "expired");
     assert_eq!(store.state_of("used-old").0, "used");
-    assert_eq!(store.state_of("noisy").0, "pending");
+    assert_eq!(store.state_of("incumbent").0, "pending");
     assert_eq!(store.state_of("rename-1").0, "pending");
 
     // ---- After: the tombstone resolves; the old id reads as the new one.
@@ -5173,7 +5174,7 @@ fn home_id_rename_r1() {
         Some(json!({ "instance": TO, "hours": 24 }))
     );
     assert_eq!(
-        block(current_args(&store, &json!({ "instance": "noisypigeon" }))).unwrap(),
+        block(current_args(&store, &json!({ "instance": "incumbent-a" }))).unwrap(),
         None
     );
     // instances_list: one home record, pigeon.dev.
@@ -5196,7 +5197,7 @@ fn home_id_rename_r1() {
     assert_eq!(scope["instance"], TO);
     assert_eq!(scope["renamed_from"], FROM);
     let scope: pigeon_ci::scope::Scope = serde_json::from_value(scope).unwrap();
-    assert!(scope.answers(FROM) && scope.answers(TO) && !scope.answers("noisypigeon"));
+    assert!(scope.answers(FROM) && scope.answers(TO) && !scope.answers("incumbent-a"));
     assert!(scope.allows(Some(TO), "pigeon-security/pigeon", "test"));
     assert!(!scope.allows(Some(FROM), "pigeon-security/pigeon", "test"));
     let fresh = resolve_scope(
@@ -5336,7 +5337,7 @@ fn home_id_rename_r1() {
 /// once, not a site's host, not another instance's, not platform-owned, an `https://` target
 /// that does not loop, a redirect status, at most 20); the plan attaches each host to the
 /// instance's own Worker and uploads it with the redirect map, for an instance with no site and
-/// for one whose only site is a passkey-protected platform subdomain (willowgraysen's shape);
+/// for one whose only site is a passkey-protected platform subdomain (home-a's shape);
 /// the Worker's answer is decided as `redirects::answer` decides it; the drawing labels each
 /// redirect host with its target.
 #[test]
@@ -5355,23 +5356,23 @@ fn redirects_answered_by_the_instance_worker() {
         reserved_workers: &[],
         platform_worker: "pigeon-platform",
     };
-    let willow = json!({
-        "id": "willowgraysen", "title": "Willow Graysen",
+    let home_a = json!({
+        "id": "home-a", "title": "Person A",
         "account": { "kind": "linked", "account_id": "b".repeat(32) },
-        "zones": ["willowgraysen.com"], "worker": "willowgraysen",
-        "sites": [{ "name": "site", "bucket": "willowgraysen-site", "auth": "passkey",
-            "allow": ["site"], "targets": [{ "kind": "subdomain", "label": "willowgraysen" }] }],
-        "redirects": [{ "host": "willowgraysen.com", "to": "https://noisypigeon.com" }],
+        "zones": ["home-a.test"], "worker": "home-a",
+        "sites": [{ "name": "site", "bucket": "home-a-site", "auth": "passkey",
+            "allow": ["site"], "targets": [{ "kind": "subdomain", "label": "home-a" }] }],
+        "redirects": [{ "host": "home-a.test", "to": "https://incumbent-a.test" }],
         "version": 3
     });
-    let inst: Instance = serde_json::from_value(willow.clone()).unwrap();
+    let inst: Instance = serde_json::from_value(home_a.clone()).unwrap();
     assert_eq!(validate(&inst, &[], &rules), Vec::<String>::new());
     // Defaults stay absent, and a record without redirects keeps its digest.
     // The list sits at `network.redirects` (docs/plans/record-reshape.md).
     let v = serde_json::to_value(&inst).unwrap();
     assert_eq!(
         v["network"]["redirects"],
-        json!([{ "host": "willowgraysen.com", "to": "https://noisypigeon.com" }])
+        json!([{ "host": "home-a.test", "to": "https://incumbent-a.test" }])
     );
     let mut bare = inst.clone();
     bare.redirects.clear();
@@ -5381,7 +5382,7 @@ fn redirects_answered_by_the_instance_worker() {
             .get("network")
             .is_none()
     );
-    let mut without = willow.clone();
+    let mut without = home_a.clone();
     without.as_object_mut().unwrap().remove("redirects");
     assert_eq!(
         digest(&bare),
@@ -5390,7 +5391,7 @@ fn redirects_answered_by_the_instance_worker() {
 
     // Refused, one problem each.
     let refused = |patch: Value, what: &str| {
-        let mut v = willow.clone();
+        let mut v = home_a.clone();
         for (k, x) in patch.as_object().unwrap() {
             v[k] = x.clone();
         }
@@ -5403,52 +5404,52 @@ fn redirects_answered_by_the_instance_worker() {
     };
     let one = |r: Value| json!({ "redirects": [r] });
     refused(
-        one(json!({ "host": "example.com", "to": "https://noisypigeon.com" })),
+        one(json!({ "host": "example.com", "to": "https://incumbent-a.test" })),
         "not in this instance's zones",
     );
     refused(
-        one(json!({ "host": "Willowgraysen.com", "to": "https://noisypigeon.com" })),
+        one(json!({ "host": "Home-a.test", "to": "https://incumbent-a.test" })),
         "not a valid lowercase DNS name",
     );
     refused(
-        one(json!({ "host": "willowgraysen.com", "to": "http://noisypigeon.com" })),
+        one(json!({ "host": "home-a.test", "to": "http://incumbent-a.test" })),
         "must start with https://",
     );
     refused(
-        one(json!({ "host": "willowgraysen.com", "to": "https://noisypigeon.com/?a=1" })),
+        one(json!({ "host": "home-a.test", "to": "https://incumbent-a.test/?a=1" })),
         "query or a fragment",
     );
     refused(
-        one(json!({ "host": "willowgraysen.com", "to": "https://u@noisypigeon.com" })),
+        one(json!({ "host": "home-a.test", "to": "https://u@incumbent-a.test" })),
         "must not name a user",
     );
     refused(
-        one(json!({ "host": "willowgraysen.com", "to": "https://WillowGraysen.com/x" })),
+        one(json!({ "host": "home-a.test", "to": "https://Home-A.test/x" })),
         "would loop",
     );
     refused(
-        one(json!({ "host": "willowgraysen.com", "to": "https://noisypigeon.com", "status": 303 })),
+        one(json!({ "host": "home-a.test", "to": "https://incumbent-a.test", "status": 303 })),
         "must be 301, 302, 307 or 308",
     );
     refused(
         json!({ "redirects": [
-            { "host": "willowgraysen.com", "to": "https://noisypigeon.com" },
-            { "host": "willowgraysen.com", "to": "https://example.com" }] }),
+            { "host": "home-a.test", "to": "https://incumbent-a.test" },
+            { "host": "home-a.test", "to": "https://example.com" }] }),
         "listed more than once",
     );
     refused(
         json!({ "redirects": [
-            { "host": "a.willowgraysen.com", "to": "https://b.willowgraysen.com" },
-            { "host": "b.willowgraysen.com", "to": "https://a.willowgraysen.com" }] }),
+            { "host": "a.home-a.test", "to": "https://b.home-a.test" },
+            { "host": "b.home-a.test", "to": "https://a.home-a.test" }] }),
         "would loop",
     );
     let many: Vec<Value> = (0..21)
-        .map(|n| json!({ "host": format!("h{n}.willowgraysen.com"), "to": "https://noisypigeon.com" }))
+        .map(|n| json!({ "host": format!("h{n}.home-a.test"), "to": "https://incumbent-a.test" }))
         .collect();
     refused(json!({ "redirects": many }), "at most 20");
     refused(
-        json!({ "sites": [{ "name": "site", "bucket": "willowgraysen-site",
-            "targets": [{ "kind": "domain", "hostname": "willowgraysen.com" }] }] }),
+        json!({ "sites": [{ "name": "site", "bucket": "home-a-site",
+            "targets": [{ "kind": "domain", "hostname": "home-a.test" }] }] }),
         "also a site target",
     );
     refused(
@@ -5472,7 +5473,7 @@ fn redirects_answered_by_the_instance_worker() {
     let home: Instance = serde_json::from_value(json!({
         "id": "home", "title": "Home", "account": { "kind": "home" },
         "zones": ["pigeon.dev"], "worker": "pigeon-platform",
-        "redirects": [{ "host": "platform.pigeon.dev", "to": "https://noisypigeon.com" }]
+        "redirects": [{ "host": "platform.pigeon.dev", "to": "https://incumbent-a.test" }]
     }))
     .unwrap();
     assert!(
@@ -5485,40 +5486,40 @@ fn redirects_answered_by_the_instance_worker() {
     let map = config(&inst).unwrap();
     assert_eq!(
         map,
-        r#"{"willowgraysen.com":{"cache":"public, max-age=3600","keep_path":true,"status":301,"to":"https://noisypigeon.com"}}"#
+        r#"{"home-a.test":{"cache":"public, max-age=3600","keep_path":true,"status":301,"to":"https://incumbent-a.test"}}"#
     );
     assert_eq!(config(&bare), None);
     assert_eq!(
-        answer(&map, "WillowGraysen.com", "/a/b", "?c=1"),
+        answer(&map, "Home-A.test", "/a/b", "?c=1"),
         Some((
             301,
-            "https://noisypigeon.com/a/b?c=1".into(),
+            "https://incumbent-a.test/a/b?c=1".into(),
             "public, max-age=3600".into()
         ))
     );
     assert_eq!(
-        answer(&map, "willowgraysen.com", "/", "").unwrap().1,
-        "https://noisypigeon.com/"
+        answer(&map, "home-a.test", "/", "").unwrap().1,
+        "https://incumbent-a.test/"
     );
-    assert_eq!(answer(&map, "willowgraysen.pigeon.dev", "/", ""), None);
+    assert_eq!(answer(&map, "home-a.pigeon.dev", "/", ""), None);
     let mut temp = inst.clone();
-    temp.redirects[0].to = "https://noisypigeon.com/landing/".into();
+    temp.redirects[0].to = "https://incumbent-a.test/landing/".into();
     temp.redirects[0].status = Some(302);
     temp.redirects[0].keep_path = Some(false);
     assert_eq!(
-        answer(&config(&temp).unwrap(), "willowgraysen.com", "/x", "?y"),
+        answer(&config(&temp).unwrap(), "home-a.test", "/x", "?y"),
         Some((
             302,
-            "https://noisypigeon.com/landing/".into(),
+            "https://incumbent-a.test/landing/".into(),
             "no-store".into()
         ))
     );
     temp.redirects[0].keep_path = None;
     assert_eq!(
-        answer(&config(&temp).unwrap(), "willowgraysen.com", "/x", "?y")
+        answer(&config(&temp).unwrap(), "home-a.test", "/x", "?y")
             .unwrap()
             .1,
-        "https://noisypigeon.com/landing/x?y"
+        "https://incumbent-a.test/landing/x?y"
     );
     // The Worker decides as `answer` does, before the site and a protected origin's key check.
     let js = redirects::MODULE;
@@ -5535,7 +5536,7 @@ fn redirects_answered_by_the_instance_worker() {
         assert!(!module[export..].contains("authorized("));
     }
 
-    // The plan: willowgraysen's shape, nothing there yet.
+    // The plan: home-a's shape, nothing there yet.
     let seen = |worker: bool, served: Option<&str>| Observed {
         account_id: "b".repeat(32),
         mount_buckets: Vec::new(),
@@ -5543,18 +5544,18 @@ fn redirects_answered_by_the_instance_worker() {
         bucket_exists: worker,
         worker_exists: worker,
         workers_dev: worker.then_some(true),
-        account_subdomain: Some("willow".into()),
+        account_subdomain: Some("person-a".into()),
         domains: vec![SeenDomain {
-            hostname: "willowgraysen.com".into(),
+            hostname: "home-a.test".into(),
             zone_id: Some("zw".into()),
             service: served.map(str::to_string),
         }],
         subdomains: vec![SeenSubdomain {
-            hostname: "willowgraysen.pigeon.dev".into(),
+            hostname: "home-a.pigeon.dev".into(),
             zone_id: Some("zp".into()),
             worker: "pigeon-sites".into(),
             service: worker.then(|| "pigeon-sites".into()),
-            upstream: worker.then(|| "https://willowgraysen.willow.workers.dev".into()),
+            upstream: worker.then(|| "https://home-a.person-a.workers.dev".into()),
         }],
     };
     let tags = |steps: &[Step]| -> Vec<String> {
@@ -5581,24 +5582,24 @@ fn redirects_answered_by_the_instance_worker() {
     );
     assert!(
         matches!(&first[1], Step::UploadWorker { origin: Some(_), redirects: Some(m), bucket: Some(b), .. }
-        if *m == map && b == "willowgraysen-site")
+        if *m == map && b == "home-a-site")
     );
     assert!(
         matches!(&first[3], Step::AttachDomain { hostname, zone_id, worker }
-        if hostname == "willowgraysen.com" && zone_id == "zw" && worker == "willowgraysen")
+        if hostname == "home-a.test" && zone_id == "zw" && worker == "home-a")
     );
     let lines = describe(&first);
     assert!(
         lines[1]
             .as_str()
             .unwrap()
-            .contains("authenticated origin Worker willowgraysen")
+            .contains("authenticated origin Worker home-a")
     );
     assert!(
         lines[1]
             .as_str()
             .unwrap()
-            .contains("it answers willowgraysen.com with its redirect first")
+            .contains("it answers home-a.test with its redirect first")
     );
 
     // Already deployed without redirects (sandbox's shape today): the Worker is updated with
@@ -5625,8 +5626,8 @@ fn redirects_answered_by_the_instance_worker() {
     for s in &added {
         record(&mut l, s);
     }
-    assert_eq!(l.domains, ["willowgraysen.com"]);
-    let applied = plan(&inst, &seen(true, Some("willowgraysen")), &l, None);
+    assert_eq!(l.domains, ["home-a.test"]);
+    let applied = plan(&inst, &seen(true, Some("home-a")), &l, None);
     assert!(!applied.iter().any(Step::changes), "{applied:?}");
     // Another Worker's custom domain is a conflict, never moved.
     assert!(
@@ -5635,7 +5636,7 @@ fn redirects_answered_by_the_instance_worker() {
             .any(Step::stops)
     );
     // Removing the redirect detaches nothing: the Worker goes back to the site module alone.
-    let removed = plan(&bare, &seen(true, Some("willowgraysen")), &l, None);
+    let removed = plan(&bare, &seen(true, Some("home-a")), &l, None);
     assert_eq!(tags(&removed), ["ok", "upload_worker", "ok", "ok"]);
     assert!(
         !removed
@@ -5659,14 +5660,14 @@ fn redirects_answered_by_the_instance_worker() {
         describe(&steps)[0]
             .as_str()
             .unwrap()
-            .contains("answers only its redirects (willowgraysen.com)")
+            .contains("answers only its redirects (home-a.test)")
     );
     let mut lo = Ledger::default();
     for s in &steps {
         record(&mut lo, s);
     }
     o.worker_exists = true;
-    o.domains[0].service = Some("willowgraysen".into());
+    o.domains[0].service = Some("home-a".into());
     assert_eq!(tags(&plan(&only, &o, &lo, None)), ["ok", "ok"]);
     let mut moved = only.clone();
     moved.redirects[0].to = "https://example.com".into();
@@ -5699,10 +5700,10 @@ fn redirects_answered_by_the_instance_worker() {
     assert_eq!(
         v["hostnames"],
         json!([
-            { "host": "willowgraysen.com", "worker": "willowgraysen", "by": "redirects",
-              "access": [], "public_paths": [], "redirect": "https://noisypigeon.com" },
-            { "host": "willowgraysen.pigeon.dev", "worker": "willowgraysen", "by": "instances",
-              "access": [], "public_paths": [] }
+            { "host": "home-a.pigeon.dev", "worker": "home-a", "by": "instances",
+              "access": [], "public_paths": [] },
+            { "host": "home-a.test", "worker": "home-a", "by": "redirects",
+              "access": [], "public_paths": [], "redirect": "https://incumbent-a.test" }
         ])
     );
     assert!(check(&m).is_empty(), "{:?}", check(&m));
@@ -5710,10 +5711,10 @@ fn redirects_answered_by_the_instance_worker() {
         for width in [Width::Wide, Width::Narrow] {
             let d = draw(&m, mode, width, Theme::Light);
             assert!(
-                d.svg.contains("redirects to noisypigeon.com"),
+                d.svg.contains("redirects to incumbent-a.test"),
                 "{mode:?} {width:?}"
             );
-            assert!(d.text.contains("willowgraysen.com"));
+            assert!(d.text.contains("home-a.test"));
         }
     }
     let m = instance_model(&only, &[], &[], &platform);
@@ -5837,15 +5838,15 @@ fn cloud_gateway_off_by_default_and_scoped_status_opt_in() {
     };
     let home = make("pigeon.dev", "home", json!({}));
     let home_on = make("pigeon.dev", "home", json!({ "cloud": {} }));
-    let linked = make("willowgraysen", "linked", json!({ "cloud": {} }));
+    let linked = make("home-a", "linked", json!({ "cloud": {} }));
     let linked_off = make("elsewhere", "linked", json!({}));
     let linked_inline = make(
-        "willowgraysen",
+        "home-a",
         "linked",
         json!({ "cloud": { "placement": "inline" } }),
     );
     let linked_dedicated = make(
-        "willowgraysen",
+        "home-a",
         "linked",
         json!({ "cloud": { "placement": "own_worker" } }),
     );
@@ -5905,11 +5906,11 @@ fn cloud_gateway_off_by_default_and_scoped_status_opt_in() {
         .is_err()
     );
     let bound = on.bind("call", &json!({ "tool": STATUS })).unwrap();
-    assert_eq!(bound["args"]["instance"], "willowgraysen");
+    assert_eq!(bound["args"]["instance"], "home-a");
     let status = route(Some(&on), false, STATUS, &bound["args"])
         .unwrap()
         .unwrap();
-    assert_eq!(status["instance"], "willowgraysen");
+    assert_eq!(status["instance"], "home-a");
     assert_eq!(status["providers_configured"], false);
 
     assert!(route(None, false, "cloud_tokens_list", &json!({})).is_err());
@@ -5918,7 +5919,7 @@ fn cloud_gateway_off_by_default_and_scoped_status_opt_in() {
             None,
             true,
             "cloud_tokens_list",
-            &json!({ "instance": "willowgraysen" })
+            &json!({ "instance": "home-a" })
         )
         .is_err()
     );
@@ -5948,7 +5949,7 @@ fn digitalocean_connection_uses_approved_instance_team_and_version() {
 
     let record = |capabilities: Value| -> Instance {
         serde_json::from_value(json!({
-            "id": "willowgraysen",
+            "id": "home-a",
             "title": "Fixture",
             "account": { "kind": "linked" },
             "capabilities": capabilities,
@@ -6000,21 +6001,21 @@ fn digitalocean_connection_uses_approved_instance_team_and_version() {
     );
     assert_eq!(
         connection_status(&on, Some("team_A")).unwrap(),
-        json!({"instance":"willowgraysen", "enabled":true, "state":"connected","team_id":"team_A"})
+        json!({"instance":"home-a", "enabled":true, "state":"connected","team_id":"team_A"})
     );
-    assert_ne!(token_key("willowgraysen"), token_key("other"));
+    assert_ne!(token_key("home-a"), token_key("other"));
     assert_ne!(
-        token_context("willowgraysen", "team_A"),
+        token_context("home-a", "team_A"),
         token_context("other", "team_A")
     );
     assert_ne!(
-        token_context("willowgraysen", "team_A"),
-        token_context("willowgraysen", "team_B")
+        token_context("home-a", "team_A"),
+        token_context("home-a", "team_B")
     );
 
     let action = action(SET_TOKEN).unwrap();
     let target = action
-        .target(&json!({"instance":"willowgraysen","team_id":"team_A","version":4}))
+        .target(&json!({"instance":"home-a","team_id":"team_A","version":4}))
         .unwrap();
     let value = "dummy-token";
     let start = action
@@ -6026,7 +6027,7 @@ fn digitalocean_connection_uses_approved_instance_team_and_version() {
     assert!(matches_target(&on, &target));
     assert_eq!(
         write_need(action, &target),
-        Need::On(Some("willowgraysen".into()), Role::Operator)
+        Need::On(Some("home-a".into()), Role::Operator)
     );
     assert_eq!(
         tool_need("digitalocean", STATUS, &json!({})),
@@ -6073,7 +6074,7 @@ fn digitalocean_spaces_has_one_approved_instance_scope() {
     use pigeon_core::oauth::hash;
 
     let mut record: Instance = serde_json::from_value(json!({
-        "id":"willowgraysen",
+        "id":"home-a",
         "title":"Fixture",
         "account":{"kind":"linked"},
         "capabilities":{"cloud":{}, "digitalocean":{"team_id":"approved-team"}},
@@ -6119,7 +6120,7 @@ fn digitalocean_spaces_has_one_approved_instance_scope() {
     let set = action(spaces::SET_KEY).unwrap();
     assert!(!set.by_bearer);
     let target = set
-        .target(&json!({"instance":"willowgraysen","team_id":"approved-team","version":7}))
+        .target(&json!({"instance":"home-a","team_id":"approved-team","version":7}))
         .unwrap();
     assert!(digitalocean::matches_target(&record, &target));
     let pair = "dummy-id:dummy-secret";
@@ -6149,7 +6150,7 @@ fn digitalocean_droplet_plan_is_opted_in_and_passkey_bound() {
     use pigeon_capabilities::instances::{record::Instance, tools::Scope};
 
     let mut record: Instance = serde_json::from_value(json!({
-        "id":"willowgraysen", "title":"Fixture", "account":{"kind":"linked"},
+        "id":"home-a", "title":"Fixture", "account":{"kind":"linked"},
         "capabilities":{"cloud":{}, "digitalocean":{"team_id":"approved-team"}},
     }))
     .unwrap();
@@ -6172,7 +6173,7 @@ fn digitalocean_droplet_plan_is_opted_in_and_passkey_bound() {
     );
     assert_eq!(
         scope.bind(health::STATUS, &json!({})).unwrap()["instance"],
-        "willowgraysen"
+        "home-a"
     );
     let plan = health::plan();
     assert_eq!(plan["region"], "tor1");
@@ -6182,7 +6183,7 @@ fn digitalocean_droplet_plan_is_opted_in_and_passkey_bound() {
     assert!(!start.by_bearer);
     assert!(start.change(&json!({}), Step::Begin).is_err());
     let target = start
-        .target(&json!({"instance":"willowgraysen","team_id":"approved-team","version":0}))
+        .target(&json!({"instance":"home-a","team_id":"approved-team","version":0}))
         .unwrap();
     let current = start
         .change(&json!({"plan":plan["fingerprint"]}), Step::Finish)
@@ -6214,8 +6215,8 @@ fn digitalocean_droplet_plan_is_opted_in_and_passkey_bound() {
 }
 
 /// The data store and email on linked instances (docs/plans/linked-data.md): pigeon.dev's plan
-/// is as before; willowgraysen runs the store in its own Worker, `willowgraysen-data`, beside
-/// its redirect; noisypigeon runs it inline in its site Worker, whose upload then carries the
+/// is as before; home-a runs the store in its own Worker, `home-a-data`, beside
+/// its redirect; incumbent-a runs it inline in its site Worker, whose upload then carries the
 /// data build and turns on workers.dev; the link's scopes are checked first; the Email Routing
 /// records are listed in the plan.
 #[test]
@@ -6314,47 +6315,47 @@ fn data_and_email_on_linked_instances() {
     );
     assert_eq!(data_refusal(&home, &steps, Some(&owned)), None);
 
-    // willowgraysen: its own Worker, beside its redirect, which is untouched.
-    let willow: Instance = serde_json::from_value(json!({
-        "id": "willowgraysen", "title": "willowgraysen",
-        "account": { "kind": "linked", "account_id": "3fc9b528b7f9675254a15660a9ac78ed" },
-        "zones": ["willowgraysen.com"], "worker": "willowgraysen",
-        "redirects": [{ "host": "willowgraysen.com", "to": "https://noisypigeon.com" }],
+    // home-a: its own Worker, beside its redirect, which is untouched.
+    let home_a: Instance = serde_json::from_value(json!({
+        "id": "home-a", "title": "home-a",
+        "account": { "kind": "linked", "account_id": "00000000000000000000000000000001" },
+        "zones": ["home-a.test"], "worker": "home-a",
+        "redirects": [{ "host": "home-a.test", "to": "https://incumbent-a.test" }],
         "capabilities": { "data": { "placement": "own_worker" }, "email": {} }
     }))
     .unwrap();
-    assert!(problems(&willow).is_empty(), "{:?}", problems(&willow));
+    assert!(problems(&home_a).is_empty(), "{:?}", problems(&home_a));
     assert_eq!(
-        placement(&willow, "data"),
-        Some((Placement::OwnWorker, Some("willowgraysen-data".into())))
+        placement(&home_a, "data"),
+        Some((Placement::OwnWorker, Some("home-a-data".into())))
     );
     assert_eq!(
-        placement(&willow, "data-email"),
-        Some((Placement::OwnWorker, Some("willowgraysen-data".into())))
+        placement(&home_a, "data-email"),
+        Some((Placement::OwnWorker, Some("home-a-data".into())))
     );
-    let parts = data_parts(&willow, &seen_data, &Ledger::default(), None);
+    let parts = data_parts(&home_a, &seen_data, &Ledger::default(), None);
     assert_eq!(parts.inline, None);
     assert!(parts.store.iter().any(
         |s| matches!(s, Step::UploadDataWorker { name, bucket, database, .. }
-            if name == "willowgraysen-data" && bucket == name && database == name)
+            if name == "home-a-data" && bucket == name && database == name)
     ));
     assert!(
         parts
             .rest
             .iter()
             .any(|s| matches!(s, Step::SetCatchAll { worker, zone, .. }
-            if worker == "willowgraysen-data" && zone == "willowgraysen.com"))
+            if worker == "home-a-data" && zone == "home-a.test"))
     );
     assert_eq!(
         data_refusal(
-            &willow,
+            &home_a,
             &[parts.store.clone(), parts.rest.clone()].concat(),
             None
         ),
         None
     );
     // No placement means its own Worker on a linked instance.
-    let mut unset = willow.clone();
+    let mut unset = home_a.clone();
     unset.capabilities.get_mut("data").unwrap().placement = None;
     assert_eq!(
         data_parts(&unset, &seen_data, &Ledger::default(), None),
@@ -6362,41 +6363,45 @@ fn data_and_email_on_linked_instances() {
     );
     // The site Worker's plan is the redirect's as before: no data rides on it.
     let observed = Observed {
-        account_id: "3fc9b528b7f9675254a15660a9ac78ed".into(),
+        account_id: "00000000000000000000000000000001".into(),
         mount_buckets: Vec::new(),
         applied_mounts: Vec::new(),
         bucket_exists: false,
         worker_exists: false,
         workers_dev: None,
-        account_subdomain: Some("willow".into()),
+        account_subdomain: Some("person-a".into()),
         domains: vec![],
         subdomains: vec![],
     };
     assert_eq!(
-        plan_with(&willow, &observed, &Ledger::default(), None, None),
-        plan(&willow, &observed, &Ledger::default(), None)
+        plan_with(&home_a, &observed, &Ledger::default(), None, None),
+        plan(&home_a, &observed, &Ledger::default(), None)
     );
 
-    // noisypigeon: inline in its site Worker.
-    let noisy: Instance = serde_json::from_value(json!({
-        "id": "noisypigeon", "title": "noisypigeon",
-        "account": { "kind": "linked", "account_id": "45017763d00a05ee9ff3aaaa15f05145" },
-        "zones": ["noisypigeon.com"], "worker": "noisypigeon",
-        "sites": [{ "name": "blog", "bucket": "noisypigeon-site", "jurisdiction": "eu",
-            "targets": [{ "kind": "domain", "hostname": "noisypigeon.com" }] }],
+    // incumbent-a: inline in its site Worker.
+    let incumbent: Instance = serde_json::from_value(json!({
+        "id": "incumbent-a", "title": "incumbent-a",
+        "account": { "kind": "linked", "account_id": "00000000000000000000000000000002" },
+        "zones": ["incumbent-a.test"], "worker": "incumbent-a",
+        "sites": [{ "name": "blog", "bucket": "incumbent-a-site", "jurisdiction": "eu",
+            "targets": [{ "kind": "domain", "hostname": "incumbent-a.test" }] }],
         "capabilities": { "data": { "placement": "inline" }, "email": {} }
     }))
     .unwrap();
-    assert!(problems(&noisy).is_empty(), "{:?}", problems(&noisy));
-    assert_eq!(
-        placement(&noisy, "data"),
-        Some((Placement::Inline, Some("noisypigeon".into())))
+    assert!(
+        problems(&incumbent).is_empty(),
+        "{:?}",
+        problems(&incumbent)
     );
-    let parts = data_parts(&noisy, &seen_data, &Ledger::default(), None);
+    assert_eq!(
+        placement(&incumbent, "data"),
+        Some((Placement::Inline, Some("incumbent-a".into())))
+    );
+    let parts = data_parts(&incumbent, &seen_data, &Ledger::default(), None);
     let inline = InlineData {
         artifact: artifact.clone(),
-        bucket: "noisypigeon-data".into(),
-        database: "noisypigeon-data".into(),
+        bucket: "incumbent-a-data".into(),
+        database: "incumbent-a-data".into(),
         backup: None,
         backup_config: None,
         mail_import: false,
@@ -6404,7 +6409,7 @@ fn data_and_email_on_linked_instances() {
         reach: None,
     };
     assert_eq!(parts.inline.as_ref(), Some(&inline));
-    let mut with_mail = noisy.clone();
+    let mut with_mail = incumbent.clone();
     with_mail
         .capabilities
         .insert("data-ingest-email".into(), Default::default());
@@ -6421,14 +6426,14 @@ fn data_and_email_on_linked_instances() {
     assert!(approved_mail.mail_import_audit.is_none());
     with_mail.capabilities.insert(
         "jobs".into(),
-        serde_json::from_value(json!({ "audit_bucket": "noisypigeon-jobs-audit" })).unwrap(),
+        serde_json::from_value(json!({ "audit_bucket": "incumbent-a-jobs-audit" })).unwrap(),
     );
     let audited_mail = data_parts(&with_mail, &seen_data, &Ledger::default(), None)
         .inline
         .expect("the approved Data Worker with Jobs");
     assert_eq!(
         audited_mail.mail_import_audit.as_deref(),
-        Some("noisypigeon-jobs-audit")
+        Some("incumbent-a-jobs-audit")
     );
     assert_ne!(
         with_inline("site", Some(&audited_mail)),
@@ -6447,15 +6452,21 @@ fn data_and_email_on_linked_instances() {
         parts
             .rest
             .iter()
-            .any(|s| matches!(s, Step::SetCatchAll { worker, .. } if worker == "noisypigeon"))
+            .any(|s| matches!(s, Step::SetCatchAll { worker, .. } if worker == "incumbent-a"))
     );
     let observed = Observed {
-        account_id: "45017763d00a05ee9ff3aaaa15f05145".into(),
-        account_subdomain: Some("noisy".into()),
+        account_id: "00000000000000000000000000000002".into(),
+        account_subdomain: Some("incumbent".into()),
         ..observed.clone()
     };
-    let plain = plan(&noisy, &observed, &Ledger::default(), None);
-    let steps = plan_with(&noisy, &observed, &Ledger::default(), None, Some(&inline));
+    let plain = plan(&incumbent, &observed, &Ledger::default(), None);
+    let steps = plan_with(
+        &incumbent,
+        &observed,
+        &Ledger::default(),
+        None,
+        Some(&inline),
+    );
     let module_of = |steps: &[Step]| {
         steps.iter().find_map(|s| match s {
             Step::UploadWorker { module, data, .. } => Some((module.clone(), data.clone())),
@@ -6478,7 +6489,7 @@ fn data_and_email_on_linked_instances() {
     assert!(
         steps
             .iter()
-            .any(|s| matches!(s, Step::EnableWorkersDev { name } if name == "noisypigeon"))
+            .any(|s| matches!(s, Step::EnableWorkersDev { name } if name == "incumbent-a"))
     );
     let lines = describe(&steps);
     assert!(lines.iter().any(|l| {
@@ -6496,16 +6507,16 @@ fn data_and_email_on_linked_instances() {
         ..observed.clone()
     };
     assert!(
-        plan_with(&noisy, &there, &l, None, Some(&inline))
+        plan_with(&incumbent, &there, &l, None, Some(&inline))
             .iter()
-            .any(|s| matches!(s, Step::Ok { what, name } if what == "worker" && name == "noisypigeon"))
+            .any(|s| matches!(s, Step::Ok { what, name } if what == "worker" && name == "incumbent-a"))
     );
     let newer = InlineData {
         artifact: "b".repeat(64),
         ..inline.clone()
     };
     assert!(
-        plan_with(&noisy, &there, &l, None, Some(&newer))
+        plan_with(&incumbent, &there, &l, None, Some(&newer))
             .iter()
             .any(|s| matches!(s, Step::UploadWorker { replaces: true, .. }))
     );
@@ -6526,7 +6537,7 @@ fn data_and_email_on_linked_instances() {
     // No zone: no mail; the store alone is allowed, and plans no mail.
     let sandbox: Instance = serde_json::from_value(json!({
         "id": "sandbox", "title": "sandbox",
-        "account": { "kind": "linked", "account_id": "7d67b07b54ab07904d28f1b1d0554251" },
+        "account": { "kind": "linked", "account_id": "00000000000000000000000000000004" },
         "zones": [], "worker": "sandbox",
         "capabilities": { "data": {}, "email": {} }
     }))
@@ -6559,9 +6570,9 @@ fn data_and_email_on_linked_instances() {
     // scopes named.
     let today = "account-settings.read zone.read dns.write workers-scripts.write \
                  workers-routes.write workers-r2.write offline_access";
-    let why = capability_refusal("noisypigeon", "data", Some(today)).unwrap();
-    assert!(why.contains("D1 Write (d1.write)") && why.contains("re-link noisypigeon"));
-    let why = capability_refusal("willowgraysen", "data-email", Some(today)).unwrap();
+    let why = capability_refusal("incumbent-a", "data", Some(today)).unwrap();
+    assert!(why.contains("D1 Write (d1.write)") && why.contains("re-link incumbent-a"));
+    let why = capability_refusal("home-a", "data-email", Some(today)).unwrap();
     for scope in [
         "email-routing-rule.write",
         "email-routing-address.write",
@@ -6573,11 +6584,11 @@ fn data_and_email_on_linked_instances() {
         "{today} d1.write email-routing-rule.write email-routing-address.write zone-settings.write"
     );
     assert_eq!(
-        capability_refusal("noisypigeon", "data", Some(&granted)),
+        capability_refusal("incumbent-a", "data", Some(&granted)),
         None
     );
     assert_eq!(
-        capability_refusal("noisypigeon", "data-email", Some(&granted)),
+        capability_refusal("incumbent-a", "data-email", Some(&granted)),
         None
     );
 
@@ -6590,36 +6601,36 @@ fn data_and_email_on_linked_instances() {
     };
     let wanted = [
         rec(
-            "noisypigeon.com",
+            "incumbent-a.test",
             "MX",
             "route1.mx.cloudflare.net (priority 13)",
         ),
         rec(
-            "noisypigeon.com",
+            "incumbent-a.test",
             "TXT",
             "v=spf1 include:_spf.mx.cloudflare.net ~all",
         ),
         rec(
-            "cf2024-1._domainkey.noisypigeon.com",
+            "cf2024-1._domainkey.incumbent-a.test",
             "TXT",
             "v=DKIM1; p=abc",
         ),
     ];
     let have = [
         rec(
-            "cf2024-1._domainkey.noisypigeon.com",
+            "cf2024-1._domainkey.incumbent-a.test",
             "TXT",
             "\"v=DKIM1; p=abc\"",
         ),
-        rec("noisypigeon.com", "TXT", "google-site-verification=x"),
+        rec("incumbent-a.test", "TXT", "google-site-verification=x"),
     ];
     assert_eq!(
         routing_adds(&wanted, &have),
         [
-            "add MX noisypigeon.com \"route1.mx.cloudflare.net (priority 13)\"",
-            "add TXT noisypigeon.com \"v=spf1 include:_spf.mx.cloudflare.net ~all\", beside \
+            "add MX incumbent-a.test \"route1.mx.cloudflare.net (priority 13)\"",
+            "add TXT incumbent-a.test \"v=spf1 include:_spf.mx.cloudflare.net ~all\", beside \
              \"google-site-verification=x\" (kept)",
-            "TXT cf2024-1._domainkey.noisypigeon.com \"v=DKIM1; p=abc\": already there",
+            "TXT cf2024-1._domainkey.incumbent-a.test \"v=DKIM1; p=abc\": already there",
         ]
     );
     let with_dns = SeenData {
@@ -6627,7 +6638,7 @@ fn data_and_email_on_linked_instances() {
         dns: have.to_vec(),
         ..seen_data.clone()
     };
-    let steps = data_steps(&noisy, &with_dns, &Ledger::default(), None);
+    let steps = data_steps(&incumbent, &with_dns, &Ledger::default(), None);
     let routing = steps
         .iter()
         .find(|s| matches!(s, Step::EnableEmailRouting { .. }))
@@ -6637,7 +6648,7 @@ fn data_and_email_on_linked_instances() {
         .unwrap()
         .to_string();
     assert!(
-        line.contains("add MX noisypigeon.com") && line.contains("already there"),
+        line.contains("add MX incumbent-a.test") && line.contains("already there"),
         "{line}"
     );
 }
@@ -6652,13 +6663,13 @@ fn core_tenant_mail_plans_literal_rules_without_touching_the_apex() {
         record::Instance,
     };
 
-    const ZONE: &str = "pigeon.pizza";
+    const ZONE: &str = "example.test";
     const ZONE_ID: &str = "fixture-zone";
-    const DOMAIN: &str = "dawnajones.pigeon.pizza";
-    const ADDRESS: &str = "backblaze@dawnajones.pigeon.pizza";
-    const WORKER: &str = "dawnajones-data";
-    let dawn: Instance = serde_json::from_value(json!({
-        "id": "dawnajones", "title": "dawnajones",
+    const DOMAIN: &str = "tenant-a.example.test";
+    const ADDRESS: &str = "backblaze@tenant-a.example.test";
+    const WORKER: &str = "tenant-a-data";
+    let tenant_a: Instance = serde_json::from_value(json!({
+        "id": "tenant-a", "title": "tenant-a",
         "account": {"kind": "linked", "account_id": "a".repeat(32)},
         "shared_sites": true, "zones": [ZONE],
         "data": {"placement": "own_worker", "email": {
@@ -6705,7 +6716,7 @@ fn core_tenant_mail_plans_literal_rules_without_touching_the_apex() {
         ..SeenData::default()
     };
     let planned = |seen: &SeenData| {
-        let steps = data_steps(&dawn, seen, &Ledger::default(), None);
+        let steps = data_steps(&tenant_a, seen, &Ledger::default(), None);
         assert!(
             !steps.iter().any(|step| matches!(
                 step,
@@ -6791,8 +6802,8 @@ fn core_tenant_mail_plans_literal_rules_without_touching_the_apex() {
 fn core_tenant_mail_accepts_the_zone_apex_cloudflare_dkim() {
     use pigeon_capabilities::instances::{data_apply::subdomain_mail_dns, data_plan::DnsRecord};
 
-    const ZONE: &str = "pigeon.pizza";
-    const DOMAIN: &str = "dawnajones.pigeon.pizza";
+    const ZONE: &str = "example.test";
+    const DOMAIN: &str = "tenant-a.example.test";
     let record = |id: &str, kind: &str, name: &str, content: &str| DnsRecord {
         id: id.into(),
         name: name.into(),
@@ -6818,13 +6829,13 @@ fn core_tenant_mail_accepts_the_zone_apex_cloudflare_dkim() {
     let own = record(
         "b1",
         "TXT",
-        "cf2024-1._domainkey.dawnajones.pigeon.pizza",
+        "cf2024-1._domainkey.tenant-a.example.test",
         key,
     );
     assert!(subdomain_mail_dns(DOMAIN, ZONE, &with(&[own])));
 
     // Only the apex key, as Cloudflare leaves it.
-    let apex = record("b2", "TXT", "cf2024-1._domainkey.pigeon.pizza", key);
+    let apex = record("b2", "TXT", "cf2024-1._domainkey.example.test", key);
     assert!(subdomain_mail_dns(
         DOMAIN,
         ZONE,
@@ -6836,19 +6847,19 @@ fn core_tenant_mail_accepts_the_zone_apex_cloudflare_dkim() {
 
     // Only Cloudflare's selector with a DKIM1 key, and only at the listed zone's apex.
     for wrong in [
-        record("c1", "TXT", "fm1._domainkey.pigeon.pizza", key),
+        record("c1", "TXT", "fm1._domainkey.example.test", key),
         record(
             "c2",
             "TXT",
-            "cf2024-1._domainkey.pigeon.pizza",
+            "cf2024-1._domainkey.example.test",
             "\"v=spf1 -all\"",
         ),
-        record("c3", "TXT", "cf2024-1._domainkey.other.pigeon.pizza", key),
+        record("c3", "TXT", "cf2024-1._domainkey.other.example.test", key),
         record("c4", "TXT", "cf2024-1._domainkey.pizza", key),
         record(
             "c5",
             "CNAME",
-            "cf2024-1._domainkey.pigeon.pizza",
+            "cf2024-1._domainkey.example.test",
             "elsewhere.example",
         ),
     ] {
@@ -6881,8 +6892,8 @@ fn core_tenant_mail_accepts_the_zone_apex_cloudflare_dkim() {
 /// A Data store's saved address (`data_url:{instance}`) follows the account's workers.dev
 /// subdomain: when the owner renames the subdomain, the plan uploads the store's Worker again,
 /// which saves the new address; while it matches, or the subdomain could not be read, the
-/// Worker reads as unchanged. Both placements: in a Worker of its own (dawnajones) and inline
-/// in the instance Worker (noisypigeon).
+/// Worker reads as unchanged. Both placements: in a Worker of its own (tenant-a) and inline
+/// in the instance Worker (incumbent-a).
 #[test]
 fn data_url_follows_the_account_workers_dev_subdomain() {
     use pigeon_capabilities::instances::data_plan::{SeenData, data_parts, reach_moved};
@@ -6897,15 +6908,15 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
     };
 
     // Its own Worker: uploaded once, then read back with the address saved on `old`.
-    let dawna: Instance = serde_json::from_value(json!({
-        "id": "dawnajones", "title": "dawnajones",
-        "account": { "kind": "linked", "account_id": "45017763d00a05ee9ff3aaaa15f05145" },
-        "zones": [], "worker": "dawnajones",
+    let tenant_a: Instance = serde_json::from_value(json!({
+        "id": "tenant-a", "title": "tenant-a",
+        "account": { "kind": "linked", "account_id": "00000000000000000000000000000002" },
+        "zones": [], "worker": "tenant-a",
         "capabilities": { "data": { "placement": "own_worker" } }
     }))
     .unwrap();
     let mut ledger = Ledger::default();
-    for s in &data_parts(&dawna, &fresh, &Ledger::default(), None).store {
+    for s in &data_parts(&tenant_a, &fresh, &Ledger::default(), None).store {
         ledger_record(&mut ledger, s);
     }
     let there = SeenData {
@@ -6915,26 +6926,26 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
         bound_catalog: Some("catalog".into()),
         worker_exists: true,
         account_subdomain: Some("old".into()),
-        data_url: Some("https://dawnajones-data.old.workers.dev".into()),
+        data_url: Some("https://tenant-a-data.old.workers.dev".into()),
         ..fresh.clone()
     };
     let worker_step = |seen: &SeenData| {
-        data_parts(&dawna, seen, &ledger, None)
+        data_parts(&tenant_a, seen, &ledger, None)
             .store
             .into_iter()
             .find(|s| match s {
-                Step::Ok { what, name } => what == "data Worker" && name == "dawnajones-data",
-                Step::UploadDataWorker { name, .. } => name == "dawnajones-data",
+                Step::Ok { what, name } => what == "data Worker" && name == "tenant-a-data",
+                Step::UploadDataWorker { name, .. } => name == "tenant-a-data",
                 _ => false,
             })
             .unwrap()
     };
     let unchanged = Step::Ok {
         what: "data Worker".into(),
-        name: "dawnajones-data".into(),
+        name: "tenant-a-data".into(),
     };
     assert_eq!(worker_step(&there), unchanged);
-    assert_eq!(reach_moved(&there, "dawnajones-data"), None);
+    assert_eq!(reach_moved(&there, "tenant-a-data"), None);
 
     // The subdomain was renamed: upload again, saying why, to the new address.
     let renamed = SeenData {
@@ -6953,7 +6964,7 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
     assert_eq!(
         reason,
         "The account's workers.dev address changed; re-upload to point core at \
-         https://dawnajones-data.new.workers.dev."
+         https://tenant-a-data.new.workers.dev."
     );
     assert!(
         describe(std::slice::from_ref(&step))[0]
@@ -6966,7 +6977,7 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
     ledger_record(&mut after, &step);
     assert_eq!(after, ledger);
     let saved = SeenData {
-        data_url: Some("https://dawnajones-data.new.workers.dev".into()),
+        data_url: Some("https://tenant-a-data.new.workers.dev".into()),
         ..renamed.clone()
     };
     assert_eq!(worker_step(&saved), unchanged);
@@ -6989,26 +7000,26 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
 
     // Inline in the instance Worker: its upload carries the reason, and the reason stays out
     // of the Worker's digest.
-    let noisy: Instance = serde_json::from_value(json!({
-        "id": "noisypigeon", "title": "noisypigeon",
-        "account": { "kind": "linked", "account_id": "45017763d00a05ee9ff3aaaa15f05145" },
-        "zones": ["noisypigeon.com"], "worker": "noisypigeon",
-        "sites": [{ "name": "blog", "bucket": "noisypigeon-site", "jurisdiction": "eu",
-            "targets": [{ "kind": "domain", "hostname": "noisypigeon.com" }] }],
+    let incumbent: Instance = serde_json::from_value(json!({
+        "id": "incumbent-a", "title": "incumbent-a",
+        "account": { "kind": "linked", "account_id": "00000000000000000000000000000002" },
+        "zones": ["incumbent-a.test"], "worker": "incumbent-a",
+        "sites": [{ "name": "blog", "bucket": "incumbent-a-site", "jurisdiction": "eu",
+            "targets": [{ "kind": "domain", "hostname": "incumbent-a.test" }] }],
         "capabilities": { "data": { "placement": "inline" } }
     }))
     .unwrap();
     let inline_seen = SeenData {
         account_subdomain: Some("old".into()),
-        data_url: Some("https://noisypigeon.old.workers.dev".into()),
+        data_url: Some("https://incumbent-a.old.workers.dev".into()),
         ..fresh.clone()
     };
-    let inline = data_parts(&noisy, &inline_seen, &Ledger::default(), None)
+    let inline = data_parts(&incumbent, &inline_seen, &Ledger::default(), None)
         .inline
         .unwrap();
     assert_eq!(inline.reach, None);
     let moved = data_parts(
-        &noisy,
+        &incumbent,
         &SeenData {
             account_subdomain: Some("new".into()),
             ..inline_seen.clone()
@@ -7024,7 +7035,7 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
         with_inline("site", Some(&inline))
     );
     let observed = Observed {
-        account_id: "45017763d00a05ee9ff3aaaa15f05145".into(),
+        account_id: "00000000000000000000000000000002".into(),
         mount_buckets: Vec::new(),
         applied_mounts: Vec::new(),
         bucket_exists: true,
@@ -7035,7 +7046,13 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
         subdomains: vec![],
     };
     let mut l = Ledger::default();
-    for s in plan_with(&noisy, &observed, &Ledger::default(), None, Some(&inline)) {
+    for s in plan_with(
+        &incumbent,
+        &observed,
+        &Ledger::default(),
+        None,
+        Some(&inline),
+    ) {
         ledger_record(&mut l, &s);
     }
     let up = Observed {
@@ -7044,11 +7061,11 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
         ..observed
     };
     let worker = |data| {
-        plan_with(&noisy, &up, &l, None, Some(data))
+        plan_with(&incumbent, &up, &l, None, Some(data))
             .into_iter()
             .find(|s| match s {
-                Step::Ok { what, name } => what == "worker" && name == "noisypigeon",
-                Step::UploadWorker { name, .. } => name == "noisypigeon",
+                Step::Ok { what, name } => what == "worker" && name == "incumbent-a",
+                Step::UploadWorker { name, .. } => name == "incumbent-a",
                 _ => false,
             })
             .unwrap()
@@ -7057,7 +7074,7 @@ fn data_url_follows_the_account_workers_dev_subdomain() {
     assert!(matches!(
         worker(&moved),
         Step::UploadWorker { replaces: true, reason: Some(r), .. }
-            if r.ends_with("https://noisypigeon.new.workers.dev.")
+            if r.ends_with("https://incumbent-a.new.workers.dev.")
     ));
 }
 
@@ -7081,7 +7098,7 @@ fn scaleway_ingest_source_binds_instance_and_prefix() {
     assert!(source.prefix(&json!({"prefix":"transfer-other/"})).is_err());
     assert!(source.prefix(&json!({"bucket":"somewhere-else"})).is_err());
     assert!(source.prefix(&json!({"prefix":"transfer/\n"})).is_err());
-    assert_ne!(compute_slot("willowgraysen"), source_slot("willowgraysen"));
+    assert_ne!(compute_slot("home-a"), source_slot("home-a"));
     assert_ne!(source_slot("one/two"), source_slot("one-two"));
 }
 

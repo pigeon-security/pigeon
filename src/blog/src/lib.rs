@@ -9,7 +9,7 @@
 //! renderer never sees a static file's bytes, only its path: the deploy copies `static/x` to `/x`.
 //!
 //! Two majors, chosen by `site.toml`'s `template`:
-//! - `blog@1` is noisypigeon's Zola theme `site-template-blog` at 1.0.5 (see `v1/UPSTREAM.md`),
+//! - `blog@1` is the earlier Zola theme `site-template-blog` at 1.0.5 (see `v1/UPSTREAM.md`),
 //!   with its templates written as Rust functions ([`pages`], [`feeds`]) and its Markdown
 //!   rendered as Zola 0.23.6 renders it ([`markdown`]). Its URLs are Zola's, so links to a site
 //!   built by the theme keep working.

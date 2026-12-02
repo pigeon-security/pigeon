@@ -1921,7 +1921,7 @@ fn sites_auth_session_is_host_scoped() {
 #[test]
 fn sites_deploy_reads_a_repository_tarball() {
     let dir = std::env::temp_dir().join(format!("pigeon-tarball-{}", std::process::id()));
-    let top = dir.join("noisypigeon-noisypigeon-2787e52");
+    let top = dir.join("example-owner-incumbent-a-2787e52");
     for d in [
         ".pigeon",
         "content/posts",
@@ -1949,7 +1949,7 @@ fn sites_deploy_reads_a_repository_tarball() {
         .arg(&gz)
         .arg("-C")
         .arg(&dir)
-        .arg("noisypigeon-noisypigeon-2787e52")
+        .arg("example-owner-incumbent-a-2787e52")
         .status()
         .unwrap();
     assert!(ok.success());
@@ -2624,7 +2624,7 @@ fn branding_site(commit: &str) -> pigeon_branding::Input {
     pigeon_branding::Input {
         site_toml: include_str!("../../site/.pigeon/site.toml").into(),
         index: Some(include_str!("../../site/content/index.toml").into()),
-        statics: ["story/willow.webp".to_string()].into(),
+        statics: ["story/photo.webp".to_string()].into(),
         commit: commit.into(),
     }
 }
@@ -2737,7 +2737,7 @@ fn branding_template_renders_the_pigeon_dev_page() {
     let out = pigeon_branding::render(&branding_site("abc1234")).expect("site/ renders");
     assert_eq!((out.template, out.version), ("branding@1", "1.1.0"));
     assert_eq!(out.digest, pigeon_branding::digest());
-    assert_eq!(out.statics, ["story/willow.webp"]);
+    assert_eq!(out.statics, ["story/photo.webp"]);
     assert_eq!(
         out.files.keys().map(String::as_str).collect::<Vec<_>>(),
         [
@@ -2782,12 +2782,14 @@ fn branding_template_renders_the_pigeon_dev_page() {
         "<h3>Private to you</h3>",
         "<section class=\"endband\">",
         "<h2 id=\"story-h\">I couldn’t see the pattern from inside it.</h2>",
-        "<p><img class=\"storyimg\" src=\"/story/willow.webp\" alt=\"Willow Graysen with their dog in a carrier, in a mirror selfie\" width=\"128\" height=\"160\">I’ll never forget",
-        "<div class=\"byline\">Willow Graysen</div>",
+        "<p><img class=\"storyimg\" src=\"/story/photo.webp\" alt=\"",
+        " with their dog in a carrier, in a mirror selfie\" width=\"128\" height=\"160\">I’ll never forget",
+        "<div class=\"byline\">",
         "<aside class=\"closer\" aria-labelledby=\"close-h\">",
         "<h2 id=\"close-h\">If this sounds like you, I’d like to hear from you</h2>",
         "<input type=\"checkbox\" id=\"who\" class=\"who\"><label for=\"who\" class=\"copy\">",
-        "<a class=\"ext\" href=\"https://noisypigeon.com\" target=\"_blank\" rel=\"noopener\">noisypigeon.com",
+        "<a class=\"ext\" href=\"https://",
+        "\" target=\"_blank\" rel=\"noopener\">",
         "<svg class=\"pin\" aria-hidden=\"true\"",
         "<animateMotion ",
     ] {
@@ -4170,12 +4172,12 @@ fn sites_template_dispatch_timeline() {
 fn sites_mounted_gate_protects_direct_assets_and_missing_paths() {
     use pigeon_capabilities::site_passkeys::mount::{ceremony_origin, mount_gate};
     use pigeon_core::site_auth::{self as auth, Config, Gate, Reserved};
-    let host = "willowgraysen.com";
+    let host = "home-a.test";
     let config = Config {
         allow: vec!["visitor".into()],
     };
-    let alpha = auth::mount_binding("willowgraysen", "alpha", host, "alpha");
-    let beta = auth::mount_binding("willowgraysen", "beta", host, "beta");
+    let alpha = auth::mount_binding("home-a", "alpha", host, "alpha");
+    let beta = auth::mount_binding("home-a", "beta", host, "beta");
     let alpha_key = auth::session_key(b"fixture", &alpha);
     let beta_key = auth::session_key(b"fixture", &beta);
     let token = auth::issue(&alpha_key, host, &auth::subject("standard", "visitor"), 100);
@@ -4248,17 +4250,9 @@ fn sites_mounted_gate_protects_direct_assets_and_missing_paths() {
         ),
         Some(Gate::Reserved(Reserved::SignInFinish))
     );
-    assert!(ceremony_origin(
-        host,
-        "https://willowgraysen.com",
-        "same-origin"
-    ));
+    assert!(ceremony_origin(host, "https://home-a.test", "same-origin"));
     assert!(!ceremony_origin(host, "null", "same-origin"));
-    assert!(!ceremony_origin(
-        host,
-        "https://willowgraysen.com",
-        "cross-site"
-    ));
+    assert!(!ceremony_origin(host, "https://home-a.test", "cross-site"));
 }
 
 #[test]
@@ -4284,8 +4278,8 @@ fn sites_mounted_auth_return_stays_on_the_exact_mount() {
         assert_eq!(mounted_next("docs", path), "/docs/", "{path}");
     }
     assert_ne!(
-        mount_binding("owner", "docs", "willowgraysen.com", "docs"),
-        binding("owner", "docs", "willowgraysen.com")
+        mount_binding("owner", "docs", "home-a.test", "docs"),
+        binding("owner", "docs", "home-a.test")
     );
 }
 
@@ -4441,9 +4435,9 @@ fn sites_migration_copies_exact_releases_and_verifies_private_preview() {
     let source = MemBucket::default();
     let destination = MemBucket::default();
     let owner = Owner {
-        instance: "noisypigeon",
+        instance: "incumbent-a",
         site: "blog",
-        base_url: "https://noisypigeon.com",
+        base_url: "https://incumbent-a.test",
     };
     let make_release = |hash: &str, page: &[u8]| {
         run(site_publish::stage(
@@ -4544,9 +4538,9 @@ fn sites_migration_refuses_stale_source_corrupt_blobs_and_conflicting_destinatio
 
     let source = MemBucket::default();
     let owner = Owner {
-        instance: "noisypigeon",
+        instance: "incumbent-a",
         site: "blog",
-        base_url: "https://noisypigeon.com",
+        base_url: "https://incumbent-a.test",
     };
     let active = run(site_publish::stage(
         &source,
@@ -4612,10 +4606,10 @@ fn sites_migration_preview_rewrites_only_staged_site_paths() {
     use pigeon_capabilities::instances::sites_migration::render_preview;
 
     let html = render_preview(
-        "https://noisypigeon.com",
+        "https://incumbent-a.test",
         "/posts/example/",
         "/site-stage-preview/review-id/",
-        r#"<html><base href="https://outside.example/"><meta http-equiv="refresh" content="0;url=/console"><script>crossOrigin()</script><link rel="stylesheet" href="/style.css"><img src="../../img.jpg" srcset="/outside.jpg 2x"><a href="https://noisypigeon.com/about/?q=1#start">About</a><a href="https://outside.example/track">External</a></html>"#,
+        r#"<html><base href="https://outside.example/"><meta http-equiv="refresh" content="0;url=/console"><script>crossOrigin()</script><link rel="stylesheet" href="/style.css"><img src="../../img.jpg" srcset="/outside.jpg 2x"><a href="https://incumbent-a.test/about/?q=1#start">About</a><a href="https://outside.example/track">External</a></html>"#,
     )
     .unwrap();
     assert!(html.contains("href=\"/site-stage-preview/review-id/style.css\""));

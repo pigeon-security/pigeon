@@ -145,7 +145,7 @@ fn land_from_check_to_landed() {
     let note = state::note(
         "L1",
         State::Landed,
-        "Claude for Willow",
+        "Claude for Person A",
         Some("t1"),
         Some("d1"),
         Some("delegate"),
@@ -3201,7 +3201,7 @@ fn land_takes_codex_branches() {
     // Codex, acting for its person, may land as Claude may.
     let codex: pigeon_capabilities::users::Caller = serde_json::from_value(json!({
         "user": { "id": "cx", "kind": "service", "name": "Codex", "created_at": 0 },
-        "acting_for": { "id": "w", "kind": "standard", "name": "Willow", "created_at": 0 },
+        "acting_for": { "id": "w", "kind": "standard", "name": "Person A", "created_at": 0 },
     }))
     .unwrap();
     assert!(may_land(&codex));

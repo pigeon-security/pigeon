@@ -229,15 +229,23 @@ fn console_bearer_secret_set_binds_the_person_and_value() {
         )
         .unwrap()
     };
-    assert_eq!(begin("willow", "v"), finish("willow", "v"));
-    assert!(begin("willow", "v").starts_with("console:write:secret-set:"));
-    assert_ne!(begin("willow", "v"), finish("alex", "v"), "another person");
-    assert_ne!(begin("willow", "v"), finish("willow", "w"), "another value");
+    assert_eq!(begin("person-a", "v"), finish("person-a", "v"));
+    assert!(begin("person-a", "v").starts_with("console:write:secret-set:"));
     assert_ne!(
-        begin("willow", "v"),
+        begin("person-a", "v"),
+        finish("alex", "v"),
+        "another person"
+    );
+    assert_ne!(
+        begin("person-a", "v"),
+        finish("person-a", "w"),
+        "another value"
+    );
+    assert_ne!(
+        begin("person-a", "v"),
         bound_purpose(
             "secret-set",
-            "willow",
+            "person-a",
             json!("Y"),
             json!({ "value": "v" }),
             Step::Finish
@@ -333,8 +341,8 @@ fn console_app_bearer_parity() {
             bound_purpose(id, who, target.clone(), change.clone(), step).unwrap()
         };
         // Begun by bearer and finished from the console (or the other way): one purpose.
-        let begin = p("willow", &begun, Step::Begin);
-        assert_eq!(begin, p("willow", &finished, Step::Finish), "{id}");
+        let begin = p("person-a", &begun, Step::Begin);
+        assert_eq!(begin, p("person-a", &finished, Step::Finish), "{id}");
         assert!(begin.starts_with(&format!("console:write:{id}:")), "{id}");
         // A bearer for another person finds no challenge begun for this one.
         assert_ne!(begin, p("alex", &finished, Step::Finish), "{id}");
@@ -355,8 +363,8 @@ fn console_app_bearer_parity() {
             .unwrap()
     };
     assert_eq!(
-        app_person(caller(user("willow", "standard"))).map(|u| u.id),
-        Some("willow".into())
+        app_person(caller(user("person-a", "standard"))).map(|u| u.id),
+        Some("person-a".into())
     );
     assert!(app_person(caller(Value::Null)).is_none(), "acts for no one");
     assert!(
@@ -479,24 +487,24 @@ fn console_people_admin_rules() {
     }
 
     // passkey-remove: your own, with another left.
-    assert_eq!(passkey_removal("willow", false, "willow", 2), Ok(()));
+    assert_eq!(passkey_removal("person-a", false, "person-a", 2), Ok(()));
     // Someone else's, as a member (standard user who is not an admin): refused.
-    let refused = passkey_removal("sam", false, "willow", 2).unwrap_err();
+    let refused = passkey_removal("sam", false, "person-a", 2).unwrap_err();
     assert!(refused.contains("only an admin"), "{refused}");
     // Someone else's, as an admin: allowed.
-    assert_eq!(passkey_removal("willow", true, "sam", 2), Ok(()));
+    assert_eq!(passkey_removal("person-a", true, "sam", 2), Ok(()));
     // Nobody's last, not even an admin's own or by an admin.
     assert_eq!(
-        passkey_removal("willow", true, "willow", 1).unwrap_err(),
+        passkey_removal("person-a", true, "person-a", 1).unwrap_err(),
         LAST_PASSKEY
     );
     assert_eq!(
-        passkey_removal("willow", true, "sam", 1).unwrap_err(),
+        passkey_removal("person-a", true, "sam", 1).unwrap_err(),
         LAST_PASSKEY
     );
     // A member is refused another's last passkey for not being an admin first.
     assert!(
-        passkey_removal("sam", false, "willow", 1)
+        passkey_removal("sam", false, "person-a", 1)
             .unwrap_err()
             .contains("only an admin")
     );
@@ -510,12 +518,15 @@ fn console_people_admin_rules() {
 
     // person-admin / users_admin: the last admin stays one; more may be made, and one of two
     // may step down.
-    let one = ["willow".to_string()];
-    let two = ["willow".to_string(), "sam".to_string()];
+    let one = ["person-a".to_string()];
+    let two = ["person-a".to_string(), "sam".to_string()];
     assert_eq!(role_change(&one, "sam", true), Ok(()));
-    assert_eq!(role_change(&one, "willow", false).unwrap_err(), LAST_ADMIN);
-    assert_eq!(role_change(&one, "willow", true), Ok(()));
-    assert_eq!(role_change(&two, "willow", false), Ok(()));
+    assert_eq!(
+        role_change(&one, "person-a", false).unwrap_err(),
+        LAST_ADMIN
+    );
+    assert_eq!(role_change(&one, "person-a", true), Ok(()));
+    assert_eq!(role_change(&two, "person-a", false), Ok(()));
     assert_eq!(
         role_change(&one, "sam", false),
         Ok(()),
@@ -531,17 +542,17 @@ fn console_people_admin_rules() {
         created_at: 0,
     };
     let me = Caller {
-        user: user("willow", "standard"),
+        user: user("person-a", "standard"),
         acting_for: None,
         run: None,
     };
-    assert_eq!(person_of(&me).unwrap().id, "willow");
+    assert_eq!(person_of(&me).unwrap().id, "person-a");
     let app = Caller {
         user: user("ios", "service"),
-        acting_for: Some(user("willow", "standard")),
+        acting_for: Some(user("person-a", "standard")),
         run: None,
     };
-    assert_eq!(person_of(&app).unwrap().id, "willow");
+    assert_eq!(person_of(&app).unwrap().id, "person-a");
     let loose = Caller {
         user: user("ios", "service"),
         acting_for: None,
@@ -566,14 +577,14 @@ fn console_people_admin_rules() {
     assert_ne!(
         bound_purpose(
             "person-admin",
-            "willow",
+            "person-a",
             json!("u_sam"),
             json!({ "admin": true }),
             Step::Begin
         ),
         bound_purpose(
             "person-admin",
-            "willow",
+            "person-a",
             json!("u_sam"),
             json!({ "admin": false }),
             Step::Begin
@@ -613,16 +624,20 @@ fn console_user_remove() {
     let p = |caller: &str, target: &str, step| {
         bound_purpose("user-remove", caller, json!(target), json!({}), step).unwrap()
     };
-    let begun = p("willow", "u_sam", Step::Begin);
+    let begun = p("person-a", "u_sam", Step::Begin);
     assert!(begun.starts_with("console:write:user-remove:"));
-    assert_eq!(begun, p("willow", " u_sam ", Step::Finish));
+    assert_eq!(begun, p("person-a", " u_sam ", Step::Finish));
     assert_ne!(begun, p("rowan", "u_sam", Step::Finish), "another caller");
-    assert_ne!(begun, p("willow", "u_kai", Step::Finish), "another person");
+    assert_ne!(
+        begun,
+        p("person-a", "u_kai", Step::Finish),
+        "another person"
+    );
     assert_ne!(
         begun,
         bound_purpose(
             "passkey-remove",
-            "willow",
+            "person-a",
             json!("u_sam"),
             json!({}),
             Step::Finish
@@ -634,30 +649,30 @@ fn console_user_remove() {
     assert!(a.change(&json!({ "admin": true }), Step::Begin).is_err());
 
     // The rules, the same for the tool and the console.
-    let one = ["willow".to_string()];
-    let two = ["willow".to_string(), "rowan".to_string()];
+    let one = ["person-a".to_string()];
+    let two = ["person-a".to_string(), "rowan".to_string()];
     let refused = person_removal("sam", false, &one, "kai").unwrap_err();
     assert!(refused.contains("only an admin"), "{refused}");
     assert!(
-        person_removal("sam", false, &one, "willow")
+        person_removal("sam", false, &one, "person-a")
             .unwrap_err()
             .contains("only an admin")
     );
-    assert_eq!(person_removal("willow", true, &one, "sam"), Ok(()));
+    assert_eq!(person_removal("person-a", true, &one, "sam"), Ok(()));
     assert_eq!(
-        person_removal("willow", true, &one, "willow").unwrap_err(),
+        person_removal("person-a", true, &one, "person-a").unwrap_err(),
         SELF_REMOVAL
     );
     assert_eq!(
-        person_removal("willow", true, &two, "willow").unwrap_err(),
+        person_removal("person-a", true, &two, "person-a").unwrap_err(),
         SELF_REMOVAL,
         "not even with another admin left"
     );
-    assert_eq!(person_removal("willow", true, &two, "rowan"), Ok(()));
+    assert_eq!(person_removal("person-a", true, &two, "rowan"), Ok(()));
     // The last admin stays: the remover is an admin, so this is a race (`begin` saw two), which
     // `finish` and the Directory's own check catch.
     assert_eq!(
-        person_removal("rowan", true, &one, "willow").unwrap_err(),
+        person_removal("rowan", true, &one, "person-a").unwrap_err(),
         LAST_ADMIN
     );
 
@@ -674,7 +689,7 @@ fn console_user_remove() {
     );
 
     // What goes, on the Directory's real schema: Sam's passkeys, sessions, roles, tokens, push
-    // registrations and the link and tokens of the app acting for him; not Willow's or Kai's,
+    // registrations and the link and tokens of the app acting for him; not Person A's or Kai's,
     // and not the app itself, which acts for no one after.
     let db = rusqlite::Connection::open_in_memory().unwrap();
     for m in MIGRATIONS {
@@ -682,7 +697,7 @@ fn console_user_remove() {
     }
     let run = |sql: &str| db.execute_batch(sql).unwrap();
     run("INSERT INTO users (id, kind, name, created_at, role) VALUES
-           ('willow', 'standard', 'Willow', 1, 'admin'),
+           ('person-a', 'standard', 'Person A', 1, 'admin'),
            ('sam', 'standard', 'Sam', 2, NULL),
            ('kai', 'standard', 'Kai', 3, NULL),
            ('app', 'service', 'Claude', 4, NULL),
@@ -690,11 +705,11 @@ fn console_user_remove() {
     run(
         "INSERT INTO passkeys (id, user_id, point, sign_count, name, created_at) VALUES
            ('k1', 'sam', 'p', 0, 'Phone', 1), ('k2', 'sam', 'p', 0, 'Key', 1),
-           ('k3', 'willow', 'p', 0, 'Mac', 1), ('k4', 'kai', 'p', 0, 'Pixel', 1)",
+           ('k3', 'person-a', 'p', 0, 'Mac', 1), ('k4', 'kai', 'p', 0, 'Pixel', 1)",
     );
     run(
         "INSERT INTO sessions (hash, user_id, created_at, last_seen_at) VALUES
-           ('s1', 'sam', 1, 1), ('s2', 'willow', 1, 1)",
+           ('s1', 'sam', 1, 1), ('s2', 'person-a', 1, 1)",
     );
     run("INSERT INTO members (instance, person_id, role) VALUES
            ('sandbox', 'sam', 'owner'), ('pigeon.dev', 'sam', 'viewer'),
@@ -727,7 +742,7 @@ fn console_user_remove() {
     };
     assert_eq!(
         ids("SELECT id FROM users ORDER BY id"),
-        ["app", "kai", "kai_app", "willow"]
+        ["app", "kai", "kai_app", "person-a"]
     );
     assert_eq!(ids("SELECT id FROM passkeys ORDER BY id"), ["k3", "k4"]);
     assert_eq!(ids("SELECT hash FROM sessions"), ["s2"]);
@@ -792,7 +807,7 @@ fn console_app_delegates() {
     use pigeon_capabilities::users::{MIGRATIONS, REMOVE_USER, disconnect_lines, removal_lines};
 
     // The live platform's 18 service users, as `oauth_clients` and `users_list` answered on
-    // 26 November (Willow is `w`): (id, name, redirect URI or none, service id, linked).
+    // 26 November (Person A is `w`): (id, name, redirect URI or none, service id, linked).
     let ios = "https://platform.pigeon.dev/app/oauth";
     type Row<'a> = (&'a str, &'a str, Option<&'a str>, Option<&'a str>, bool);
     let rows: [Row; 18] = [
@@ -962,15 +977,15 @@ fn console_app_delegates() {
     }));
     assert_eq!(app_of(&grok).label, "Grokbot");
 
-    // Willow's 14 grants are 6 apps; the 4 acting for no one, 3 entries.
+    // Person A's 14 grants are 6 apps; the 4 acting for no one, 3 entries.
     let apps = group(&grants);
-    let willow: Vec<(&str, i64)> = apps
+    let home_a: Vec<(&str, i64)> = apps
         .iter()
         .filter(|a| a["person"] == "w")
         .map(|a| (a["label"].as_str().unwrap(), a["clients"].as_i64().unwrap()))
         .collect();
     assert_eq!(
-        willow,
+        home_a,
         [
             ("AI Gateway", 2),
             ("Claude", 1),
@@ -1070,7 +1085,7 @@ fn console_app_delegates() {
     }
     let run = |sql: &str| db.execute_batch(sql).unwrap();
     run("INSERT INTO users (id, kind, name, created_at, role) VALUES
-           ('w', 'standard', 'Willow', 1, 'admin'), ('sam', 'standard', 'Sam', 2, NULL),
+           ('w', 'standard', 'Person A', 1, 'admin'), ('sam', 'standard', 'Sam', 2, NULL),
            ('gpt', 'service', 'ChatGPT', 3, NULL), ('codex', 'service', 'Codex', 4, NULL),
            ('sam_gpt', 'service', 'ChatGPT', 5, NULL), ('plan', 'service', 'Pigeon planner', 6, NULL),
            ('x', 'service', 'x', 7, NULL)");
@@ -1140,7 +1155,7 @@ fn console_app_delegates() {
     assert_eq!(
         going,
         ["codex", "gpt"],
-        "Sam's ChatGPT is his own grant, not Willow's"
+        "Sam's ChatGPT is his own grant, not Person A's"
     );
     for id in &going {
         for q in DISCONNECT_GRANT {
@@ -1206,7 +1221,7 @@ fn console_app_delegates() {
     );
     let lines = d::plan_lines(&steps, &read, &|id| {
         if id == "w" {
-            "Willow".into()
+            "Person A".into()
         } else {
             id.into()
         }
@@ -1279,7 +1294,7 @@ fn console_app_delegates() {
     assert!(ids("SELECT service_user_id FROM app_assignments").is_empty());
     // The removal dialog names the apps rolled up.
     let lines = removal_lines(&json!({
-        "user": { "name": "Willow" }, "passkeys": 1, "sessions": 0, "tokens": 0, "roles": [],
+        "user": { "name": "Person A" }, "passkeys": 1, "sessions": 0, "tokens": 0, "roles": [],
         "apps": [{ "name": "Pigeon for iOS" }, { "name": "Pigeon for iOS" }],
         "app_groups": [
             { "label": "AI Gateway", "clients": 2, "roles": 2 },
@@ -1341,7 +1356,7 @@ fn console_first_admin_migration() {
     for (id, kind, at) in [
         ("agent", "service", 1),
         ("visitor", "site:notes.example.org", 2),
-        ("willow", "standard", 10),
+        ("person-a", "standard", 10),
         ("sam", "standard", 20),
     ] {
         db.execute(
@@ -1360,7 +1375,7 @@ fn console_first_admin_migration() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(admins, ["willow"]);
+    assert_eq!(admins, ["person-a"]);
 
     // On a platform with no one yet it changes nothing; `users_bootstrap` makes the first admin.
     let empty = Connection::open_in_memory().unwrap();
@@ -1389,7 +1404,7 @@ fn console_membership_migration_grants_owner() {
         )
         .unwrap();
         for (id, kind) in [
-            ("willow", "standard"),
+            ("person-a", "standard"),
             ("sam", "standard"),
             ("agent", "service"),
             ("visitor", "site:notes.example.org"),
@@ -1425,24 +1440,22 @@ fn console_membership_migration_grants_owner() {
         .collect::<Vec<String>>()
     };
     assert_eq!(
-        open(Some(
-            r#"["noisypigeon","pigeon.dev","sandbox","willowgraysen"]"#
-        )),
+        open(Some(r#"["incumbent-a","pigeon.dev","sandbox","home-a"]"#)),
         [
-            "noisypigeon sam owner",
-            "noisypigeon willow owner",
+            "home-a person-a owner",
+            "home-a sam owner",
+            "incumbent-a person-a owner",
+            "incumbent-a sam owner",
+            "pigeon.dev person-a owner",
             "pigeon.dev sam owner",
-            "pigeon.dev willow owner",
+            "sandbox person-a owner",
             "sandbox sam owner",
-            "sandbox willow owner",
-            "willowgraysen sam owner",
-            "willowgraysen willow owner",
         ]
     );
     // Before R1 has run, home's old id is kept under its new one, as every lookup keys it.
     assert_eq!(
         open(Some(r#"["pigeon-security/platform"]"#)),
-        ["pigeon.dev sam owner", "pigeon.dev willow owner"]
+        ["pigeon.dev person-a owner", "pigeon.dev sam owner"]
     );
     assert_eq!(
         pigeon_capabilities::membership::key("pigeon-security/platform"),
@@ -1465,7 +1478,7 @@ fn console_membership_roles() {
     };
     use pigeon_capabilities::users::{Caller, User, person_of};
 
-    let instances = ["noisypigeon", "pigeon.dev", "sandbox", "willowgraysen"];
+    let instances = ["incumbent-a", "pigeon.dev", "sandbox", "home-a"];
     let access = |person: &str, admin: bool, roles: &[(&str, Role)]| Access {
         person: person.into(),
         admin,
@@ -1473,24 +1486,24 @@ fn console_membership_roles() {
         home: Some("pigeon.dev".into()),
         instances: instances.iter().map(|i| i.to_string()).collect(),
     };
-    let viewer = access("sam", false, &[("noisypigeon", Role::Viewer)]);
+    let viewer = access("sam", false, &[("incumbent-a", Role::Viewer)]);
     let operator = access(
         "kai",
         false,
         &[
-            ("noisypigeon", Role::Operator),
+            ("incumbent-a", Role::Operator),
             ("pigeon.dev", Role::Viewer),
         ],
     );
-    let admin = access("willow", true, &[]);
+    let admin = access("person-a", true, &[]);
 
     // A viewer reads, and neither writes nor approves there; nothing at all elsewhere.
-    assert_eq!(viewer.check(Some("noisypigeon"), Role::Viewer), Ok(()));
+    assert_eq!(viewer.check(Some("incumbent-a"), Role::Viewer), Ok(()));
     let refused = viewer
-        .check(Some("noisypigeon"), Role::Operator)
+        .check(Some("incumbent-a"), Role::Operator)
         .unwrap_err();
     assert!(
-        refused.contains("operator or above on instance noisypigeon"),
+        refused.contains("operator or above on instance incumbent-a"),
         "{refused}"
     );
     assert!(refused.contains("a viewer"), "{refused}");
@@ -1500,7 +1513,7 @@ fn console_membership_roles() {
     assert!(viewer.check(None, Role::Viewer).is_err());
     assert!(viewer.check(Some("brand-new"), Role::Viewer).is_err());
     // An operator writes and approves there; reads home, writes nothing platform-wide.
-    assert_eq!(operator.check(Some("noisypigeon"), Role::Operator), Ok(()));
+    assert_eq!(operator.check(Some("incumbent-a"), Role::Operator), Ok(()));
     assert_eq!(operator.check(None, Role::Viewer), Ok(()));
     assert!(operator.check(None, Role::Operator).is_err());
     // An admin is owner everywhere, home and new instances included, with no rows.
@@ -1512,7 +1525,7 @@ fn console_membership_roles() {
     ] {
         assert_eq!(admin.check(i, Role::Owner), Ok(()), "{i:?}");
     }
-    assert_eq!(admin.role("willowgraysen"), Some(Role::Owner));
+    assert_eq!(admin.role("home-a"), Some(Role::Owner));
     // Before R1, home's old id names its membership too.
     assert_eq!(
         operator.role("pigeon-security/platform"),
@@ -1522,9 +1535,9 @@ fn console_membership_roles() {
     // Members: an owner or an admin manages them; an operator does not.
     let owner = access("rowan", false, &[("sandbox", Role::Owner)]);
     assert_eq!(owner.may_manage("sandbox"), Ok(()));
-    assert!(owner.may_manage("noisypigeon").is_err());
-    assert!(operator.may_manage("noisypigeon").is_err());
-    assert_eq!(admin.may_manage("noisypigeon"), Ok(()));
+    assert!(owner.may_manage("incumbent-a").is_err());
+    assert!(operator.may_manage("incumbent-a").is_err());
+    assert_eq!(admin.may_manage("incumbent-a"), Ok(()));
     assert!(
         admin
             .may_manage("nowhere")
@@ -1565,16 +1578,16 @@ fn console_membership_roles() {
         "linked-unlink",
     ] {
         assert_eq!(
-            need(id, json!("noisypigeon")),
-            Need::On(Some("noisypigeon".into()), Role::Operator),
+            need(id, json!("incumbent-a")),
+            Need::On(Some("incumbent-a".into()), Role::Operator),
             "{id}"
         );
     }
-    let site = json!({ "instance": "noisypigeon", "site": "blog", "host": "noisypigeon.com" });
+    let site = json!({ "instance": "incumbent-a", "site": "blog", "host": "incumbent-a.test" });
     for id in ["visitor-invite", "visitor-revoke"] {
         assert_eq!(
             need(id, site.clone()),
-            Need::On(Some("noisypigeon".into()), Role::Operator)
+            Need::On(Some("incumbent-a".into()), Role::Operator)
         );
     }
     for id in [
@@ -1607,7 +1620,7 @@ fn console_membership_roles() {
         tool_need(
             "sites",
             "site_releases",
-            &json!({ "instance": "noisypigeon" })
+            &json!({ "instance": "incumbent-a" })
         ),
         Some(Role::Viewer)
     );
@@ -1615,7 +1628,7 @@ fn console_membership_roles() {
         tool_need(
             "sites",
             "site_deploy",
-            &json!({ "instance": "noisypigeon" })
+            &json!({ "instance": "incumbent-a" })
         ),
         Some(Role::Operator)
     );
@@ -1649,8 +1662,8 @@ fn console_membership_roles() {
     }
     // The console's own reads: viewer on their instance, or home; the whole inbox filters.
     assert_eq!(
-        app_read_instance("app_site_hosts", &json!({ "instance": "noisypigeon" })),
-        Some(Some("noisypigeon"))
+        app_read_instance("app_site_hosts", &json!({ "instance": "incumbent-a" })),
+        Some(Some("incumbent-a"))
     );
     assert_eq!(app_read_instance("app_people", &json!({})), Some(None));
     assert_eq!(app_read_instance("app_inbox", &json!({})), None);
@@ -1664,33 +1677,33 @@ fn console_membership_roles() {
     );
 
     // The switcher shows only the person's instances; an admin sees all.
-    assert_eq!(viewer.visible(instances), ["noisypigeon"]);
-    assert_eq!(operator.visible(instances), ["noisypigeon", "pigeon.dev"]);
+    assert_eq!(viewer.visible(instances), ["incumbent-a"]);
+    assert_eq!(operator.visible(instances), ["incumbent-a", "pigeon.dev"]);
     assert_eq!(admin.visible(instances), instances);
     // Access › People: each person's roles on the instances the one asking may see.
     let people = vec![
-        json!({ "id": "willow", "admin": true }),
+        json!({ "id": "person-a", "admin": true }),
         json!({ "id": "kai", "admin": false }),
         json!({ "id": "sam", "admin": false }),
     ];
     let rows = [
-        json!({ "instance": "noisypigeon", "person_id": "kai", "role": "operator" }),
+        json!({ "instance": "incumbent-a", "person_id": "kai", "role": "operator" }),
         json!({ "instance": "pigeon.dev", "person_id": "kai", "role": "viewer" }),
-        json!({ "instance": "noisypigeon", "person_id": "sam", "role": "viewer" }),
+        json!({ "instance": "incumbent-a", "person_id": "sam", "role": "viewer" }),
         json!({ "instance": "sandbox", "person_id": "sam", "role": "owner" }),
     ];
     let (seen, people) = with_roles(&viewer, people, &rows);
-    assert_eq!(seen, ["noisypigeon"]);
+    assert_eq!(seen, ["incumbent-a"]);
     assert_eq!(
         people[0]["roles"],
-        json!({ "noisypigeon": "owner" }),
+        json!({ "incumbent-a": "owner" }),
         "an admin"
     );
-    assert_eq!(people[1]["roles"], json!({ "noisypigeon": "operator" }));
+    assert_eq!(people[1]["roles"], json!({ "incumbent-a": "operator" }));
     assert_eq!(
         people[2]["roles"],
-        json!({ "noisypigeon": "viewer" }),
-        "sandbox is not shown to a viewer of noisypigeon only"
+        json!({ "incumbent-a": "viewer" }),
+        "sandbox is not shown to a viewer of incumbent-a only"
     );
 
     // member-set: the console's only, bound to the instance, the person and the role.
@@ -1709,15 +1722,15 @@ fn console_membership_roles() {
     assert_ne!(
         bound_purpose(
             "member-set",
-            "willow",
-            json!("noisypigeon"),
+            "person-a",
+            json!("incumbent-a"),
             json!({ "person": "u_sam", "role": "viewer" }),
             Step::Begin
         ),
         bound_purpose(
             "member-set",
-            "willow",
-            json!("noisypigeon"),
+            "person-a",
+            json!("incumbent-a"),
             json!({ "person": "u_sam", "role": "owner" }),
             Step::Begin
         ),
@@ -1758,7 +1771,7 @@ fn console_membership_roles() {
     };
     let person = person_of(&app).unwrap();
     assert_eq!(person.id, viewer.person);
-    assert!(viewer.check(Some("noisypigeon"), Role::Operator).is_err());
+    assert!(viewer.check(Some("incumbent-a"), Role::Operator).is_err());
     let agent = Caller {
         user: user("agent", "service"),
         acting_for: Some(user("kai", "standard")),
@@ -4295,7 +4308,7 @@ mod email {
                 &back,
                 "cloudflare@pigeon.dev",
                 "2026-11-26T09:00:06Z",
-                &["noisypigeon"],
+                &["incumbent-a"],
             ),
         )));
         assert!(!s6.looped && s6.forward.is_some());
@@ -4709,13 +4722,13 @@ mod email {
         use pigeon_ingest::datastore;
 
         let instance = pigeon_record(json!({
-            "id": "willowgraysen",
-            "account": { "kind": "linked", "account_id": "3fc9b528b7f9675254a15660a9ac78ed" },
-            "zones": ["willowgraysen.com"],
+            "id": "home-a",
+            "account": { "kind": "linked", "account_id": "00000000000000000000000000000001" },
+            "zones": ["home-a.test"],
             "capabilities": { "data": { "placement": "own_worker" } }
         }));
-        let primary = "willowgraysen-data";
-        let catalog = "willowgraysen-data-catalog";
+        let primary = "home-a-data";
+        let catalog = "home-a-data-catalog";
         let legacy = SeenData {
             bucket_exists: true,
             database: Some("main-id".into()),
@@ -5284,8 +5297,8 @@ mod email {
         // On a linked instance with a zone (docs/plans/linked-data.md): either placement, the
         // store named for the instance, mail on its zone.
         let linked = |extra: Value| {
-            let mut base = json!({ "id": "noisypigeon", "worker": "noisypigeon",
-                "account": { "kind": "linked", "account_id": null }, "zones": ["noisypigeon.com"] });
+            let mut base = json!({ "id": "incumbent-a", "worker": "incumbent-a",
+                "account": { "kind": "linked", "account_id": null }, "zones": ["incumbent-a.test"] });
             if let (Some(b), Some(more)) = (base.as_object_mut(), extra.as_object()) {
                 for (k, x) in more {
                     b.insert(k.clone(), x.clone());
@@ -5297,10 +5310,10 @@ mod email {
             let r = linked(json!({ "capabilities": {
                 "data": { "placement": placement }, "email": {} } }));
             assert!(problems(&r).is_empty(), "{placement}: {:?}", problems(&r));
-            assert_eq!(email::config(&r).unwrap().domain, "noisypigeon.com");
+            assert_eq!(email::config(&r).unwrap().domain, "incumbent-a.test");
             assert_eq!(
                 pigeon_capabilities::data_store::store_name(&r),
-                "noisypigeon-data"
+                "incumbent-a-data"
             );
         }
         for (extra, why) in [

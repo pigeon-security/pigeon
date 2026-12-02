@@ -1494,7 +1494,7 @@ impl Capability for Linked {
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "instance": { "type": "string", "description": "The instance's id, such as `noisypigeon`." },
+                        "instance": { "type": "string", "description": "The instance's id, such as `incumbent-a`." },
                         "refresh": { "type": "boolean", "description": "Refresh the access token now, even if it is not due." }
                     },
                     "required": ["instance"]

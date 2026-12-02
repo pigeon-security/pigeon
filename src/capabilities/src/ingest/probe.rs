@@ -82,7 +82,7 @@ pub fn quote(text: &str) -> String {
 }
 
 /// A provider's code: the status, then each part that is there, joined with ` · `.
-/// `401 unauthorized · "not entitled" · key bucket: custodial-archive`.
+/// `401 unauthorized · "not entitled" · key bucket: example-backup-bucket`.
 pub fn code(status: u16, error: Option<&str>, message: Option<&str>, more: &[String]) -> String {
     let word = status_word(status);
     let mut parts = vec![word.clone()];

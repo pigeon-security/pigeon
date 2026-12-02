@@ -172,7 +172,7 @@ fn core_card_approve_finish_requires_the_persons_passkey() {
         action,
         &digest(
             action,
-            "willow",
+            "person-a",
             &target,
             &action.bound(&change),
             Some(&anchor),
@@ -190,7 +190,7 @@ fn core_card_approve_finish_requires_the_persons_passkey() {
         token_block_on(passkeys.sign_in_finish_with_directory(
             &purpose,
             body,
-            Some("willow"),
+            Some("person-a"),
             async |op, args| match op {
                 "challenge.take" => {
                     assert_eq!(args, json!({ "id": "ch1", "purpose": purpose }));
@@ -200,7 +200,7 @@ fn core_card_approve_finish_requires_the_persons_passkey() {
                 "passkey.get" => {
                     assert_eq!(args, json!({ "id": id }));
                     Ok(json!({
-                        "id": id, "user_id": "willow", "point": point, "sign_count": 0,
+                        "id": id, "user_id": "person-a", "point": point, "sign_count": 0,
                         "name": "Test passkey", "created_at": 0,
                     }))
                 }
@@ -255,7 +255,7 @@ fn core_card_approve_finish_requires_the_persons_passkey() {
 
     // The stub supplies a fresh challenge with the same contents for this independent attempt.
     body["assertion"] = assertion(&key);
-    assert_eq!(finish(&body).unwrap().user_id, "willow");
+    assert_eq!(finish(&body).unwrap().user_id, "person-a");
     assert_eq!(touches.get(), 1);
 }
 
@@ -3332,7 +3332,7 @@ fn core_cloudflare_calls_counted_by_template_and_class() {
     use pigeon_core::api_calls::{class, codes, drain, due, record, restore, template};
     for (path, want) in [
         (
-            "/accounts/4f94676cb2cbe46fd985b089ca97ea27/tokens/0123abcd",
+            "/accounts/00000000000000000000000000000003/tokens/0123abcd",
             "/accounts/{id}/tokens/{id}",
         ),
         (
@@ -3775,7 +3775,7 @@ fn immutable_multipart_completion_is_signed_by_the_parent_key_and_maps_r2_answer
     let signed = s3::sign(
         "POST",
         &endpoint,
-        &s3::object_path("willow-data", &key),
+        &s3::object_path("person-a-data", &key),
         &[("uploadId".into(), "upload-1".into())],
         &completion_headers(),
         &pigeon_ingest::datastore::sha256_hex(xml.as_bytes()),

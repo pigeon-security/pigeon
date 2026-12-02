@@ -1,8 +1,8 @@
 # blog@1's upstream
 
-`blog@1` 1.0.0 carries the design of noisypigeon's Zola theme `site-template-blog` **1.0.5**:
+`blog@1` 1.0.0 carries the design of the earlier Zola theme `site-template-blog` **1.0.5**:
 
-- repository `github.com/noisypigeon/pigeon`, path `src/pigeon-site-templates/blog/`;
+- pigeon's earlier repository, path `src/pigeon-site-templates/blog/`;
 - tag `site-template-blog/v1.0.5`, commit `a7a7de43`;
 - licence GPL-3.0-or-later, the same as pigeon.
 

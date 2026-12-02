@@ -22,7 +22,7 @@
       "id": "owning",
       "label": "Owning account",
       "status": "ok",
-      "text": "The slot is in dawnajones's Secrets Store; the link has Secrets Store Write."
+      "text": "The slot is in tenant-a's Secrets Store; the link has Secrets Store Write."
     }
   ]
 ]

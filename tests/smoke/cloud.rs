@@ -1613,7 +1613,7 @@ fn digitalocean_compute_generation_binding_is_scoped_and_canonical() {
         team: "approved-team".into(),
         generation: "0123456789abcdef01234567".into(),
     };
-    let slot = pin.binding("willowgraysen").unwrap();
+    let slot = pin.binding("home-a").unwrap();
     assert_eq!(slot.len(), 60);
     assert!(slot.starts_with("DO_COMPUTE_"));
     assert!(slot.ends_with("_0123456789ABCDEF01234567"));
@@ -1623,7 +1623,7 @@ fn digitalocean_compute_generation_binding_is_scoped_and_canonical() {
             generation: "../0123456789abcdef01234".into(),
             ..pin
         }
-        .binding("willowgraysen")
+        .binding("home-a")
         .is_none()
     );
 }
@@ -1656,14 +1656,14 @@ fn digitalocean_owned_compute_registration_has_no_secret_payload() {
     assert_eq!(registry.active("approved-team"), Some(&newest));
     assert!(registry.active("another-team").is_none());
     let mut metadata = json!({"bindings":[]});
-    registry.bind(&mut metadata, "willowgraysen").unwrap();
+    registry.bind(&mut metadata, "home-a").unwrap();
     assert_eq!(
         metadata["bindings"][0]["secret_name"],
-        old.binding("willowgraysen").unwrap()
+        old.binding("home-a").unwrap()
     );
     assert_eq!(
         metadata["bindings"][1]["secret_name"],
-        newest.binding("willowgraysen").unwrap()
+        newest.binding("home-a").unwrap()
     );
     assert_eq!(metadata["bindings"][1]["store_id"], "store");
 
@@ -1684,7 +1684,9 @@ fn digitalocean_owned_compute_registration_has_no_secret_payload() {
         assert!(!store.destructive);
         assert!(
             store
-                .target(&json!({"instance": "willowgraysen", "name": "do", "version": 4, "generation": null}))
+                .target(
+                    &json!({"instance": "home-a", "name": "do", "version": 4, "generation": null})
+                )
                 .is_ok()
         );
         assert!(

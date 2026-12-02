@@ -10,7 +10,7 @@ fn contract_signed_callers_and_skew() {
 
     // Core signs who calls, for one op and one body; the capability Worker checks all three.
     let key = b"caller key";
-    let who = json!({ "user": { "name": "willow", "kind": "standard" }, "acting_for": null });
+    let who = json!({ "user": { "name": "person-a", "kind": "standard" }, "acting_for": null });
     let body = br#"{"tool":"instance_plan","args":{}}"#;
     let now = 1_800_000_000_000;
     let header = sign(key, &who, "call", body, now, "n1");
@@ -303,9 +303,9 @@ fn core_refuses_a_named_worker_signing_with_the_shared_key() {
     );
 
     // A contextual callback (sites_scope), signed with the shared key for core: refused.
-    let body = br#"{"instance":"willow"}"#;
-    let who = json!({ "user": { "name": "willow" } });
-    let context = WorkerContext::new(core, Some("willow"));
+    let body = br#"{"instance":"person-a"}"#;
+    let who = json!({ "user": { "name": "person-a" } });
+    let context = WorkerContext::new(core, Some("person-a"));
     let header = sign_with_context(shared, &who, "sites_scope", body, now, "n", &context);
     assert_eq!(
         check(&header, "sites_scope", body, now, core).map(|_| ()),
@@ -314,7 +314,7 @@ fn core_refuses_a_named_worker_signing_with_the_shared_key() {
     // Signed with sites' own key: accepted, with the recipient and age checks.
     let header = sign_with_context(sites, &who, "sites_scope", body, now, "n", &context);
     let signed = check(&header, "sites_scope", body, now, core).unwrap();
-    assert_eq!(signed.instance(), Some("willow"));
+    assert_eq!(signed.instance(), Some("person-a"));
     let used =
         |at: i64, recipient: &str| check(&header, "sites_scope", body, at, recipient).map(|_| ());
     assert_eq!(used(now, "other"), Err(Refused::WrongRecipient));
@@ -333,7 +333,7 @@ fn worker_checks_cores_calls_with_its_own_key_only() {
         own: sites.to_vec(),
     };
     let (body, now) = (&br#"{"tool":"site_deploy"}"#[..], 1_800_000_000_000);
-    let who = json!({ "user": { "name": "willow" } });
+    let who = json!({ "user": { "name": "person-a" } });
     let me = "pigeon-sites";
     let by = |key: &[u8]| sign(key, &who, "call", body, now, "n");
     let check =
@@ -384,10 +384,10 @@ fn worker_checks_cores_calls_with_its_own_key_only() {
     );
 
     // Contextual calls: the own key verifies, with the recipient check; no other key does.
-    let context = WorkerContext::new(me, Some("willow"));
+    let context = WorkerContext::new(me, Some("person-a"));
     let in_context = |key: &[u8]| sign_with_context(key, &who, "call", body, now, "n", &context);
     let got = check(&keys, &in_context(sites), now).unwrap();
-    assert_eq!(got.instance(), Some("willow"));
+    assert_eq!(got.instance(), Some("person-a"));
     assert_eq!(
         keys.verify(
             Some(&in_context(sites)),
@@ -520,12 +520,12 @@ fn core_signs_each_bound_workers_calls_with_that_workers_key() {
     let secret = |name: &str| format!("key of {name}").into_bytes();
     let worker_keys = |name: &str| Keys { own: secret(name) };
     let (body, now) = (&br#"{"tool":"t"}"#[..], 1_800_000_000_000);
-    let who = json!({ "user": { "name": "willow" } });
+    let who = json!({ "user": { "name": "person-a" } });
     for (to, _) in WORKER_KEYS {
         let script = format!("pigeon-{to}");
         let key = secret(signing_key_name(&script).unwrap());
         let legacy = sign(&key, &who, "call", body, now, "n");
-        let context = WorkerContext::new(&script, Some("willow"));
+        let context = WorkerContext::new(&script, Some("person-a"));
         let scoped = sign_with_context(&key, &who, "call", body, now, "n", &context);
         for (at, _) in WORKER_KEYS {
             let keys = worker_keys(worker_key_name(at).unwrap());
@@ -534,7 +534,7 @@ fn core_signs_each_bound_workers_calls_with_that_workers_key() {
             let got_scoped = keys.verify(Some(&scoped), "call", body, now, &at_script);
             if at == to {
                 assert_eq!(got.unwrap().caller, who, "{to}");
-                assert_eq!(got_scoped.unwrap().instance(), Some("willow"), "{to}");
+                assert_eq!(got_scoped.unwrap().instance(), Some("person-a"), "{to}");
             } else {
                 assert_eq!(got, Err(Refused::BadSignature), "{to} at {at}");
                 assert_eq!(got_scoped, Err(Refused::BadSignature), "{to} at {at}");
@@ -742,7 +742,7 @@ fn deploy_proxy_allowlist() {
     use pigeon_proxies::cf_proxy::{
         ALLOWED, GRANT_PATH, PREFIX, Scope, allowed, body_ok, grant_answer, unlisted,
     };
-    let (a, s) = ("4f94676cb2cbe46fd985b089ca97ea27", "pigeon-platform");
+    let (a, s) = ("00000000000000000000000000000003", "pigeon-platform");
     let scope = |account, script| Scope {
         account,
         script,
@@ -1551,7 +1551,7 @@ fn deploy_proxy_replays_rate_limited_lookup() {
             .find(|e| e.method == method && e.path == path)
             .unwrap()
     };
-    let (a, s) = ("4f94676cb2cbe46fd985b089ca97ea27", "pigeon-platform");
+    let (a, s) = ("00000000000000000000000000000003", "pigeon-platform");
     let ok = json!({
         "success": true, "errors": [], "messages": [],
         "result": {
@@ -1822,7 +1822,7 @@ fn deploy_proxy_artifact_lane_reaches_its_build_only() {
     assert!(!map.scripts().contains(&"pigeon-data"));
     assert_eq!(map.platform_workers().count() + 1, map.workers.len());
 
-    let a = "4f94676cb2cbe46fd985b089ca97ea27";
+    let a = "00000000000000000000000000000003";
     let d = "0123456789abcdef".repeat(4);
     let base = format!("{PREFIX}/accounts/{a}/r2/buckets/{}", lane.bucket);
     let call = |m: &str, p: &str| artifact_call(m, p, None, a, &lane);

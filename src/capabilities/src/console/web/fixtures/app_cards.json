@@ -1,13 +1,13 @@
 [
  {
   "id": "crd_b2key00000000000001",
-  "space": "dawnajones",
+  "space": "tenant-a",
   "kind": "credential",
   "label": "Credential",
-  "title": "B2 read key for “custodial”",
-  "why": "The Backblaze connection custodial has no key, so ingest can't read custodial-1bnc2a-duck-jellyfish. The key stays in dawnajones's own Cloudflare account; this card also sets “use owning account”.",
+  "title": "B2 read key for “b2-example”",
+  "why": "The Backblaze connection b2-example has no key, so ingest can't read example-source-bucket. The key stays in tenant-a's own Cloudflare account; this card also sets “use owning account”.",
   "asked": {
-   "by": "dawnajones B2 setup",
+   "by": "tenant-a B2 setup",
    "via": "agent",
    "from": "session"
   },
@@ -18,7 +18,7 @@
    {
     "action": "instance-put",
     "title": "Change an instance record",
-    "target": "dawnajones",
+    "target": "tenant-a",
     "change": {
      "digest": "r7Qx-instance-record-digest"
     }
@@ -27,8 +27,8 @@
     "action": "data-ingest-connection-key-set",
     "title": "Set a bucket connection credential",
     "target": {
-     "instance": "dawnajones",
-     "connection": "custodial",
+     "instance": "tenant-a",
+     "connection": "b2-example",
      "version": 7,
      "generation": 2
     },
@@ -51,8 +51,8 @@
    {
     "write": 0,
     "kind": "toggle",
-    "path": "source_generations.custodial",
-    "label": "Keep it in dawnajones's Cloudflare account (owning account)",
+    "path": "source_generations.b2-example",
+    "label": "Keep it in tenant-a's Cloudflare account (owning account)",
     "hint": "Required for a shared-account tenant.",
     "required": true,
     "value": true
@@ -75,19 +75,19 @@
     "id": "read-prefix",
     "label": "Read the approved bucket prefix",
     "status": "fail",
-    "text": "Backblaze refused b2_list_file_names on custodial-1bnc2a-duck-jellyfish. This key only covers the bucket custodial-archive.",
-    "code": "403 forbidden · AccessDenied · bucket: custodial-1bnc2a-duck-jellyfish · key bucket: custodial-archive"
+    "text": "Backblaze refused b2_list_file_names on example-source-bucket. This key only covers the bucket example-backup-bucket.",
+    "code": "403 forbidden · AccessDenied · bucket: example-source-bucket · key bucket: example-backup-bucket"
    },
    {
     "id": "owning",
     "label": "Owning account",
     "status": "ok",
-    "text": "The slot is in dawnajones's Secrets Store; the link has Secrets Store Write."
+    "text": "The slot is in tenant-a's Secrets Store; the link has Secrets Store Write."
    }
   ],
   "steps": [
-   "Set source_generations.custodial to the owning account",
-   "Store the key in INGEST_SRC_DAWNAJONES_CUSTODIAL (dawnajones Secrets Store)",
+   "Set source_generations.b2-example to the owning account",
+   "Store the key in INGEST_SRC_TENANT_A_B2_EXAMPLE (tenant-a Secrets Store)",
    "Register generation 3, then read the prefix once more"
   ],
   "waits": [],
@@ -97,11 +97,11 @@
  },
  {
   "id": "crd_relink000000000000002",
-  "space": "dawnajones",
+  "space": "tenant-a",
   "kind": "link",
   "label": "Cloudflare link",
   "title": "Relink Cloudflare with Workers Containers Write",
-  "why": "The plan creates the Container application dawnajones-data-ingest, and the current link lacks Workers Containers Write.",
+  "why": "The plan creates the Container application tenant-a-data-ingest, and the current link lacks Workers Containers Write.",
   "asked": {
    "by": "instance_plan",
    "via": "run"
@@ -113,14 +113,14 @@
    {
     "action": "linked-relink",
     "title": "Relink a Cloudflare account",
-    "target": "dawnajones",
+    "target": "tenant-a",
     "change": null
    }
   ],
   "inputs": [],
   "checks": null,
   "steps": [
-   "Replace dawnajones's link token with the new one",
+   "Replace tenant-a's link token with the new one",
    "Revoke the old token at Cloudflare",
    "Plan again"
   ],
@@ -131,13 +131,13 @@
  },
  {
   "id": "crd_dokey00000000000003",
-  "space": "dawnajones",
+  "space": "tenant-a",
   "kind": "credential",
   "label": "Credential",
   "title": "DigitalOcean compute key",
   "why": "Runs too large for a Container start a Droplet. This key was never stored.",
   "asked": {
-   "by": "Dawna Jones",
+   "by": "Person B",
    "via": "settings",
    "from": "Settings › Data › DigitalOcean"
   },
@@ -149,7 +149,7 @@
     "action": "data-ingest-digitalocean-compute-store",
     "title": "Store and register a DigitalOcean compute credential",
     "target": {
-     "instance": "dawnajones",
+     "instance": "tenant-a",
      "name": "compute",
      "version": 7,
      "generation": null
@@ -182,7 +182,7 @@
     "id": "account",
     "label": "GET /v2/account",
     "status": "ok",
-    "text": "200 · team “dawna-data”, active, droplet limit 25."
+    "text": "200 · team “tenant-a-data”, active, droplet limit 25."
    },
    {
     "id": "scopes",
@@ -192,7 +192,7 @@
    }
   ],
   "steps": [
-   "Store the token as INGEST_DO_COMPUTE (dawnajones Secrets Store)",
+   "Store the token as INGEST_DO_COMPUTE (tenant-a Secrets Store)",
    "Register it as the active compute key, generation 1"
   ],
   "waits": [],
@@ -205,10 +205,10 @@
   "space": "pigeon.dev",
   "kind": "record",
   "label": "Record change",
-  "title": "Federation: pigeon.dev may call dawnajones",
-  "why": "Lets the home space's agents read dawnajones's Data and follow its ingest runs.",
+  "title": "Federation: pigeon.dev may call tenant-a",
+  "why": "Lets the home space's agents read tenant-a's Data and follow its ingest runs.",
   "asked": {
-   "by": "Dawna Jones",
+   "by": "Person B",
    "via": "settings",
    "from": "Settings › Platform"
   },
@@ -227,7 +227,7 @@
    {
     "write": 0,
     "kind": "multi",
-    "path": "federation.peers.dawnajones.tools",
+    "path": "federation.peers.tenant-a.tools",
     "label": "Tools pigeon.dev may call",
     "hint": "Pick at least one.",
     "required": true,
@@ -257,13 +257,13 @@
  },
  {
   "id": "crd_ingest0000000000000005",
-  "space": "dawnajones",
+  "space": "tenant-a",
   "kind": "ingest",
   "label": "Ingest run",
-  "title": "custodial · 2019/01/ · dry run",
+  "title": "b2-example · 2019/01/ · dry run",
   "why": "A first dry run over one prefix before the 739 GB run.",
   "asked": {
-   "by": "dawnajones B2 setup",
+   "by": "tenant-a B2 setup",
    "via": "agent",
    "from": "session"
   },
@@ -274,9 +274,9 @@
    {
     "action": "data-ingest-plan",
     "title": "Plan what follows an ingest run",
-    "target": "dawnajones",
+    "target": "tenant-a",
     "change": {
-     "connection": "custodial",
+     "connection": "b2-example",
      "prefix": "2019/01/",
      "dry_run": true
     }
@@ -304,7 +304,7 @@
   "waits": [
    {
     "id": "crd_b2key00000000000001",
-    "title": "B2 read key for “custodial”",
+    "title": "B2 read key for “b2-example”",
     "state": "failed"
    }
   ],
@@ -320,7 +320,7 @@
   "title": "Proxy token “laptop”",
   "why": "A git and /cf/ credential for the laptop, 30 days.",
   "asked": {
-   "by": "Dawna Jones",
+   "by": "Person B",
    "via": "settings",
    "from": "Settings › Access"
   },

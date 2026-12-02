@@ -470,21 +470,21 @@ fn timeline_projects_decided_approval_titles_and_outcomes() {
     use pigeon_core::approval::State;
 
     let mut linked: Record = serde_json::from_value(json!({
-        "id": "apr-linked", "kind": "linked_plan", "subject": "dawnajones", "digest": "d",
+        "id": "apr-linked", "kind": "linked_plan", "subject": "tenant-a", "digest": "d",
         "summary": {}, "payload": {}, "caller_id": "c", "state": "pending",
         "created_ms": T0 - 1, "expires_ms": T0 + H, "decided_ms": T0,
     }))
     .unwrap();
     assert_eq!(
         listing(std::slice::from_ref(&linked))["plans"][0]["plain"],
-        "Apply the plan for dawnajones"
+        "Apply the plan for tenant-a"
     );
     linked.state = State::Approved;
     claim(&mut linked, "instance_apply", T0).unwrap();
     let (_, running) = decided_rows(&[decided_item(&linked)], "home")
         .pop()
         .unwrap();
-    assert_eq!(running.title, "Apply the plan for dawnajones");
+    assert_eq!(running.title, "Apply the plan for tenant-a");
     assert_eq!((&*running.state, running.tone), ("approved", "run"));
     assert_eq!(
         running.facts.last().unwrap(),
@@ -514,7 +514,7 @@ fn timeline_projects_decided_approval_titles_and_outcomes() {
         .unwrap();
     let wire = serde_json::to_value(&failed).unwrap();
     check_row(&wire);
-    assert_eq!(wire["title"], "Apply the plan for dawnajones");
+    assert_eq!(wire["title"], "Apply the plan for tenant-a");
     assert_eq!(wire["state"], "used");
     assert_eq!(wire["tone"], "bad");
     assert_eq!(

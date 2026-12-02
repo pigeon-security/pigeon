@@ -4,7 +4,7 @@
       "id": "account",
       "label": "Account",
       "status": "fail",
-      "text": "Cloudflare returned a token for a personal account, not the linked one. Choose 45017763…5145 on Cloudflare's page.",
+      "text": "Cloudflare returned a token for a personal account, not the linked one. Choose 00000000…0002 on Cloudflare's page.",
       "code": "account_mismatch · got 9c1e0b…77"
     }
   ],
@@ -13,7 +13,7 @@
       "id": "account",
       "label": "Account",
       "status": "ok",
-      "text": "45017763d00a05ee9ff3aaaa15f05145, the linked one."
+      "text": "00000000000000000000000000000002, the linked one."
     },
     {
       "id": "scopes",

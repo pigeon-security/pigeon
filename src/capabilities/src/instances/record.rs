@@ -18,7 +18,7 @@ use serde_json::Value;
 /// serializes to it and reads both it and the layout before it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Instance {
-    /// The instance id, such as "noisypigeon" or "pigeon-security/platform". Only the home
+    /// The instance id, such as "incumbent-a" or "pigeon-security/platform". Only the home
     /// instance's may hold a dot, and only as one of its zones: `pigeon.dev`, which R1's
     /// migration (`instance_rename_home`) renames it to.
     pub id: String,
@@ -34,7 +34,7 @@ pub struct Instance {
     /// The sites that belong to this instance.
     pub sites: Vec<SiteRecord>,
     /// The one Worker in the instance's account that serves all its sites, on its zone, its
-    /// pigeon.dev subdomain or both: by default [`worker_for`], such as `noisypigeon`.
+    /// pigeon.dev subdomain or both: by default [`worker_for`], such as `incumbent-a`.
     pub worker: Option<String>,
     /// Whether `worker` may differ from the name [`worker_for`] gives. The person sees this in
     /// the diff they approve.
@@ -265,7 +265,7 @@ pub struct SiteRecord {
     /// The site name, unique within the instance.
     pub name: String,
     /// The bucket that holds the site files: by default [`bucket_for`] the instance, such as
-    /// `noisypigeon-site`. An instance's sites share it.
+    /// `incumbent-a-site`. An instance's sites share it.
     pub bucket: String,
     /// Whether `bucket` may differ from the name [`bucket_for`] gives. The person sees this in
     /// the diff they approve.
@@ -274,7 +274,7 @@ pub struct SiteRecord {
     /// The bucket jurisdiction, either "eu" or "fedramp".
     #[serde(default)]
     pub jurisdiction: Option<String>,
-    /// A workload path in the repo, such as "workloads/noisypigeon.com/blog".
+    /// A workload path in the repo, such as "workloads/incumbent-a.test/blog".
     #[serde(default)]
     pub build: Option<String>,
     /// Where the site is published.
@@ -578,7 +578,7 @@ fn check_repo(instance: &Instance, problems: &mut Vec<String>) {
 }
 
 /// The bucket an instance's sites live in by default: the instance's name, the same value as
-/// its Worker, then `-site`. `noisypigeon` gives `noisypigeon-site`; a subdomain-only instance
+/// its Worker, then `-site`. `incumbent-a` gives `incumbent-a-site`; a subdomain-only instance
 /// `foo` gives `foo-site`. Adding or removing a zone or subdomain later never renames it.
 pub fn bucket_for(instance: &Instance) -> Option<String> {
     let name = match &instance.worker {
@@ -632,7 +632,7 @@ fn check_bucket(
 }
 
 /// The name of an instance's Worker, from what it serves: its first zone without the TLD
-/// (`noisypigeon.com` gives `noisypigeon`, `foo.co.uk` gives `foo-co`), else its first pigeon.dev
+/// (`incumbent-a.test` gives `incumbent-a`, `foo.co.uk` gives `foo-co`), else its first pigeon.dev
 /// subdomain label. `Err` when the zone and a subdomain label name the instance differently, for
 /// the person to choose; `Ok(None)` when it serves nothing yet.
 pub fn worker_for(instance: &Instance) -> Result<Option<String>, String> {

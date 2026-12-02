@@ -656,7 +656,7 @@ impl Drop for MemFile {
 
 /// Waits between tries of a control write (manifest part, checkpoint, status, report): about a
 /// minute in all, so a Data Worker or D1 hiccup does not end a run that has hours of work in it
-/// (docs/plans/ingest-bytes.md, the willowgraysen run that ended at its 50,000th line).
+/// (docs/plans/ingest-bytes.md, the home-a run that ended at its 50,000th line).
 const CONTROL_PAUSES_MS: [u64; 8] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 15_000, 15_000];
 
 /// Runs a control write `f`, and when it fails again after each of [`CONTROL_PAUSES_MS`]. A spent

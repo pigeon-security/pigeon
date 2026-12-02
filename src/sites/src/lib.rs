@@ -346,7 +346,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             return Ok(Response::from_json(&answer)?.with_status(503));
         }
     };
-    // A platform subdomain, such as noisypigeon.pigeon.dev, from the internet; core's calls
+    // A platform subdomain, such as incumbent-a.pigeon.dev, from the internet; core's calls
     // over the binding come as https://capability/… and go to the contract.
     let host = req
         .url()?

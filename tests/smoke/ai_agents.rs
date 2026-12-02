@@ -651,8 +651,8 @@ fn ai_agents_loop_budgets_tools_and_turns() {
     assert!(old.branch_prefix.is_none());
 
     // ---- who a run acts as ----
-    let starter = json!({ "user": { "id": "portal", "name": "Portal" }, "acting_for": { "id": "willow", "name": "Willow" } });
-    let linked = json!({ "user": { "id": "svc-exec", "name": "Pigeon executor" }, "acting_for": { "id": "willow", "name": "Willow" } });
+    let starter = json!({ "user": { "id": "portal", "name": "Portal" }, "acting_for": { "id": "person-a", "name": "Person A" } });
+    let linked = json!({ "user": { "id": "svc-exec", "name": "Pigeon executor" }, "acting_for": { "id": "person-a", "name": "Person A" } });
     let unlinked =
         json!({ "user": { "id": "svc-exec", "name": "Pigeon executor" }, "acting_for": null });
     let other = json!({ "user": { "id": "svc-exec", "name": "Pigeon executor" }, "acting_for": { "id": "mallory" } });
@@ -663,7 +663,7 @@ fn ai_agents_loop_budgets_tools_and_turns() {
             as_svc["acting_for"]["id"].as_str(),
             as_svc["run"].as_str()
         ),
-        (Some("svc-exec"), Some("willow"), Some("r1"))
+        (Some("svc-exec"), Some("person-a"), Some("r1"))
     );
     for svc in [Some(&unlinked), Some(&other), None] {
         let c = pigeon_ai_agents::object::chosen_caller(&starter, svc, "r1");
@@ -675,11 +675,11 @@ fn ai_agents_loop_budgets_tools_and_turns() {
     }
     assert_eq!(
         pigeon_ai_agents::object::person_of(&starter),
-        Some("willow")
+        Some("person-a")
     );
     assert_eq!(
-        pigeon_ai_agents::object::person_of(&json!({ "user": { "id": "willow" } })),
-        Some("willow")
+        pigeon_ai_agents::object::person_of(&json!({ "user": { "id": "person-a" } })),
+        Some("person-a")
     );
     assert_eq!(
         pigeon_capabilities::split::service_user_name("ai-agent:executor"),

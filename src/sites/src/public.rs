@@ -1,4 +1,4 @@
-//! The platform subdomains pigeon-sites serves by host, such as `noisypigeon.pigeon.dev`: each
+//! The platform subdomains pigeon-sites serves by host, such as `incumbent-a.pigeon.dev`: each
 //! one an approved instance plan attached here as a Workers Custom Domain. A request for one is
 //! passed through, GET and HEAD only, to the instance Worker's workers.dev address, and its answer
 //! kept in the edge cache under the instance Worker's own Cache-Control. Which hosts exist, their

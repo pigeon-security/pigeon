@@ -11,60 +11,60 @@ fn record(id: &str, home: bool, peer: &str, tools: &[&str]) -> Instance {
         "account": {"kind": if home { "home" } else { "linked" }},
         "version": 1,
         "capabilities": {
-            NAME: {"federation": [{"peer": peer, "person": "willow", "app": "chatgpt", "tools": tools}]}
+            NAME: {"federation": [{"peer": peer, "person": "person-a", "app": "chatgpt", "tools": tools}]}
         }
     })).unwrap()
 }
 
 fn access() -> Access {
     serde_json::from_value(json!({
-        "person": "willow",
+        "person": "person-a",
         "home": "pigeon.dev",
-        "instances": ["pigeon.dev", "willowgraysen"],
-        "roles": {"pigeon.dev": "owner", "willowgraysen": "viewer"},
+        "instances": ["pigeon.dev", "home-a"],
+        "roles": {"pigeon.dev": "owner", "home-a": "viewer"},
     }))
     .unwrap()
 }
 
 #[test]
 fn platform_federation_requires_current_bilateral_trust_for_one_person_app_and_tool() {
-    let mut home = record("pigeon.dev", true, "willowgraysen", &[JOB, JOBS]);
-    let mut linked = record("willowgraysen", false, "pigeon.dev", &[JOBS, STATUS]);
+    let mut home = record("pigeon.dev", true, "home-a", &[JOB, JOBS]);
+    let mut linked = record("home-a", false, "pigeon.dev", &[JOBS, STATUS]);
     let access = access();
     let allowed = |home: &Instance, linked: &Instance, person, app, tool| {
         permitted(home, linked, &access, person, app, true, tool)
     };
 
-    assert!(allowed(&home, &linked, "willow", "chatgpt", JOBS));
-    assert!(!allowed(&home, &linked, "willow", "chatgpt", JOB));
-    assert!(!allowed(&home, &linked, "willow", "chatgpt", STATUS));
+    assert!(allowed(&home, &linked, "person-a", "chatgpt", JOBS));
+    assert!(!allowed(&home, &linked, "person-a", "chatgpt", JOB));
+    assert!(!allowed(&home, &linked, "person-a", "chatgpt", STATUS));
     assert!(!allowed(
         &home,
         &linked,
-        "willow",
+        "person-a",
         "chatgpt",
         "digitalocean_verify"
     ));
     assert!(!allowed(&home, &linked, "external", "chatgpt", JOBS));
-    assert!(!allowed(&home, &linked, "willow", "another-app", JOBS));
-    assert!(!allowed(&linked, &home, "willow", "chatgpt", JOBS));
+    assert!(!allowed(&home, &linked, "person-a", "another-app", JOBS));
+    assert!(!allowed(&linked, &home, "person-a", "chatgpt", JOBS));
 
     let remote_grant = linked.capabilities.remove(NAME).unwrap();
-    assert!(!allowed(&home, &linked, "willow", "chatgpt", JOBS));
+    assert!(!allowed(&home, &linked, "person-a", "chatgpt", JOBS));
     linked.capabilities.insert(NAME.into(), remote_grant);
     home.capabilities.remove(NAME);
-    assert!(!allowed(&home, &linked, "willow", "chatgpt", JOBS));
+    assert!(!allowed(&home, &linked, "person-a", "chatgpt", JOBS));
 }
 
 #[test]
 fn platform_federation_uses_exact_membership_even_for_an_admin_and_blocks_draft_changes() {
-    let home = record("pigeon.dev", true, "willowgraysen", &[JOBS]);
-    let linked = record("willowgraysen", false, "pigeon.dev", &[JOBS]);
+    let home = record("pigeon.dev", true, "home-a", &[JOBS]);
+    let linked = record("home-a", false, "pigeon.dev", &[JOBS]);
     let mut access = access();
     access.admin = true;
-    access.roles.remove("willowgraysen");
+    access.roles.remove("home-a");
     assert!(!permitted(
-        &home, &linked, &access, "willow", "chatgpt", true, JOBS
+        &home, &linked, &access, "person-a", "chatgpt", true, JOBS
     ));
 
     let mut disabled = linked.clone();
@@ -83,8 +83,8 @@ fn platform_federation_uses_exact_membership_even_for_an_admin_and_blocks_draft_
 
 #[test]
 fn platform_federation_all_apps_expands_only_with_current_bilateral_oauth_trust() {
-    let mut home = record("pigeon.dev", true, "willowgraysen", &[JOBS]);
-    let mut linked = record("willowgraysen", false, "pigeon.dev", &[JOBS]);
+    let mut home = record("pigeon.dev", true, "home-a", &[JOBS]);
+    let mut linked = record("home-a", false, "pigeon.dev", &[JOBS]);
     let widen = |record: &mut Instance| {
         let grant = &mut record.capabilities.get_mut(NAME).unwrap().federation[0];
         grant.app.clear();
@@ -92,7 +92,7 @@ fn platform_federation_all_apps_expands_only_with_current_bilateral_oauth_trust(
     };
     let access = access();
     let can_read = |home: &Instance, linked: &Instance, app, registered| {
-        permitted(home, linked, &access, "willow", app, registered, JOBS)
+        permitted(home, linked, &access, "person-a", app, registered, JOBS)
     };
 
     widen(&mut home);
@@ -124,14 +124,15 @@ fn federation_grant_with_no_tools_is_a_field_problem() {
 
     let with = |grants: serde_json::Value| -> Instance {
         serde_json::from_value(json!({
-            "id": "willowgraysen", "title": "w", "account": {"kind": "linked"}, "version": 1,
+            "id": "home-a", "title": "w", "account": {"kind": "linked"}, "version": 1,
             "capabilities": { NAME: { "federation": grants } },
         }))
         .expect("a grant without tools still parses")
     };
-    let good = json!({"peer": "pigeon.dev", "person": "willow", "app": "chatgpt", "tools": [JOBS]});
-    let missing = json!({"peer": "pigeon.dev", "person": "willow", "app": "claude"});
-    let empty = json!({"peer": "pigeon.dev", "person": "willow", "all_apps": true, "tools": []});
+    let good =
+        json!({"peer": "pigeon.dev", "person": "person-a", "app": "chatgpt", "tools": [JOBS]});
+    let missing = json!({"peer": "pigeon.dev", "person": "person-a", "app": "claude"});
+    let empty = json!({"peer": "pigeon.dev", "person": "person-a", "all_apps": true, "tools": []});
 
     assert!(grant_problems(&with(json!([good.clone()]))).is_empty());
     for (row, bad) in [(1, missing), (1, empty)] {

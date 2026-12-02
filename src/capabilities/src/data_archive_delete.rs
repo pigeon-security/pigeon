@@ -48,8 +48,7 @@ fn bad(why: impl Into<String>) -> Error {
 }
 
 pub fn tools() -> Vec<Tool> {
-    let instance =
-        json!({ "type": "string", "description": "The instance, such as `willowgraysen`." });
+    let instance = json!({ "type": "string", "description": "The instance, such as `home-a`." });
     vec![
         Tool {
             name: PLAN_TOOL,

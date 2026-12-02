@@ -168,7 +168,7 @@ paragraphs = [
 signature = "Willow Graysen"
 
 [story.photo]
-src = "/story/willow.webp"
+src = "/story/photo.webp"
 alt = "Willow Graysen with their dog in a carrier, in a mirror selfie"
 paragraph = 2
 

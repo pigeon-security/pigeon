@@ -3,27 +3,27 @@
   "instance": "home",
   "jobs": [
     {
-      "id": "20261128-b2-wg-snapshot-6932a7", "kind": "continuation", "dry_run": false,
-      "continues": "20261128-b2-wg-snapshot-6f3494", "provider": "cloudflare", "machine": "container",
-      "region": "ca-east-006", "subject": "wg-2tr6qn-snapshot-2026-10-17", "state": "running", "label": "Running",
+      "id": "20261128-b2-example-snapshot-000001", "kind": "continuation", "dry_run": false,
+      "continues": "20261128-b2-example-snapshot-000002", "provider": "cloudflare", "machine": "container",
+      "region": "ca-east-006", "subject": "example-snapshot-a-2026-10-17", "state": "running", "label": "Running",
       "provider_state": null, "outcome": null,
       "progress": { "files_done": 64182, "files_listed": 145991, "bytes_done": 103100000000, "bytes_listed": 211400000000, "listing_complete": true, "percent": 43 },
       "estimated_usd": 0.08, "audit_status": "pending", "started_ms": 1795849760000, "ended_ms": null,
       "revision": "ba85d34e20aa0000000000000000000000000000"
     },
     {
-      "id": "20261128-b2-wg-snapshot-6f3494", "kind": "copy", "dry_run": false, "continues": null,
+      "id": "20261128-b2-example-snapshot-000002", "kind": "copy", "dry_run": false, "continues": null,
       "provider": "cloudflare", "machine": "container", "region": "ca-east-006",
-      "subject": "wg-2tr6qn-snapshot-2026-10-17", "state": "stopped", "label": "Stopped (cap)",
+      "subject": "example-snapshot-a-2026-10-17", "state": "stopped", "label": "Stopped (cap)",
       "provider_state": null, "outcome": "stopped_at_cap",
       "progress": { "files_done": 59559, "files_listed": 145991, "bytes_done": 104000000000, "bytes_listed": 211400000000, "listing_complete": true, "percent": 40 },
       "estimated_usd": 0.03, "audit_status": "stored", "started_ms": 1795814000000, "ended_ms": 1795836000000,
       "revision": "9de99a71c0000000000000000000000000000000"
     },
     {
-      "id": "20261128-b2-wg-ooeami-625414", "kind": "dry_run", "dry_run": true, "continues": null,
+      "id": "20261128-b2-example-b-000003", "kind": "dry_run", "dry_run": true, "continues": null,
       "provider": "cloudflare", "machine": "container", "region": "ca-east-006",
-      "subject": "wg-ooeami-snapshot-2026-10-09/txt/", "state": "done", "label": "Done",
+      "subject": "example-snapshot-b-2026-10-09/txt/", "state": "done", "label": "Done",
       "provider_state": null, "outcome": "succeeded",
       "progress": { "files_done": 7977, "files_listed": 7977, "bytes_done": 302000000, "bytes_listed": 302000000, "listing_complete": true, "percent": 100 },
       "estimated_usd": 0.004, "audit_status": "stored", "started_ms": 1795810000000, "ended_ms": 1795810600000,

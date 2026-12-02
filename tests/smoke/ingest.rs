@@ -657,7 +657,7 @@ fn ingest_estimates_from_file_count_and_deadlines() {
         run_minutes, totals,
     };
 
-    // willowgraysen's txt/ prefix: about 471,000 files of about 640 bytes.
+    // home-a's txt/ prefix: about 471,000 files of about 640 bytes.
     let (bytes, files) = (301_440_000u64, 471_000u64);
     let serial = estimate_run(
         Host::Cloudflare,
@@ -1721,7 +1721,7 @@ fn ingest_memory_staging_stores_what_the_spool_path_stores() {
 #[test]
 fn ingest_estimate_uses_a_measured_byte_rate() {
     use pigeon_ingest::estimate::{Host, Measured, Throughput, estimate_run};
-    // The willowgraysen bucket: 211.4 GB in 145,991 files.
+    // The home-a bucket: 211.4 GB in 145,991 files.
     let (bytes, files) = (211_400_000_000u64, 145_991u64);
     let live = Throughput {
         measured: Some(Measured {
@@ -1881,7 +1881,7 @@ fn ingest_shard_budget_split_never_exceeds_the_approved_cap() {
             assert!(total - sum < u64::from(count));
         }
     }
-    // The approved grant of the willowgraysen bucket, split over 8 shards.
+    // The approved grant of the home-a bucket, split over 8 shards.
     let (bytes, objects) = run_budget(211_400_000_000, 145_991, false);
     for count in [2, 4, 8] {
         assert!(share(bytes, count) * u64::from(count) <= bytes);
@@ -3676,7 +3676,7 @@ impl MemSlot {
 }
 
 /// docs/plans/ingest-fast-small.md, slice 1: a `multipart-start` that finds its slot left
-/// starting by an earlier request that died (live: 5 large files of an 8-shard willowgraysen
+/// starting by an earlier request that died (live: 5 large files of an 8-shard home-a
 /// run failed with "upload initiation unresolved") waits out the lease, then reclaims it; two
 /// concurrent starts never both initiate; a failed charge or upload creation frees the slot.
 #[test]
@@ -4712,17 +4712,15 @@ fn ingest_scaleway_connection_runs_on_the_container_when_asked() {
         bucket: "approved-source".into(),
         prefix: "transfer/".into(),
     };
-    let source = config
-        .bind("willowgraysen", Some("transfer/canary/"))
-        .unwrap();
-    let account = config.account("willowgraysen");
+    let source = config.bind("home-a", Some("transfer/canary/")).unwrap();
+    let account = config.account("home-a");
     let instance_job = hosts::job_spec(&hosts::JobInputs {
-        instance: "willowgraysen",
+        instance: "home-a",
         account: &account,
         bucket: &config.bucket,
         prefix: "transfer/canary/",
-        dest_bucket: "willowgraysen-data",
-        account_id: "3fc9b528b7f9675254a15660a9ac78ed",
+        dest_bucket: "home-a-data",
+        account_id: "00000000000000000000000000000001",
         dry_run: true,
         keep_archives: true,
         fingerprints: false,
@@ -4738,14 +4736,14 @@ fn ingest_scaleway_connection_runs_on_the_container_when_asked() {
             && region == "fr-par" && bucket == "approved-source" && prefix == "transfer/canary/"
     ));
     assert_eq!(
-        config.bind("willowgraysen", None).unwrap(),
-        config.bind("willowgraysen", Some("transfer/")).unwrap()
+        config.bind("home-a", None).unwrap(),
+        config.bind("home-a", Some("transfer/")).unwrap()
     );
-    assert!(config.bind("willowgraysen", Some("elsewhere/")).is_err());
+    assert!(config.bind("home-a", Some("elsewhere/")).is_err());
 
     // The Container start: the run grant, never a key; the Data Worker checks it against the
     // job's instance, run and prefix.
-    let origin = "https://willowgraysen-data.example.workers.dev";
+    let origin = "https://home-a-data.example.workers.dev";
     let mut job = instance_job.clone();
     job.run = "20261129-scw-0123456789abcdef0123456789abcdef".into();
     job.source = source.clone();
@@ -4763,7 +4761,7 @@ fn ingest_scaleway_connection_runs_on_the_container_when_asked() {
         generation: "b".repeat(43),
     };
     let grant = RunGrant {
-        instance: "willowgraysen".into(),
+        instance: "home-a".into(),
         run: job.run.clone(),
         reference: reference.clone(),
         prefix: "transfer/canary/".into(),
@@ -4953,7 +4951,7 @@ mod transform_links {
             let cands = candidates(original);
             assert_eq!(cands[0].key, *output, "{original}");
             assert_eq!(cands[0].suffix, 1);
-            let l = links(original, &[found("wg-snapshot", output)]);
+            let l = links(original, &[found("example-snapshot", output)]);
             assert_eq!(l.len(), 1);
             assert_eq!(l[0].strength, Strength::Exact);
             assert_eq!(l[0].key, *output);
@@ -5095,7 +5093,7 @@ mod transform_links {
         };
         let mut j = job("transforms", false, 4);
         j.source = SourceSpec::S3 {
-            account: "backblaze:wg".into(),
+            account: "backblaze:example".into(),
             endpoint: "https://s3.test".into(),
             region: "r".into(),
             bucket: bucket.into(),
@@ -5115,7 +5113,7 @@ mod transform_links {
             valid_request,
         };
         let db = transform_bucket(
-            "wg-snap",
+            "example-snap",
             &[
                 VERIFIED[0].1,
                 VERIFIED[1].1,
@@ -5125,11 +5123,11 @@ mod transform_links {
         );
         let sources = vec![
             TransformSource {
-                account: "backblaze:wg".into(),
-                bucket: "wg-snap".into(),
+                account: "backblaze:example".into(),
+                bucket: "example-snap".into(),
             },
             TransformSource {
-                account: "scaleway:wg".into(),
+                account: "scaleway:example".into(),
                 bucket: "copy".into(),
             },
         ];
@@ -5151,7 +5149,7 @@ mod transform_links {
         for (i, (original, output)) in VERIFIED.iter().enumerate() {
             assert_eq!(answer.found[i].len(), 1, "{original}");
             assert_eq!(answer.found[i][0].key, *output);
-            assert_eq!(answer.found[i][0].bucket, "wg-snap");
+            assert_eq!(answer.found[i][0].bucket, "example-snap");
             assert_eq!(answer.found[i][0].sha256.len(), 64);
             let l = links(original, &answer.found[i]);
             assert_eq!(l[0].strength, Strength::Exact);
@@ -5161,7 +5159,7 @@ mod transform_links {
         // Another account's sightings of the same bucket and key are not asked about.
         let other = vec![TransformSource {
             account: "backblaze:other".into(),
-            bucket: "wg-snap".into(),
+            bucket: "example-snap".into(),
         }];
         let rows: Vec<_> = statements(&other, &keys)
             .iter()
@@ -5244,7 +5242,7 @@ mod transform_links {
             clip.iter().find(|c| c.suffix == 2).unwrap().key.clone(),
         ];
         let refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
-        let db = transform_bucket("wg-snap", &refs);
+        let db = transform_bucket("example-snap", &refs);
         let mut objs = BTreeMap::new();
         for (k, body) in [
             ("orig/a/IMG_0869.MOV", "movie bytes"),
@@ -5265,8 +5263,8 @@ mod transform_links {
                 dest: MemDest::default(),
                 db: std::sync::Mutex::new(db),
                 sources: vec![pigeon_ingest::transform_links::TransformSource {
-                    account: "backblaze:wg".into(),
-                    bucket: "wg-snap".into(),
+                    account: "backblaze:example".into(),
+                    bucket: "example-snap".into(),
                 }],
                 broken,
             },
@@ -5281,8 +5279,8 @@ mod transform_links {
         let mut j = super::job(run_id, false, threads);
         j.transform_links = Some(pigeon_ingest::transform_links::TransformLinks {
             sources: vec![pigeon_ingest::transform_links::TransformSource {
-                account: "backblaze:wg".into(),
-                bucket: "wg-snap".into(),
+                account: "backblaze:example".into(),
+                bucket: "example-snap".into(),
             }],
             policy,
         });
@@ -5475,21 +5473,21 @@ mod transform_links {
         use pigeon_ingest::transform_links::{Policy, plan_line, resolve};
         use serde_json::json;
         let runs = vec![
-            ("wg-snap".to_string(), "backblaze:wg".to_string()),
-            ("wg-snap".to_string(), "backblaze:wg".to_string()),
-            ("copy".to_string(), "scaleway:data-wg".to_string()),
+            ("example-snap".to_string(), "backblaze:example".to_string()),
+            ("example-snap".to_string(), "backblaze:example".to_string()),
+            ("copy".to_string(), "scaleway:data-example".to_string()),
             ("other".to_string(), "digitalocean:x".to_string()),
         ];
         let got = resolve(
-            Some(&json!({"buckets": ["wg-snap", "copy"], "policy": "skip_transformed"})),
+            Some(&json!({"buckets": ["example-snap", "copy"], "policy": "skip_transformed"})),
             &runs,
         )
         .unwrap()
         .unwrap();
         assert_eq!(got.policy, Policy::SkipTransformed);
         assert_eq!(got.sources.len(), 2);
-        assert_eq!(got.sources[1].account, "scaleway:data-wg");
-        assert!(plan_line(&got).contains("wg-snap (backblaze:wg)"));
+        assert_eq!(got.sources[1].account, "scaleway:data-example");
+        assert!(plan_line(&got).contains("example-snap (backblaze:example)"));
         let linked = resolve(Some(&json!({"buckets": ["copy"]})), &runs)
             .unwrap()
             .unwrap();
@@ -7373,11 +7371,11 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
     };
 
     // The approval binds the instance, run, list and each evidence digest.
-    let payload = approval_payload("willowgraysen", "re", std::slice::from_ref(&item));
-    let bound = digest("willowgraysen", &payload);
+    let payload = approval_payload("home-a", "re", std::slice::from_ref(&item));
+    let bound = digest("home-a", &payload);
     assert_eq!(
         payload_items(&payload),
-        Some(("willowgraysen".into(), "re".into(), vec![item.clone()]))
+        Some(("home-a".into(), "re".into(), vec![item.clone()]))
     );
     let other_digest = Item {
         evidence_digest: hash_of(7),
@@ -7388,13 +7386,13 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
         ..item.clone()
     };
     for changed in [
-        approval_payload("willowgraysen", "re", std::slice::from_ref(&other_digest)),
-        approval_payload("willowgraysen", "re", &[item.clone(), other_blob.clone()]),
-        approval_payload("willowgraysen", "re2", std::slice::from_ref(&item)),
+        approval_payload("home-a", "re", std::slice::from_ref(&other_digest)),
+        approval_payload("home-a", "re", &[item.clone(), other_blob.clone()]),
+        approval_payload("home-a", "re2", std::slice::from_ref(&item)),
     ] {
-        assert_ne!(digest("willowgraysen", &changed), bound);
+        assert_ne!(digest("home-a", &changed), bound);
     }
-    assert_ne!(digest("noisypigeon", &payload), bound);
+    assert_ne!(digest("incumbent-a", &payload), bound);
     // A repeated or unsorted list is no plan.
     assert_eq!(
         payload_items(&approval_payload("w", "re", &[item.clone(), item.clone()])),
@@ -7409,7 +7407,7 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
         None
     );
     let lines = summary_lines(
-        "willowgraysen",
+        "home-a",
         "re",
         std::slice::from_ref(&item),
         std::slice::from_ref(e),
@@ -7420,12 +7418,12 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
     let record = approval::new(
         "ap1".into(),
         Kind::named(KIND),
-        "willowgraysen".into(),
+        "home-a".into(),
         bound.clone(),
         serde_json::json!({ "plan": lines }),
         payload.clone(),
         "svc".into(),
-        Some("willow".into()),
+        Some("person-a".into()),
         1,
     );
     let follow = approvals::follow_up(&record).unwrap().unwrap();
@@ -7434,7 +7432,7 @@ fn data_archive_delete_apply_is_bound_resumable_and_idempotent() {
         (
             APPLY_TOOL,
             serde_json::json!({ "plan": "ap1" }),
-            Some("willowgraysen")
+            Some("home-a")
         )
     );
     assert!(approvals::PLAN_TOOLS.contains(&APPLY_TOOL));
@@ -8125,7 +8123,7 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
     use pigeon_capabilities::cards::Status;
     use pigeon_capabilities::ingest::probe;
     let endpoint = "https://s3.ca-east-006.backblazeb2.com";
-    let (bucket, prefix) = ("custodial-1bnc2a-duck-jellyfish", "exports/");
+    let (bucket, prefix) = ("example-source-bucket", "exports/");
     let secret = "K006abcdefghijklmnopqrstuvwxyz1";
     let (format, keys) = probe::pair(&format!("0061f2c3a4b5c6d70000000001:{secret}"), 1024);
     assert_eq!(format.status, Status::Ok);
@@ -8139,7 +8137,7 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
         "apiInfo": {"storageApi": {
             "s3ApiUrl": endpoint,
             "allowed": {
-                "buckets": [{"id": "b1", "name": "custodial-archive"}],
+                "buckets": [{"id": "b1", "name": "example-backup-bucket"}],
                 "capabilities": ["listBuckets", "listFiles", "readFiles"],
                 "namePrefix": null
             }
@@ -8148,7 +8146,7 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
     .to_string();
     let (checks, scope) = probe::b2_authorize(200, &authorized, endpoint, bucket, prefix, false);
     let scope = scope.expect("authorized");
-    assert_eq!(scope.bucket.as_deref(), Some("custodial-archive"));
+    assert_eq!(scope.bucket.as_deref(), Some("example-backup-bucket"));
     assert_eq!(checks[0].id, "authorize");
     assert_eq!(checks[0].status, Status::Ok);
     assert!(
@@ -8158,13 +8156,13 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
     );
     assert_eq!(checks[1].id, "scope");
     assert_eq!(checks[1].status, Status::Fail);
-    assert!(checks[1].text.contains("custodial-archive"));
+    assert!(checks[1].text.contains("example-backup-bucket"));
     assert!(
         checks[1]
             .code
             .as_deref()
             .unwrap()
-            .contains("key bucket: custodial-archive")
+            .contains("key bucket: example-backup-bucket")
     );
 
     let denied = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code>\
@@ -8179,14 +8177,14 @@ fn ingest_b2_key_probe_names_the_bucket_and_backblaze_code() {
     );
     assert_eq!(read.id, "read-prefix");
     assert_eq!(read.status, Status::Fail);
-    assert!(read.text.contains(bucket) && read.text.contains("custodial-archive"));
+    assert!(read.text.contains(bucket) && read.text.contains("example-backup-bucket"));
     let code = read.code.clone().unwrap();
     for want in [
         "403 forbidden",
         "AccessDenied",
-        "bucket: custodial-1bnc2a-duck-jellyfish",
+        "bucket: example-source-bucket",
         "prefix: exports/",
-        "key bucket: custodial-archive",
+        "key bucket: example-backup-bucket",
     ] {
         assert!(code.contains(want), "{want} not in {code}");
     }
@@ -8279,12 +8277,12 @@ fn ingest_digitalocean_token_probe_keeps_digitalocean_answer() {
     let team = "5d2e8f1a-0000-4000-8000-00000000abcd";
     let body = |uuid: &str| {
         serde_json::json!({"account": {"status": "active", "droplet_limit": 25, "email": "x@example.com",
-            "team": {"uuid": uuid, "name": "dawna-data"}}})
+            "team": {"uuid": uuid, "name": "tenant-a-data"}}})
         .to_string()
     };
     let ok = probe::digitalocean_account(200, &body(team), team);
     assert_eq!(ok.status, Status::Ok, "{ok:?}");
-    assert!(ok.text.contains("dawna-data") && ok.text.contains("Droplet limit 25"));
+    assert!(ok.text.contains("tenant-a-data") && ok.text.contains("Droplet limit 25"));
     assert!(
         !serde_json::to_string(&ok)
             .unwrap()
@@ -8505,16 +8503,16 @@ fn delegable_plan() -> serde_json::Value {
         "adapter": "digitalocean",
         "job": {
             "run": "0123456789abcdef0123456789abcdef",
-            "instance": "willowgraysen",
+            "instance": "home-a",
             "source": {
                 "kind": "s3",
-                "account": "digitalocean:do-pvault-q3p1zt-b2-import",
+                "account": "digitalocean:do-example-import",
                 "endpoint": "https://fra1.digitaloceanspaces.com",
                 "region": "fra1",
                 "bucket": "pvault",
                 "prefix": "vault/q3/",
             },
-            "dest": {"endpoint": "https://acct.r2.cloudflarestorage.com", "bucket": "willowgraysen-data"},
+            "dest": {"endpoint": "https://acct.r2.cloudflarestorage.com", "bucket": "home-a-data"},
             "dry_run": false,
             "keep_archives": false,
             "fingerprints": false,
@@ -8534,12 +8532,12 @@ fn delegable_plan() -> serde_json::Value {
         "account": "acct",
         "team": "team",
         "revision": 7,
-        "audit_bucket": "willowgraysen-jobs-audit",
+        "audit_bucket": "home-a-jobs-audit",
         "volume_gib": 256,
         "spool_bytes": 256u64 * (1 << 30) * 4 / 5,
         "max_minutes": 652,
         "bootstrap": "policy",
-        "connection": {"name": "do-pvault-q3p1zt-b2-import", "scope": "read", "generation": "g"},
+        "connection": {"name": "do-example-import", "scope": "read", "generation": "g"},
         "source_origin": "https://data.example",
         "destination": {"origin": "https://data.example", "max_bytes": 1, "max_objects": 1},
         "compute": {"pin": {"team": "t", "generation": "g"}, "origin": "https://data.example"},
@@ -8559,8 +8557,8 @@ fn ingest_digitalocean_delegation_facts() {
         .collect();
     keys.sort();
     assert_eq!(facts.adapter, "digitalocean");
-    assert_eq!(facts.instance, "willowgraysen");
-    assert_eq!(facts.connection, "do-pvault-q3p1zt-b2-import");
+    assert_eq!(facts.instance, "home-a");
+    assert_eq!(facts.connection, "do-example-import");
     assert_eq!(facts.keys, Some(keys));
     assert!(!facts.dry_run && !facts.keep_archives);
     assert_eq!(facts.reopen_kept_archives.as_deref(), Some("all"));
@@ -8663,7 +8661,7 @@ fn ingest_digitalocean_delegation_grant_matches_tonights_plan() {
         .map(|n| format!("vault/q3/part-{n:02}.zip"))
         .collect();
     let constraints = IngestConstraints {
-        connection: "do-pvault-q3p1zt-b2-import".into(),
+        connection: "do-example-import".into(),
         keys: ag::normalize_keys(&keys),
         dry_run: false,
         keep_archives: false,
@@ -8681,7 +8679,7 @@ fn ingest_digitalocean_delegation_grant_matches_tonights_plan() {
     let now = 1_796_000_000_000i64;
     let spec = Spec {
         tool: "data_ingest_plan".into(),
-        instance: "willowgraysen".into(),
+        instance: "home-a".into(),
         grantee_id: "svc-agent".into(),
         constraints: constraints.clone(),
         expires_ms: now + 12 * 3_600_000,
@@ -8690,7 +8688,7 @@ fn ingest_digitalocean_delegation_grant_matches_tonights_plan() {
     assert_eq!(ag::validate_spec(&spec, now), Ok(()));
 
     let facts = delegation_facts(&plan).unwrap();
-    assert_eq!(ag::matches(&constraints, "willowgraysen", &facts), Ok(()));
+    assert_eq!(ag::matches(&constraints, "home-a", &facts), Ok(()));
     // Not on another instance.
     assert!(ag::matches(&constraints, "other", &facts).is_err());
 
@@ -8698,12 +8696,12 @@ fn ingest_digitalocean_delegation_grant_matches_tonights_plan() {
     let mut changed = plan.clone();
     changed["job"]["keys"][3] = "vault/q3/part-99.zip".into();
     let facts = delegation_facts(&changed).unwrap();
-    let why = ag::matches(&constraints, "willowgraysen", &facts).unwrap_err();
+    let why = ag::matches(&constraints, "home-a", &facts).unwrap_err();
     assert!(why.contains("keys"), "{why}");
 
     // A larger live cap: refused.
     let mut bigger = plan.clone();
     bigger["max_live_bytes"] = 752_000_000_001u64.into();
     let facts = delegation_facts(&bigger).unwrap();
-    assert!(ag::matches(&constraints, "willowgraysen", &facts).is_err());
+    assert!(ag::matches(&constraints, "home-a", &facts).is_err());
 }

@@ -4200,7 +4200,7 @@ impl Capability for Users {
                  owner everywhere and listed apart. For a member of the instance.",
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "instance": { "type": "string", "description": "The instance's id, such as noisypigeon." } },
+                    "properties": { "instance": { "type": "string", "description": "The instance's id, such as incumbent-a." } },
                     "required": ["instance"]
                 }),
             },

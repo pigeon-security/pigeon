@@ -54,7 +54,7 @@ pub enum Target {
     /// An id: 1 to 200 base64url characters.
     Id,
     /// An instance's id: 1 to 64 of A-Z, a-z, 0-9, `-`, `_` and `.`, with at most one `/`,
-    /// such as `noisypigeon`, `owner/name` or the home instance's `pigeon.dev`. The record's own
+    /// such as `incumbent-a`, `owner/name` or the home instance's `pigeon.dev`. The record's own
     /// validation (`instances::record::check_id`) still decides what a saved id may be.
     Instance,
     /// The approved DigitalOcean configuration: `{instance, team_id, version}`.

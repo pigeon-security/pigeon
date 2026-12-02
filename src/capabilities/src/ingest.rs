@@ -213,7 +213,7 @@ const UNIQUE_SHARE: f64 = 0.3;
 /// An instance that takes ingest, declared in code.
 #[derive(Debug, Clone)]
 pub struct Target {
-    /// The instance id, such as `willowgraysen`.
+    /// The instance id, such as `home-a`.
     pub instance: String,
     /// Its R2 bucket for the data: `{instance}-data` unless given.
     pub bucket: String,
@@ -1945,7 +1945,7 @@ impl Capability for Ingest {
 
     fn tools(&self) -> Vec<Tool> {
         let instance =
-            json!({ "type": "string", "description": "The instance, such as `willowgraysen`." });
+            json!({ "type": "string", "description": "The instance, such as `home-a`." });
         let run = json!({ "type": "string", "description": "A run id from data_ingest_plan or data_ingest_status." });
         let mut tools = vec![
             tool(

@@ -1172,7 +1172,7 @@ fn linked_account_github_app_and_site_layout() {
     );
 
     let secret = b"gh-hook";
-    let body = br#"{"ref":"refs/heads/main","after":"abc123","deleted":false,"repository":{"full_name":"noisypigeon/pigeon"},"installation":{"id":42},"head_commit":{"message":"post"}}"#;
+    let body = br#"{"ref":"refs/heads/main","after":"abc123","deleted":false,"repository":{"full_name":"example-owner/pigeon"},"installation":{"id":42},"head_commit":{"message":"post"}}"#;
     let good = format!("sha256={}", hex(&hmac_sha256(secret, body)));
     assert!(verify_webhook(secret, body, Some(&good)));
     assert!(!verify_webhook(secret, b"{}", Some(&good)), "other bytes");
@@ -1190,7 +1190,7 @@ fn linked_account_github_app_and_site_layout() {
             push.after.as_str(),
             push.installation
         ),
-        ("noisypigeon/pigeon", "refs/heads/main", "abc123", 42)
+        ("example-owner/pigeon", "refs/heads/main", "abc123", 42)
     );
     assert_eq!(read_push(Some("ping"), b"{}"), Ok(None));
     assert!(
@@ -1202,7 +1202,7 @@ fn linked_account_github_app_and_site_layout() {
         json!({ "repositories": ["pigeon"], "permissions": { "contents": "read" } })
     );
     let long = "x".repeat(300);
-    let status = status_body("success", Some("https://noisypigeon.com"), None, &long);
+    let status = status_body("success", Some("https://incumbent-a.test"), None, &long);
     assert_eq!(status["description"].as_str().unwrap().chars().count(), 140);
     assert!(status.get("log_url").is_none(), "absent urls are left out");
 
@@ -1256,15 +1256,15 @@ fn linked_account_github_app_and_site_layout() {
     // (4) The cutover route: created once, never taking a pattern another Worker serves.
     let routes = vec![Route {
         id: "r1".into(),
-        pattern: "noisypigeon.com/*".into(),
+        pattern: "incumbent-a.test/*".into(),
         script: Some("old-site".into()),
     }];
     assert_eq!(
-        plan_route(&routes, "noisypigeon.com/*", "pigeon-site-blog"),
+        plan_route(&routes, "incumbent-a.test/*", "pigeon-site-blog"),
         RoutePlan::Conflict("old-site".into())
     );
     assert_eq!(
-        plan_route(&[], "noisypigeon.com/*", "pigeon-site-blog"),
+        plan_route(&[], "incumbent-a.test/*", "pigeon-site-blog"),
         RoutePlan::Create
     );
     let ours = vec![Route {
@@ -1272,7 +1272,7 @@ fn linked_account_github_app_and_site_layout() {
         ..routes[0].clone()
     }];
     assert_eq!(
-        plan_route(&ours, "noisypigeon.com/*", "pigeon-site-blog"),
+        plan_route(&ours, "incumbent-a.test/*", "pigeon-site-blog"),
         RoutePlan::Present("r1".into())
     );
 }
@@ -1396,11 +1396,11 @@ fn linking_a_cloudflare_account() {
 
     // The account a link takes: the one the record names, or the only one granted.
     let granted = vec![
-        ("a".repeat(32), "noisypigeon".to_string()),
+        ("a".repeat(32), "incumbent-a".to_string()),
         ("b".repeat(32), "other".to_string()),
     ];
     let a = "a".repeat(32);
-    assert_eq!(choose_account(Some(&a), &granted).unwrap().1, "noisypigeon");
+    assert_eq!(choose_account(Some(&a), &granted).unwrap().1, "incumbent-a");
     assert!(
         choose_account(Some(&"c".repeat(32)), &granted).is_err(),
         "not granted"
@@ -1414,10 +1414,10 @@ fn linking_a_cloudflare_account() {
 
     // What the console shows of a link never holds its sealed tokens.
     let l = Link {
-        instance: "noisypigeon".into(),
+        instance: "incumbent-a".into(),
         account_id: a.clone(),
-        account_name: "noisypigeon".into(),
-        linked_by: "Willow".into(),
+        account_name: "incumbent-a".into(),
+        linked_by: "Person A".into(),
         linked_by_id: None,
         linked_ms: 1,
         expires_at_ms: 10.0,
@@ -1433,16 +1433,16 @@ fn linking_a_cloudflare_account() {
     );
     assert_eq!(status(None, 0.0)["status"], "not linked");
     let mut legacy: Link = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
-    assert!(!legacy.owned_by("Willow"));
+    assert!(!legacy.owned_by("Person A"));
     assert_eq!(status(Some(&legacy), 5.0)["owner_id_recorded"], false);
     legacy.linked_by_id = Some("stable-person-id".into());
     assert!(legacy.owned_by("stable-person-id"));
-    assert!(!legacy.owned_by("Willow"));
+    assert!(!legacy.owned_by("Person A"));
     assert!(!legacy.owned_by(""));
     let saved: Link = serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
     assert!(saved.owned_by("stable-person-id"));
     let shown = status(Some(&saved), 5.0);
-    assert_eq!(shown["linked_by"], "Willow");
+    assert_eq!(shown["linked_by"], "Person A");
     assert_eq!(shown["owner_id_recorded"], true);
     assert!(!shown.to_string().contains("stable-person-id"));
 }
@@ -1727,7 +1727,7 @@ fn backblaze_ingest_stays_inside_the_approved_source() {
 fn cloudflare_ingest_runtime_bounds_deadlines_and_run_keys() {
     use pigeon_ingest::container_job::*;
 
-    assert!(valid_run("20261127-backblaze-archive-c2dfab"));
+    assert!(valid_run("20261127-backblaze-archive-000004"));
     assert!(!valid_run("../../terminal"));
     assert!(!valid_run(&"a".repeat(97)));
     assert!(valid_revision(&"a".repeat(40)));

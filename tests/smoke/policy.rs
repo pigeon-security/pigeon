@@ -481,7 +481,7 @@ fn tool_call_approvals() {
             json!({ "tool": "source_token", "args": args, "caller": "svc" }),
             Value::Null,
             "svc".into(),
-            Some("willow".into()),
+            Some("person-a".into()),
             t0,
         )
     };
@@ -497,7 +497,7 @@ fn tool_call_approvals() {
         Err(Refusal::NotApproved("ap1".into()))
     );
     assert_eq!(
-        approval::decide(&mut r, true, &other_args, "willow", t0 + 2),
+        approval::decide(&mut r, true, &other_args, "person-a", t0 + 2),
         Err(Refusal::OtherCall("ap1".into()))
     );
     assert_eq!(
@@ -508,7 +508,7 @@ fn tool_call_approvals() {
         approval::purpose("ap1", &digest),
         format!("console:approval:ap1:{digest}")
     );
-    approval::decide(&mut r, true, &digest, "willow", t0 + 3).unwrap();
+    approval::decide(&mut r, true, &digest, "person-a", t0 + 3).unwrap();
     assert_eq!(r.state, State::Approved);
 
     // Approved: another caller or other arguments do not run it; the call itself runs once.
@@ -529,7 +529,7 @@ fn tool_call_approvals() {
 
     // Denied: it never runs.
     let mut r = fresh();
-    approval::decide(&mut r, false, "", "willow", t0 + 1).unwrap();
+    approval::decide(&mut r, false, "", "person-a", t0 + 1).unwrap();
     assert_eq!(
         approval::take(&mut r, &digest, "svc", t0 + 2),
         Err(Refusal::Denied("ap1".into()))
@@ -541,11 +541,11 @@ fn tool_call_approvals() {
     assert!(approval::expire(&mut r, late));
     assert!(!approval::expire(&mut r, late + 1));
     assert_eq!(
-        approval::decide(&mut r, true, &digest, "willow", late),
+        approval::decide(&mut r, true, &digest, "person-a", late),
         Err(Refusal::Expired("ap1".into()))
     );
     let mut r = fresh();
-    approval::decide(&mut r, true, &digest, "willow", t0 + 1).unwrap();
+    approval::decide(&mut r, true, &digest, "person-a", t0 + 1).unwrap();
     assert_eq!(
         approval::take(&mut r, &digest, "svc", t0 + 1 + approval::USE_TTL_MS),
         Err(Refusal::Expired("ap1".into()))
@@ -556,8 +556,8 @@ fn tool_call_approvals() {
     let mut d = approval::new(
         "d1".into(),
         Kind::InstanceDraft,
-        "noisypigeon".into(),
-        approval::payload_digest(&Kind::InstanceDraft, "noisypigeon", &json!({ "v": 1 })),
+        "incumbent-a".into(),
+        approval::payload_digest(&Kind::InstanceDraft, "incumbent-a", &json!({ "v": 1 })),
         json!({}),
         json!({ "v": 1 }),
         "svc".into(),
@@ -588,7 +588,7 @@ fn tool_call_approvals() {
         "site-rollback",
     ] {
         let a = action(name).unwrap();
-        for ok in ["pigeon.dev", "noisypigeon", "owner/name", "a_b-c"] {
+        for ok in ["pigeon.dev", "incumbent-a", "owner/name", "a_b-c"] {
             assert_eq!(a.target(&json!(ok)).unwrap(), json!(ok), "{name} {ok}");
         }
         for no in [
@@ -632,7 +632,7 @@ fn platform_approvals_list_and_bearer_writes() {
             kind,
             subject.into(),
             "0123456789abcdef0123".into(),
-            json!({ "args": { "a": 1 }, "caller": "svc", "acting_for": "willow" }),
+            json!({ "args": { "a": 1 }, "caller": "svc", "acting_for": "person-a" }),
             Value::Null,
             "svc".into(),
             None,
@@ -643,8 +643,8 @@ fn platform_approvals_list_and_bearer_writes() {
     used.state = State::Used;
     let open = vec![
         make("c1", Kind::ToolCall, "source_token"),
-        make("d1", Kind::InstanceDraft, "noisypigeon"),
-        make("p1", Kind::LinkedPlan, "noisypigeon"),
+        make("d1", Kind::InstanceDraft, "incumbent-a"),
+        make("p1", Kind::LinkedPlan, "incumbent-a"),
         used,
     ];
     let out = listing(&open);
@@ -652,8 +652,8 @@ fn platform_approvals_list_and_bearer_writes() {
     assert_eq!(out["calls"][0]["id"], "c1");
     assert_eq!(out["calls"][0]["tool"], "source_token");
     assert_eq!(out["calls"][0]["digest"], "0123456789ab");
-    assert_eq!(out["calls"][0]["acting_for"], "willow");
-    assert_eq!(out["drafts"][0]["instance"], "noisypigeon");
+    assert_eq!(out["calls"][0]["acting_for"], "person-a");
+    assert_eq!(out["drafts"][0]["instance"], "incumbent-a");
     assert_eq!(out["plans"][0]["id"], "p1");
     assert_eq!(out["drafts"].as_array().unwrap().len(), 1);
     assert_eq!(out["plans"].as_array().unwrap().len(), 1);
@@ -1237,12 +1237,12 @@ pub(crate) fn policy_with_codex() -> pigeon_core::policy::Policy {
     pigeon_core::policy::parse(&text).unwrap()
 }
 
-/// A caller: service user `id` acting for Willow (`w`), or a person on their own.
+/// A caller: service user `id` acting for Person A (`w`), or a person on their own.
 fn agent_caller(id: &str, kind: &str) -> pigeon_capabilities::users::Caller {
     let user =
         |id: &str, kind: &str| json!({ "id": id, "kind": kind, "name": id, "created_at": 0 });
     let acting = if kind == "service" {
-        json!({ "id": "w", "kind": "standard", "name": "Willow", "created_at": 0 })
+        json!({ "id": "w", "kind": "standard", "name": "Person A", "created_at": 0 })
     } else {
         Value::Null
     };
@@ -1250,7 +1250,7 @@ fn agent_caller(id: &str, kind: &str) -> pigeon_capabilities::users::Caller {
 }
 
 /// A grant as the Directory reads it: an OAuth client named `name` redirecting to `redirect`,
-/// linked to Willow.
+/// linked to Person A.
 fn agent_grant(id: &str, name: &str, redirect: &str) -> pigeon_capabilities::delegates::Grant {
     pigeon_capabilities::delegates::Grant {
         id: id.into(),
@@ -1519,7 +1519,7 @@ fn agent_git_branch_push() {
     let vars = vars();
     let live = pigeon_core::policy_file::current().unwrap();
     let decide = |p: &pigeon_core::policy::Policy, m: Move, b: &str| {
-        push::ask(p, &vars, "Claude for Willow", m, b).decision
+        push::ask(p, &vars, "Claude for Person A", m, b).decision
     };
     assert_eq!(
         decide(live, Move::Create, "refs/heads/claude/x"),
@@ -1531,7 +1531,7 @@ fn agent_git_branch_push() {
     );
     for p in [live, &policy_with_codex()] {
         for m in [Move::Create, Move::Forward, Move::Rewrite] {
-            let codex = push::ask(p, &vars, "Codex for Willow", m, "refs/heads/codex/x");
+            let codex = push::ask(p, &vars, "Codex for Person A", m, "refs/heads/codex/x");
             assert_eq!(codex.decision, Decision::Allow);
         }
         assert_eq!(decide(p, Move::Forward, MAIN), Decision::Deny, "main never");
@@ -1553,7 +1553,7 @@ fn agent_git_branch_push() {
     assert_eq!(line["branch"], "codex/x");
     assert_eq!(line["tip"], w3.as_str());
     assert!(
-        !line.to_string().contains("Willow"),
+        !line.to_string().contains("Person A"),
         "names stay out of kept logs"
     );
 
@@ -1590,7 +1590,7 @@ fn agent_git_session_credential() {
     }
     let run = |sql: &str| db.execute_batch(sql).unwrap();
     run("INSERT INTO users (id, kind, name, created_at, role) VALUES
-           ('w', 'standard', 'Willow', 1, 'admin'), ('sam', 'standard', 'Sam', 2, NULL),
+           ('w', 'standard', 'Person A', 1, 'admin'), ('sam', 'standard', 'Sam', 2, NULL),
            ('cx', 'service', 'Codex', 3, NULL), ('cl', 'service', 'Claude', 4, NULL)");
     run(
         r#"INSERT INTO oauth_clients (id, name, redirect_uris, service_user_id, created_at) VALUES
@@ -1634,7 +1634,7 @@ fn agent_git_session_credential() {
     };
     add("h_codex_one_x", "cx", "codex/", 1_000);
     let held = get("h_codex_one_x", 30).unwrap();
-    assert_eq!(held.person, "Willow", "named for the person, not the app");
+    assert_eq!(held.person, "Person A", "named for the person, not the app");
     assert_eq!(held.branch_prefix.as_deref(), Some("codex/"));
     assert_eq!(held.id, "h_codex_one_x"[..12]);
     // Shown under the app: its live tokens count it.
@@ -1738,10 +1738,10 @@ fn approvals_auto_run() {
             Kind::ToolCall,
             "data_email_forward_set".into(),
             digest.clone(),
-            json!({ "tool": "data_email_forward_set", "args": args, "caller": "Claude", "acting_for": "Willow" }),
+            json!({ "tool": "data_email_forward_set", "args": args, "caller": "Claude", "acting_for": "Person A" }),
             payload,
             "svc".into(),
-            Some("willow".into()),
+            Some("person-a".into()),
             t0,
         )
     };
@@ -1784,13 +1784,13 @@ fn approvals_auto_run() {
         Err(Refusal::NotApproved("ap1".into()))
     );
     let mut denied = call(kept.clone());
-    approval::decide(&mut denied, false, &digest, "willow", t0 + 1).unwrap();
+    approval::decide(&mut denied, false, &digest, "person-a", t0 + 1).unwrap();
     assert_eq!(
         approval::claim(&mut denied, "data_email_forward_set", t0 + 2),
         Err(Refusal::Denied("ap1".into()))
     );
     let mut late = call(kept.clone());
-    approval::decide(&mut late, true, &digest, "willow", t0 + 1).unwrap();
+    approval::decide(&mut late, true, &digest, "person-a", t0 + 1).unwrap();
     assert_eq!(
         approval::claim(
             &mut late,
@@ -1804,7 +1804,7 @@ fn approvals_auto_run() {
 
     // Approved: claimed once; a second claim (a retried alarm, a second runner) is refused.
     let mut r = call(kept.clone());
-    approval::decide(&mut r, true, &digest, "willow", t0 + 1).unwrap();
+    approval::decide(&mut r, true, &digest, "person-a", t0 + 1).unwrap();
     assert!(approval::runnable(&r, t0 + 2).is_ok());
     approval::claim(&mut r, "data_email_forward_set", t0 + 2).unwrap();
     assert_eq!(r.outcome.as_ref().unwrap().status, RunStatus::Running);
@@ -1877,14 +1877,14 @@ fn approvals_auto_run() {
         json!({ "instance": "docs" }),
         json!({ "record": {}, "base_version": 3 }),
         "svc".into(),
-        Some("willow".into()),
+        Some("person-a".into()),
         t0,
     );
     assert_eq!(
         approval::runnable(&draft, t0),
         Err(Refusal::NotApproved("ap2".into()))
     );
-    approval::decide(&mut draft, true, "d2", "willow", t0 + 1).unwrap();
+    approval::decide(&mut draft, true, "d2", "person-a", t0 + 1).unwrap();
     draft.state = State::Used; // as the Directory's apply leaves it
     assert_eq!(
         approvals::follow_up(&draft)
@@ -1912,7 +1912,7 @@ fn approvals_auto_run() {
         json!({ "instance": "docs" }),
         json!({ "steps": [] }),
         "svc".into(),
-        Some("willow".into()),
+        Some("person-a".into()),
         t0,
     );
     assert_eq!(
@@ -1961,7 +1961,7 @@ fn approvals_auto_run() {
         json!({}),
         json!({ "args": args }),
         "svc".into(),
-        Some("willow".into()),
+        Some("person-a".into()),
         t0,
     );
     let why = approvals::follow_up(&old).unwrap_err();
@@ -2003,7 +2003,7 @@ fn approvals_auto_run() {
 
     // An apply whose plan no longer matches its digest is refused by its take, and recorded as
     // failed; the caller calling again is told why, and nothing runs.
-    approval::decide(&mut plan, true, "p3", "willow", t0 + 4).unwrap();
+    approval::decide(&mut plan, true, "p3", "person-a", t0 + 4).unwrap();
     approval::claim(&mut plan, "instance_apply", t0 + 5).unwrap();
     assert_eq!(
         approval::take(&mut plan, "p3-changed", "svc", t0 + 6),
@@ -2078,20 +2078,20 @@ fn approvals_auto_run() {
         run: None,
     };
     let r = call(kept);
-    assert_eq!(acting_refusal(&r, &as_svc(Some("willow"))), None);
+    assert_eq!(acting_refusal(&r, &as_svc(Some("person-a"))), None);
     assert!(acting_refusal(&r, &as_svc(Some("mallory"))).is_some());
     assert!(acting_refusal(&r, &as_svc(None)).is_some());
     let mut anyone = r.clone();
     anyone.approver_id = None;
     assert_eq!(acting_refusal(&anyone, &as_svc(None)), None);
-    assert!(acting_refusal(&anyone, &as_svc(Some("willow"))).is_some());
+    assert!(acting_refusal(&anyone, &as_svc(Some("person-a"))).is_some());
 
     // An answer too long to keep is kept as a note.
     let long = json!({ "lines": vec!["x".repeat(100); 200] });
     assert_eq!(approval::kept_result(&long)["truncated"], json!(true));
 }
 
-/// Tonight's real plan on willowgraysen: 14 exact keys, live, archives not kept, every stored
+/// Tonight's real plan on home-a: 14 exact keys, live, archives not kept, every stored
 /// ZIP reopened (docs/plans/approval-delegation.md).
 fn delegation_keys() -> Vec<String> {
     (0..14)
@@ -2101,8 +2101,8 @@ fn delegation_keys() -> Vec<String> {
 
 fn delegation_args(keys: &[String]) -> Value {
     json!({
-        "tool": "data_ingest_plan", "instance": "willowgraysen",
-        "connection": "do-pvault-q3p1zt-b2-import", "keys": keys,
+        "tool": "data_ingest_plan", "instance": "home-a",
+        "connection": "do-example-import", "keys": keys,
         "dry_run": false, "keep_archives": false, "reopen_kept_archives": "all",
         "max_live_bytes": 752_000_000_000_u64, "max_usd": 1.5, "max_minutes": 652,
         "archive_inflated_gib": 96, "archive_member_gib": 64, "skip_over": 16_777_216,
@@ -2114,8 +2114,8 @@ fn delegation_args(keys: &[String]) -> Value {
 fn delegation_facts(keys: &[String]) -> pigeon_core::approval_grant::IngestFacts {
     pigeon_core::approval_grant::IngestFacts {
         adapter: "digitalocean".into(),
-        instance: "willowgraysen".into(),
-        connection: "do-pvault-q3p1zt-b2-import".into(),
+        instance: "home-a".into(),
+        connection: "do-example-import".into(),
         // In the plan's own order, which need not be sorted.
         keys: Some(keys.iter().rev().cloned().collect()),
         dry_run: false,
@@ -2236,13 +2236,13 @@ fn approval_delegation() {
 
     // What the person sees: every limit, the keys by count and digest; the key list itself is
     // kept as `objects`, which redaction leaves (a field named for keys would be hidden).
-    let summary = grants::summary_of(&spec, "Claude", "Willow");
+    let summary = grants::summary_of(&spec, "Claude", "Person A");
     let lines = ag::lines(&spec);
     assert_eq!(summary["lines"], json!(lines));
     let text = lines.join("\n");
     for needle in [
-        "willowgraysen",
-        "do-pvault-q3p1zt-b2-import",
+        "home-a",
+        "do-example-import",
         "14 objects",
         &ag::keys_digest(&spec.constraints.keys),
         "Live run, writing at most 752000000000 bytes",
@@ -2261,16 +2261,16 @@ fn approval_delegation() {
     }
     let payload = serde_json::to_value(&spec).unwrap();
     let kind = Kind::Other(ag::KIND.into());
-    let digest = approval::payload_digest(&kind, "willowgraysen", &payload);
+    let digest = approval::payload_digest(&kind, "home-a", &payload);
     let proposal = approval::new(
         "grant1".into(),
         kind.clone(),
-        "willowgraysen".into(),
+        "home-a".into(),
         digest.clone(),
         summary,
         payload.clone(),
         "claude".into(),
-        Some("willow".into()),
+        Some("person-a".into()),
         t0,
     );
     assert_eq!(proposal.summary["objects"], json!(spec.constraints.keys));
@@ -2289,16 +2289,16 @@ fn approval_delegation() {
     let listed = approvals::listing(std::slice::from_ref(&proposal));
     assert_eq!(listed["other"], json!([]));
     assert_eq!(listed["grants"][0]["id"], "grant1");
-    assert_eq!(listed["grants"][0]["instance"], "willowgraysen");
+    assert_eq!(listed["grants"][0]["instance"], "home-a");
     assert_eq!(listed["grants"][0]["grantee"], "Claude");
     assert_eq!(listed["grants"][0]["uses"], 2);
     assert_eq!(listed["grants"][0]["summary"]["lines"], json!(lines));
     assert_eq!(
         listed["grants"][0]["plain"],
-        "Let Claude approve data_ingest_plan on willowgraysen"
+        "Let Claude approve data_ingest_plan on home-a"
     );
     let mut granted = proposal.clone();
-    approval::decide(&mut granted, true, &digest, "willow", t0 + 1).unwrap();
+    approval::decide(&mut granted, true, &digest, "person-a", t0 + 1).unwrap();
     assert_eq!(granted.state, State::Approved);
     granted.state = State::Used; // as the Directory's apply_grant leaves it
     assert!(
@@ -2310,13 +2310,13 @@ fn approval_delegation() {
     // Tonight's plan matches; each single difference does not.
     let c = &spec.constraints;
     let facts = delegation_facts(&keys);
-    assert_eq!(ag::matches(c, "willowgraysen", &facts), Ok(()));
+    assert_eq!(ag::matches(c, "home-a", &facts), Ok(()));
     let mut cheaper = facts.clone();
     cheaper.usd_bound = 1.0;
     cheaper.max_live_bytes = Some(1);
     cheaper.max_minutes = Some(60);
     assert_eq!(
-        ag::matches(c, "willowgraysen", &cheaper),
+        ag::matches(c, "home-a", &cheaper),
         Ok(()),
         "within the limits"
     );
@@ -2324,7 +2324,7 @@ fn approval_delegation() {
     let changes: Vec<(&str, Change)> = vec![
         ("extras", Box::new(|f| f.extras = true)),
         ("adapter", Box::new(|f| f.adapter = "backblaze".into())),
-        ("instance", Box::new(|f| f.instance = "noisypigeon".into())),
+        ("instance", Box::new(|f| f.instance = "incumbent-a".into())),
         ("connection", Box::new(|f| f.connection = "other".into())),
         ("prefix", Box::new(|f| f.keys = None)),
         (
@@ -2379,17 +2379,17 @@ fn approval_delegation() {
     for (what, change) in &changes {
         let mut f = facts.clone();
         change(&mut f);
-        assert!(ag::matches(c, "willowgraysen", &f).is_err(), "{what}");
+        assert!(ag::matches(c, "home-a", &f).is_err(), "{what}");
     }
     assert!(
-        ag::matches(c, "noisypigeon", &facts).is_err(),
+        ag::matches(c, "incumbent-a", &facts).is_err(),
         "another instance's grant"
     );
 
     // A grant in use: only its agent, not revoked, not expired, not used up.
     let grant = Grant {
         id: "grant1".into(),
-        person_id: "willow".into(),
+        person_id: "person-a".into(),
         grantee_id: "claude".into(),
         grantee_name: "Claude".into(),
         spec: spec.clone(),
@@ -2439,17 +2439,17 @@ fn approval_delegation() {
     assert_eq!(item["uses_left"], 2);
 
     // The plan the agent asks to approve under it: its own, for the same person, untouched.
-    let plan_payload = json!({ "adapter": "digitalocean", "job": { "instance": "willowgraysen" } });
+    let plan_payload = json!({ "adapter": "digitalocean", "job": { "instance": "home-a" } });
     let plan_kind = Kind::Other("ingest_run".into());
     let plan = approval::new(
         "plan1".into(),
         plan_kind.clone(),
         "run1".into(),
         approval::payload_digest(&plan_kind, "run1", &plan_payload),
-        json!({ "instance": "willowgraysen" }),
+        json!({ "instance": "home-a" }),
         plan_payload,
         "claude".into(),
-        Some("willow".into()),
+        Some("person-a".into()),
         t0 + 10,
     );
     let ok = |_: &Value| Ok(delegation_facts(&keys));
@@ -2484,7 +2484,7 @@ fn approval_delegation() {
             .contains("another caller")
     );
     other = plan.clone();
-    other.payload["job"]["instance"] = json!("noisypigeon");
+    other.payload["job"]["instance"] = json!("incumbent-a");
     assert!(
         check(&other, &grant, "claude")
             .unwrap_err()
@@ -2531,7 +2531,7 @@ fn approval_delegation() {
     );
     assert_eq!(stale.state, State::Expired);
     let mut denied = plan.clone();
-    approval::decide(&mut denied, false, &plan.digest, "willow", t0 + 11).unwrap();
+    approval::decide(&mut denied, false, &plan.digest, "person-a", t0 + 11).unwrap();
     assert_eq!(
         approval::delegate(&mut denied, "claude", "claude", "grant1", t0 + 12),
         Err(Refusal::Denied("plan1".into()))
@@ -2576,7 +2576,7 @@ fn approval_delegation() {
     }
     let put = |id: &str, uses: i64, expires: i64, revoked: Option<i64>| {
         db.execute(
-            "INSERT INTO approval_grants (id, person_id, grantee_id, tool, instance, expires_ms, uses_left, revoked_ms, record) VALUES (?1, 'willow', 'claude', 'data_ingest_plan', 'willowgraysen', ?2, ?3, ?4, '{}')",
+            "INSERT INTO approval_grants (id, person_id, grantee_id, tool, instance, expires_ms, uses_left, revoked_ms, record) VALUES (?1, 'person-a', 'claude', 'data_ingest_plan', 'home-a', ?2, ?3, ?4, '{}')",
             rusqlite::params![id, expires, uses, revoked],
         )
         .unwrap();

@@ -82,7 +82,7 @@ fn access(person: &str, roles: &[(&str, Role)]) -> Access {
         admin: false,
         roles: roles.iter().map(|(i, r)| (i.to_string(), *r)).collect(),
         home: Some("pigeon.dev".into()),
-        instances: ["pigeon.dev", "sandbox", "noisypigeon"]
+        instances: ["pigeon.dev", "sandbox", "incumbent-a"]
             .map(str::to_string)
             .to_vec(),
     }
@@ -111,10 +111,10 @@ fn record(id: &str, p: &Payload, caller: &str, at: i64) -> Record {
     )
 }
 
-/// `r` approved by Willow, its digest as it was read.
+/// `r` approved by Person A, its digest as it was read.
 fn approved(r: &mut Record) {
     let digest = r.digest.clone();
-    approval::decide(r, true, &digest, "willow", NOW).unwrap();
+    approval::decide(r, true, &digest, "person-a", NOW).unwrap();
 }
 
 /// `r` with its payload replaced by `p`, as `approval.card_update` keeps it.
@@ -159,10 +159,10 @@ fn ok_probe() -> Value {
 /// writes are made in order and the outcome keeps no secret and no revealed value.
 #[test]
 fn cards_propose_check_approve_and_make() {
-    let owner = access("willow", &[("sandbox", Role::Owner)]);
+    let owner = access("person-a", &[("sandbox", Role::Owner)]);
     let operator = access("kai", &[("sandbox", Role::Operator)]);
     let viewer = access("sam", &[("sandbox", Role::Viewer)]);
-    let stranger = access("ash", &[("noisypigeon", Role::Owner)]);
+    let stranger = access("ash", &[("incumbent-a", Role::Owner)]);
     let secret = "r2-key-0123456789";
 
     // Propose: two writes of one intent (A5), the secret's value never in the proposal.
@@ -226,12 +226,12 @@ fn cards_propose_check_approve_and_make() {
     }
     // A write about another space goes on a card of its own.
     let elsewhere = proposal(
-        &json!({ "space": "sandbox", "writes": [{ "action": "instance-put", "target": "noisypigeon" }] }),
+        &json!({ "space": "sandbox", "writes": [{ "action": "instance-put", "target": "incumbent-a" }] }),
         asked("Kai"),
     )
     .unwrap();
     let problems = space_problems(&operator, "sandbox", &elsewhere.writes);
-    assert!(problems[0].contains("about noisypigeon"), "{problems:?}");
+    assert!(problems[0].contains("about incumbent-a"), "{problems:?}");
 
     // Stored, it is a draft: its secret waits for the person.
     let r = record("card1", &p, "kai", NOW);
@@ -354,7 +354,7 @@ fn cards_propose_check_approve_and_make() {
     let bound_to = |r: &Record| {
         console_write::digest(
             approve,
-            "willow",
+            "person-a",
             &json!(r.id),
             &approve.bound(&at_finish),
             Some(&approval::purpose(&r.id, &r.digest)),
@@ -475,7 +475,7 @@ fn cards_propose_check_approve_and_make() {
 
     // Discarded or denied, and expired.
     let mut denied = record("card3", &p, "kai", NOW);
-    approval::decide(&mut denied, false, "", "willow", NOW).unwrap();
+    approval::decide(&mut denied, false, "", "person-a", NOW).unwrap();
     assert_eq!(
         view_of(&denied, &[], &owner, NOW).unwrap().state,
         State::Denied
@@ -578,7 +578,7 @@ fn cards_actions_kinds_and_who_approves() {
     assert!(cards::inputs(&plan.writes).is_empty());
     let token = proposal(
         &json!({ "space": "pigeon.dev", "writes": [{ "action": "token-issue", "target": "ci", "change": { "days": 30 } }] }),
-        asked("Willow"),
+        asked("Person A"),
     )
     .unwrap();
     let inputs = cards::inputs(&token.writes);
@@ -593,25 +593,25 @@ fn cards_actions_kinds_and_who_approves() {
 /// to viewers and above on their space, newest first.
 #[test]
 fn cards_wait_and_read() {
-    let owner = access("willow", &[("sandbox", Role::Owner)]);
+    let owner = access("person-a", &[("sandbox", Role::Owner)]);
     let viewer = access("sam", &[("sandbox", Role::Viewer)]);
-    let stranger = access("ash", &[("noisypigeon", Role::Owner)]);
+    let stranger = access("ash", &[("incumbent-a", Role::Owner)]);
     let write = json!([{ "action": "linked-unlink", "target": "sandbox" }]);
     let mut first = proposal(
         &json!({ "space": "sandbox", "writes": write }),
-        asked("Willow"),
+        asked("Person A"),
     )
     .unwrap();
     checked(&mut first, "", &[ok_probe()]);
-    let a = record("cardA", &first, "willow", NOW);
+    let a = record("cardA", &first, "person-a", NOW);
     let mut second = proposal(
         &json!({ "space": "sandbox", "waits": ["cardA"], "writes": [{ "action": "linked-relink", "target": "sandbox" }] }),
-        asked("Willow"),
+        asked("Person A"),
     )
     .unwrap();
     assert_eq!(second.kind, Kind::Link);
     checked(&mut second, "", &[ok_probe()]);
-    let b = record("cardB", &second, "willow", NOW + 1);
+    let b = record("cardB", &second, "person-a", NOW + 1);
 
     let v = view_of(&b, std::slice::from_ref(&a), &owner, NOW).unwrap();
     assert_eq!(v.state, State::Waiting);
@@ -678,7 +678,7 @@ fn cards_directory_rules_and_queries() {
     .unwrap();
     let key = cards::key(&p.space, &p.writes);
     let open = record("c1", &p, "kai", NOW);
-    let found = cards::open_for(std::slice::from_ref(&open), Some(&key), "willow").unwrap();
+    let found = cards::open_for(std::slice::from_ref(&open), Some(&key), "person-a").unwrap();
     assert_eq!(
         found.map(|r| r.id.as_str()),
         Some("c1"),
@@ -711,7 +711,7 @@ fn cards_directory_rules_and_queries() {
     let full = cards::open_for(&many, Some(&other_key), "kai").unwrap_err();
     assert!(full.contains("discard or decide one"), "{full}");
     assert!(
-        cards::open_for(&many, Some(&other_key), "willow")
+        cards::open_for(&many, Some(&other_key), "person-a")
             .unwrap()
             .is_none()
     );
@@ -849,15 +849,15 @@ fn cards_reads_timeline_and_card_propose() {
         None
     );
 
-    let owner = access("willow", &[("sandbox", Role::Owner)]);
+    let owner = access("person-a", &[("sandbox", Role::Owner)]);
     let mut p = proposal(
         &json!({ "space": "sandbox", "writes": [{ "action": "linked-unlink", "target": "sandbox" }] }),
-        asked("Willow"),
+        asked("Person A"),
     )
     .unwrap();
     checked(&mut p, "", &[ok_probe()]);
-    let open = record("c1", &p, "willow", NOW);
-    let mut done = record("c2", &p, "willow", NOW - 1);
+    let open = record("c1", &p, "person-a", NOW);
+    let mut done = record("c2", &p, "person-a", NOW - 1);
     approved(&mut done);
     approval::claim(&mut done, cards::RUN, NOW).unwrap();
     approval::finish(

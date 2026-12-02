@@ -121,7 +121,7 @@ fn jobs_audit_destination_requires_a_linked_jobs_bucket() {
 fn jobs_audit_default_names_do_not_mix_namespaced_and_flat_instances() {
     use pigeon_capabilities::jobs_audit::default_bucket;
 
-    assert_eq!(default_bucket("willowgraysen"), "willowgraysen-jobs-audit");
+    assert_eq!(default_bucket("home-a"), "home-a-jobs-audit");
     assert_ne!(default_bucket("owner/demo"), default_bucket("owner-demo"));
     let long = default_bucket(&"a".repeat(64));
     assert!(long.len() <= 63);
@@ -215,7 +215,7 @@ fn run_record(
 ) -> pigeon_capabilities::ingest::RunRecord {
     serde_json::from_value(json!({
         "run": run, "instance": "demo", "host": host, "source": "backblaze:demo",
-        "bucket": "wg-snapshot", "region": "ca-east-006", "vm": null, "vm_deleted": false,
+        "bucket": "example-snapshot", "region": "ca-east-006", "vm": null, "vm_deleted": false,
         "destination": { "endpoint": "https://a.r2.cloudflarestorage.com", "bucket": "demo-data" },
         "approval": "a1", "commit": "ba85d34e20aa0000000000000000000000000000",
         "dry_run": dry_run, "started_ms": started_ms,
@@ -302,7 +302,7 @@ fn jobs_adapters_map_each_producer_group_shards_and_filter() {
     };
     let row = from_ingest(&rec, &f, now);
     assert_eq!((row.kind, row.state), (Kind::Copy, State::Running));
-    assert_eq!(row.subject, "wg-snapshot/txt/");
+    assert_eq!(row.subject, "example-snapshot/txt/");
     assert_eq!(
         (row.provider.as_str(), row.machine.as_str()),
         ("cloudflare", "container")
@@ -646,7 +646,7 @@ fn jobs_console_replaces_ingest_and_plans_only_through_the_write_path() {
         Need::On(Some(ref i), pigeon_capabilities::membership::Role::Operator) if i == "demo"
     ));
     let change = json!({
-        "continue": "20261128-b2-wg-6f3494", "connection": "b2", "only": "too_large",
+        "continue": "20261128-b2-example-000002", "connection": "b2", "only": "too_large",
         "size_bytes": 1000, "max_live_bytes": 1000,
     });
     let checked = plan.change(&change, Step::Begin).unwrap();
@@ -654,7 +654,7 @@ fn jobs_console_replaces_ingest_and_plans_only_through_the_write_path() {
     assert_eq!(
         plan.args(&json!("demo"), &checked),
         json!({
-            "instance": "demo", "continue": "20261128-b2-wg-6f3494", "connection": "b2",
+            "instance": "demo", "continue": "20261128-b2-example-000002", "connection": "b2",
             "only": "too_large", "size_bytes": 1000, "max_live_bytes": 1000,
         })
     );

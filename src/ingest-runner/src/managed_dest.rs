@@ -23,7 +23,7 @@ use crate::source_retry::{self as retry, Failure, Retrier, Verdict};
 /// busy` or Cloudflare's 1102, another 5xx), or that failed in transit, is sent again per the
 /// runner's [`Retrier`] (backoff with jitter, six tries, about a minute at most), so a burst of
 /// D1 or Worker errors under load does not fail the file (docs/plans/ingest-retry.md; 306 files
-/// of a willowgraysen run failed with HTTP 500 in two bursts, 22 of a dawnajones run with a 503
+/// of a home-a run failed with HTTP 500 in two bursts, 22 of a tenant-a run with a 503
 /// `run write budget is busy` inside a `put-many` reply). Every write is create-only or idempotent, so sending one twice is safe. A 429 is the run's
 /// budget spent ([`Error::Exhausted`]), never tried again; nor is any other 4xx.
 fn retryable(code: u16) -> Option<Verdict> {

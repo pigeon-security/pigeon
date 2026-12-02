@@ -2961,13 +2961,13 @@ fn instances_bind_background_publishing_and_ingest_to_approved_targets() {
     let record: Instance = serde_json::from_value(json!({
         "id": "blog", "title": "Blog", "version": 4,
         "account": {"kind":"linked", "account_id":"fictional-account"},
-        "repo": {"kind":"github", "full_name":"willow/blog", "installation":12},
+        "repo": {"kind":"github", "full_name":"person-a/blog", "installation":12},
         "sites":[{"name":"primary","bucket":"blog-site"}],
         "publishing":{"state":"enabled","site":"primary"}
     }))
     .unwrap();
     let queued = json!({
-        "commit": "a".repeat(40), "repo": "Willow/Blog", "installation":12,
+        "commit": "a".repeat(40), "repo": "Person-A/Blog", "installation":12,
         "binding": publishing_binding(&record).unwrap()
     });
     assert!(allows_queued_publish(&record, &queued));
@@ -2975,7 +2975,7 @@ fn instances_bind_background_publishing_and_ingest_to_approved_targets() {
         &record,
         &json!({"commit":"a".repeat(40)})
     ));
-    assert!(instance_for(&[record.clone(), record.clone()], "willow/blog", 12).is_none());
+    assert!(instance_for(&[record.clone(), record.clone()], "person-a/blog", 12).is_none());
     let mut changed = record.clone();
     changed.account = AccountRef::Linked {
         account_id: Some("another-account".into()),
@@ -3586,20 +3586,20 @@ fn record_reshape_migrates_with_identical_settings() {
                 "data": {},
                 "email": { "addresses": [{ "local": "cloudflare" }, { "local": "apple" }],
                            "forward": { "scope": "all", "to": "person@example.com" } },
-                "mcp-federation": { "federation": grant("noisypigeon") }
+                "mcp-federation": { "federation": grant("incumbent-a") }
             },
             "version": 14
         }),
         json!({
-            "id": "noisypigeon", "title": "noisypigeon",
+            "id": "incumbent-a", "title": "incumbent-a",
             "account": { "kind": "linked", "account_id": "a".repeat(32) },
-            "zones": ["noisypigeon.com"],
-            "repo": { "kind": "github", "full_name": "noisypigeon/noisypigeon", "installation": 7 },
-            "sites": [{ "name": "blog", "bucket": "noisypigeon-site", "build": ".pigeon/site.toml",
+            "zones": ["incumbent-a.test"],
+            "repo": { "kind": "github", "full_name": "example-owner/incumbent-a", "installation": 7 },
+            "sites": [{ "name": "blog", "bucket": "incumbent-a-site", "build": ".pigeon/site.toml",
                 "jurisdiction": "eu", "targets": [{ "kind": "preview" },
-                { "kind": "domain", "hostname": "noisypigeon.com" },
-                { "kind": "subdomain", "label": "noisypigeon" }] }],
-            "worker": "noisypigeon",
+                { "kind": "domain", "hostname": "incumbent-a.test" },
+                { "kind": "subdomain", "label": "incumbent-a" }] }],
+            "worker": "incumbent-a",
             "publishing": { "state": "enabled", "site": "blog" },
             "source": { "state": "enabled" },
             "capabilities": {
@@ -3613,7 +3613,7 @@ fn record_reshape_migrates_with_identical_settings() {
             "id": "sandbox", "title": "sandbox",
             "account": { "kind": "linked", "account_id": "b".repeat(32) },
             "zones": [],
-            "repo": { "kind": "github", "full_name": "noisypigeon/sandbox", "installation": 7 },
+            "repo": { "kind": "github", "full_name": "example-owner/sandbox", "installation": 7 },
             "sites": [{ "name": "canary", "bucket": "sandbox-site", "build": null,
                 "jurisdiction": null, "auth": "passkey", "allow": ["site"],
                 "targets": [{ "kind": "subdomain", "label": "sandbox" }] }],
@@ -3624,18 +3624,18 @@ fn record_reshape_migrates_with_identical_settings() {
             "version": 3
         }),
         json!({
-            "id": "willowgraysen", "title": "willowgraysen",
+            "id": "home-a", "title": "home-a",
             "account": { "kind": "linked", "account_id": "c".repeat(32) },
-            "zones": ["willowgraysen.com"],
-            "repo": { "kind": "github", "full_name": "noisypigeon/willowgraysen", "installation": 7 },
-            "sites": [{ "name": "private", "bucket": "willowgraysen-site", "build": null,
+            "zones": ["home-a.test"],
+            "repo": { "kind": "github", "full_name": "example-owner/home-a", "installation": 7 },
+            "sites": [{ "name": "private", "bucket": "home-a-site", "build": null,
                 "jurisdiction": null, "auth": "passkey", "allow": ["site"],
-                "targets": [{ "kind": "subdomain", "label": "willowgraysen" }] }],
-            "worker": "willowgraysen",
+                "targets": [{ "kind": "subdomain", "label": "home-a" }] }],
+            "worker": "home-a",
             "publishing": { "state": "enabled", "site": "private" },
             "source": { "state": "enabled" },
             "observability": { "state": "enabled" },
-            "redirects": [{ "host": "willowgraysen.com", "to": "https://noisypigeon.com" }],
+            "redirects": [{ "host": "home-a.test", "to": "https://incumbent-a.test" }],
             "capabilities": {
                 "cloud": { "placement": "inline" },
                 "data": { "placement": "own_worker" },
@@ -3643,7 +3643,7 @@ fn record_reshape_migrates_with_identical_settings() {
                     "team_id": "ef50c986-1d6f-45b6-8dcf-d2184a81bd79",
                     "spaces": { "bucket": "fixture-spaces", "region": "tor1" } },
                 "email": { "forward": { "scope": "all", "to": "person@example.com" } },
-                "jobs": { "audit_bucket": "willowgraysen-jobs-audit" },
+                "jobs": { "audit_bucket": "home-a-jobs-audit" },
                 "mcp-federation": { "federation": grant("pigeon.dev") }
             },
             "version": 12
@@ -3692,32 +3692,29 @@ fn record_reshape_migrates_with_identical_settings() {
         );
         stored.insert(model.id.clone(), (old.to_string(), new));
     }
-    // Where the settings went, on willowgraysen.
-    let willow = &stored["willowgraysen"].1;
+    // Where the settings went, on home-a.
+    let home_a = &stored["home-a"].1;
     assert_eq!(
-        willow["site"]["publishing"],
+        home_a["site"]["publishing"],
         json!({ "state": "enabled", "site": "private" })
     );
     assert_eq!(
-        willow["site"]["passkeys"],
+        home_a["site"]["passkeys"],
         json!({ "private": { "allow": ["site"] } })
     );
-    assert_eq!(willow["repo"]["source"], json!({ "state": "enabled" }));
-    assert_eq!(willow["repo"]["full_name"], "noisypigeon/willowgraysen");
+    assert_eq!(home_a["repo"]["source"], json!({ "state": "enabled" }));
+    assert_eq!(home_a["repo"]["full_name"], "example-owner/home-a");
+    assert_eq!(home_a["network"]["redirects"][0]["host"], "home-a.test");
     assert_eq!(
-        willow["network"]["redirects"][0]["host"],
-        "willowgraysen.com"
-    );
-    assert_eq!(
-        willow["instance"]["mcp-federation"]["federation"][0]["peer"],
+        home_a["instance"]["mcp-federation"]["federation"][0]["peer"],
         "pigeon.dev"
     );
-    assert_eq!(willow["data"]["placement"], "own_worker");
-    assert_eq!(willow["data"]["email"]["forward"]["scope"], "all");
-    assert_eq!(willow["cloud"]["gateway"], json!({ "placement": "inline" }));
-    assert_eq!(willow["cloud"]["digitalocean"]["droplet_health"], true);
-    assert_eq!(willow["jobs"]["audit_bucket"], "willowgraysen-jobs-audit");
-    assert_eq!(willow["observability"], json!({ "state": "enabled" }));
+    assert_eq!(home_a["data"]["placement"], "own_worker");
+    assert_eq!(home_a["data"]["email"]["forward"]["scope"], "all");
+    assert_eq!(home_a["cloud"]["gateway"], json!({ "placement": "inline" }));
+    assert_eq!(home_a["cloud"]["digitalocean"]["droplet_health"], true);
+    assert_eq!(home_a["jobs"]["audit_bucket"], "home-a-jobs-audit");
+    assert_eq!(home_a["observability"], json!({ "state": "enabled" }));
     assert_eq!(
         stored["pigeon.dev"].1["data"]["email"]["addresses"][1]["local"],
         "apple"
@@ -3776,7 +3773,7 @@ fn record_reshape_migrates_with_identical_settings() {
 
     // Refused: a setting given in both layouts, an unknown field of a namespace, a passkey entry
     // for no site, the old storage without the data store it is read through.
-    let new = stored["willowgraysen"].1.clone();
+    let new = stored["home-a"].1.clone();
     let refused = |patch: &dyn Fn(&mut Value), why: &str| {
         let mut v = new.clone();
         patch(&mut v);

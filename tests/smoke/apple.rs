@@ -199,7 +199,7 @@ fn apple_signing_identity_requests_and_records() {
         expires: "2027-11-22T10:00:00.000+00:00".into(),
         certificate: "CERTIFICATE-BYTES".into(),
         sealed_key: sealed.clone(),
-        made_by: "willow".into(),
+        made_by: "person-a".into(),
         made_ms: 1,
         profile: Some(Profile {
             id: "PROF1".into(),
