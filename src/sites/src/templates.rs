@@ -1,11 +1,12 @@
 //! Template dispatch: which template renders a repository, chosen by the prefix of
 //! `.pigeon/site.toml`'s `template` (`blog@1` and `blog@2` are [`Template::Blog`], `landing@1` is
 //! [`Template::Landing`], `timeline@1` is [`Template::Timeline`], `branding@1` is
-//! [`Template::Branding`]), and one rendering path for all, used by `site_render` and
-//! `site_deploy`. Each template is its own crate ([`pigeon_blog`], [`pigeon_landing`],
-//! [`pigeon_timeline`], [`pigeon_branding`]) with its own versions, pin and renderer digest.
+//! [`Template::Branding`], `fly@1` is [`Template::Fly`]), and one rendering path for all, used
+//! by `site_render` and `site_deploy`. Each template is its own crate ([`pigeon_blog`],
+//! [`pigeon_landing`], [`pigeon_timeline`], [`pigeon_branding`], which carries both `branding`
+//! and `fly`) with its own versions, pin and renderer digest.
 //!
-//! Anything that does not name `landing@…`, `timeline@…` or `branding@…` goes to the blog
+//! Anything that does not name `landing@…`, `timeline@…`, `branding@…` or `fly@…` goes to the blog
 //! renderer exactly as before, so a blog site, and every problem the blog renderer reports, is
 //! unchanged.
 //!
@@ -28,8 +29,10 @@ pub enum Template {
     Landing,
     /// `timeline@N`: [`pigeon_timeline`].
     Timeline,
-    /// `branding@N`: [`pigeon_branding`].
+    /// `branding@N`: [`pigeon_branding`] (deprecated in favour of `fly@N`).
     Branding,
+    /// `fly@N`: [`pigeon_branding`]'s `fly` family.
+    Fly,
 }
 
 impl Template {
@@ -41,12 +44,13 @@ impl Template {
             Template::Landing => "landing",
             Template::Timeline => "timeline",
             Template::Branding => "branding",
+            Template::Fly => "fly",
         }
     }
 
     /// The template `site_toml` names. Only a `template` starting `landing@` is the landing,
-    /// only one starting `timeline@` the timeline and only one starting `branding@` the
-    /// branding page; everything else, an unreadable file included, is the blog, which reports
+    /// only one starting `timeline@` the timeline, only one starting `branding@` the
+    /// branding page and only one starting `fly@` the fly page; everything else, an unreadable file included, is the blog, which reports
     /// its own problems.
     pub fn of(site_toml: &str) -> Template {
         let named = toml::from_str::<toml::Table>(site_toml)
@@ -56,6 +60,7 @@ impl Template {
             Some(("landing", _)) => Template::Landing,
             Some(("timeline", _)) => Template::Timeline,
             Some(("branding", _)) => Template::Branding,
+            Some(("fly", _)) => Template::Fly,
             _ => Template::Blog,
         }
     }
@@ -66,7 +71,7 @@ impl Template {
             Template::Blog => pigeon_blog::renderer_digest(),
             Template::Landing => pigeon_landing::renderer_digest(),
             Template::Timeline => pigeon_timeline::renderer_digest(),
-            Template::Branding => pigeon_branding::renderer_digest(),
+            Template::Branding | Template::Fly => pigeon_branding::renderer_digest(),
         }
     }
 }
@@ -80,7 +85,7 @@ pub struct Parts {
     pub posts: Vec<(String, String)>,
     /// `content/pages/*.md`: file name and text.
     pub pages: Vec<(String, String)>,
-    /// `content/index.toml` (landing, branding).
+    /// `content/index.toml` (landing, branding, fly).
     pub index: Option<String>,
     /// `content/timeline.toml` (timeline; blog@2's optional tracks beside its posts).
     pub timeline: Option<String>,
@@ -224,7 +229,7 @@ pub fn render(
                         .collect()
                 })
         }
-        Template::Branding => {
+        Template::Branding | Template::Fly => {
             let input = pigeon_branding::Input {
                 site_toml: parts.site_toml.clone(),
                 index: parts.index.clone(),
@@ -325,7 +330,7 @@ pub fn split(files: Vec<(String, Vec<u8>)>) -> Result<Split, String> {
                 statics: s.statics,
             }
         }
-        Template::Branding => {
+        Template::Branding | Template::Fly => {
             let s = pigeon_branding::repo::split(files)?;
             let parts = Parts {
                 site_toml: s.site_toml.clone().unwrap_or_default(),

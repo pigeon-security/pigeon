@@ -1,6 +1,6 @@
 //! pigeon-sites: the sites Worker (docs/plans/workers-split.md). It renders consumer
 //! repositories with the template their `site.toml` names ([`templates`]: [`pigeon_blog`],
-//! [`pigeon_landing`], [`pigeon_timeline`] or [`pigeon_branding`], the version an instance's pin
+//! [`pigeon_landing`], [`pigeon_timeline`] or [`pigeon_branding`] (`branding` and `fly`), the version an instance's pin
 //! selects) and deploys instance sites
 //! ([`deploy`]).
 //! A capability Worker: it has no public surface, and answers only core over a Service Binding,
@@ -148,7 +148,7 @@ impl Service for Sites {
                         name: "site_render".into(),
                         description:
                             "Render a consumer repository's content with the template its site.toml names \
-                                  (blog, landing, timeline or branding), at the version the pin selects, \
+                                  (blog, landing, timeline, branding or fly), at the version the pin selects, \
                                   as a dry run: every path the site would hold, with its size \
                                   and type, and the template's digest; or the problems with \
                                   the content. Nothing is written. Served by pigeon-sites."
@@ -159,7 +159,7 @@ impl Service for Sites {
                                 "site_toml": { "type": "string", "description": "The text of .pigeon/site.toml." },
                                 "posts": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "content/posts/*.md as [name, text] pairs." },
                                 "pages": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "content/pages/*.md as [name, text] pairs." },
-                                "index": { "type": "string", "description": "The text of content/index.toml, the landing or branding template's page." },
+                                "index": { "type": "string", "description": "The text of content/index.toml, the landing, branding or fly template's page." },
                                 "timeline": { "type": "string", "description": "The text of content/timeline.toml: the timeline template's data, or blog@2's tracks beside its posts." },
                                 "statics": { "type": "array", "items": { "type": "string" }, "description": "Paths under static/." },
                                 "base_url": { "type": "string", "description": "Canonical base, such as https://example.com or https://example.com/notes." },
@@ -174,7 +174,7 @@ impl Service for Sites {
                         name: "site_deploy".into(),
                         description:
                             "Deploy an instance's site: its GitHub repository at `rev` (a \
-                                  commit or branch; main when omitted), rendered with the template its site.toml names (blog, landing, timeline or branding), at the version the instance's pin selects \
+                                  commit or branch; main when omitted), rendered with the template its site.toml names (blog, landing, timeline, branding or fly), at the version the instance's pin selects \
                                   and written to the bucket its record names, then made live. \
                                   Only adds objects and moves `live`, so the previous deploy \
                                   stays whole. Answers the commit and counts, or the content's \

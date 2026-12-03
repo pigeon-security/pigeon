@@ -3,6 +3,11 @@
 //! out: a dotted hero with the mark, the wordmark and a headline whose last word types itself,
 //! a grid of feature tiles, numbered steps, and a footer.
 //!
+//! It carries two template families ([`Family`]) from the same content and renderer:
+//! `branding@1` (deprecated in favour of `fly@1`, kept byte for byte for the records that name
+//! it) and `fly@1` (docs/plans/fly-template.md), whose hero draws only the wandering walks, in
+//! the accent, back to back. Each family has its own versions, changelog and digest.
+//!
 //! Its own crate (`pigeon-branding`); it uses only `serde`, `toml` and `sha2`, and builds
 //! natively for the smoke suite.
 //!
@@ -33,15 +38,82 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
-/// The newest template a consumer can name in `site.toml`.
+/// The newest `branding` template a consumer can name in `site.toml`. Deprecated in favour of
+/// [`FLY_TEMPLATE`]; it still renders, unchanged, for the records that name it.
 pub const TEMPLATE: &str = "branding@1";
 
-/// The newest exact version this build carries. A deploy records the one it used.
+/// The newest exact `branding` version this build carries. A deploy records the one it used.
 pub const VERSION: &str = "1.1.0";
 
 /// The stylesheet, served at [`CSS_PATH`]: the pigeon.dev tokens (pink accent, light and dark)
 /// and every part of the page.
 pub const CSS: &str = include_str!("v1/branding.css");
+
+/// The newest `fly` template a consumer can name in `site.toml` (docs/plans/fly-template.md).
+pub const FLY_TEMPLATE: &str = "fly@1";
+
+/// The newest exact `fly` version this build carries.
+pub const FLY_VERSION: &str = "1.0.0";
+
+/// `fly@1`'s stylesheet: `branding@1`'s, then the few rules that colour the wandering walks
+/// in the accent.
+pub const FLY_CSS: &str = concat!(
+    include_str!("v1/branding.css"),
+    include_str!("fly1/fly.css")
+);
+
+/// A family of templates this crate renders: the same content, a different hero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// `branding@N`: calm walks and doubtful ones take turns in the hero.
+    Branding,
+    /// `fly@N`: only the doubtful (wandering) walks, in the accent, back to back.
+    Fly,
+}
+
+impl Family {
+    /// What `site.toml`'s `template` starts with, before the `@`; also the template's version
+    /// component and the key of its pin.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Family::Branding => "branding",
+            Family::Fly => "fly",
+        }
+    }
+
+    /// The family `prefix` names, if any.
+    pub fn of(prefix: &str) -> Option<Family> {
+        match prefix {
+            "branding" => Some(Family::Branding),
+            "fly" => Some(Family::Fly),
+            _ => None,
+        }
+    }
+
+    /// Every version of this family this build carries, newest first.
+    pub fn templates(self) -> &'static [Template] {
+        match self {
+            Family::Branding => TEMPLATES,
+            Family::Fly => FLY_TEMPLATES,
+        }
+    }
+
+    /// This family's changelog, newest first.
+    pub fn changelog(self) -> &'static [Change] {
+        match self {
+            Family::Branding => CHANGELOG,
+            Family::Fly => FLY_CHANGELOG,
+        }
+    }
+
+    /// The newest template of this family a consumer can name.
+    pub fn newest(self) -> &'static str {
+        match self {
+            Family::Branding => TEMPLATE,
+            Family::Fly => FLY_TEMPLATE,
+        }
+    }
+}
 
 /// The images the pages name: site path, bytes, content type. The mark is at
 /// `/mark/head.webp`, where the apex also serves it.
@@ -71,6 +143,8 @@ pub const CSS_PATH: &str = "assets/branding.css";
 pub struct Template {
     /// What `site.toml` names, such as `branding@1`.
     pub name: &'static str,
+    /// The family it belongs to.
+    pub family: Family,
     /// The major version the name stands for.
     pub major: u64,
     /// The exact version, `MAJOR.MINOR.PATCH`.
@@ -81,12 +155,23 @@ pub struct Template {
     pub assets: &'static [(&'static str, &'static [u8], &'static str)],
 }
 
-/// Every template version this build carries, newest first.
+/// Every `branding` template version this build carries, newest first.
 pub const TEMPLATES: &[Template] = &[Template {
     name: TEMPLATE,
+    family: Family::Branding,
     major: 1,
     version: VERSION,
     css: CSS,
+    assets: &ASSETS,
+}];
+
+/// Every `fly` template version this build carries, newest first.
+pub const FLY_TEMPLATES: &[Template] = &[Template {
+    name: FLY_TEMPLATE,
+    family: Family::Fly,
+    major: 1,
+    version: FLY_VERSION,
+    css: FLY_CSS,
     assets: &ASSETS,
 }];
 
@@ -103,7 +188,9 @@ pub struct Change {
     pub migration: Option<&'static str>,
 }
 
-/// The template's changelog, newest first.
+/// The `branding` template's changelog, newest first. Deprecated in favour of `fly@1` (see
+/// [`FLY_CHANGELOG`]): no change in behaviour, so no new version; it keeps rendering the same
+/// bytes for the records that name it.
 pub const CHANGELOG: &[Change] = &[
     Change {
         version: "1.1.0",
@@ -118,6 +205,14 @@ pub const CHANGELOG: &[Change] = &[
         migration: None,
     },
 ];
+
+/// The `fly` template's changelog, newest first.
+pub const FLY_CHANGELOG: &[Change] = &[Change {
+    version: "1.0.0",
+    breaking: false,
+    summary: "The first version: branding@1 1.1.0's content and page (which it replaces; branding@1 is deprecated), with a hero that draws only the wandering walks, in the accent, back to back about a second apart, from about a second after load; no calm walks.",
+    migration: None,
+}];
 
 /// What a deploy hands the renderer.
 #[derive(Clone, Debug, Default)]
@@ -203,27 +298,32 @@ pub fn render_pinned(input: &Input, allows: &dyn Fn(&str) -> bool) -> Result<Out
             None
         }
     };
-    let Some((settings, major)) = settings else {
+    let Some((settings, family, major)) = settings else {
         problems.sort();
         return Err(problems);
     };
-    let chosen = TEMPLATES
+    let templates = family.templates();
+    let chosen = templates
         .iter()
         .find(|t| t.major == major && allows(t.version));
     if chosen.is_none() {
-        let carried: Vec<&str> = TEMPLATES
+        let carried: Vec<&str> = templates
             .iter()
             .filter(|t| t.major == major)
             .map(|t| t.version)
             .collect();
+        let prefix = family.prefix();
         problems.push(Problem {
             file: site::FILE.into(),
             line: None,
             message: if carried.is_empty() {
-                format!("this pigeon carries no branding@{major}; name {TEMPLATE} in `template`")
+                format!(
+                    "this pigeon carries no {prefix}@{major}; name {} in `template`",
+                    family.newest()
+                )
             } else {
                 format!(
-                    "this pigeon carries branding@{major} versions {}; the instance's pin allows none of them, so either the pin or `template` must move",
+                    "this pigeon carries {prefix}@{major} versions {}; the instance's pin allows none of them, so either the pin or `template` must move",
                     carried.join(", ")
                 )
             },
@@ -237,6 +337,7 @@ pub fn render_pinned(input: &Input, allows: &dyn Fn(&str) -> bool) -> Result<Out
     let seed = seed(input.index.as_deref().unwrap_or_default(), &input.commit);
     let site = pages::Site {
         settings: &settings,
+        family: t.family,
         css_href: format!("/{CSS_PATH}?v={}", short_hash(t.css.as_bytes())),
     };
     let mut files: BTreeMap<String, (Vec<u8>, &'static str)> = BTreeMap::new();
@@ -345,9 +446,17 @@ impl Rng {
     }
 }
 
-/// The newest template's digest: sha256 over its name, version and embedded files.
+/// The newest `branding` template's digest: sha256 over its name, version and embedded files.
 pub fn digest() -> String {
     TEMPLATES.first().map(template_digest).unwrap_or_default()
+}
+
+/// The newest `fly` template's digest.
+pub fn fly_digest() -> String {
+    FLY_TEMPLATES
+        .first()
+        .map(template_digest)
+        .unwrap_or_default()
 }
 
 /// A template's digest: sha256 over its name, version, stylesheet and images.

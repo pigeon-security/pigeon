@@ -3138,6 +3138,296 @@ fn branding_template_digest_tied_to_version() {
     assert_eq!(c.version.to_string(), pigeon_branding::VERSION);
 }
 
+/// sha256 of `bytes`, in hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `branding@1` is deprecated in favour of `fly@1`, and renders exactly as it did before `fly@1`
+/// came: the fictional example's pages at one commit are the bytes pinned here (taken from the
+/// renderer before `fly` was added), and it still draws calm walks beside the doubtful ones.
+#[test]
+fn branding_template_output_unchanged_by_fly() {
+    let out = pigeon_branding::render(&branding_example()).expect("the example renders");
+    assert_eq!((out.template, out.version), ("branding@1", "1.1.0"));
+    for (path, digest) in [
+        (
+            "index.html",
+            "ec8c0da30ae16b0aceeb44dd1faf453afebbf2b66b21c0dd6032fdb2fd64d9b1",
+        ),
+        (
+            "404.html",
+            "d4eae05b898f0a57939a979f88b0c52d8881e2cc3f5be1f9e17c12b3c2fd2c6e",
+        ),
+        (
+            "assets/branding.css",
+            "8071199ebcdbaae909bba559f842792d2252cec9c1ff61464738fd3355356a99",
+        ),
+    ] {
+        assert_eq!(
+            sha256_hex(&out.files[path].0),
+            digest,
+            "branding@1's {path} changed; branding@1 is deprecated and must render as it did"
+        );
+    }
+    let index = String::from_utf8(out.files["index.html"].0.clone()).unwrap();
+    assert_eq!(index.matches("<g class=\"walk calm\">").count(), 3);
+    assert_eq!(index.matches("<g class=\"walk doubt\">").count(), 3);
+    assert!(
+        pigeon_branding::CHANGELOG
+            .iter()
+            .all(|c| c.version != "1.2.0")
+    );
+    assert!(
+        pigeon_branding::FLY_CHANGELOG[0]
+            .summary
+            .contains("branding@1 is deprecated")
+    );
+}
+
+/// The hero's walks as `(head path, opacity keyTimes)`, in order, for `class` (`calm` or
+/// `doubt`), and the cycle's length in ms.
+fn hero_walks(index: &str, class: &str) -> (Vec<(String, Vec<f64>)>, f64) {
+    let mut walks = Vec::new();
+    let mut dur = 0.0;
+    for g in index.split(&format!("<g class=\"head {class}\"")).skip(1) {
+        let g = g.split("</g>").next().unwrap();
+        let attr = |s: &str, name: &str| -> String {
+            s.split(&format!("{name}=\""))
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let motion = g.split("<animateMotion").nth(1).unwrap();
+        let opacity = g.split("attributeName=\"opacity\"").nth(1).unwrap();
+        dur = attr(motion, "dur").trim_end_matches("ms").parse().unwrap();
+        let times = attr(opacity, "keyTimes")
+            .split(';')
+            .map(|t| t.parse::<f64>().unwrap())
+            .collect();
+        walks.push((attr(motion, "path"), times));
+    }
+    (walks, dur)
+}
+
+/// `fly@1` renders the same content as `branding@1`, with one difference in the hero: no calm
+/// walks, only the doubtful (wandering) ones from the same seed, filled with the accent, back to
+/// back: the first about a second after load, each next one about a second after the one
+/// before leaves. Everything else on the page is `branding@1`'s, and there is no script.
+#[test]
+fn fly_template_renders_only_wandering_walks_in_the_accent() {
+    use pigeon_core::site_publish::scriptless;
+
+    let as_fly = |mut i: pigeon_branding::Input| {
+        i.site_toml = i
+            .site_toml
+            .replace("template = \"branding@1\"", "template = \"fly@1\"");
+        assert!(i.site_toml.contains("template = \"fly@1\""));
+        i
+    };
+    for (branding_in, fly_in) in [
+        (branding_site("abc1234"), as_fly(branding_site("abc1234"))),
+        (branding_example(), as_fly(branding_example())),
+    ] {
+        let b = pigeon_branding::render(&branding_in).unwrap();
+        let f = pigeon_branding::render(&fly_in).expect("fly@1 renders branding@1's content");
+        assert_eq!((f.template, f.version), ("fly@1", "1.0.0"));
+        assert_eq!(f.digest, pigeon_branding::fly_digest());
+        assert_ne!(f.digest, b.digest);
+        assert_eq!(
+            f.files.keys().collect::<Vec<_>>(),
+            b.files.keys().collect::<Vec<_>>()
+        );
+        let text =
+            |o: &pigeon_branding::Output, p: &str| String::from_utf8(o.files[p].0.clone()).unwrap();
+        let (bi, fi) = (text(&b, "index.html"), text(&f, "index.html"));
+        // No calm walk, pattern or head; the three doubtful walks, the same paths as
+        // branding@1's at this seed.
+        for calm in ["class=\"calm\"", "walk calm", "head calm", "bd-pa"] {
+            assert!(!fi.contains(calm), "{calm}");
+            assert!(bi.contains(calm), "{calm}");
+        }
+        let (fw, dur) = hero_walks(&fi, "doubt");
+        let (bw, _) = hero_walks(&bi, "doubt");
+        assert_eq!(fw.len(), 3);
+        assert_eq!(
+            fw.iter().map(|w| &w.0).collect::<Vec<_>>(),
+            bw.iter().map(|w| &w.0).collect::<Vec<_>>()
+        );
+        // Timing: the first head appears about 1s after load; each next one about 1s after the
+        // head before it leaves.
+        let ms = |k: f64| k * dur;
+        assert!((ms(fw[0].1[1]) - 1000.0).abs() < 5.0, "{}", ms(fw[0].1[1]));
+        for w in fw.windows(2) {
+            let pause = ms(w[1].1[1]) - ms(w[0].1[3]);
+            assert!((pause - 1000.0).abs() < 5.0, "{pause}");
+        }
+        // Pink: the stylesheet is branding@1's, then the accent on the doubtful dots, side
+        // strands and heads.
+        let (bc, fc) = (
+            text(&b, "assets/branding.css"),
+            text(&f, "assets/branding.css"),
+        );
+        assert!(fc.starts_with(&bc));
+        assert!(
+            fc[bc.len()..].contains(".pin .doubt, .pin .side { fill: var(--accent); }"),
+            "{}",
+            &fc[bc.len()..]
+        );
+        assert_eq!(fc, pigeon_branding::FLY_CSS);
+        // Everything outside the hero's dots (and the stylesheet's cache-buster) is the same.
+        let unbust = |html: &str| -> String {
+            let (a, rest) = html.split_once("branding.css?v=").unwrap();
+            format!("{a}{}", rest.split_once('"').unwrap().1)
+        };
+        let undot = |html: &str| -> String {
+            let (a, rest) = html.split_once("<svg class=\"pin\"").unwrap();
+            format!("{a}{}", rest.split_once("</svg>").unwrap().1)
+        };
+        assert_eq!(unbust(&undot(&fi)), unbust(&undot(&bi)));
+        assert_eq!(unbust(&text(&f, "404.html")), unbust(&text(&b, "404.html")));
+        // No script, ever.
+        for (path, (bytes, kind)) in &f.files {
+            assert!(scriptless(kind, bytes), "{path} is not script-free");
+            if kind.starts_with("text/") {
+                let body = String::from_utf8(bytes.clone()).unwrap();
+                assert!(!body.to_lowercase().contains("<script"), "{path}");
+                assert_eq!(event_handlers(&body), Vec::<String>::new(), "{path}");
+            }
+        }
+        assert_eq!(pigeon_branding::render(&fly_in).unwrap(), f, "pure");
+    }
+}
+
+/// `fly@1`'s own problems, digest, version and changelog; pigeon-sites dispatches `fly@…` to it
+/// with its own pin (`fly`), and the home instance's apex still publishes only `landing@1` or
+/// `branding@1`.
+#[test]
+fn fly_template_dispatched_versioned_and_pinned() {
+    use crate::sites_templates::{Parts, Template, home_release, render as dispatch, split};
+    use pigeon_branding::render_pinned;
+    use pigeon_core::versions::{Component, Entry, Kind};
+
+    let mut ex = branding_example();
+    ex.site_toml = ex.site_toml.replace("branding@1", "fly@1");
+    let problems = |i: &pigeon_branding::Input, allows: &dyn Fn(&str) -> bool| -> Vec<String> {
+        render_pinned(i, allows)
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    let mut two = ex.clone();
+    two.site_toml = two.site_toml.replace("fly@1", "fly@2");
+    assert_eq!(
+        problems(&two, &|_| true),
+        [".pigeon/site.toml: this pigeon carries no fly@2; name fly@1 in `template`"]
+    );
+    assert!(
+        problems(&ex, &|v| v == "1.1.0")[0]
+            .contains("carries fly@1 versions 1.0.0; the instance's pin allows none")
+    );
+    let mut bad = ex.clone();
+    bad.site_toml = bad.site_toml.replace("fly@1", "flying@1");
+    assert!(
+        problems(&bad, &|_| true)[0]
+            .contains("is not a branding template; name branding@1 or fly@1")
+    );
+    let mut clash = ex.clone();
+    clash.statics = ["index.html".to_string()].into();
+    assert!(problems(&clash, &|_| true)[0].contains("/index.html is generated by fly@1"));
+
+    // Its digest, tied to its version; its own component, which keeps the rules.
+    let pinned = [(
+        "1.0.0",
+        "4bdb5290b2bc18d213f6442a0497d6ae6effaf7d14774c0f0e9b68dc99d3fbce",
+    )];
+    assert_eq!(pigeon_branding::FLY_TEMPLATES.len(), pinned.len());
+    for (t, (version, digest)) in pigeon_branding::FLY_TEMPLATES.iter().zip(pinned) {
+        assert_eq!(
+            (t.name, t.family, t.version),
+            ("fly@1", pigeon_branding::Family::Fly, version)
+        );
+        assert_eq!(
+            pigeon_branding::template_digest(t),
+            digest,
+            "fly@{} {version} changed its stylesheet or images: add a version and a \
+             FLY_CHANGELOG line in src/branding/src/lib.rs, then pin its digest here",
+            t.major
+        );
+    }
+    assert_eq!(pigeon_branding::fly_digest(), pinned[0].1);
+    let serves: Vec<&str> = pigeon_branding::FLY_TEMPLATES
+        .iter()
+        .map(|t| t.version)
+        .collect();
+    let mut c = Component::new("fly", Kind::Template, serves[0]).serving(&serves);
+    c.changelog = pigeon_branding::FLY_CHANGELOG
+        .iter()
+        .map(|e| Entry {
+            version: e.version.into(),
+            breaking: e.breaking,
+            summary: e.summary.into(),
+            migration: e.migration.map(str::to_string),
+        })
+        .collect();
+    assert_eq!(c.problems(), Vec::<String>::new());
+    assert_eq!(c.version.to_string(), pigeon_branding::FLY_VERSION);
+    assert_eq!(pigeon_branding::FLY_TEMPLATE, "fly@1");
+
+    // Dispatch: `fly@…` is its own template, with its own pin key, rendered by the branding
+    // crate; `branding@…` is still branding.
+    assert_eq!(Template::of("template = \"fly@1\"\n"), Template::Fly);
+    assert_eq!(
+        Template::of("template = \"branding@1\"\n"),
+        Template::Branding
+    );
+    assert_eq!(Template::Fly.component(), "fly");
+    assert_eq!(
+        Template::Fly.renderer_digest(),
+        pigeon_branding::renderer_digest()
+    );
+    let files = vec![
+        (
+            ".pigeon/site.toml".to_string(),
+            ex.site_toml.clone().into_bytes(),
+        ),
+        (
+            "content/index.toml".to_string(),
+            ex.index.clone().unwrap().into_bytes(),
+        ),
+        ("static/robots.txt".to_string(), b"User-agent: *\n".to_vec()),
+    ];
+    let s = split(files.clone()).unwrap();
+    assert!(s.has_site_toml);
+    let parts = Parts {
+        commit: "abc1234".into(),
+        ..s.parts
+    };
+    let got = dispatch(&parts, &|t, v| t == Template::Fly && v == "1.0.0").unwrap();
+    assert_eq!(
+        (got.kind, got.template, got.version),
+        (Template::Fly, "fly@1", "1.0.0")
+    );
+    assert_eq!(got.digest, pigeon_branding::fly_digest());
+    assert_eq!(got.statics, ["robots.txt"]);
+    // The `fly` pin is the one that counts: one on `branding` does not select fly.
+    assert!(dispatch(&parts, &|t, _| t == Template::Branding).is_err());
+    // Home publishing is unchanged: only landing@1 or branding@1.
+    let refused = home_release(files, "abc1234", None, &|_| true).unwrap_err();
+    assert!(
+        refused[0].contains("only landing@1 or branding@1 is published here"),
+        "{refused:?}"
+    );
+}
+
 /// pigeon-sites dispatches on `site.toml`'s `template` prefix: `landing@…` to the landing
 /// renderer, everything else to the blog exactly as before, with each template's own pin and
 /// renderer digest.

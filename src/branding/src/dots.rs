@@ -16,8 +16,12 @@
 //! cycle and one clock (the document's), so they never overlap. The stylesheet anchors the SVG
 //! to the bottom of the hero and centres it, the same as the background's dots, so every lit
 //! dot sits on a grid dot, and hides it when motion is reduced.
+//!
+//! `fly@1` ([`Family::Fly`]) draws the same doubtful walks from the same seed, and no calm
+//! ones: they run back to back, each starting [`FLY_GAP_MS`] after the one before it leaves,
+//! the first [`FLY_FIRST_MS`] after load; its stylesheet fills them with the accent.
 
-use super::Rng;
+use super::{Family, Rng};
 
 /// The grid's pitch, in pixels.
 pub const STEP: i32 = 16;
@@ -38,6 +42,10 @@ const BOTTOM: i32 = 16;
 /// The pause before the first walk, and between one walk's head leaving and the next starting.
 const GAP_MS: f64 = 1600.0;
 const FIRST_MS: f64 = 900.0;
+
+/// `fly`: the pause before the first walk, and between one walk's head leaving and the next.
+const FLY_GAP_MS: f64 = 1000.0;
+const FLY_FIRST_MS: f64 = 1000.0;
 
 /// One unit of a walk: a step to a neighbouring grid point, or a tick standing still.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,17 +290,27 @@ fn track(keys: &[(f64, f64)], total: f64, f: impl Fn(f64) -> String) -> (String,
     (times.join(";"), values.join(";"))
 }
 
-/// The hero's SVG for the page seeded by `rng`.
-pub fn svg(rng: &mut Rng) -> String {
-    // Calm and doubt take turns, three each; most doubtful walks give up.
+/// The hero's SVG for the page seeded by `rng`, moving as `family` does.
+pub fn svg(rng: &mut Rng, family: Family) -> String {
+    let fly = family == Family::Fly;
+    let (first, gap) = if fly {
+        (FLY_FIRST_MS, FLY_GAP_MS)
+    } else {
+        (FIRST_MS, GAP_MS)
+    };
+    // Calm and doubt take turns, three each; most doubtful walks give up. `fly` draws the calm
+    // walks from the seed too, so its doubtful walks are the same, and then leaves them out.
     let mut walks: Vec<(Walk, &'static Style)> = Vec::new();
     for _ in 0..3 {
-        walks.push((calm(rng), &CALM));
+        let c = calm(rng);
+        if !fly {
+            walks.push((c, &CALM));
+        }
         let gives_up = rng.chance(0.7);
         walks.push((doubt(rng, gives_up), &DOUBT));
     }
     let mut placed = Vec::new();
-    let mut t = FIRST_MS;
+    let mut t = first;
     let mut total: f64 = 0.0;
     for (walk, style) in walks {
         let p = (length(&walk, walk.moves.len()) * STEP) as f64;
@@ -315,9 +333,11 @@ pub fn svg(rng: &mut Rng) -> String {
             start: t,
             end,
         });
-        t = end + GAP_MS;
+        t = end + gap;
     }
-    let total = total.max(t).ceil();
+    // `fly` restarts once the last tail has drained, then waits only its first pause; the
+    // branding page also keeps the pause after its last walk.
+    let total = if fly { total } else { total.max(t) }.ceil();
     for p in &mut placed {
         let last = p.keys.last().map_or(0.0, |k| k.1);
         p.keys.push((total, last));
@@ -327,6 +347,9 @@ pub fn svg(rng: &mut Rng) -> String {
         "<svg class=\"pin\" aria-hidden=\"true\" focusable=\"false\" width=\"{WIDTH}\" height=\"{HEIGHT}\" viewBox=\"0 0 {WIDTH} {HEIGHT}\"><defs>"
     );
     for (id, class) in [("bd-pa", "calm"), ("bd-pd", "doubt"), ("bd-ps", "side")] {
+        if fly && class == "calm" {
+            continue;
+        }
         out.push_str(&format!(
             "<pattern id=\"{id}\" width=\"{STEP}\" height=\"{STEP}\" patternUnits=\"userSpaceOnUse\" x=\"-{h}\" y=\"0\"><circle class=\"{class}\" cx=\"{h}\" cy=\"{h}\" r=\"2\"/></pattern>",
             h = STEP / 2

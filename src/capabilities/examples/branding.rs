@@ -1,7 +1,10 @@
 //! Renders a branding consumer repository (such as the pigeon repository's own `site/`) to a
 //! directory, as a deploy would, for a local preview:
-//! `cargo run -p pigeon-capabilities --example branding --target x86_64-unknown-linux-gnu -- <repo> <out> [commit]`.
-//! Static files are copied as they are. See `docs/plans/branding.md`.
+//! `cargo run -p pigeon-capabilities --example branding --target x86_64-unknown-linux-gnu -- <repo> <out> [commit] [--as <template>]`.
+//! Static files are copied as they are. `--as fly@1` renders the same repository as if its
+//! `site.toml` named that template (its `template` line replaced), to preview `fly@1` from a
+//! `branding@1` repository such as `site/`. See `docs/plans/branding.md` and
+//! `docs/plans/fly-template.md`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,17 +25,41 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut template = None;
+    if let Some(i) = args.iter().position(|a| a == "--as") {
+        if i + 1 >= args.len() {
+            eprintln!("usage: branding <repo> <out> [commit] [--as <template>]");
+            return ExitCode::FAILURE;
+        }
+        template = Some(args.remove(i + 1));
+        args.remove(i);
+    }
     let (Some(repo), Some(out)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: branding <repo> <out> [commit]");
+        eprintln!("usage: branding <repo> <out> [commit] [--as <template>]");
         return ExitCode::FAILURE;
     };
     let repo = PathBuf::from(repo);
     let out = PathBuf::from(out);
     let mut statics = BTreeSet::new();
     walk(&repo.join("static"), &repo.join("static"), &mut statics);
+    let mut site_toml = fs::read_to_string(repo.join(".pigeon/site.toml")).unwrap_or_default();
+    if let Some(t) = &template {
+        site_toml = site_toml
+            .lines()
+            .map(|l| {
+                if l.trim_start().starts_with("template") {
+                    format!("template = \"{t}\"")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+    }
     let input = Input {
-        site_toml: fs::read_to_string(repo.join(".pigeon/site.toml")).unwrap_or_default(),
+        site_toml,
         index: fs::read_to_string(repo.join("content/index.toml")).ok(),
         statics,
         commit: args.get(2).cloned().unwrap_or_else(|| "local".into()),

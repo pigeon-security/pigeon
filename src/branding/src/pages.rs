@@ -9,12 +9,14 @@ use super::content::{
     StepVisual, Steps, Story, TileVisual, Timeline,
 };
 use super::site::Settings;
-use super::{Rng, dots, esc, typing};
+use super::{Family, Rng, dots, esc, typing};
 
 /// What every page reads.
 pub struct Site<'a> {
     /// The settings.
     pub settings: &'a Settings,
+    /// The template family, which decides how the hero's dots move.
+    pub family: Family,
     /// The stylesheet's URL, with its `?v=`.
     pub css_href: String,
 }
@@ -129,7 +131,7 @@ fn contact(c: &Contact) -> String {
     )
 }
 
-fn hero(h: &Hero, rng: &mut Rng) -> (String, String) {
+fn hero(h: &Hero, family: Family, rng: &mut Rng) -> (String, String) {
     let order = typing::order(&h.words, h.last_word.as_deref(), rng);
     let slot = typing::slot(&order);
     let mut head = String::new();
@@ -144,7 +146,7 @@ fn hero(h: &Hero, rng: &mut Rng) -> (String, String) {
     head.push_str(&slot.html);
     let mut out = format!(
         "<div class=\"mast\"><div class=\"field\">{}</div><div class=\"pitch\">\n<div class=\"brandrow\"><span class=\"pmark\"><img src=\"/mark/head.webp\" alt=\"\" width=\"64\" height=\"64\"></span><span class=\"wm\">{}</span></div>\n<h1 class=\"head\">{head}</h1>\n",
-        dots::svg(rng),
+        dots::svg(rng, family),
         esc(&h.wordmark),
     );
     if !h.intro.is_empty() {
@@ -889,7 +891,7 @@ fn end(s: Option<&Story>, c: Option<&Closing>) -> String {
 /// The page, with its typed word and dots drawn from `seed`.
 pub fn index(site: &Site<'_>, index: &Index, seed: u64) -> String {
     let mut rng = Rng::new(seed);
-    let (mut content, style) = hero(&index.hero, &mut rng);
+    let (mut content, style) = hero(&index.hero, site.family, &mut rng);
     if let Some(f) = &index.familiar {
         content.push_str(&familiar(f.get_ref()));
     }

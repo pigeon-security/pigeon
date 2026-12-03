@@ -4,7 +4,7 @@
 
 use serde::Deserialize;
 
-use super::{Problem, TEMPLATE, safe_link, toml_problem};
+use super::{FLY_TEMPLATE, Family, Problem, TEMPLATE, safe_link, toml_problem};
 
 pub(crate) const FILE: &str = ".pigeon/site.toml";
 
@@ -61,9 +61,9 @@ pub struct Link {
     pub url: String,
 }
 
-/// Parses `site.toml`: the settings and the major version its `template` names, or `None`
-/// with the problems recorded.
-pub fn parse(text: &str, problems: &mut Vec<Problem>) -> Option<(Settings, u64)> {
+/// Parses `site.toml`: the settings, and the family and major version its `template` names
+/// (`branding@1`, `fly@1`), or `None` with the problems recorded.
+pub fn parse(text: &str, problems: &mut Vec<Problem>) -> Option<(Settings, Family, u64)> {
     let file: File = match toml::from_str(text) {
         Ok(f) => f,
         Err(e) => {
@@ -78,13 +78,13 @@ pub fn parse(text: &str, problems: &mut Vec<Problem>) -> Option<(Settings, u64)>
             message,
         })
     };
-    let major = match file.template.split_once('@') {
-        Some(("branding", v)) => v.parse::<u64>().ok(),
-        _ => None,
-    };
-    let Some(major) = major else {
+    let named = file
+        .template
+        .split_once('@')
+        .and_then(|(prefix, v)| Some((Family::of(prefix)?, v.parse::<u64>().ok()?)));
+    let Some((family, major)) = named else {
         problem(format!(
-            "`template = \"{}\"` is not a branding template; name {TEMPLATE}",
+            "`template = \"{}\"` is not a branding template; name {TEMPLATE} or {FLY_TEMPLATE}",
             file.template
         ));
         return None;
@@ -116,6 +116,7 @@ pub fn parse(text: &str, problems: &mut Vec<Problem>) -> Option<(Settings, u64)>
                 description: file.site.description,
                 footer: file.footer,
             },
+            family,
             major,
         )
     })

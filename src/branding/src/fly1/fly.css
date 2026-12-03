@@ -1,0 +1,4 @@
+
+/* fly@1 (docs/plans/fly-template.md): branding@1's stylesheet above, then this. The hero draws
+   only the wandering walks; their dots, side strands and heads take the accent. */
+.pin .doubt, .pin .side { fill: var(--accent); }

@@ -1,6 +1,8 @@
 # The `branding@1` template: the pigeon.dev page
 
 Status: **built** (2026-11-30) on `claude/branding-template`; not yet live (deploy steps below).
+**Deprecated** (2026-12-03) in favour of `fly@1` (docs/plans/fly-template.md): it keeps rendering
+unchanged for the records that name it (pigeon.dev), and new sites should name `fly@1`.
 
 ## Why
 
@@ -58,6 +60,14 @@ so 1.0.0 content renders unchanged:
 The blocks render in a fixed order: hero, familiar, outcomes, before, steps, features, then the
 story beside the closing. The pigeon.dev story, photo and footer are the person's own and are
 kept in the private source (site-private-source.md); `site/` holds placeholders.
+
+## Deprecated in favour of `fly@1`
+
+`fly@1` (docs/plans/fly-template.md), carried by the same crate, is this template with one
+difference: the hero draws only the doubtful (wandering) walks, in the accent, back to back about
+a second apart, and no calm walks. `branding@1` is deprecated in its favour, with no change in
+behaviour: still 1.1.0, the same template digest, and its pages pinned byte for byte in the smoke
+suite (`branding_template_output_unchanged_by_fly`).
 
 ## No script
 
