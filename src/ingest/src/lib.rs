@@ -17,6 +17,7 @@ pub mod batch;
 pub mod browse;
 pub mod browse_call;
 pub mod browse_run;
+pub mod catalog_cleanup;
 pub mod container_job;
 pub mod datastore;
 pub mod datastore_stats;

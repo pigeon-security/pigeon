@@ -8162,11 +8162,220 @@ fn legacy_catalog_tables_clear_in_batches_then_drop() {
     assert!(legacy_clear("browse_entries", &["id; DROP TABLE index_blobs".into()]).is_none());
 }
 
+struct CatalogCleanupD1 {
+    db: rusqlite::Connection,
+    fail_once: std::cell::Cell<Option<&'static str>>,
+}
+
+impl CatalogCleanupD1 {
+    fn fixture() -> Self {
+        use pigeon_ingest::datastore::LEGACY_CLEAR_BATCH;
+
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE archive_deletions (state TEXT);
+             CREATE TABLE index_blobs (id INTEGER PRIMARY KEY);
+             INSERT INTO index_blobs VALUES (7);
+             CREATE TABLE browse_parts (id INTEGER PRIMARY KEY);
+             INSERT INTO browse_parts VALUES (11);
+             CREATE TABLE browse_entries (id INTEGER);
+             CREATE TABLE archive_delete_members (run TEXT, id INTEGER,
+               PRIMARY KEY (run, id)) WITHOUT ROWID;",
+        )
+        .unwrap();
+        for sql in [
+            "INSERT INTO browse_entries SELECT n FROM rows",
+            "INSERT INTO archive_delete_members SELECT 'example-run', n FROM rows",
+        ] {
+            db.execute(
+                &format!(
+                    "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<?1) {sql}"
+                ),
+                [LEGACY_CLEAR_BATCH + 3],
+            )
+            .unwrap();
+        }
+        Self {
+            db,
+            fail_once: std::cell::Cell::new(None),
+        }
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        sql_count(&self.db, sql)
+    }
+
+    fn trigger_released(&self) {
+        assert_eq!(
+            self.count("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"),
+            0
+        );
+    }
+
+    fn protected_rows_retained(&self) {
+        assert_eq!(self.count("SELECT COUNT(*) FROM index_blobs WHERE id=7"), 1);
+        assert_eq!(
+            self.count("SELECT COUNT(*) FROM browse_parts WHERE id=11"),
+            1
+        );
+    }
+}
+
+impl pigeon_ingest::datastore::PacedD1 for CatalogCleanupD1 {
+    async fn query(
+        &self,
+        statement: &pigeon_ingest::index::Statement,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        if self
+            .fail_once
+            .get()
+            .is_some_and(|prefix| statement.sql.starts_with(prefix))
+        {
+            self.fail_once.set(None);
+            return Err("interrupted".into());
+        }
+        if statement.sql.starts_with("SELECT") {
+            Ok(sql_rows(&self.db, statement))
+        } else {
+            sql_run(&self.db, statement);
+            Ok(Vec::new())
+        }
+    }
+
+    async fn pause(&self, _: u64) {}
+}
+
+#[test]
+fn catalog_cleanup_ticks_resume_and_clear_only_approved_tables() {
+    use crate::core::token_block_on as run;
+    use pigeon_ingest::datastore::{
+        CatalogCleanupProgress, CatalogCleanupTick, catalog_cleanup_tick,
+    };
+
+    let d1 = CatalogCleanupD1::fixture();
+    let tables = ["browse_entries".into(), "archive_delete_members".into()];
+    let tick = |tables: &[String], progress: &mut CatalogCleanupProgress| {
+        run(catalog_cleanup_tick(&d1, tables, 1, || true, progress))
+    };
+    let mut progress = CatalogCleanupProgress::default();
+    assert_eq!(tick(&tables, &mut progress), Ok(CatalogCleanupTick::More));
+    assert_eq!(progress.batches_done, 1);
+    assert_eq!(d1.count("SELECT COUNT(*) FROM browse_entries"), 3);
+    d1.trigger_released();
+
+    d1.fail_once
+        .set(Some("DROP TABLE IF EXISTS browse_entries"));
+    let mut progress = CatalogCleanupProgress::default();
+    assert!(
+        tick(&tables, &mut progress)
+            .unwrap_err()
+            .contains("interrupted")
+    );
+    assert_eq!(progress.batches_done, 1);
+    assert_eq!(d1.count("SELECT COUNT(*) FROM browse_entries"), 0);
+    d1.trigger_released();
+
+    // Replay the original list as if the cursor write were lost.
+    let mut progress = CatalogCleanupProgress::default();
+    assert_eq!(tick(&tables, &mut progress), Ok(CatalogCleanupTick::More));
+    assert_eq!(progress.tables_dropped, 1);
+    assert_eq!(d1.count("SELECT COUNT(*) FROM archive_delete_members"), 3);
+    d1.trigger_released();
+    d1.protected_rows_retained();
+
+    // The final table drop can succeed even if releasing the trigger fails.
+    d1.fail_once.set(Some("DROP TRIGGER"));
+    let mut progress = CatalogCleanupProgress::default();
+    assert!(
+        tick(&tables, &mut progress)
+            .unwrap_err()
+            .contains("Could not release")
+    );
+    assert_eq!(progress.tables_dropped, 2);
+    assert_eq!(
+        d1.count(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND
+             name IN ('browse_entries', 'archive_delete_members')"
+        ),
+        0
+    );
+    assert_eq!(
+        d1.count("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"),
+        1
+    );
+    let mut release = CatalogCleanupProgress::default();
+    assert_eq!(tick(&[], &mut release), Ok(CatalogCleanupTick::Drained));
+    assert_eq!(release.batches_done, 0);
+    d1.trigger_released();
+    d1.protected_rows_retained();
+
+    let mut replay = CatalogCleanupProgress::default();
+    assert_eq!(tick(&tables, &mut replay), Ok(CatalogCleanupTick::Drained));
+    assert_eq!(replay.batches_done, 0);
+    d1.trigger_released();
+}
+
+#[test]
+fn catalog_cleanup_tick_waits_for_deletion_and_validates_entire_list() {
+    use crate::core::token_block_on as run;
+    use pigeon_ingest::datastore::{
+        CatalogCleanupProgress, CatalogCleanupTick, LEGACY_CLEAR_BATCH, catalog_cleanup_tick,
+    };
+
+    let d1 = CatalogCleanupD1::fixture();
+    let tick = |tables: &[String], progress: &mut CatalogCleanupProgress| {
+        run(catalog_cleanup_tick(&d1, tables, 1, || true, progress))
+    };
+    let mut progress = CatalogCleanupProgress::default();
+    let approved = ["browse_entries".into()];
+    // The previous tick was interrupted after installing the trigger and before its second
+    // deletion probe. The next tick can release that trigger while leaving the deletion alone.
+    d1.db
+        .execute_batch(
+            "INSERT INTO archive_deletions VALUES ('deleting');
+             CREATE TRIGGER archive_deletions_maintenance BEFORE INSERT ON archive_deletions
+             WHEN NEW.state = 'deleting' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        tick(&approved, &mut progress),
+        Ok(CatalogCleanupTick::PausedForDeletion)
+    );
+    assert_eq!(progress.batches_done, 0);
+    d1.trigger_released();
+    d1.db
+        .execute("UPDATE archive_deletions SET state='done'", [])
+        .unwrap();
+
+    let unapproved = [approved[0].clone(), "index_blobs".into()];
+    assert!(tick(&unapproved, &mut progress).is_err());
+    assert_eq!(progress.batches_done, 0);
+    assert_eq!(
+        d1.count("SELECT COUNT(*) FROM browse_entries"),
+        (LEGACY_CLEAR_BATCH + 3) as i64
+    );
+    assert_eq!(tick(&approved, &mut progress), Ok(CatalogCleanupTick::More));
+    assert_eq!(progress.batches_done, 1);
+    assert_eq!(d1.count("SELECT COUNT(*) FROM browse_entries"), 3);
+    assert_eq!(
+        d1.count("SELECT COUNT(*) FROM archive_deletions WHERE state='done'"),
+        1
+    );
+    d1.trigger_released();
+    d1.protected_rows_retained();
+}
+
 /// The cleanup waits and retries only when D1 says the database is busy, never on a statement
 /// error.
 #[test]
 fn legacy_catalog_cleanup_retries_only_a_busy_d1() {
     use pigeon_ingest::datastore::d1_busy;
+    assert!(d1_busy(
+        "D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window."
+    ));
+    assert!(d1_busy(
+        "D1_ERROR: D1 DB storage operation exceeded timeout which caused object to be reset."
+    ));
     assert!(d1_busy(
         r#"/accounts/a/d1/database/d/query: 429: [{"code":7429,"message":"D1 DB is overloaded. Too many resources consumed within a 10 second window."}]"#
     ));
@@ -9127,4 +9336,45 @@ fn data_database_pages_distinguish_reclaimed_and_allocated_space() {
     assert!(PageStats::validated(4_096, 1, 4_096, 2).is_none());
     assert!(PageStats::validated(6_000, 2, 3_000, 0).is_none());
     assert!(PageStats::validated(u64::MAX, u64::MAX, 65_536, 0).is_none());
+}
+
+#[test]
+fn background_catalog_cleanup_admission_replays_only_the_bound_approval() {
+    use pigeon_ingest::{
+        catalog_cleanup::{Admission, State, admit_start},
+        datastore::LEGACY_CATALOG_TABLES,
+    };
+
+    let approved = [
+        LEGACY_CATALOG_TABLES[0].to_owned(),
+        LEGACY_CATALOG_TABLES[1].to_owned(),
+    ];
+    assert_eq!(
+        admit_start::<State>(&approved, None, State::Idle),
+        Admission::Start
+    );
+    assert_eq!(
+        admit_start(&approved, Some((&approved, State::Running)), State::Running),
+        Admission::Replay(State::Running)
+    );
+    assert_eq!(
+        admit_start(&approved, Some((&approved, State::Done)), State::Running),
+        Admission::Replay(State::Done)
+    );
+    assert_eq!(
+        admit_start(&approved[..1], Some((&approved, State::Done)), State::Idle),
+        Admission::ApprovalMismatch
+    );
+    for active in [State::Running, State::PausedForDeletion] {
+        assert_eq!(
+            admit_start::<State>(&approved, None, active),
+            Admission::AlreadyRunning
+        );
+    }
+    for terminal in [State::Done, State::Failed] {
+        assert_eq!(
+            admit_start::<State>(&approved, None, terminal),
+            Admission::Start
+        );
+    }
 }

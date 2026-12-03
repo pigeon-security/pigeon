@@ -1,10 +1,10 @@
 //! The `data` capability: an instance's unified data store, lite tier (docs/plans/email.md,
 //! "Tiers"; docs/plans/data-worker.md). The record enables it with
 //! `data = {tier = "lite"}`; an instance plan makes its bucket, D1 and data Worker
-//! (`instances::data_plan`). Core reaches the data Worker only through signed contract ops at
-//! `/data/call`, with the instance's `DATA_KEY`, after the checks of data-worker.md decision 3.
-//! The home instance uses the same path, so there is one code path.
+//! (`instances::data_plan`). Core reaches the Data Worker through signed contract ops with the
+//! instance's `DATA_KEY`, after the checks of data-worker.md decision 3.
 
+use pigeon_ingest::catalog_cleanup::{self, Command, Status};
 use pigeon_ingest::datastore::{self, CallRequest, DataCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -492,6 +492,81 @@ pub(crate) async fn database_stats(
     table: Option<String>,
 ) -> Result<Value> {
     call(env, record, DataCall::DatabaseStats { table }).await
+}
+
+/// A default 404 from the Data Worker means this build predates the cleanup route.
+pub(crate) async fn catalog_cleanup_status(
+    env: &Env,
+    record: &Instance,
+    operation_id: Option<&str>,
+) -> Result<Option<Status>> {
+    catalog_cleanup_call(
+        env,
+        record,
+        Command::Status {
+            instance: record.id.clone(),
+            operation_id: operation_id.map(str::to_string),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn start_catalog_cleanup(
+    env: &Env,
+    record: &Instance,
+    operation_id: &str,
+    tables: &[String],
+) -> Result<Status> {
+    let status = catalog_cleanup_call(
+        env,
+        record,
+        Command::Start {
+            instance: record.id.clone(),
+            operation_id: operation_id.to_string(),
+            tables: tables.to_vec(),
+        },
+    )
+    .await?;
+    status
+        .filter(|status| status.operation_id.as_deref() == Some(operation_id))
+        .ok_or_else(|| bad("The Data Worker did not confirm this approved catalog cleanup."))
+}
+
+async fn catalog_cleanup_call(
+    env: &Env,
+    record: &Instance,
+    command: Command,
+) -> Result<Option<Status>> {
+    let (url, key) = reach(env, record).await?;
+    let starting = matches!(command, Command::Start { .. });
+    let body = serde_json::to_value(command)?;
+    let send = || {
+        let now = worker::js_sys::Date::now() as i64;
+        crate::ingest::net::data_post_response(&url, catalog_cleanup::PATH, &key, now, &body)
+    };
+    let answer = send().await;
+    // The Worker may have accepted the job before core lost the response.
+    let (code, text) = match answer {
+        Err(_) | Ok((500..=599, _)) if starting => send().await,
+        outcome => outcome,
+    }?;
+    match code {
+        200 => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|_| bad("The Data Worker did not return catalog cleanup status.")),
+        404 if serde_json::from_str::<Value>(&text).ok()
+            == Some(serde_json::json!({"error": "not found"})) =>
+        {
+            Ok(None)
+        }
+        409 => Err(bad(crate::ingest::net::refusal_reason(&text)
+            .unwrap_or_else(|| {
+                "The Data Worker refused to start catalog cleanup.".into()
+            }))),
+        _ => Err(bad(format!(
+            "Could not confirm catalog cleanup with the Data Worker ({code})."
+        ))),
+    }
 }
 
 /// The data store's own settings in its options: where it runs.

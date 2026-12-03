@@ -1282,6 +1282,12 @@ impl Instances {
         })?;
         data_apply::observe_reach(cx.env, token, &account.id, instance, &mut seen).await;
         if catalog_cleanup {
+            if seen.bound_catalog.is_some() {
+                let cleanup =
+                    crate::data_store::catalog_cleanup_status(cx.env, instance, None).await?;
+                seen.catalog_cleanup_supported = cleanup.is_some();
+                seen.catalog_cleanup_active = cleanup.is_some_and(|status| status.active());
+            }
             data_apply::observe_archive_maintenance(token, &account.id, &mut seen).await?;
             let store = data_plan::catalog_cleanup(instance, &seen, kept);
             if store.iter().any(plan::Step::changes) {
@@ -1449,6 +1455,7 @@ impl Instances {
                     secrets_store: &cx.account.secrets_store,
                     built,
                     shared_token: None,
+                    operation_id: None,
                 };
                 data_apply::run(&apply, instance, steps, l).await
             }
@@ -1595,6 +1602,16 @@ impl Instances {
             }
         };
         let mut lines = plan::describe(&steps);
+        let cleanup_running = !catalog_cleanup
+            && instance.account != record::AccountRef::Home
+            && crate::data_store::enabled(&instance)
+            && !crate::data_store::inline(&instance)
+            && crate::data_store::catalog_cleanup_status(cx.env, &instance, None)
+                .await
+                .is_ok_and(|status| status.is_some_and(|status| status.active()));
+        if cleanup_running {
+            lines.push(json!(data_plan::CATALOG_CLEANUP_RUNNING));
+        }
         // Each step's kind, so the approval shows what changes (docs/plans/plan-changes-only.md).
         let (kinds, unchanged) = plan::shown(&steps);
         // The record's redirects as the plan serves them, and that removing one detaches nothing.
@@ -1608,7 +1625,9 @@ impl Instances {
             }
             out
         };
-        if steps.iter().any(plan::Step::stops) {
+        if steps.iter().any(plan::Step::stops)
+            || cleanup_running && steps.iter().any(data_plan::excludes_catalog_cleanup)
+        {
             return Ok(with_redirects(
                 json!({ "instance": id, "plan": lines, "applies": false,
                 "note": "Something is in the way; nothing was asked or changed." }),
@@ -1656,7 +1675,7 @@ impl Instances {
                 "summary": { "instance": id, "account_id": account_id,
                              "version": instance.version, "plan": lines,
                              "steps": kinds, "unchanged": unchanged },
-                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup, "fingerprint_version": 2 },
+                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup, "data_catalog_cleanup_background": catalog_cleanup, "fingerprint_version": 2 },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
             }),
@@ -1704,12 +1723,25 @@ impl Instances {
                 .ok_or_else(|| bad("Catalog replay and cleanup need an instance owner."))?;
             crate::data_browse::require_backfill_owner(cx.env, person, &id).await?;
         }
+        // A consumed approval can confirm a job the Worker already accepted, even after
+        // its tables have vanished or a later cleanup has started.
+        let used_cleanup = catalog_cleanup
+            && got["state"] == "used"
+            && got["caller_id"].as_str() == Some(caller.user.id.as_str());
+        if used_cleanup
+            && let Some(instance) = one(cx.env, &id).await?
+            && let Some(status) =
+                crate::data_store::catalog_cleanup_status(cx.env, &instance, Some(approval_id))
+                    .await?
+            && status.operation_id.as_deref() == Some(approval_id)
+        {
+            return Ok(json!({"instance": id, "catalog_cleanup": status}));
+        }
         if let Some(home) = one(cx.env, &id)
             .await?
             .filter(|i| i.account == record::AccountRef::Home)
         {
             let h = &home;
-            let id = id.as_str();
             return self
                 .with_home(cx, |account| async move {
                     let (steps, _, owned) = self.home_planned(cx, h, &account).await?;
@@ -1732,7 +1764,7 @@ impl Instances {
                         )));
                     }
                     take(cx, approval_id, &digest, &caller.user.id).await?;
-                    let mut out = self.run(cx, id, h, &account, &steps, None).await?;
+                    let mut out = self.run(cx, h, &account, &steps, None, approval_id).await?;
                     if data.iter().any(plan::Step::changes) {
                         out["data"] = json!(self.data_run(cx, h, &data, built.as_ref()).await?);
                     }
@@ -1748,6 +1780,19 @@ impl Instances {
                 "the plan does not run: {why}. Nothing was changed."
             )));
         }
+        // A lost start may leave a valid consumed approval with no Worker operation. Allow
+        // only the original caller to re-send an identical, nonempty cleanup plan. Release-only
+        // and ordinary plans still take a fresh approved record exactly once.
+        let retry_cleanup = used_cleanup
+            && got["payload"]["data_catalog_cleanup_background"] == true
+            && got["expires_ms"]
+                .as_i64()
+                .is_some_and(|expires| expires > worker::js_sys::Date::now() as i64)
+            && got["digest"].as_str() == Some(digest.as_str())
+            && matches!(
+                steps.iter().filter(|step| step.changes()).collect::<Vec<_>>().as_slice(),
+                [plan::Step::DropLegacyCatalog { tables, .. }] if !tables.is_empty()
+            );
         let catalog_maintenance = steps.iter().any(|step| {
             matches!(
                 step,
@@ -1758,6 +1803,7 @@ impl Instances {
                     }
             )
         });
+        let excludes_cleanup = steps.iter().any(data_plan::excludes_catalog_cleanup);
         let Some(proof) = proof else {
             return tenancy::conversion::dedicated_write(
                 cx.env,
@@ -1765,11 +1811,18 @@ impl Instances {
                 &account.id,
                 Some(instance.version),
                 async {
+                    if excludes_cleanup {
+                        data_apply::require_catalog_cleanup_inactive(cx.env, &instance, &account)
+                            .await?;
+                    }
                     if catalog_maintenance {
                         crate::jobs::require_ingest_quiescent(cx.env, &instance, &account).await?;
                     }
-                    take(cx, approval_id, &digest, &caller.user.id).await?;
-                    self.run(cx, &id, &instance, &account, &steps, None).await
+                    if !retry_cleanup {
+                        take(cx, approval_id, &digest, &caller.user.id).await?;
+                    }
+                    self.run(cx, &instance, &account, &steps, None, approval_id)
+                        .await
                 },
             )
             .await;
@@ -1791,11 +1844,16 @@ impl Instances {
             .await?,
         )?;
         let outcome = async {
+            if excludes_cleanup {
+                data_apply::require_catalog_cleanup_inactive(cx.env, &instance, &account).await?;
+            }
             if catalog_maintenance {
                 crate::jobs::require_ingest_quiescent(cx.env, &instance, &account).await?;
             }
-            take(cx, approval_id, &digest, &caller.user.id).await?;
-            self.run(cx, &id, &instance, &account, &steps, Some(&token))
+            if !retry_cleanup {
+                take(cx, approval_id, &digest, &caller.user.id).await?;
+            }
+            self.run(cx, &instance, &account, &steps, Some(&token), approval_id)
                 .await
         }
         .await;
@@ -1817,13 +1875,14 @@ impl Instances {
     async fn run(
         &self,
         cx: &Context<'_>,
-        id: &str,
         instance: &Instance,
         account: &pigeon_core::Account,
         steps: &[plan::Step],
         shared_token: Option<&str>,
+        approval_id: &str,
     ) -> Result<Value> {
         use pigeon_core::{r2, workers};
+        let id = instance.id.as_str();
         let mut l = ledger(cx.env, id).await?;
         let mut done = Vec::new();
         // The data store's build, when a step uploads it (docs/plans/linked-data.md).
@@ -1910,6 +1969,7 @@ impl Instances {
                     secrets_store: &secrets_store,
                     built: built.as_ref(),
                     shared_token,
+                    operation_id: Some(approval_id),
                 };
                 let lines =
                     data_apply::run(&apply, instance, std::slice::from_ref(step), &mut l).await;
@@ -2526,7 +2586,7 @@ impl Capability for Instances {
                         "preview_only": {"type":"boolean","description":"Return the live plan and its fingerprint without creating an approval."},
                         "expected_fingerprint": {"type":"string","description":"Create an approval only if the live plan matches this previously previewed fingerprint."},
                         "data_browse_backfill": {"type":"boolean","description":"With the instance owner's approval, replay retained ingest manifests into the catalog in bounded slices."},
-                        "data_catalog_cleanup": {"type":"boolean","description":"After catalog cutover, separately review dropping the old derived tables from the main database."},
+                        "data_catalog_cleanup": {"type":"boolean","description":"After catalog cutover, separately review starting background cleanup of the old derived tables in the main database."},
                         "instance": { "type": "string" }
                     },
                     "required": ["instance"]

@@ -450,11 +450,14 @@ pub fn legacy_clear(table: &str, pk: &[String]) -> Option<LegacyClear> {
 /// Whether a D1 query error is D1 saying the database is busy (7429: overloaded, or a storage
 /// operation timed out and reset the object), not a problem with the statement.
 pub fn d1_busy(error: &str) -> bool {
-    error.contains("\"code\":7429") || error.contains(": 429:")
+    error.contains("\"code\":7429")
+        || error.contains(": 429:")
+        || error.contains("D1 DB is overloaded")
+        || error.contains("Too many resources consumed within a 10 second window")
+        || error.contains("storage operation exceeded timeout which caused object to be reset")
 }
 
-/// The most delete batches one catalog cleanup apply runs before it asks for another plan, so an
-/// apply stays well inside a request's time: 400 × [`LEGACY_CLEAR_BATCH`] rows.
+/// Delete batch budget for the inline migration of legacy browse history.
 pub const LEGACY_CLEAR_BATCHES: usize = 400;
 
 /// The pause after each cleanup delete, so a run of deletes stays under D1's per-database
@@ -479,6 +482,10 @@ pub trait PacedD1 {
     -> impl std::future::Future<Output = Result<Vec<Value>, String>>;
     /// Waits `ms` milliseconds.
     fn pause(&self, ms: u64) -> impl std::future::Future<Output = ()>;
+    /// Whether the caller's time budget permits this overload retry delay.
+    fn can_retry(&self, _delay_ms: u64) -> bool {
+        true
+    }
 }
 
 /// The trigger blocks new deletion claims, including from an older deployed Worker. It is
@@ -531,10 +538,20 @@ pub async fn with_archive_maintenance<D: PacedD1, T>(
     main: &D,
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
+    archive_maintenance(main, work)
+        .await?
+        .ok_or_else(|| "Finish the active archive deletion before Data D1 maintenance.".into())
+}
+
+/// Callers must serialize maintenance. A cleanup job can adopt the trigger on its
+/// next alarm after interruption because the same exclusion applies between ticks.
+async fn archive_maintenance<D: PacedD1, T>(
+    main: &D,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<Option<T>, String> {
     let active = archive_deletion_active_query();
-    let refuse = || "Finish the active archive deletion before Data D1 maintenance.".to_string();
     if d1_exists(&d1_paced(main, &active, 0).await?, "active")? {
-        return Err(refuse());
+        return Ok(None);
     }
     let install = Statement {
         sql: format!(
@@ -543,36 +560,21 @@ BEFORE INSERT ON archive_deletions WHEN NEW.state = 'deleting' BEGIN SELECT RAIS
         ),
         params: Vec::new(),
     };
-    let release = Statement {
-        sql: format!("DROP TRIGGER IF EXISTS {ARCHIVE_MAINTENANCE_TRIGGER}"),
-        params: Vec::new(),
-    };
-    d1_paced(main, &install, 0).await?;
     let outcome = async {
-        if !d1_exists(
-            &d1_paced(main, &archive_maintenance_query(), 0).await?,
-            "held",
-        )? {
+        // If D1 committed the installation before returning an error, still
+        // attempt release below before handing the database back to deletions.
+        d1_paced(main, &install, 0).await?;
+        if !archive_maintenance_held(main).await? {
             return Err("D1 did not install the archive maintenance trigger.".into());
         }
         // A deletion could have claimed its tombstone in the interval before CREATE TRIGGER.
         if d1_exists(&d1_paced(main, &active, 0).await?, "active")? {
-            return Err(refuse());
+            return Ok(None);
         }
-        work.await
+        work.await.map(Some)
     }
     .await;
-    let released = async {
-        d1_paced(main, &release, 0).await?;
-        if d1_exists(
-            &d1_paced(main, &archive_maintenance_query(), 0).await?,
-            "held",
-        )? {
-            return Err("D1 still reports the archive maintenance trigger.".to_string());
-        }
-        Ok(())
-    }
-    .await;
+    let released = release_archive_maintenance(main).await;
     match (outcome, released) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) => Err(error),
@@ -586,6 +588,108 @@ BEFORE INSERT ON archive_deletions WHEN NEW.state = 'deleting' BEGIN SELECT RAIS
             ))
         }
     }
+}
+
+async fn release_archive_maintenance(db: &impl PacedD1) -> Result<(), String> {
+    let release = Statement {
+        sql: format!("DROP TRIGGER IF EXISTS {ARCHIVE_MAINTENANCE_TRIGGER}"),
+        params: Vec::new(),
+    };
+    d1_paced(db, &release, 0).await?;
+    if archive_maintenance_held(db).await? {
+        return Err("D1 still reports the archive maintenance trigger.".into());
+    }
+    Ok(())
+}
+
+async fn archive_maintenance_held(db: &impl PacedD1) -> Result<bool, String> {
+    d1_exists(
+        &d1_paced(db, &archive_maintenance_query(), 0).await?,
+        "held",
+    )
+}
+
+#[derive(Default)]
+pub struct CatalogCleanupProgress {
+    pub tables_dropped: usize,
+    pub batches_done: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CatalogCleanupTick {
+    Drained,
+    More,
+    PausedForDeletion,
+}
+
+/// Advance a previously approved table list while excluding archive deletions.
+/// Progress reports acknowledged work even if a later statement or release fails.
+/// A restarted caller can safely repeat work whose checkpoint was lost.
+pub async fn catalog_cleanup_tick<D: PacedD1>(
+    db: &D,
+    tables: &[String],
+    max_batches: usize,
+    keep_working: impl Fn() -> bool,
+    progress: &mut CatalogCleanupProgress,
+) -> Result<CatalogCleanupTick, String> {
+    if tables
+        .iter()
+        .any(|table| !LEGACY_CATALOG_TABLES.contains(&table.as_str()))
+    {
+        return Err("The approved catalog cleanup names an unexpected table.".into());
+    }
+    let outcome = archive_maintenance(db, async {
+        for table in tables {
+            if !keep_working() {
+                return Ok(CatalogCleanupTick::More);
+            }
+            let pk: Vec<String> = d1_paced(db, &primary_key_query(table), 0)
+                .await?
+                .iter()
+                .map(|row| {
+                    row["name"]
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or("D1 did not confirm a primary key column name.")
+                })
+                .collect::<Result<_, _>>()?;
+            let clear = legacy_clear(table, &pk)
+                .ok_or("The approved catalog cleanup names an unexpected table or key.")?;
+            if !d1_paced(db, &clear.exists, 0).await?.is_empty() {
+                loop {
+                    if !keep_working() {
+                        return Ok(CatalogCleanupTick::More);
+                    }
+                    if d1_paced(db, &clear.any, 0).await?.is_empty() {
+                        if !keep_working() {
+                            return Ok(CatalogCleanupTick::More);
+                        }
+                        d1_paced(db, &clear.drop, 0).await?;
+                        break;
+                    }
+                    if progress.batches_done >= max_batches || !keep_working() {
+                        return Ok(CatalogCleanupTick::More);
+                    }
+                    d1_paced(db, &clear.delete, LEGACY_CLEAR_PAUSE_MS).await?;
+                    progress.batches_done += 1;
+                }
+            }
+            progress.tables_dropped += 1;
+        }
+        Ok(CatalogCleanupTick::Drained)
+    })
+    .await?;
+    if let Some(outcome) = outcome {
+        return Ok(outcome);
+    }
+    // An interruption after installing the trigger may have preserved it even
+    // when a deletion won the race. Release it before pausing for that deletion.
+    if archive_maintenance_held(db).await? {
+        release_archive_maintenance(db).await.map_err(|error| {
+            format!("Could not release the archive maintenance trigger: {error}")
+        })?;
+    }
+    Ok(CatalogCleanupTick::PausedForDeletion)
 }
 
 /// One cleanup statement, paced: it waits and tries again while D1 says the database is
@@ -608,7 +712,11 @@ pub async fn d1_paced<D: PacedD1>(
             }
             Err(error) if tries < LEGACY_CLEAR_RETRIES && d1_busy(&error) => {
                 tries += 1;
-                db.pause((1_000u64 << tries).min(30_000)).await;
+                let delay_ms = (1_000u64 << tries).min(30_000);
+                if !db.can_retry(delay_ms) {
+                    return Err(error);
+                }
+                db.pause(delay_ms).await;
             }
             Err(error) => return Err(error),
         }

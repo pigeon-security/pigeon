@@ -1100,6 +1100,8 @@ pub struct Apply<'a> {
     /// The active shared account apply's token, when the instance is a shared account tenant:
     /// what it mints is recorded as its own in the account inventory.
     pub shared_token: Option<&'a str>,
+    /// The Directory approval, used to deduplicate a cleanup start.
+    pub operation_id: Option<&'a str>,
 }
 
 /// Applies each changing step of `steps` in order, recording each in `ledger` as it is done.
@@ -1219,6 +1221,7 @@ pub async fn run(
                 catalog_id,
                 tables,
             } => {
+                let settings = data_worker_settings(t, acc, &name).await?;
                 if !standalone
                     || database_name != &name
                     || tables
@@ -1228,35 +1231,33 @@ pub async fn run(
                     || !ledger.databases.contains(&catalog)
                     || find_database(t, acc, &name).await?.as_ref() != Some(db)
                     || find_database(t, acc, &catalog).await?.as_ref() != Some(catalog_id)
-                    || data_worker_settings(t, acc, &name)
-                        .await?
-                        .as_ref()
-                        .and_then(catalog_binding)
-                        != Some(catalog_id.as_str())
+                    || settings.as_ref().and_then(|s| d1_binding(s, "DB")) != Some(db.as_str())
+                    || settings.as_ref().and_then(catalog_binding) != Some(catalog_id.as_str())
                 {
                     return Err(bad(
                         "the approved catalog cleanup is outside the current cutover",
                     ));
                 }
                 verify_catalog_runtime(a.env, instance).await?;
-                let main = AccountD1 {
-                    token: t,
-                    account_id: acc,
-                    db,
-                    deadline_ms: None,
-                };
-                let bounded = AccountD1 {
-                    deadline_ms: Some(worker::js_sys::Date::now() + MAINTENANCE_BUDGET_MS),
-                    ..main
-                };
-                datastore::with_archive_maintenance(&main, clear_legacy_catalog(&bounded, tables))
-                    .await
-                    .map_err(bad)?;
                 if tables.is_empty() {
+                    let main = AccountD1 {
+                        token: t,
+                        account_id: acc,
+                        db,
+                        deadline_ms: None,
+                    };
+                    datastore::with_archive_maintenance(&main, async { Ok(()) })
+                        .await
+                        .map_err(bad)?;
                     "released the archive maintenance trigger".into()
                 } else {
+                    let operation_id = a
+                        .operation_id
+                        .ok_or_else(|| bad("Catalog cleanup requires an owner approval."))?;
+                    crate::data_store::start_catalog_cleanup(a.env, instance, operation_id, tables)
+                        .await?;
                     format!(
-                        "dropped {} derived tables, rebuildable from retained manifests",
+                        "Data Worker accepted cleanup of {} derived tables; follow data_database_stats",
                         tables.len()
                     )
                 }
@@ -1740,60 +1741,6 @@ async fn migrate(
     Ok(())
 }
 
-async fn clear_legacy_catalog(
-    db: &AccountD1<'_>,
-    tables: &[String],
-) -> std::result::Result<(), String> {
-    // A multi-GB table cannot be dropped in one D1 statement: empty it in bounded
-    // batches first, then drop it. Every statement is safe to repeat, so a cleanup that
-    // stops (a D1 timeout, the batch budget) resumes from where it was on a new plan.
-    let mut batches = 0usize;
-    for table in tables {
-        let failed = |error: String| {
-            format!(
-                "clearing derived table {table}: {error}; nothing outside it changed, \
-                 plan the cleanup again to continue"
-            )
-        };
-        let pk: Vec<String> = datastore::d1_paced(db, &datastore::primary_key_query(table), 0)
-            .await
-            .map_err(failed)?
-            .iter()
-            .filter_map(|row| row["name"].as_str().map(str::to_string))
-            .collect();
-        let clear = datastore::legacy_clear(table, &pk).ok_or_else(|| {
-            "the approved catalog cleanup names an unexpected table or key".to_string()
-        })?;
-        if datastore::d1_paced(db, &clear.exists, 0)
-            .await
-            .map_err(failed)?
-            .is_empty()
-        {
-            continue;
-        }
-        while !datastore::d1_paced(db, &clear.any, 0)
-            .await
-            .map_err(failed)?
-            .is_empty()
-        {
-            if batches >= datastore::LEGACY_CLEAR_BATCHES {
-                return Err(format!(
-                    "cleared {batches} batches of derived rows; plan the cleanup again \
-                     to continue with {table}"
-                ));
-            }
-            datastore::d1_paced(db, &clear.delete, datastore::LEGACY_CLEAR_PAUSE_MS)
-                .await
-                .map_err(failed)?;
-            batches += 1;
-        }
-        datastore::d1_paced(db, &clear.drop, 0)
-            .await
-            .map_err(failed)?;
-    }
-    Ok(())
-}
-
 /// Check deletion state before offering or consuming an owner cleanup approval.
 pub(super) async fn observe_archive_maintenance(
     token: &str,
@@ -1950,13 +1897,40 @@ async fn data_worker_settings(t: &str, acc: &str, name: &str) -> Result<Option<V
 }
 
 fn catalog_binding(settings: &Value) -> Option<&str> {
+    d1_binding(settings, "CATALOG")
+}
+
+fn d1_binding<'a>(settings: &'a Value, name: &str) -> Option<&'a str> {
     let binding = settings["bindings"]
         .as_array()?
         .iter()
-        .find(|b| b["name"] == "CATALOG" && b["type"] == "d1")?;
+        .find(|b| b["name"] == name && b["type"] == "d1")?;
     binding["database_id"]
         .as_str()
         .or_else(|| binding["id"].as_str())
+}
+
+/// Run under the account's write reservation, which also serializes cleanup starts. While
+/// a cleanup is live it owns archive maintenance, including recovery of an interrupted tick.
+pub(super) async fn require_catalog_cleanup_inactive(
+    env: &Env,
+    instance: &Instance,
+    account: &Account,
+) -> Result<()> {
+    let token = account
+        .bearer
+        .as_deref()
+        .ok_or_else(|| bad("The account is not linked."))?;
+    let name = crate::data_store::store_name(instance);
+    let settings = data_worker_settings(token, &account.id, &name).await?;
+    if settings.as_ref().and_then(catalog_binding).is_some()
+        && crate::data_store::catalog_cleanup_status(env, instance, None)
+            .await?
+            .is_some_and(|status| status.active())
+    {
+        return Err(bad(super::data_plan::CATALOG_CLEANUP_RUNNING));
+    }
+    Ok(())
 }
 
 pub(crate) async fn verify_catalog_runtime(env: &Env, instance: &Instance) -> Result<()> {
@@ -2280,6 +2254,9 @@ async fn upload(
         let origin = format!("https://{}", a.env.var("PLATFORM_HOST")?);
         let migration = data_ingest_runtime::prepare(t, acc, name, runtime).await?;
         data_ingest_runtime::bind(&mut metadata, name, &origin, runtime, migration);
+    } else if catalog_id.is_some() {
+        let migration = data_ingest_runtime::prepare_jobs(t, acc, name).await?;
+        data_ingest_runtime::bind_jobs(&mut metadata, migration);
     }
     let boundary = pigeon_core::workers::boundary_from(&pigeon_core::webauthn::random()?);
     let body = data_plan::multipart(&boundary, &metadata, &parts);

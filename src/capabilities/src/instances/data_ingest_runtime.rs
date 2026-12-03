@@ -86,8 +86,18 @@ pub fn application_name(worker: &str) -> String {
     format!("{prefix}-{}{SUFFIX}", &digest[..16])
 }
 
-/// Add the versioned Container metadata, the named DO binding and the first SQLite
-/// migration to Data's ordinary Worker upload. Leave other Worker bindings intact.
+/// Add the shared job namespace and its SQLite migration to the Data Worker.
+pub(super) fn bind_jobs(metadata: &mut Value, migration: Option<Value>) {
+    metadata["bindings"]
+        .as_array_mut()
+        .expect("Data Worker bindings")
+        .push(json!({"type": "durable_object_namespace", "name": BINDING, "class_name": CLASS}));
+    if let Some(migration) = migration {
+        metadata["migrations"] = migration;
+    }
+}
+
+/// Add versioned Container metadata to the Data Worker's job class.
 pub fn bind(
     metadata: &mut Value,
     worker: &str,
@@ -95,11 +105,11 @@ pub fn bind(
     runtime: &Runtime,
     migration: Option<Value>,
 ) {
+    bind_jobs(metadata, migration);
     let bindings = metadata["bindings"]
         .as_array_mut()
         .expect("Data Worker bindings");
     bindings.extend([
-        json!({"type": "durable_object_namespace", "name": BINDING, "class_name": CLASS}),
         json!({"type": "plain_text", "name": "INGEST_IMAGE_REVISION", "text": runtime.revision}),
         json!({"type": "plain_text", "name": "PIGEON_PLATFORM_ORIGIN", "text": origin}),
     ]);
@@ -108,9 +118,6 @@ pub fn bind(
         "class_name": CLASS,
         "images": {"ingest": runtime.image},
     }]);
-    if let Some(migration) = migration {
-        metadata["migrations"] = migration;
-    }
 }
 
 fn migration_payload(prior: Option<&str>) -> Value {
@@ -345,8 +352,16 @@ pub async fn prepare(
         }
         _ => return Err(bad("Cloudflare could not prepare the pinned ingest image.")),
     }
-    let existing = namespace(token, account, worker).await?;
-    if existing.is_some() {
+    prepare_jobs(token, account, worker).await
+}
+
+/// Register the job class for standalone Data Workers with or without a Container.
+pub(super) async fn prepare_jobs(
+    token: &str,
+    account: &str,
+    worker: &str,
+) -> Result<Option<Value>> {
+    if namespace(token, account, worker).await?.is_some() {
         return Ok(None);
     }
     let service = get(

@@ -1,6 +1,8 @@
 //! One signed ingest run per Durable Object. The stored lifecycle never contains credentials.
 
+use futures_util::lock::Mutex;
 use pigeon_core::containers::{self, Start as ContainerStart};
+use pigeon_ingest::catalog_cleanup::Command as CleanupCommand;
 use pigeon_ingest::container_job::{
     self, MAX_RUNTIME_MS, Outcome, SPOOL_BYTES, Start, Terminal, TerminalNotice,
 };
@@ -15,7 +17,7 @@ use worker::{
     wasm_bindgen,
 };
 
-use crate::{fail, json_answer, now_ms};
+use crate::{catalog_cleanup, fail, json_answer, now_ms};
 
 const IMAGE: &str = "ingest";
 const INSTANCE: &str = "standard-4";
@@ -43,15 +45,47 @@ struct Run {
 pub struct IngestJob {
     state: State,
     env: Env,
+    cleanup: Mutex<()>,
 }
 
 impl DurableObject for IngestJob {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self {
+            state,
+            env,
+            cleanup: Mutex::new(()),
+        }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         match req.path().as_str() {
+            catalog_cleanup::INTERNAL_PATH => {
+                let Ok(command) = req.json::<CleanupCommand>().await else {
+                    return json_answer(400, json!({"error":"invalid catalog cleanup request"}));
+                };
+                if command.instance() != self.env.var("INSTANCE")?.to_string() {
+                    return json_answer(403, json!({"error":"catalog cleanup instance mismatch"}));
+                }
+                match command {
+                    CleanupCommand::Status { operation_id, .. } => {
+                        catalog_cleanup::status(self.state.storage(), operation_id.as_deref()).await
+                    }
+                    CleanupCommand::Start {
+                        operation_id,
+                        tables,
+                        ..
+                    } => {
+                        let _guard = self.cleanup.lock().await;
+                        catalog_cleanup::start(
+                            &self.env,
+                            self.state.storage(),
+                            operation_id,
+                            tables,
+                        )
+                        .await
+                    }
+                }
+            }
             crate::browse_backfill::INTERNAL_PATH => {
                 crate::browse_backfill::command(&self.env, self.state.storage(), &mut req).await
             }
@@ -90,6 +124,12 @@ impl DurableObject for IngestJob {
     }
 
     async fn alarm(&self) -> Result<Response> {
+        let namespace = self.env.durable_object("INGEST_JOB")?;
+        if self.state.id() == namespace.id_from_name(catalog_cleanup::JOB)? {
+            let _guard = self.cleanup.lock().await;
+            catalog_cleanup::alarm(&self.env, self.state.storage()).await?;
+            return Response::empty();
+        }
         if crate::browse_backfill::alarm(&self.env, self.state.storage()).await? {
             return Response::empty();
         }

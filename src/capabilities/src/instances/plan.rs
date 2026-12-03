@@ -1674,7 +1674,7 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 json!(format!("release an interrupted archive maintenance trigger from D1 {database}"))
             }
             Step::DropLegacyCatalog { database, tables, .. } => json!(format!(
-                "drop {} derived tables from D1 {database}, rebuildable from retained manifests: {}",
+                "start background cleanup to drop {} derived tables from D1 {database}, rebuildable from retained manifests: {}",
                 tables.len(), tables.join(", ")
             )),
             Step::DataCapacity { database, bytes, used_bytes, warn } => {

@@ -17,6 +17,7 @@ mod browse_backfill;
 mod browse_file;
 mod browse_projection;
 mod browse_run;
+mod catalog_cleanup;
 mod digitalocean_compute;
 mod immutable_multipart;
 mod ingest_job;
@@ -102,6 +103,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         (Method::Post, pigeon_ingest::browse_run::BACKFILL_PATH) => {
             browse::start_backfill(&env, &mut req).await
+        }
+        (Method::Post, pigeon_ingest::catalog_cleanup::PATH) => {
+            catalog_cleanup::fetch(&env, &mut req).await
         }
         (Method::Post, pigeon_ingest::datastore::CALL_PATH) => {
             let body = match signed_body(&mut req, &env).await? {

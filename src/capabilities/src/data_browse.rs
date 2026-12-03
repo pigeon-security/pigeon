@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub(crate) const DATABASE_STATS: &str = "data_database_stats";
-const DATABASE_STATS_DESCRIPTION: &str = "Measure the main and catalog Data databases. Returns only schema table labels, row counts and byte estimates.";
+const DATABASE_STATS_DESCRIPTION: &str = "Measure the main and catalog Data databases and check legacy catalog cleanup progress. Returns schema table labels, row counts, byte estimates and job status.";
 
 const TOOLS: &[Registration] = &[
     entry(
@@ -173,9 +173,16 @@ pub(crate) async fn database_stats(cx: &Context<'_>, args: &Value) -> Result<Val
         })
         .transpose()?;
     let record = authorized_instance(cx, instance).await?;
-    crate::data_store::database_stats(cx.env, &record, table)
+    let mut stats = crate::data_store::database_stats(cx.env, &record, table)
         .await
-        .map_err(|_| bad("Data database stats are unavailable on this Worker."))
+        .map_err(|_| bad("Data database stats are unavailable on this Worker."))?;
+    stats["catalog_cleanup"] =
+        match crate::data_store::catalog_cleanup_status(cx.env, &record, None).await {
+            Ok(Some(status)) => serde_json::to_value(status)?,
+            Ok(None) => json!({"state": "unsupported"}),
+            Err(_) => json!({"state": "unavailable"}),
+        };
+    Ok(stats)
 }
 
 pub async fn call(cx: &Context<'_>, op: Op, args: &Value) -> Result<Value> {

@@ -128,18 +128,7 @@ pub async fn data_post(
     at_ms: i64,
     body: &Value,
 ) -> Result<String> {
-    let text = body.to_string();
-    let message = protocol::signing_message("POST", path, at_ms, text.as_bytes());
-    let mac = sign::hex(&sign::hmac_sha256(key.as_bytes(), message.as_bytes()));
-    let header = format!("t={at_ms},v1={mac}");
-    let url = format!("{}{path}", base.trim_end_matches('/'));
-    let (s, t) = http(
-        Method::Post,
-        &url,
-        &[(protocol::SIGNATURE_HEADER, header)],
-        Some(("application/json", text)),
-    )
-    .await?;
+    let (s, t) = data_post_response(base, path, key, at_ms, body).await?;
     if (200..300).contains(&s) {
         Ok(t)
     } else {
@@ -150,6 +139,28 @@ pub async fn data_post(
                 .unwrap_or_default()
         )))
     }
+}
+
+/// Signed Data Worker request for protocols that distinguish HTTP outcomes.
+pub(crate) async fn data_post_response(
+    base: &str,
+    path: &str,
+    key: &str,
+    at_ms: i64,
+    body: &Value,
+) -> Result<(u16, String)> {
+    let text = body.to_string();
+    let message = protocol::signing_message("POST", path, at_ms, text.as_bytes());
+    let mac = sign::hex(&sign::hmac_sha256(key.as_bytes(), message.as_bytes()));
+    let header = format!("t={at_ms},v1={mac}");
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    http(
+        Method::Post,
+        &url,
+        &[(protocol::SIGNATURE_HEADER, header)],
+        Some(("application/json", text)),
+    )
+    .await
 }
 
 /// The short reason a data Worker refusal gives: its JSON `error` (or `state`), or the first

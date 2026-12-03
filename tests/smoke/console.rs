@@ -4954,6 +4954,10 @@ mod email {
                 .any(Step::stops)
         );
         cutover.bound_catalog = cutover.catalog.clone();
+        let needs_worker_update = catalog_cleanup(&instance, &cutover, &ledger);
+        assert!(needs_worker_update.iter().any(Step::stops));
+        assert!(!needs_worker_update.iter().any(Step::changes));
+        cutover.catalog_cleanup_supported = true;
         let cleanup = catalog_cleanup(&instance, &cutover, &ledger);
         let [
             Step::DataCapacity { warn: true, .. },
@@ -4992,6 +4996,16 @@ mod email {
         assert!(blocked.iter().any(Step::stops));
         assert!(!blocked.iter().any(Step::changes));
         cutover.archive_deletion_active = false;
+        let mut running = cutover.clone();
+        running.catalog_cleanup_active = true;
+        running.archive_maintenance_held = true;
+        let duplicate = catalog_cleanup(&instance, &running, &ledger);
+        assert!(!duplicate.iter().any(Step::changes));
+        assert!(describe(&duplicate).iter().any(|line| {
+            line.as_str()
+                .unwrap()
+                .contains("cleanup is already running")
+        }));
         let mut interrupted = cutover.clone();
         interrupted
             .tables

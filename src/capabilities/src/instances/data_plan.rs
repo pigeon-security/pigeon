@@ -79,6 +79,10 @@ pub struct SeenData {
     pub archive_deletion_active: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archive_maintenance_held: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub catalog_cleanup_supported: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub catalog_cleanup_active: bool,
     /// The provider ID in the Worker's current CATALOG binding.
     pub bound_catalog: Option<String>,
     pub worker_exists: bool,
@@ -1187,11 +1191,33 @@ fn capacity(name: &str, catalog: Option<&str>, seen: &SeenData) -> Vec<Step> {
         .collect()
 }
 
+pub const CATALOG_CLEANUP_RUNNING: &str =
+    "Legacy catalog cleanup is already running. Check data_database_stats for progress.";
+
+/// Operations that must wait for the cleanup job before touching a shared database or Worker.
+pub(super) fn excludes_catalog_cleanup(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::CreateDatabase { .. }
+            | Step::Migrate { .. }
+            | Step::DropLegacyCatalog { .. }
+            | Step::UploadDataWorker { .. }
+            | Step::UploadWorker { data: Some(_), .. }
+            | Step::StartBrowseBackfill
+    )
+}
+
 /// The separate, explicitly requested post-cutover cleanup plan.
 pub fn catalog_cleanup(instance: &Instance, seen: &SeenData, ledger: &Ledger) -> Vec<Step> {
     let name = crate::data_store::store_name(instance);
     let catalog = datastore::catalog_name(&name);
     let mut steps = capacity(&name, Some(&catalog), seen);
+    if seen.catalog_cleanup_active {
+        steps.push(Step::Blocked {
+            why: CATALOG_CLEANUP_RUNNING.into(),
+        });
+        return steps;
+    }
     let blocked = || Step::Blocked {
         why: "Complete and verify the standalone Data catalog cutover before requesting cleanup."
             .into(),
@@ -1231,6 +1257,13 @@ pub fn catalog_cleanup(instance: &Instance, seen: &SeenData, ledger: &Ledger) ->
         .filter(|name| seen.tables.iter().any(|table| table == **name))
         .map(|name| name.to_string())
         .collect();
+    if !tables.is_empty() && !seen.catalog_cleanup_supported {
+        steps.push(Step::Blocked {
+            why: "Update the standalone Data Worker through a regular instance plan before requesting catalog cleanup."
+                .into(),
+        });
+        return steps;
+    }
     steps.push(if tables.is_empty() && !seen.archive_maintenance_held {
         Step::Ok {
             what: "legacy catalog cleanup".into(),

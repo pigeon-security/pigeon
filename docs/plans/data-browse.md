@@ -65,7 +65,9 @@ Worker artifact. Finish any active archive deletion before installing the
 artifact. The instance owner requests the current instance plan and
 approves it with their passkey. Pigeon runs the approved apply. Check
 `approvals_status` and verify the standalone catalog binding before
-requesting cleanup.
+requesting cleanup. An instance partway through an earlier cleanup also
+needs this Worker update. Its new job continues from the tables and rows
+that remain.
 
 1. Call `data_database_stats {"instance":"home-a"}` for both D1 bindings.
    Use the table counts and byte estimates to locate the largest tables.
@@ -83,17 +85,23 @@ requesting cleanup.
    completion. Request the separate
    `instance_plan {"instance":"home-a","data_catalog_cleanup":true}`.
    Review the table counts and estimated bytes and approve with the
-   instance owner's passkey. Pigeon starts `instance_apply`; follow it
-   with `approvals_status {"id":"<approval-id>"}`. Cleanup refuses while
-   an archive deletion is in progress. If apply is interrupted or
-   reaches its budget, request and approve a fresh cleanup plan to
-   continue. If only an interrupted maintenance trigger remains, the
-   new plan can release it.
-3. Call `data_database_stats` again. Check both databases and the headroom
+   instance owner's passkey once. Use `approvals_status {"id":"<approval-id>"}`
+   to confirm the Worker accepted the job. The Worker drains the approved
+   legacy tables from the main D1 in bounded alarm ticks. If an archive
+   deletion becomes active between ticks, the job pauses and retries
+   after the deletion finishes.
+3. Watch `catalog_cleanup` in `data_database_stats {"instance":"home-a"}`
+   until its state is `done`. Status includes the current table, remaining
+   tables, completed batches, and the latest error if one occurred.
+   While cleanup is running or paused, a second cleanup plan reports the
+   existing job. If the job reaches `failed`, review the error and request
+   a new cleanup plan for any remaining tables after addressing it. If only
+   an interrupted maintenance trigger remains, the plan can release it.
+4. Call `data_database_stats` again. Check both databases and the headroom
    required by the next run. Verify a bounded ingest before resuming a
    large one. If used bytes are unavailable and allocated size still
    triggers the watermark, treat the write pause as unresolved.
-4. If `index_sightings` dominates and headroom is still insufficient, use
+5. If `index_sightings` dominates and headroom is still insufficient, use
    the benchmark and migration criteria in [ingest.md](ingest.md).
    A future compaction needs its own owner-approved plan. There is no
    compaction apply in this rollout.

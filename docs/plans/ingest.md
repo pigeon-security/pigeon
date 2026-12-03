@@ -840,8 +840,9 @@ tables when Basin Pipelines exist; D1 stays the operational index.
 Use `data_database_stats {"instance":"home-a"}` to check main and catalog
 capacity before a large ingest. Follow the
 [owner's capacity recovery runbook](data-browse.md#capacity-recovery) to review
-the measurement basis, approve legacy catalog cleanup where applicable, and
-measure again. Check the projected growth of both bindings before resuming.
+the measurement basis, approve background legacy catalog cleanup where
+applicable, and watch `data_database_stats` for completion before measuring
+again. Check the projected growth of both bindings before resuming.
 The main D1 safeguards include the archive deletion state and audit tombstones.
 
 Consider a compact `index_sightings` only if the main D1 still lacks the
