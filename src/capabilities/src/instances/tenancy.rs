@@ -150,7 +150,7 @@ fn data_problem(record: &Instance) -> Option<&'static str> {
     // (docs/plans/shared-tenant-backup.md).
     if settings.backup.is_some()
         && crate::data_store::backup_audit_bucket(record)
-            != Some(crate::jobs_audit::default_bucket(&record.id).as_str())
+            != Some(crate::jobs_audit::record_default_bucket(record).as_str())
     {
         return Some(
             "A shared account tenant's Data backup needs Jobs with its own audit bucket, \
@@ -195,7 +195,7 @@ fn ingest_problem(record: &Instance) -> Option<&'static str> {
     }
     if record.capabilities.contains_key(crate::catalogue::JOBS)
         && crate::jobs_audit::configured_bucket(record)
-            != Some(crate::jobs_audit::default_bucket(&record.id).as_str())
+            != Some(crate::jobs_audit::record_default_bucket(record).as_str())
     {
         return Some(
             "A shared account tenant's Jobs needs its own audit bucket, named for the instance.",
@@ -293,7 +293,8 @@ fn scaleway_projects(record: &Instance) -> BTreeSet<&str> {
 /// DigitalOcean compute slot namespace, a Scaleway compute slot namespace for each Scaleway
 /// project it connects, each staged source slot (Spaces or Scaleway), and, with any of them, the
 /// account's one store (owned by the account, [`SHARED`]). Each slot name is derived from the
-/// instance id, so no two instances' names can be the same.
+/// instance id, or from the store's own name (its publisher and B2 key slots), so no two
+/// admitted instances' names can be the same: overlapping names are refused ([`overlaps`]).
 pub fn secret_resources(record: &Instance) -> Vec<Resource> {
     if record.shared_sites {
         linked_secret_resources(record)
@@ -315,7 +316,7 @@ fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     if super::data_mint::mints(record) {
         out.push(Resource::new(
             Kind::SecretPrefix,
-            &super::data_publisher::slot_prefix(&record.id),
+            &super::data_publisher::slot_prefix(record),
         ));
     }
     if let Some(prefix) =
@@ -331,8 +332,9 @@ fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     for source in crate::ingest::connections::owned_bindings(record).unwrap_or_default() {
         out.push(Resource::new(Kind::Secret, &source.slot));
     }
-    // A tenant's B2 backup key, in its own `DATA_B2_{STORE}` slot
-    // (docs/plans/shared-tenant-backup.md). The incumbent's backup key stays as before.
+    // A tenant's B2 backup key, in its own `DATA_B2_{STORE}` slot, `{STORE}_B2_KEY` when its
+    // store carries a name of its own (docs/plans/shared-tenant-backup.md). The incumbent's
+    // backup key stays as before.
     if let Some(slot) = tenant_backup_slot(record) {
         out.push(Resource::new(Kind::Secret, &slot));
     }
@@ -342,14 +344,16 @@ fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     out
 }
 
-/// The Secrets Store slot of a tenant's B2 backup key, `DATA_B2_{STORE}` of its own
-/// `{instance}-data`, when its record has a backup (docs/plans/shared-tenant-backup.md).
+/// The Secrets Store slot of a tenant's B2 backup key, when its record has a backup
+/// (docs/plans/shared-tenant-backup.md): `DATA_B2_{STORE}` of its own `{instance}-data`, or
+/// `{STORE}_B2_KEY` of a store with its own name (`data_store::b2_slot`).
 pub fn tenant_backup_slot(record: &Instance) -> Option<String> {
     (record.shared_sites && crate::data_store::backup(record).is_some())
         .then(|| crate::data_store::b2_slot(record))
 }
 
-/// The backup queue and its dead-letter queue of a tenant's own `{instance}-data`, when its
+/// The backup queue and its dead-letter queue of a tenant's own store (`{instance}-data`, or
+/// the store's own name, `data_store::store_name`), when its
 /// record has a backup (docs/plans/shared-tenant-backup.md). Queue names are unique in an
 /// account, so they are claimed like a Worker; an existing queue is never adopted.
 pub fn tenant_backup_queues(record: &Instance) -> Vec<String> {
@@ -364,7 +368,8 @@ pub fn tenant_backup_queues(record: &Instance) -> Vec<String> {
 }
 
 /// The Container application a tenant runs its Backblaze ingest in: the one attached to its own
-/// Data Worker (`data_ingest_runtime::application_name("{instance}-data")`), when its record
+/// Data Worker (`data_ingest_runtime::application_name` of `data_store::store_name`: its
+/// `{instance}-data`, or the store's own name), when its record
 /// pins a runner (docs/plans/shared-tenant-backblaze.md). Application names are unique in an
 /// account, so it is claimed like a Worker.
 pub fn container_app(record: &Instance) -> Option<String> {
@@ -396,7 +401,8 @@ pub enum Kind {
     SecretsStore,
     /// One Secrets Store slot, by its exact name.
     Secret,
-    /// Every Secrets Store slot whose name starts with this, derived from the instance's id.
+    /// Every Secrets Store slot whose name starts with this, derived from the instance's id or
+    /// its store's own name.
     SecretPrefix,
     /// An account API token, by its Cloudflare id, recorded when a tenant's apply mints it.
     Token,
@@ -791,8 +797,7 @@ impl Group {
             let rotation_ready = ledger.multipart.as_ref().is_some_and(|minted| {
                 minted.bucket == bucket
                     && pigeon_ingest::managed_destination::digest(&minted.fingerprint)
-                    && minted.slot
-                        == super::data_publisher::slot_for(&record.id, &minted.fingerprint)
+                    && minted.slot == super::data_publisher::slot(record, &minted.fingerprint)
                     && pigeon_core::workers::valid_segment(&minted.token)
             });
             if !rotation_ready {
@@ -980,8 +985,8 @@ impl Group {
     }
 
     /// The namespaces the incumbent's existing footprint implies without listing them: its
-    /// minted publisher's slots and its applied ingest Container application. A tenant's names
-    /// never overlap them.
+    /// minted publisher's slots (`DATA_R2_PUBLISH_{hash16}_`, from its id alone) and its applied
+    /// ingest Container application. A tenant's names never overlap them.
     fn implied(&self) -> Vec<Claim> {
         let mut out = Vec::new();
         for incumbent in self.reserved() {
@@ -993,7 +998,7 @@ impl Group {
             if incumbent.publisher_mint {
                 out.push(claim(
                     Kind::SecretPrefix,
-                    &super::data_publisher::slot_prefix(&incumbent.instance),
+                    &super::data_publisher::slot_prefix_for(&incumbent.instance, None),
                 ));
             }
             if let Some(runtime) = &incumbent.runtime {
@@ -1754,12 +1759,13 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
         .clone()
         .unwrap_or_else(|| pigeon_ingest::datastore::store_name(&proof.instance, false));
     let catalog = pigeon_ingest::datastore::catalog_name(&data);
-    let publisher_prefix = super::data_publisher::slot_prefix(&proof.instance);
+    // Its publisher slots: `{STORE}_PUBLISH_…` of its own store's name, else
+    // `DATA_R2_PUBLISH_{hash16}_…`, as the reviewed record reserved them.
+    let publisher_prefix =
+        super::data_publisher::slot_prefix_for(&proof.instance, proof.data_store.as_deref());
     let publisher_slot = |slot: &str| {
         has(Kind::SecretPrefix, &publisher_prefix)
-            && slot
-                .strip_prefix(&publisher_prefix)
-                .is_some_and(|suffix| lowercase_hex(suffix, 24))
+            && super::data_publisher::is_slot(slot, &publisher_prefix)
     };
     // Its backup's queues and key slot, all named for its own Data store
     // (docs/plans/shared-tenant-backup.md).
@@ -2031,10 +2037,10 @@ fn permit_incumbent_step(
                     publisher.account == proof.account_id
                         && publisher.bucket == *bucket
                         && store_ok(&publisher.store)
-                        && publisher
-                            .slot
-                            .strip_prefix(&super::data_publisher::slot_prefix(&record.id))
-                            .is_some_and(|suffix| lowercase_hex(suffix, 24))
+                        && super::data_publisher::is_slot(
+                            &publisher.slot,
+                            &super::data_publisher::slot_prefix(record),
+                        )
                 })
                 && scaleway_compute.as_ref().is_none_or(|compute| {
                     compute.account == proof.account_id
@@ -2146,9 +2152,7 @@ fn permit_incumbent_step(
             owner.publisher_mint
                 && cloudflare_id(store)
                 && cloudflare_id(id)
-                && slot
-                    .strip_prefix(&super::data_publisher::slot_prefix(&record.id))
-                    .is_some_and(|suffix| lowercase_hex(suffix, 24))
+                && super::data_publisher::is_slot(slot, &super::data_publisher::slot_prefix(record))
         }
         // Its mail, only in its own reviewed zones: Email Routing, the catch-all and literal
         // rules to its own mail Worker, stale records of an old provider, and the forward
@@ -2296,7 +2300,7 @@ impl Group {
     }
 
     fn new_incumbent_jobs_bucket(&self, record: &Instance, bucket: &str) -> bool {
-        bucket == crate::jobs_audit::default_bucket(&record.id)
+        bucket == crate::jobs_audit::record_default_bucket(record)
             && crate::jobs_audit::configured_bucket(record) == Some(bucket)
             && bucket != crate::data_store::store_name(record)
             && !record.sites.iter().any(|site| site.bucket == bucket)
@@ -2359,7 +2363,7 @@ impl Group {
         {
             return Err("Jobs in a shared account is for an admitted tenant only.".into());
         }
-        if bucket != crate::jobs_audit::default_bucket(&record.id)
+        if bucket != crate::jobs_audit::record_default_bucket(record)
             || bucket == crate::data_store::store_name(record)
             || record.sites.iter().any(|site| site.bucket == bucket)
         {

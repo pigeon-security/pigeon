@@ -283,7 +283,7 @@ pub(super) async fn save(cx: &Context<'_>, host: &str, w: &Write<'_>) -> Result<
         bucket,
     } = checked.ok_or_else(|| bad("The large-file key could not be checked. Try again."))?;
     let (text, fingerprint) = data_publisher::credential(&account.id, &bucket, &keys);
-    let slot = data_publisher::slot_for(&record.id, &fingerprint);
+    let slot = data_publisher::slot(&record, &fingerprint);
     data_publisher::write_slot(&account, &store, &slot, &text).await?;
     // Kept for the record change that binds it: `data`'s drawer writes it for "I provide a key".
     crate::users::directory(

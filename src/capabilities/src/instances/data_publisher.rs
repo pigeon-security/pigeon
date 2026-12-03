@@ -33,20 +33,57 @@ pub fn fingerprint(instance: &Instance) -> Option<&str> {
         .as_deref()
 }
 
-fn slot(instance: &Instance, fingerprint: &str) -> String {
-    slot_for(&instance.id, fingerprint)
+/// The Secrets Store slot of `instance`'s publisher credential with `fingerprint`, named
+/// after its store ([`slot_prefix`]).
+pub fn slot(instance: &Instance, fingerprint: &str) -> String {
+    format!("{}{}", slot_prefix(instance), &fingerprint[..SLOT_SUFFIX])
 }
 
-/// The start of every publisher slot of instance `id`, whatever its credential.
-pub fn slot_prefix(id: &str) -> String {
+/// The hex characters of the credential's fingerprint that end a publisher slot's name.
+pub const SLOT_SUFFIX: usize = 24;
+
+/// The start of every publisher slot of `instance`, whatever its credential:
+/// `{STORE}_PUBLISH_` when its store carries a name of its own (`data_store::overridden`),
+/// else `DATA_R2_PUBLISH_{hash16}_`.
+pub fn slot_prefix(instance: &Instance) -> String {
+    slot_prefix_for(&instance.id, crate::data_store::store_override(instance))
+}
+
+/// The publisher slots' prefix of instance `id`, whose store's own name is `store` (a
+/// `tenancy::Proof`'s `data_store`): `{STORE}_PUBLISH_` with one, such as
+/// `SPACE_TENANT_A_DATA_PUBLISH_`; without, `DATA_R2_PUBLISH_` and the first 16 hex characters
+/// of the SHA-256 of `id`. Match names against it with [`is_slot`]: one prefix can start
+/// another (the store `data-r2` has `DATA_R2_PUBLISH_`), never a whole slot of it.
+pub fn slot_prefix_for(id: &str, store: Option<&str>) -> String {
+    if let Some(store) = store {
+        return format!("{}_PUBLISH_", crate::data_store::slot_word(store));
+    }
     // Distinct even when two instances share a linked account.
     let instance_hash = pigeon_ingest::datastore::sha256_hex(id.as_bytes());
     format!("DATA_R2_PUBLISH_{}_", &instance_hash[..16])
 }
 
-/// The Secrets Store slot of instance `id`'s publisher credential with `fingerprint`.
+/// The Secrets Store slot of instance `id`'s publisher credential with `fingerprint`, for a
+/// store without a name of its own (`DATA_R2_PUBLISH_{hash16}_{fp24}`). A caller holding the
+/// record uses [`slot`], which also names an overridden store's slots.
 pub fn slot_for(id: &str, fingerprint: &str) -> String {
-    format!("{}{}", slot_prefix(id), &fingerprint[..24])
+    format!(
+        "{}{}",
+        slot_prefix_for(id, None),
+        &fingerprint[..SLOT_SUFFIX]
+    )
+}
+
+/// Whether `name` is a publisher slot under `prefix`: the prefix, then exactly
+/// [`SLOT_SUFFIX`] lowercase hex characters. A prefix match alone is not enough: a sibling
+/// store named `space-tenant-a-data-publish` has slots starting `SPACE_TENANT_A_DATA_PUBLISH_`.
+pub fn is_slot(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == SLOT_SUFFIX
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// The publisher credential for `keys` on `account`'s `bucket`: the exact JSON the Data Worker
@@ -187,16 +224,17 @@ pub async fn write_slot(account: &Account, store: &str, slot: &str, text: &str) 
     writer.finish(written).await.map(|_| ())
 }
 
-/// Every publisher slot of instance `id` in `listed` (a Secrets Store listing) but `current`:
-/// the earlier credentials a bound plan removes. Each as `(id, name)`.
-pub fn stale_slots(listed: &Value, id: &str, current: &str) -> Vec<(String, String)> {
-    let prefix = slot_prefix(id);
+/// Every publisher slot of `instance` in `listed` (a Secrets Store listing) but `current`:
+/// the earlier credentials a bound plan removes. Each as `(id, name)`. Only names that are
+/// exactly a slot of its prefix ([`is_slot`]), so no other store's slots.
+pub fn stale_slots(listed: &Value, instance: &Instance, current: &str) -> Vec<(String, String)> {
+    let prefix = slot_prefix(instance);
     listed
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|s| Some((s["id"].as_str()?, s["name"].as_str()?)))
-        .filter(|(sid, name)| !sid.is_empty() && name.starts_with(&prefix) && *name != current)
+        .filter(|(sid, name)| !sid.is_empty() && is_slot(name, &prefix) && *name != current)
         .map(|(sid, name)| (sid.to_string(), name.to_string()))
         .collect()
 }
@@ -343,14 +381,14 @@ pub async fn observe_upkeep(
             "/accounts/{}/secrets_store/stores/{}/secrets?search={}&per_page=100",
             account.id,
             publisher.store,
-            slot_prefix(&instance.id)
+            slot_prefix(instance)
         ),
         None,
     )
     .await?;
     Ok((
         lifecycle_ok(&lifecycle["rules"]),
-        stale_slots(&listed, &instance.id, &publisher.slot),
+        stale_slots(&listed, instance, &publisher.slot),
     ))
 }
 

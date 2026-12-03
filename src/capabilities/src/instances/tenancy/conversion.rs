@@ -677,7 +677,7 @@ impl Group {
         if incumbent.publisher_mint {
             let prefix = Resource::new(
                 Kind::SecretPrefix,
-                &instances::data_publisher::slot_prefix(&record.id),
+                &instances::data_publisher::slot_prefix(record),
             );
             if group.owner(&prefix).is_none() {
                 group.claims.push(Claim {

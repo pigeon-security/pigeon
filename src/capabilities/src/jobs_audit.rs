@@ -38,7 +38,19 @@ pub(crate) fn bucket_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// A stable per-instance default; path-style and long IDs include a collision-resistant suffix.
+/// The default audit bucket of `record`: `{store}-audit` when its Data store carries a name of
+/// its own (`data_store::overridden`), such as `space-tenant-a-data-audit`; else
+/// [`default_bucket`] of its id.
+pub fn record_default_bucket(record: &Instance) -> String {
+    match crate::data_store::store_override(record) {
+        Some(store) => format!("{store}-audit"),
+        None => default_bucket(&record.id),
+    }
+}
+
+/// A stable per-instance default, `{instance}-jobs-audit`; path-style and long IDs include a
+/// collision-resistant suffix. A record whose store has its own name uses
+/// [`record_default_bucket`].
 pub fn default_bucket(instance: &str) -> String {
     const SUFFIX: &str = "-jobs-audit";
     let simple = format!("{instance}{SUFFIX}");
@@ -65,7 +77,7 @@ pub(crate) fn configured_bucket(record: &Instance) -> Option<&str> {
 }
 
 /// The audit bucket a space's ingest keeps its runs' audits in (docs/plans/console-timeline.md,
-/// T13: always on with ingest): its configured one, else [`default_bucket`]. `None` without
+/// T13: always on with ingest): its configured one, else [`record_default_bucket`]. `None` without
 /// ingest, or on a space that is not linked to its own account (home keeps no audit bucket of
 /// its own).
 pub fn planned_bucket(record: &Instance) -> Option<String> {
@@ -78,7 +90,7 @@ pub fn planned_bucket(record: &Instance) -> Option<String> {
     (linked && record.capabilities.contains_key(crate::ingest::NAME)).then(|| {
         configured_bucket(record)
             .map(str::to_owned)
-            .unwrap_or_else(|| default_bucket(&record.id))
+            .unwrap_or_else(|| record_default_bucket(record))
     })
 }
 
@@ -102,7 +114,7 @@ fn setup_target(record: &Instance) -> Result<(Target, r2::Bucket)> {
     };
     let name = configured_bucket(record)
         .map(str::to_owned)
-        .unwrap_or_else(|| default_bucket(&record.id));
+        .unwrap_or_else(|| record_default_bucket(record));
     if !bucket_ok(&name) || record.sites.iter().any(|site| site.bucket == name) {
         return Err(setup_error(
             "Jobs needs a valid private audit bucket dedicated to this instance’s job records.",
