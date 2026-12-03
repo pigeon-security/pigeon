@@ -215,6 +215,8 @@ pub fn read_keys(name: &str) -> Option<&'static [&'static str]> {
 /// the person's passkey (`grants`) and those in force (`delegations`) are filtered the same way
 /// (docs/plans/approval-delegation.md); an answer without them stays without them.
 pub fn inbox_for(mut listing: Value, instance: &str, home: bool) -> Value {
+    // A new space's first record waits on the home space, as the timeline pins it there.
+    let new_space = |v: &Value| home && crate::timeline::new_space(v);
     let of = |v: &Value| {
         [
             &v["args"]["instance"],
@@ -225,9 +227,11 @@ pub fn inbox_for(mut listing: Value, instance: &str, home: bool) -> Value {
         .into_iter()
         .any(|i| i.as_str() == Some(instance))
     };
+    if let Some(items) = listing["drafts"].as_array_mut() {
+        items.retain(|v| of(v) || new_space(v));
+    }
     for list in [
         "calls",
-        "drafts",
         "plans",
         "other",
         "recent",

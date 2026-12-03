@@ -1352,3 +1352,53 @@ fn timeline_pins_a_delegation_grant_waiting_for_the_passkey() {
         );
     }
 }
+
+/// A draft for a space that does not exist yet (its record starts from version 0) waits on the
+/// home space: no space's view could hold it, so the person never saw it (the bug of
+/// 3 December). A draft for an existing space stays on its own space.
+#[test]
+fn timeline_pins_a_new_space_draft_on_home() {
+    use pigeon_capabilities::console::ops::inbox_for;
+
+    let listing = json!({
+        "drafts": [
+            { "id": "d-new", "instance": "fresh", "plain": "Save the changes to instance fresh",
+              "created_ms": T0, "summary": { "instance": "fresh", "version_from": 0, "changes": [] } },
+            { "id": "d-old", "instance": "notes", "plain": "Save the changes to instance notes",
+              "created_ms": T0, "summary": { "instance": "notes", "version_from": 4, "changes": [] } },
+        ],
+    });
+    assert!(timeline::new_space(&listing["drafts"][0]));
+    assert!(!timeline::new_space(&listing["drafts"][1]));
+
+    // The home view keeps the new space's draft; another space's view does not.
+    let ids = |v: &Value| -> Vec<String> {
+        v["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&inbox_for(listing.clone(), "home", true)), ["d-new"]);
+    assert_eq!(ids(&inbox_for(listing.clone(), "notes", false)), ["d-old"]);
+    assert!(ids(&inbox_for(listing.clone(), "docs", false)).is_empty());
+
+    let mut rows = pending_rows(&listing, "home");
+    for row in &mut rows {
+        add_actions(row, &access(), Some("home"));
+    }
+    let new = rows
+        .iter()
+        .find(|r| r.source == json!("d-new"))
+        .expect("new space row");
+    assert_eq!(new.instance, "home");
+    assert_eq!(new.subtitle.as_deref(), Some("New space fresh"));
+    assert!(new.actions.iter().any(|a| a.action == "approval-approve"));
+    let old = rows
+        .iter()
+        .find(|r| r.source == json!("d-old"))
+        .expect("existing space row");
+    assert_eq!(old.instance, "notes");
+    assert_eq!(old.subtitle.as_deref(), Some("Instance draft"));
+}

@@ -670,6 +670,11 @@ fn agent_row(home: &str, r: &Value) -> Row {
 
 // ---- Approvals (`approvals_list`, `approvals::decided_for`) ----
 
+/// Whether an `approvals_list` draft proposes a new space: its record starts from version 0.
+pub fn new_space(draft: &Value) -> bool {
+    draft["summary"]["version_from"].as_u64() == Some(0)
+}
+
 /// The approvals waiting in an `approvals_list` answer, each about its instance (`home` when it
 /// names none). They go to `pinned`.
 pub fn pending_rows(listing: &Value, home: &str) -> Vec<Row> {
@@ -709,7 +714,14 @@ pub fn pending_rows(listing: &Value, home: &str) -> Vec<Row> {
         push(c, c["args"]["instance"].as_str(), text(&c["tool"]));
     }
     for d in list(listing, "drafts") {
-        push(d, d["instance"].as_str(), Some("Instance draft".into()));
+        // A new space's first record (from version 0) is about a space that does not exist
+        // yet, so no space's view would hold it: it waits on the home space instead.
+        if new_space(d) {
+            let name = d["instance"].as_str().unwrap_or("?");
+            push(d, None, Some(format!("New space {name}")));
+        } else {
+            push(d, d["instance"].as_str(), Some("Instance draft".into()));
+        }
     }
     for p in list(listing, "plans") {
         push(p, p["instance"].as_str(), Some("Linked plan".into()));
