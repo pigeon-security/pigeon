@@ -2141,13 +2141,24 @@ impl Capability for Ingest {
                         && crate::data_store::enabled(&record)
                         && let Ok(sizes) = crate::data_store::database_sizes(cx.env, &record).await
                     {
-                        let limit = pigeon_ingest::datastore::DATABASE_WATERMARK_BYTES;
-                        if let Some(bytes) = sizes["main"]["bytes"].as_u64()
-                            && bytes >= limit
-                        {
-                            answer["data_database_warning"] = json!(format!(
-                                "The main Data database is {bytes} bytes, at or above the {limit}-byte warning threshold."
-                            ));
+                        use pigeon_ingest::datastore::{
+                            DATABASE_LIMIT_BYTES, DATABASE_WATERMARK_BYTES, DatabaseCapacity,
+                        };
+                        if let Some(bytes) = sizes["main"]["bytes"].as_u64() {
+                            let capacity =
+                                DatabaseCapacity::new(bytes, sizes["main"]["used_bytes"].as_u64());
+                            if capacity.warn() {
+                                let measured = capacity.bytes();
+                                let basis = capacity.basis();
+                                answer["data_database_warning"] = json!(format!(
+                                    "The main Data database has {measured} {basis} bytes, at or above the {DATABASE_WATERMARK_BYTES}-byte warning threshold."
+                                ));
+                            }
+                            if bytes >= DATABASE_WATERMARK_BYTES {
+                                answer["data_database_allocation_warning"] = json!(format!(
+                                    "The main Data database has {bytes} allocated bytes against the {DATABASE_LIMIT_BYTES}-byte D1 limit."
+                                ));
+                            }
                         }
                         answer["database_sizes"] = sizes;
                     }

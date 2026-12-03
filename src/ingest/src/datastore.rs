@@ -19,6 +19,41 @@ pub const TIERS: &[&str] = &[TIER_LITE];
 pub const CALL_PATH: &str = "/data/call";
 /// Start pausing derived writes at 9 GB, below Cloudflare's 10 GB ceiling.
 pub const DATABASE_WATERMARK_BYTES: u64 = 9_000_000_000;
+/// Cloudflare's hard limit for a paid D1 database, in decimal bytes.
+pub const DATABASE_LIMIT_BYTES: u64 = 10_000_000_000;
+
+/// The two measurements used for capacity notices and write preflights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatabaseCapacity {
+    pub allocated_bytes: u64,
+    pub used_bytes: Option<u64>,
+}
+
+impl DatabaseCapacity {
+    pub fn new(allocated_bytes: u64, used_bytes: Option<u64>) -> Self {
+        Self {
+            allocated_bytes,
+            used_bytes: used_bytes.filter(|used| *used > 0 && *used <= allocated_bytes),
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        self.used_bytes.unwrap_or(self.allocated_bytes)
+    }
+
+    pub fn basis(self) -> &'static str {
+        if self.used_bytes.is_some() {
+            "used"
+        } else {
+            "allocated"
+        }
+    }
+
+    pub fn warn(self) -> bool {
+        self.bytes() >= DATABASE_WATERMARK_BYTES
+    }
+}
+
 /// A D1 statement's result metadata (`meta`), as the Data Worker reads it.
 ///
 /// Every count is `u64`, never `usize`: the Data Worker is wasm32, where `usize` holds at most
@@ -444,6 +479,113 @@ pub trait PacedD1 {
     fn pause(&self, ms: u64) -> impl std::future::Future<Output = ()>;
 }
 
+/// The trigger blocks new deletion claims, including from an older deployed Worker. It is
+/// persistent so an interrupted apply fails closed until the next owner-approved apply.
+const ARCHIVE_MAINTENANCE_TRIGGER: &str = "archive_deletions_maintenance";
+
+pub fn archive_maintenance_query() -> Statement {
+    Statement {
+        sql:
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?) AS held"
+                .into(),
+        params: vec![json!(ARCHIVE_MAINTENANCE_TRIGGER)],
+    }
+}
+
+pub fn archive_deletion_table_query() -> Statement {
+    Statement {
+        sql: "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' \
+AND name = 'archive_deletions') AS present"
+            .into(),
+        params: Vec::new(),
+    }
+}
+
+pub fn archive_deletion_active_query() -> Statement {
+    Statement {
+        sql: "SELECT EXISTS(SELECT 1 FROM archive_deletions WHERE state = 'deleting') AS active"
+            .into(),
+        params: Vec::new(),
+    }
+}
+
+/// Accept only an explicit SQLite boolean. Missing or malformed results fail closed.
+pub fn d1_exists(rows: &[Value], field: &str) -> Result<bool, String> {
+    match rows {
+        [row] => match row[field].as_u64() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(format!("D1 did not confirm {field}")),
+        },
+        _ => Err(format!("D1 returned an unexpected result for {field}")),
+    }
+}
+
+/// Runs maintenance while no deletion is active and a trigger excludes new claims.
+/// The instance apply's account reservation serializes maintenance callers and lets a
+/// subsequent apply adopt the trigger after an interrupted request. The trigger never
+/// changes deletion rows. A claim ignored by SQLite cannot remove an index row or blob.
+pub async fn with_archive_maintenance<D: PacedD1, T>(
+    main: &D,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let active = archive_deletion_active_query();
+    let refuse = || "Finish the active archive deletion before Data D1 maintenance.".to_string();
+    if d1_exists(&d1_paced(main, &active, 0).await?, "active")? {
+        return Err(refuse());
+    }
+    let install = Statement {
+        sql: format!(
+            "CREATE TRIGGER IF NOT EXISTS {ARCHIVE_MAINTENANCE_TRIGGER} \
+BEFORE INSERT ON archive_deletions WHEN NEW.state = 'deleting' BEGIN SELECT RAISE(IGNORE); END"
+        ),
+        params: Vec::new(),
+    };
+    let release = Statement {
+        sql: format!("DROP TRIGGER IF EXISTS {ARCHIVE_MAINTENANCE_TRIGGER}"),
+        params: Vec::new(),
+    };
+    d1_paced(main, &install, 0).await?;
+    let outcome = async {
+        if !d1_exists(
+            &d1_paced(main, &archive_maintenance_query(), 0).await?,
+            "held",
+        )? {
+            return Err("D1 did not install the archive maintenance trigger.".into());
+        }
+        // A deletion could have claimed its tombstone in the interval before CREATE TRIGGER.
+        if d1_exists(&d1_paced(main, &active, 0).await?, "active")? {
+            return Err(refuse());
+        }
+        work.await
+    }
+    .await;
+    let released = async {
+        d1_paced(main, &release, 0).await?;
+        if d1_exists(
+            &d1_paced(main, &archive_maintenance_query(), 0).await?,
+            "held",
+        )? {
+            return Err("D1 still reports the archive maintenance trigger.".to_string());
+        }
+        Ok(())
+    }
+    .await;
+    match (outcome, released) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (outcome, Err(error)) => {
+            let action = outcome
+                .err()
+                .unwrap_or_else(|| "Maintenance completed".into());
+            Err(format!(
+                "{action}. Could not release the archive maintenance trigger: {error}. \
+                 Request a new catalog cleanup plan to resume and release it."
+            ))
+        }
+    }
+}
+
 /// One cleanup statement, paced: it waits and tries again while D1 says the database is
 /// overloaded or was reset ([`d1_busy`], up to [`LEGACY_CLEAR_RETRIES`] times), and pauses
 /// `after_ms` after succeeding. Any other error is answered at once. Only for statements that are
@@ -852,6 +994,11 @@ pub enum DataCall {
     Status,
     /// The physical sizes of the main and catalog D1 databases.
     DatabaseSizes,
+    /// Bounded, aggregate-only measurements of both Data bindings.
+    DatabaseStats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<String>,
+    },
     /// Each mailbox with its count and newest time.
     Mailboxes,
     /// A page of messages.
@@ -884,6 +1031,11 @@ pub struct CallRequest {
 /// Why `call` may not run, before any query: a bad id, key or prefix, a limit out of range.
 pub fn call_problem(call: &DataCall) -> Option<String> {
     match call {
+        DataCall::DatabaseStats { table: Some(table) }
+            if !crate::datastore_stats::known_table(table) =>
+        {
+            Some("choose a known Data schema table".into())
+        }
         DataCall::Get { id } if !is_sha256(id) => Some("an email id is 64 hex digits".into()),
         DataCall::List(q) | DataCall::ListImported(q)
             if q.limit.is_some_and(|l| l == 0 || l > LIST_MAX) =>

@@ -5,6 +5,7 @@
 
 use futures_util::StreamExt;
 use pigeon_ingest::datastore::{self, CallRequest, DataCall, EmailConfig};
+use pigeon_ingest::datastore_stats::{self, PageStats};
 use pigeon_ingest::index::Statement;
 use serde_json::{Value, json};
 use worker::js_sys::Reflect;
@@ -93,14 +94,14 @@ async fn batch_in(db: D1Database, statements: Vec<Statement>) -> Result<()> {
 
 /// The rows of one query.
 pub(crate) async fn rows(env: &Env, s: &Statement) -> Result<Vec<Value>> {
-    rows_in(env.d1(DB)?, s).await
+    rows_in(&env.d1(DB)?, s).await
 }
 
 pub(crate) async fn catalog_rows(env: &Env, s: &Statement) -> Result<Vec<Value>> {
-    rows_in(catalog_db(env)?, s).await
+    rows_in(&catalog_db(env)?, s).await
 }
 
-async fn rows_in(db: D1Database, s: &Statement) -> Result<Vec<Value>> {
+async fn rows_in(db: &D1Database, s: &Statement) -> Result<Vec<Value>> {
     let params: Vec<JsValue> = s.params.iter().map(js).collect();
     let result = db.prepare(&s.sql).bind(&params)?.all().await?;
     if let Some(error) = result.error() {
@@ -142,11 +143,11 @@ pub(crate) async fn run_changes(db: &D1Database, sql: &str, params: &[JsValue]) 
     Ok(run_meta(db, sql, params).await?.changes.unwrap_or(0))
 }
 
-async fn database_size(db: D1Database) -> Result<u64> {
+async fn database_size(db: &D1Database) -> Result<u64> {
     // The Workers SDK uses usize for D1 metadata, which only holds 4 GiB in WASM.
     // Read Cloudflare's result metadata directly so a 10 GB file can be represented.
     use worker::worker_sys::types::{D1Database as RawDatabase, D1Result as RawResult};
-    let db: RawDatabase = JsValue::from(db).unchecked_into();
+    let db: &RawDatabase = db.as_ref().unchecked_ref();
     let result: RawResult = JsFuture::from(db.prepare("SELECT 1")?.all()?)
         .await?
         .unchecked_into();
@@ -155,23 +156,162 @@ async fn database_size(db: D1Database) -> Result<u64> {
         .ok_or_else(|| fail("D1 did not return its database size"))
 }
 
-async fn binding_size(db: Result<D1Database>) -> Value {
-    let result = match db {
-        Ok(db) => database_size(db).await,
-        Err(error) => Err(error),
+/// The three page probes and D1's allocated size from the same read batch. Any
+/// unsupported or inconsistent result leaves the occupied size unknown.
+async fn database_pages(db: &D1Database) -> Option<(u64, PageStats)> {
+    use worker::js_sys::Array;
+    use worker::worker_sys::types::{D1Database as RawDatabase, D1Result as RawResult};
+
+    let db: &RawDatabase = db.as_ref().unchecked_ref();
+    let statements = Array::new();
+    for sql in datastore_stats::PAGE_PRAGMAS {
+        statements.push(&db.prepare(sql).ok()?.into());
+    }
+    let results = JsFuture::from(db.batch(statements).ok()?)
+        .await
+        .ok()?
+        .dyn_into::<Array>()
+        .ok()?;
+    if results.length() != 3 {
+        return None;
+    }
+    let count = |index: u32, field: &str| {
+        let result: RawResult = results.get(index).unchecked_into();
+        let allocated = meta_of(&result).ok()?.size_after?;
+        let rows = result.results().ok()??;
+        let row: Value = worker::serde_wasm_bindgen::from_value(rows.get(0)).ok()?;
+        Some((allocated, row[field].as_u64()?))
     };
-    match result {
+    let (allocated, page_count) = count(0, datastore_stats::PAGE_FIELDS[0])?;
+    let (size_allocated, page_size) = count(1, datastore_stats::PAGE_FIELDS[1])?;
+    let (free_allocated, freelist_count) = count(2, datastore_stats::PAGE_FIELDS[2])?;
+    if allocated != size_allocated || allocated != free_allocated {
+        return None;
+    }
+    let pages = PageStats::validated(allocated, page_count, page_size, freelist_count)?;
+    Some((allocated, pages))
+}
+
+async fn binding_size(db: &D1Database) -> Value {
+    if let Some((bytes, pages)) = database_pages(db).await {
+        let mut answer = json!(pages);
+        answer["bytes"] = json!(bytes);
+        return answer;
+    }
+    match database_size(db).await {
         Ok(bytes) => json!({"bytes":bytes}),
         Err(error) => json!({"error":error.to_string()}),
     }
 }
 
 pub(crate) async fn database_sizes(env: &Env) -> Value {
-    let main = binding_size(env.d1(DB)).await;
+    let main = match env.d1(DB) {
+        Ok(db) => binding_size(&db).await,
+        Err(error) => json!({"error":error.to_string()}),
+    };
     let catalog = match catalog_binding(env) {
         Ok(None) => Value::Null,
-        Ok(Some(db)) => binding_size(Ok(db)).await,
+        Ok(Some(db)) => binding_size(&db).await,
         Err(error) => json!({"error":error.to_string()}),
+    };
+    json!({"main":main,"catalog":catalog,"watermark_bytes":datastore::DATABASE_WATERMARK_BYTES})
+}
+
+async fn database_tables(
+    db: &D1Database,
+    allocated: Option<u64>,
+    selected: Option<&str>,
+) -> Result<Vec<Value>> {
+    let present = rows_in(db, &datastore_stats::present_tables_query()).await?;
+    let physical =
+        if allocated.is_some_and(|bytes| bytes <= datastore_stats::DBSTAT_MAX_ALLOCATED_BYTES) {
+            rows_in(db, &datastore_stats::dbstat_query())
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    let mut stats = Vec::new();
+    for table in datastore_stats::table_names().filter(|table| {
+        selected.is_none_or(|selected| *table == selected)
+            && present
+                .iter()
+                .any(|row| row["name"].as_str() == Some(table))
+    }) {
+        let columns = match datastore_stats::columns_query(table) {
+            Some(query) => rows_in(db, &query).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let columns: Vec<&str> = columns
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        let exact =
+            match selected.and_then(|_| datastore_stats::sample_query(table, &columns, true)) {
+                Some(query) => rows_in(db, &query).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+        let bounded = if exact.is_empty() {
+            match datastore_stats::sample_query(table, &columns, false) {
+                Some(query) => rows_in(db, &query).await.unwrap_or_default(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let physical = physical
+            .iter()
+            .find(|row| row["table_name"].as_str() == Some(table));
+        let mut summary = datastore_stats::table_stats(
+            table,
+            exact.first().or_else(|| bounded.first()),
+            physical,
+            !exact.is_empty(),
+        );
+        if selected.is_some() && summary["row_count_exact"].as_bool() != Some(true) {
+            summary["exact_count_unavailable"] = json!(true);
+        }
+        stats.push(summary);
+    }
+    Ok(stats)
+}
+
+/// Do not send provider errors or values from rows back to the caller.
+async fn binding_stats(db: &D1Database, selected: Option<&str>) -> Value {
+    let sizes = binding_size(db).await;
+    let allocated = sizes["bytes"].as_u64();
+    let mut answer = if let Some(bytes) = allocated {
+        let mut answer = sizes;
+        answer["allocated_bytes"] = json!(bytes);
+        answer["watermark_basis"] = json!(if answer["used_bytes"].is_u64() {
+            "used"
+        } else {
+            "allocated"
+        });
+        answer
+    } else {
+        json!({"allocated_bytes":null,"size_error":"D1 size unavailable"})
+    };
+    answer["tables"] = match database_tables(db, allocated, selected).await {
+        Ok(tables) => json!(tables),
+        Err(_) => {
+            answer["tables_error"] = json!("D1 table inventory unavailable");
+            Value::Null
+        }
+    };
+    answer
+}
+
+async fn database_stats(env: &Env, selected: Option<&str>) -> Value {
+    let unavailable = || json!({"error":"D1 binding unavailable"});
+    let main = match env.d1(DB) {
+        Ok(db) => binding_stats(&db, selected).await,
+        Err(_) => unavailable(),
+    };
+    let catalog = match catalog_binding(env) {
+        Ok(None) => Value::Null,
+        Ok(Some(db)) => binding_stats(&db, selected).await,
+        Err(_) => unavailable(),
     };
     json!({"main":main,"catalog":catalog,"watermark_bytes":datastore::DATABASE_WATERMARK_BYTES})
 }
@@ -179,9 +319,18 @@ pub(crate) async fn database_sizes(env: &Env) -> Value {
 /// Size at the start of a bounded write. Leave the replay checkpoint untouched when paused.
 pub(crate) async fn catalog_capacity_issue(env: &Env) -> Result<Option<String>> {
     let watermark = datastore::DATABASE_WATERMARK_BYTES;
-    let bytes = database_size(catalog_db(env)?).await?;
+    let db = catalog_db(env)?;
+    let allocated = database_size(&db).await?;
+    if allocated < watermark {
+        return Ok(None);
+    }
+    let page_stats = database_pages(&db).await;
+    let (bytes, basis) = match page_stats {
+        Some((_, pages)) => (pages.used_bytes, "used"),
+        None => (allocated, "allocated"),
+    };
     Ok((bytes >= watermark).then(|| {
-        format!("Catalog writes paused: D1 is {bytes} bytes, at or above the {watermark}-byte watermark.")
+        format!("Catalog writes paused: D1 has {bytes} {basis} bytes, at or above the {watermark}-byte watermark.")
     }))
 }
 
@@ -324,6 +473,7 @@ async fn small_text(env: &Env, key: &str, max: u64) -> Result<Option<String>> {
 pub async fn answer(env: &Env, call: &DataCall) -> Result<Value> {
     match call {
         DataCall::DatabaseSizes => Ok(database_sizes(env).await),
+        DataCall::DatabaseStats { table } => Ok(database_stats(env, table.as_deref()).await),
         DataCall::Status => {
             let q = datastore::status_queries();
             let counts = rows(env, &q[0]).await?;

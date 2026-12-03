@@ -2750,7 +2750,12 @@ fn data_browse_requires_explicit_instance_delegation_and_pins_signed_scope() {
     request.arguments["worker_url"] = json!("https://unknown.example");
     assert!(!request.valid_for("catalog"));
     let registered = tools();
-    assert_eq!(registered.len(), 4);
+    assert_eq!(registered.len(), Op::ALL.len() + 1);
+    assert!(
+        registered
+            .iter()
+            .any(|tool| tool.name == "data_database_stats")
+    );
     assert_eq!(
         pigeon_core::mcp::conformance(&registered)["violation_count"],
         0

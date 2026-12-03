@@ -7040,6 +7040,133 @@ impl pigeon_ingest::archive_delete::Store for ArchiveStore {
     }
 }
 
+/// Exercise the real archive claim batch against the maintenance trigger on SQLite.
+#[test]
+fn archive_maintenance_refuses_active_and_racing_deletions_and_recovers() {
+    use crate::core::token_block_on as run;
+    use pigeon_ingest::archive_delete::{Store, begin, blob_facts, finish, judge, judge_run};
+    use pigeon_ingest::datastore::{
+        PacedD1, archive_maintenance_query, d1_exists, with_archive_maintenance,
+    };
+    use pigeon_ingest::index::Statement;
+    use serde_json::Value;
+
+    struct D1<'a> {
+        store: &'a ArchiveStore,
+        before_install: std::cell::RefCell<Option<Vec<Statement>>>,
+    }
+    impl PacedD1 for D1<'_> {
+        async fn query(&self, statement: &Statement) -> Result<Vec<Value>, String> {
+            if statement.sql.starts_with("CREATE TRIGGER") {
+                let race = self.before_install.take();
+                if let Some(claim) = race {
+                    self.store.batch(claim).await?;
+                }
+            }
+            if statement.sql.starts_with("SELECT") {
+                Ok(sql_rows(&self.store.db, statement))
+            } else {
+                self.store.batch(vec![statement.clone()]).await?;
+                Ok(Vec::new())
+            }
+        }
+
+        async fn pause(&self, _: u64) {}
+    }
+
+    let (store, facts) = archive_case();
+    let sha = hash_of(0xa1);
+    let evidence = judge(
+        &judge_run(&facts).unwrap(),
+        &run(blob_facts(&store, "re", &sha)).unwrap(),
+    )
+    .unwrap();
+    let d1 = D1 {
+        store: &store,
+        before_install: Default::default(),
+    };
+    let held = || {
+        d1_exists(
+            &run(d1.query(&archive_maintenance_query())).unwrap(),
+            "held",
+        )
+        .unwrap()
+    };
+    let claim = |approval| begin(approval, "re", &evidence, "digest", 100);
+    let never = || async { panic!("maintenance ran with an active archive deletion") };
+
+    // A claim wins between the first probe and the trigger installation.
+    d1.before_install.replace(Some(claim("race")));
+    assert!(
+        run(with_archive_maintenance::<_, ()>(&d1, never()))
+            .unwrap_err()
+            .contains("active archive deletion")
+    );
+    assert!(!held());
+    assert_eq!(
+        store.count("SELECT COUNT(*) FROM archive_deletions WHERE state='deleting'"),
+        1
+    );
+    assert!(
+        run(with_archive_maintenance::<_, ()>(&d1, never()))
+            .unwrap_err()
+            .contains("active archive deletion")
+    );
+    assert!(!held());
+    run(store.batch(finish("race", &sha, 101, "digest"))).unwrap();
+
+    let (store, _) = archive_case();
+    let d1 = D1 {
+        store: &store,
+        before_install: Default::default(),
+    };
+    let held = || {
+        d1_exists(
+            &run(d1.query(&archive_maintenance_query())).unwrap(),
+            "held",
+        )
+        .unwrap()
+    };
+
+    // Cancel an apply part way through, then verify the trigger protects the old claim SQL.
+    let mut stopped = std::pin::pin!(with_archive_maintenance(
+        &d1,
+        std::future::pending::<Result<(), String>>()
+    ));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(stopped.as_mut(), &mut context).is_pending());
+    assert!(held());
+    run(store.batch(claim("blocked"))).unwrap();
+    assert_eq!(store.count("SELECT COUNT(*) FROM archive_deletions"), 0);
+    assert_eq!(store.count("SELECT COUNT(*) FROM archive_delete_audit"), 0);
+    assert_eq!(
+        store.count(&format!(
+            "SELECT COUNT(*) FROM index_blobs WHERE sha256='{sha}'"
+        )),
+        1
+    );
+
+    // An ordinary error releases the trigger, including one left by an interrupted apply.
+    let result = run(with_archive_maintenance(&d1, async {
+        Err::<(), _>("batch budget".into())
+    }));
+    assert_eq!(result.unwrap_err(), "batch budget");
+    assert!(!held());
+    run(with_archive_maintenance(&d1, async { Ok(()) })).unwrap();
+    assert!(!held());
+    run(store.batch(claim("after"))).unwrap();
+    assert_eq!(
+        store.count("SELECT COUNT(*) FROM archive_deletions WHERE state='deleting'"),
+        1
+    );
+    assert_eq!(
+        store.count(&format!(
+            "SELECT COUNT(*) FROM index_blobs WHERE sha256='{sha}'"
+        )),
+        0
+    );
+}
+
 fn hash_of(n: u32) -> String {
     format!("{n:064x}")
 }
@@ -8881,4 +9008,123 @@ fn ingest_digitalocean_delegation_grant_matches_tonights_plan() {
     bigger["max_live_bytes"] = 752_000_000_001u64.into();
     let facts = delegation_facts(&bigger).unwrap();
     assert!(ag::matches(&constraints, "home-a", &facts).is_err());
+}
+
+#[test]
+fn data_database_stats_reports_bounded_aggregates_only() {
+    use pigeon_ingest::datastore_stats as stats;
+    use serde_json::json;
+
+    let main = rusqlite::Connection::open_in_memory().unwrap();
+    main.execute_batch(
+        "CREATE TABLE index_sightings (name TEXT, bytes BLOB, seen INTEGER, missing TEXT);
+         CREATE INDEX stats_fixture_index ON index_sightings (name);
+         INSERT INTO index_sightings VALUES ('example/猫', X'010203', 1, NULL);
+         INSERT INTO index_sightings VALUES ('x', X'', NULL, NULL);
+         CREATE TABLE private_fixture_table (value TEXT);
+         INSERT INTO private_fixture_table VALUES ('example/private-object');
+         CREATE TABLE browse_run_entries (id INTEGER);",
+    )
+    .unwrap();
+    let catalog = rusqlite::Connection::open_in_memory().unwrap();
+    catalog
+        .execute_batch("CREATE TABLE browse_history_entries (id INTEGER)")
+        .unwrap();
+
+    assert_eq!(
+        sql_rows(&main, &stats::present_tables_query()),
+        vec![
+            json!({"name":"browse_run_entries"}),
+            json!({"name":"index_sightings"}),
+        ]
+    );
+    assert_eq!(
+        sql_rows(&catalog, &stats::present_tables_query()),
+        vec![json!({"name":"browse_history_entries"})]
+    );
+    let names = sql_rows(&main, &stats::columns_query("index_sightings").unwrap());
+    let columns: Vec<_> = names
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    let query = stats::sample_query("index_sightings", &columns, false).unwrap();
+    let summary = sql_rows(&main, &query);
+    assert_eq!(
+        stats::table_stats("index_sightings", summary.first(), None, false),
+        json!({
+            "table":"index_sightings","row_count":2,"row_count_exact":true,
+            "sample_rows":2,"sample_payload_bytes":23,"estimated_payload_bytes":23,
+            "payload_basis":"sampled_at_exact_count"
+        })
+    );
+    assert!(stats::sample_query("private_fixture_table", &["value"], false).is_none());
+    assert!(stats::sample_query("index_sightings", &["bad\"name"], false).is_none());
+    assert!(stats::sample_query("index_sightings", &[], false).is_none());
+    assert_eq!(
+        stats::table_stats("index_sightings", None, None, false)["row_count"],
+        serde_json::Value::Null
+    );
+
+    if sql_count(
+        &main,
+        "SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')",
+    ) == 1
+    {
+        let physical = sql_rows(&main, &stats::dbstat_query());
+        let physical = physical
+            .iter()
+            .find(|row| row["table_name"] == "index_sightings")
+            .unwrap();
+        let summary = stats::table_stats("index_sightings", summary.first(), Some(physical), false);
+        assert!(summary["table_bytes"].as_u64().unwrap() > 0);
+        assert!(summary["index_bytes"].as_u64().unwrap() > 0);
+    }
+
+    main.execute_batch(&format!(
+        "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n + 1 FROM seq WHERE n < {}) \
+         INSERT INTO index_sightings (name) SELECT 'repeat' FROM seq",
+        stats::COUNT_LIMIT
+    ))
+    .unwrap();
+    let summary = sql_rows(&main, &query);
+    let summary = stats::table_stats("index_sightings", summary.first(), None, false);
+    assert_eq!(summary["row_count"], stats::COUNT_LIMIT);
+    assert_eq!(summary["row_count_exact"], false);
+    assert_eq!(summary["sample_rows"], 32);
+    assert_eq!(summary["payload_basis"], "sampled_at_row_count_floor");
+    let exact = stats::sample_query("index_sightings", &columns, true).unwrap();
+    let summary = sql_rows(&main, &exact);
+    let summary = stats::table_stats("index_sightings", summary.first(), None, true);
+    assert_eq!(summary["row_count"], stats::COUNT_LIMIT + 3);
+    assert_eq!(summary["row_count_exact"], true);
+    assert_eq!(summary["sample_rows"], 32);
+}
+
+#[test]
+fn data_database_pages_distinguish_reclaimed_and_allocated_space() {
+    use pigeon_ingest::datastore_stats::{PAGE_PRAGMAS, PageStats};
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA auto_vacuum=NONE;
+         CREATE TABLE items (bytes BLOB);
+         INSERT INTO items VALUES (zeroblob(65536));",
+    )
+    .unwrap();
+    let pages = || {
+        let [count, size, free] = PAGE_PRAGMAS.map(|sql| sql_count(&db, sql) as u64);
+        PageStats::validated(count * size, count, size, free).unwrap()
+    };
+    let before = pages();
+    db.execute("DELETE FROM items", []).unwrap();
+    let after = pages();
+    assert_eq!(before.page_count, after.page_count);
+    assert_eq!(before.page_size, after.page_size);
+    assert!(after.freelist_count > before.freelist_count);
+    assert!(after.used_bytes < before.used_bytes);
+
+    assert!(PageStats::validated(4_097, 1, 4_096, 0).is_none());
+    assert!(PageStats::validated(4_096, 1, 4_096, 2).is_none());
+    assert!(PageStats::validated(6_000, 2, 3_000, 0).is_none());
+    assert!(PageStats::validated(u64::MAX, u64::MAX, 65_536, 0).is_none());
 }

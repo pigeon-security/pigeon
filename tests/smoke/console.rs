@@ -4884,11 +4884,103 @@ mod email {
                 .iter()
                 .any(|line| line.as_str().unwrap().contains("drop 13 derived tables"))
         );
+        let measured = pigeon_capabilities::instances::data_plan::catalog_cleanup_measurements(
+            &["browse_entries".into(), "browse_nodes".into()],
+            &json!({"main": {"tables": [{
+                "table": "browse_entries", "row_count": 20, "row_count_exact": false,
+                "estimated_payload_bytes": 624,
+            }]}}),
+        );
+        assert_eq!(
+            measured,
+            [
+                json!(
+                    "browse_entries (at least 20 rows, 624 estimated payload bytes at the row-count floor)"
+                ),
+                json!("browse_nodes (row count unavailable, byte estimate unavailable)"),
+            ]
+        );
+        cutover.archive_deletion_active = true;
+        let blocked = catalog_cleanup(&instance, &cutover, &ledger);
+        assert!(blocked.iter().any(Step::stops));
+        assert!(!blocked.iter().any(Step::changes));
+        cutover.archive_deletion_active = false;
+        let mut interrupted = cutover.clone();
+        interrupted
+            .tables
+            .retain(|name| !datastore::LEGACY_CATALOG_TABLES.contains(&name.as_str()));
+        interrupted.archive_maintenance_held = true;
+        let recovery = catalog_cleanup(&instance, &interrupted, &ledger);
+        assert!(recovery.iter().any(
+            |step| matches!(step, Step::DropLegacyCatalog { tables, .. } if tables.is_empty())
+        ));
+        assert!(describe(&recovery).iter().any(|line| {
+            line.as_str()
+                .unwrap()
+                .contains("release an interrupted archive maintenance trigger")
+        }));
         cutover.database_bytes = Some(9_999_900_000);
         let same = catalog_cleanup(&instance, &cutover, &ledger);
         assert_eq!(
             digest(&instance, "account", &cleanup),
             digest(&instance, "account", &same)
+        );
+    }
+
+    #[test]
+    fn data_capacity_notice_separates_watermark_from_allocated_limit() {
+        use pigeon_capabilities::instances::{
+            data_plan::{SeenData, data_steps},
+            plan::{Ledger, Step, describe, digest},
+        };
+
+        let instance = pigeon_record(json!({
+            "id": "home-a",
+            "account": { "kind": "linked", "account_id": "00000000000000000000000000000001" },
+            "capabilities": { "data": { "placement": "own_worker" } }
+        }));
+        let ledger = Ledger::default();
+        let mut seen = SeenData {
+            database_bytes: Some(9_100_000_000),
+            catalog_bytes: Some(10_000_000_000),
+            catalog_used_bytes: Some(9_000_000_000),
+            ..Default::default()
+        };
+        let fallback = data_steps(&instance, &seen, &ledger, None);
+        assert!(fallback.iter().any(|step| matches!(
+            step,
+            Step::DataCapacity {
+                used_bytes: None,
+                warn: true,
+                ..
+            }
+        )));
+        seen.database_used_bytes = Some(8_800_000_000);
+        let measured = data_steps(&instance, &seen, &ledger, None);
+        assert!(measured.iter().any(|step| matches!(
+            step,
+            Step::DataCapacity {
+                used_bytes: Some(8_800_000_000),
+                warn: false,
+                ..
+            }
+        )));
+        assert!(describe(&measured).iter().any(|line| {
+            line.as_str().is_some_and(|line| {
+                line.contains("8800000000 used bytes")
+                    && line.contains("near the 10 GB D1 limit")
+                    && !line.contains("capacity watermark")
+            })
+        }));
+        assert!(describe(&measured).iter().any(|line| {
+            line.as_str().is_some_and(|line| {
+                line.contains("at or above the 9 GB capacity watermark")
+                    && line.contains("at or above the 10 GB D1 limit")
+            })
+        }));
+        assert_eq!(
+            digest(&instance, "account", &fallback),
+            digest(&instance, "account", &measured)
         );
     }
 

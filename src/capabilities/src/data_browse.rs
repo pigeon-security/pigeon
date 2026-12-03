@@ -15,6 +15,9 @@ use crate::{
     users::person_of,
 };
 
+pub(crate) const DATABASE_STATS: &str = "data_database_stats";
+const DATABASE_STATS_DESCRIPTION: &str = "Measure the main and catalog Data databases. Returns only schema table labels, row counts and byte estimates.";
+
 const TOOLS: &[Registration] = &[
     entry(
         Op::Tree,
@@ -29,6 +32,11 @@ const TOOLS: &[Registration] = &[
         "Read an indexed ingest file's paths, runs, or transform links.",
     ),
     entry(Op::RunEntries, "Read file decisions for an ingest run."),
+    Registration {
+        name: DATABASE_STATS,
+        description: Some(DATABASE_STATS_DESCRIPTION),
+        arguments: &["table"],
+    },
 ];
 
 const fn entry(op: Op, description: &'static str) -> Registration {
@@ -72,7 +80,22 @@ pub fn tools() -> Vec<Tool> {
             input_schema["oneOf"] = json!([{"required":["sha256"]},{"required":["sighting"]}]);
         }
         Tool { name: registration.name, description: registration.description.unwrap_or_default(), input_schema }
-    }).collect()
+    }).chain(std::iter::once(Tool {
+        name: DATABASE_STATS,
+        description: DATABASE_STATS_DESCRIPTION,
+        input_schema: json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "instance":{"type":"string"},
+                "table":{
+                    "type":"string",
+                    "enum":pigeon_ingest::datastore_stats::table_names().collect::<Vec<_>>(),
+                    "description":"Request an exact count for one schema table."
+                }
+            },
+            "required":["instance"]
+        }),
+    })).collect()
 }
 
 /// Only an instance owner or explicitly appointed operator. Platform-wide admin status
@@ -103,6 +126,58 @@ pub async fn require_backfill_owner(
     }
 }
 
+async fn authorized_instance(cx: &Context<'_>, instance: &str) -> Result<Instance> {
+    let bad = |message: &str| Error::RustError(message.into());
+    if cx
+        .instance
+        .is_some_and(|scope| scope.instance() != instance)
+    {
+        return Err(bad("The Data request belongs to another instance."));
+    }
+    let person = cx
+        .caller
+        .and_then(person_of)
+        .ok_or_else(|| bad("An authorized person is required."))?;
+    if !allowed(&membership::access(cx.env, &person.id).await?, instance) {
+        return Err(bad(
+            "An explicit instance owner or operator grant is required.",
+        ));
+    }
+    crate::instances::one(cx.env, instance)
+        .await?
+        .filter(enabled)
+        .ok_or_else(|| bad("The request requires an approved standalone Data Worker."))
+}
+
+pub(crate) async fn database_stats(cx: &Context<'_>, args: &Value) -> Result<Value> {
+    let bad = |message: &str| Error::RustError(message.into());
+    let args = args
+        .as_object()
+        .filter(|args| {
+            args.keys()
+                .all(|key| matches!(key.as_str(), "instance" | "table"))
+        })
+        .ok_or_else(|| bad("Supply an instance and optionally one schema table."))?;
+    let instance = args
+        .get("instance")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("Choose an instance."))?;
+    let table = args
+        .get("table")
+        .map(|table| {
+            table
+                .as_str()
+                .filter(|table| pigeon_ingest::datastore_stats::known_table(table))
+                .map(str::to_owned)
+                .ok_or_else(|| bad("Choose a known Data schema table."))
+        })
+        .transpose()?;
+    let record = authorized_instance(cx, instance).await?;
+    crate::data_store::database_stats(cx.env, &record, table)
+        .await
+        .map_err(|_| bad("Data database stats are unavailable on this Worker."))
+}
+
 pub async fn call(cx: &Context<'_>, op: Op, args: &Value) -> Result<Value> {
     let bad = |message: &str| Error::RustError(message.into());
     let mut args = args
@@ -113,29 +188,11 @@ pub async fn call(cx: &Context<'_>, op: Op, args: &Value) -> Result<Value> {
         .remove("instance")
         .and_then(|value| value.as_str().map(str::to_owned))
         .ok_or_else(|| bad("Choose an instance."))?;
-    if cx
-        .instance
-        .is_some_and(|scope| scope.instance() != instance)
-    {
-        return Err(bad("The browse request belongs to another instance."));
-    }
     let arguments = Value::Object(args);
     if !op.accepts(&arguments) {
         return Err(bad("The browse request has an unknown argument."));
     }
-    let person = cx
-        .caller
-        .and_then(person_of)
-        .ok_or_else(|| bad("An authorized person is required."))?;
-    if !allowed(&membership::access(cx.env, &person.id).await?, &instance) {
-        return Err(bad(
-            "An explicit instance owner or operator grant is required for Data browse.",
-        ));
-    }
-    let record = crate::instances::one(cx.env, &instance)
-        .await?
-        .filter(enabled)
-        .ok_or_else(|| bad("Data browse requires an approved standalone Data Worker."))?;
+    let record = authorized_instance(cx, &instance).await?;
     let body = serde_json::to_value(browse_call::Request {
         instance,
         op,

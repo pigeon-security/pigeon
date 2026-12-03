@@ -275,6 +275,8 @@ pub enum Step {
     DataCapacity {
         database: String,
         bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used_bytes: Option<u64>,
         warn: bool,
     },
     /// Upload the data Worker from its build artifact (`artifact`, its digest) with its
@@ -1639,14 +1641,32 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 "apply migrations {} to D1 database {database}",
                 migrations.join(", ")
             )),
+            Step::DropLegacyCatalog { database, tables, .. } if tables.is_empty() => {
+                json!(format!("release an interrupted archive maintenance trigger from D1 {database}"))
+            }
             Step::DropLegacyCatalog { database, tables, .. } => json!(format!(
                 "drop {} derived tables from D1 {database}, rebuildable from retained manifests: {}",
                 tables.len(), tables.join(", ")
             )),
-            Step::DataCapacity { database, bytes, warn } => json!(format!(
-                "D1 {database} uses {bytes} bytes{}",
-                if *warn { " and is above the 9 GB capacity watermark" } else { "" }
-            )),
+            Step::DataCapacity { database, bytes, used_bytes, warn } => {
+                let measure = used_bytes.map_or_else(
+                    || format!("{bytes} allocated bytes; used bytes unavailable"),
+                    |used| format!("{used} used bytes and {bytes} allocated bytes"),
+                );
+                let watermark = if *warn {
+                    "; at or above the 9 GB capacity watermark"
+                } else {
+                    ""
+                };
+                let limit = if *bytes >= pigeon_ingest::datastore::DATABASE_LIMIT_BYTES {
+                    "; allocated size is at or above the 10 GB D1 limit"
+                } else if *bytes >= pigeon_ingest::datastore::DATABASE_WATERMARK_BYTES {
+                    "; allocated size is near the 10 GB D1 limit"
+                } else {
+                    ""
+                };
+                json!(format!("D1 {database}: {measure}{watermark}{limit}"))
+            }
             Step::UploadDataWorker {
                 name,
                 artifact,

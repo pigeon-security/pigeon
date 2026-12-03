@@ -1264,6 +1264,7 @@ impl Instances {
         })?;
         data_apply::observe_reach(cx.env, token, &account.id, instance, &mut seen).await;
         if catalog_cleanup {
+            data_apply::observe_archive_maintenance(token, &account.id, &mut seen).await?;
             let store = data_plan::catalog_cleanup(instance, &seen, kept);
             if store.iter().any(plan::Step::changes) {
                 data_apply::verify_catalog_runtime(cx.env, instance).await?;
@@ -1565,7 +1566,7 @@ impl Instances {
                 (instance, account.id, steps, digest)
             }
         };
-        let lines = plan::describe(&steps);
+        let mut lines = plan::describe(&steps);
         // Each step's kind, so the approval shows what changes (docs/plans/plan-changes-only.md).
         let (kinds, unchanged) = plan::shown(&steps);
         // The record's redirects as the plan serves them, and that removing one detaches nothing.
@@ -1595,6 +1596,15 @@ impl Instances {
             return Ok(with_redirects(
                 json!({ "instance": id, "plan": lines, "applies": false, "note": note }),
             ));
+        }
+        if let Some(tables) = steps.iter().find_map(|step| match step {
+            plan::Step::DropLegacyCatalog { tables, .. } if !tables.is_empty() => Some(tables),
+            _ => None,
+        }) {
+            let stats = crate::data_store::database_stats(cx.env, &instance, None)
+                .await
+                .map_err(|_| bad("Could not measure the legacy tables. Verify the deployed Data Worker supports database stats, then request cleanup again."))?;
+            lines.extend(data_plan::catalog_cleanup_measurements(tables, &stats));
         }
         let kind = pigeon_core::approval::Kind::LinkedPlan;
         let made = directory(

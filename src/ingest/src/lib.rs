@@ -19,6 +19,7 @@ pub mod browse_call;
 pub mod browse_run;
 pub mod container_job;
 pub mod datastore;
+pub mod datastore_stats;
 pub mod decide;
 pub mod engine;
 pub mod estimate;

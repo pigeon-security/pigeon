@@ -3911,7 +3911,8 @@ fn data_read_replaces_storage() {
             "data_browse_tree",
             "data_browse_stats",
             "data_browse_file",
-            "data_browse_run_entries"
+            "data_browse_run_entries",
+            "data_database_stats"
         ]
     );
     // Read-only: no tool writes, deletes or puts.

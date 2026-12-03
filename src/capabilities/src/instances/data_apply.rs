@@ -140,10 +140,23 @@ struct AccountD1<'a> {
     token: &'a str,
     account_id: &'a str,
     db: &'a str,
+    deadline_ms: Option<f64>,
 }
+
+// Finish well within the one-hour dedicated account reservation, even if every batch
+// hits backoff. The main-D1 interlock's release queries do not use this deadline.
+const MAINTENANCE_BUDGET_MS: f64 = 15.0 * 60.0 * 1_000.0;
 
 impl datastore::PacedD1 for AccountD1<'_> {
     async fn query(&self, s: &Statement) -> std::result::Result<Vec<Value>, String> {
+        if self
+            .deadline_ms
+            .is_some_and(|deadline| worker::js_sys::Date::now() >= deadline)
+        {
+            return Err(
+                "The maintenance time budget ran out. Request a fresh plan to continue.".into(),
+            );
+        }
         d1(self.token, self.account_id, self.db, s)
             .await
             .map_err(|error| error.to_string())
@@ -152,25 +165,6 @@ impl datastore::PacedD1 for AccountD1<'_> {
     fn pause(&self, ms: u64) -> impl Future<Output = ()> {
         worker::Delay::from(std::time::Duration::from_millis(ms))
     }
-}
-
-/// One cleanup statement through [`datastore::d1_paced`]: it waits and tries again while D1 says
-/// the database is overloaded or reset (7429), and pauses `after_ms` after succeeding.
-async fn d1_paced(
-    token: &str,
-    account_id: &str,
-    db: &str,
-    s: &Statement,
-    after_ms: u64,
-) -> Result<Vec<Value>> {
-    let account = AccountD1 {
-        token,
-        account_id,
-        db,
-    };
-    datastore::d1_paced(&account, s, after_ms)
-        .await
-        .map_err(bad)
 }
 
 /// Runs one D1 query and answers its rows.
@@ -223,6 +217,9 @@ pub async fn observe(
     seen.database = find_database(token, a, &name).await?;
     if let Some(db) = &seen.database {
         seen.database_bytes = database_bytes(token, a, db).await;
+        if let Some(bytes) = seen.database_bytes {
+            seen.database_used_bytes = database_used_bytes(token, a, db, bytes).await;
+        }
         (seen.tables, seen.applied) = database_inventory(token, a, db).await?;
         if seen.tables.iter().any(|t| t == "config") {
             seen.config_digest = d1(token, a, db, &datastore::config_query())
@@ -239,6 +236,9 @@ pub async fn observe(
         seen.catalog = find_database(token, a, &catalog).await?;
         if let Some(db) = &seen.catalog {
             seen.catalog_bytes = database_bytes(token, a, db).await;
+            if let Some(bytes) = seen.catalog_bytes {
+                seen.catalog_used_bytes = database_used_bytes(token, a, db, bytes).await;
+            }
             (_, seen.catalog_applied) = database_inventory(token, a, db).await?;
         }
     }
@@ -1005,46 +1005,37 @@ pub async fn run(
                     return Err(bad("the approved migration is for another database"));
                 }
                 let db = database_id(t, acc, database_name, found).await?;
-                let create = Statement {
-                    sql: datastore::MIGRATIONS_TABLE.into(),
-                    params: Vec::new(),
+                let target = AccountD1 {
+                    token: t,
+                    account_id: acc,
+                    db: &db,
+                    deadline_ms: Some(worker::js_sys::Date::now() + MAINTENANCE_BUDGET_MS),
                 };
-                d1(t, acc, &db, &create).await?;
-                let at = now();
-                for m in available
-                    .into_iter()
-                    .filter(|m| migrations.iter().any(|id| id == m.id))
+                let work = migrate(&target, &available, migrations);
+                let main_db = if database_name == &name {
+                    db.clone()
+                } else {
+                    database_id(t, acc, &name, &mut database).await?
+                };
+                let main = AccountD1 {
+                    token: t,
+                    account_id: acc,
+                    db: &main_db,
+                    deadline_ms: None,
+                };
+                if datastore::d1_exists(
+                    &datastore::d1_paced(&main, &datastore::archive_deletion_table_query(), 0)
+                        .await
+                        .map_err(bad)?,
+                    "present",
+                )
+                .map_err(bad)?
                 {
-                    // 0013 runs on a multi-GB catalog right after its drain has used D1's
-                    // resource window: its statements (all safe to repeat) wait out a 7429.
-                    let compact = m.id == pigeon_ingest::browse_run::MIGRATION;
-                    if compact {
-                        let catalog = AccountD1 {
-                            token: t,
-                            account_id: acc,
-                            db: &db,
-                        };
-                        datastore::drain_legacy_history(&catalog, datastore::LEGACY_CLEAR_BATCHES)
-                            .await
-                            .map_err(bad)?;
-                    }
-                    for (position, s) in datastore::migration_statements(m, &at)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let ran = if compact {
-                            d1_paced(t, acc, &db, &s, 0).await
-                        } else {
-                            d1(t, acc, &db, &s).await
-                        };
-                        ran.map_err(|error| {
-                            bad(format!(
-                                "migration {} statement {}: {error}",
-                                m.id,
-                                position + 1
-                            ))
-                        })?;
-                    }
+                    datastore::with_archive_maintenance(&main, work)
+                        .await
+                        .map_err(bad)?;
+                } else {
+                    work.await.map_err(bad)?;
                 }
                 format!("applied migrations {}", migrations.join(", "))
             }
@@ -1056,7 +1047,6 @@ pub async fn run(
             } => {
                 if !standalone
                     || database_name != &name
-                    || tables.is_empty()
                     || tables
                         .iter()
                         .any(|table| !datastore::LEGACY_CATALOG_TABLES.contains(&table.as_str()))
@@ -1075,56 +1065,27 @@ pub async fn run(
                     ));
                 }
                 verify_catalog_runtime(a.env, instance).await?;
-                // A multi-GB table cannot be dropped in one D1 statement: empty it in bounded
-                // batches first, then drop it. Every statement is safe to repeat, so a cleanup that
-                // stops (a D1 timeout, the batch budget) resumes from where it was on a new plan.
-                let mut batches = 0usize;
-                for table in tables {
-                    let failed = |error: Error| {
-                        bad(format!(
-                            "clearing derived table {table}: {error}; nothing outside it changed, \
-                             plan the cleanup again to continue"
-                        ))
-                    };
-                    let pk: Vec<String> =
-                        d1_paced(t, acc, db, &datastore::primary_key_query(table), 0)
-                            .await
-                            .map_err(failed)?
-                            .iter()
-                            .filter_map(|row| row["name"].as_str().map(str::to_string))
-                            .collect();
-                    let clear = datastore::legacy_clear(table, &pk).ok_or_else(|| {
-                        bad("the approved catalog cleanup names an unexpected table or key")
-                    })?;
-                    if d1_paced(t, acc, db, &clear.exists, 0)
-                        .await
-                        .map_err(failed)?
-                        .is_empty()
-                    {
-                        continue;
-                    }
-                    while !d1_paced(t, acc, db, &clear.any, 0)
-                        .await
-                        .map_err(failed)?
-                        .is_empty()
-                    {
-                        if batches >= datastore::LEGACY_CLEAR_BATCHES {
-                            return Err(bad(format!(
-                                "cleared {batches} batches of derived rows; plan the cleanup again \
-                                 to continue with {table}"
-                            )));
-                        }
-                        d1_paced(t, acc, db, &clear.delete, datastore::LEGACY_CLEAR_PAUSE_MS)
-                            .await
-                            .map_err(failed)?;
-                        batches += 1;
-                    }
-                    d1_paced(t, acc, db, &clear.drop, 0).await.map_err(failed)?;
+                let main = AccountD1 {
+                    token: t,
+                    account_id: acc,
+                    db,
+                    deadline_ms: None,
+                };
+                let bounded = AccountD1 {
+                    deadline_ms: Some(worker::js_sys::Date::now() + MAINTENANCE_BUDGET_MS),
+                    ..main
+                };
+                datastore::with_archive_maintenance(&main, clear_legacy_catalog(&bounded, tables))
+                    .await
+                    .map_err(bad)?;
+                if tables.is_empty() {
+                    "released the archive maintenance trigger".into()
+                } else {
+                    format!(
+                        "dropped {} derived tables, rebuildable from retained manifests",
+                        tables.len()
+                    )
                 }
-                format!(
-                    "dropped {} derived tables, rebuildable from retained manifests",
-                    tables.len()
-                )
             }
             Step::UploadDataWorker {
                 name,
@@ -1561,6 +1522,133 @@ pub async fn run(
     Ok(done)
 }
 
+async fn migrate(
+    db: &AccountD1<'_>,
+    available: &[&datastore::Migration],
+    migrations: &[String],
+) -> std::result::Result<(), String> {
+    datastore::PacedD1::query(
+        db,
+        &Statement {
+            sql: datastore::MIGRATIONS_TABLE.into(),
+            params: Vec::new(),
+        },
+    )
+    .await?;
+    let at = now();
+    for m in available
+        .iter()
+        .filter(|m| migrations.iter().any(|id| id == m.id))
+    {
+        // 0013 runs on a multi-GB catalog right after its drain has used D1's
+        // resource window: its statements (all safe to repeat) wait out a 7429.
+        let compact = m.id == pigeon_ingest::browse_run::MIGRATION;
+        if compact {
+            datastore::drain_legacy_history(db, datastore::LEGACY_CLEAR_BATCHES).await?;
+        }
+        for (position, statement) in datastore::migration_statements(m, &at).iter().enumerate() {
+            let result = if compact {
+                datastore::d1_paced(db, statement, 0).await
+            } else {
+                datastore::PacedD1::query(db, statement).await
+            };
+            result.map_err(|error| {
+                format!("migration {} statement {}: {error}", m.id, position + 1)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn clear_legacy_catalog(
+    db: &AccountD1<'_>,
+    tables: &[String],
+) -> std::result::Result<(), String> {
+    // A multi-GB table cannot be dropped in one D1 statement: empty it in bounded
+    // batches first, then drop it. Every statement is safe to repeat, so a cleanup that
+    // stops (a D1 timeout, the batch budget) resumes from where it was on a new plan.
+    let mut batches = 0usize;
+    for table in tables {
+        let failed = |error: String| {
+            format!(
+                "clearing derived table {table}: {error}; nothing outside it changed, \
+                 plan the cleanup again to continue"
+            )
+        };
+        let pk: Vec<String> = datastore::d1_paced(db, &datastore::primary_key_query(table), 0)
+            .await
+            .map_err(failed)?
+            .iter()
+            .filter_map(|row| row["name"].as_str().map(str::to_string))
+            .collect();
+        let clear = datastore::legacy_clear(table, &pk).ok_or_else(|| {
+            "the approved catalog cleanup names an unexpected table or key".to_string()
+        })?;
+        if datastore::d1_paced(db, &clear.exists, 0)
+            .await
+            .map_err(failed)?
+            .is_empty()
+        {
+            continue;
+        }
+        while !datastore::d1_paced(db, &clear.any, 0)
+            .await
+            .map_err(failed)?
+            .is_empty()
+        {
+            if batches >= datastore::LEGACY_CLEAR_BATCHES {
+                return Err(format!(
+                    "cleared {batches} batches of derived rows; plan the cleanup again \
+                     to continue with {table}"
+                ));
+            }
+            datastore::d1_paced(db, &clear.delete, datastore::LEGACY_CLEAR_PAUSE_MS)
+                .await
+                .map_err(failed)?;
+            batches += 1;
+        }
+        datastore::d1_paced(db, &clear.drop, 0)
+            .await
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Check deletion state before offering or consuming an owner cleanup approval.
+pub(super) async fn observe_archive_maintenance(
+    token: &str,
+    account_id: &str,
+    seen: &mut SeenData,
+) -> Result<()> {
+    if let Some(db) = seen.database.as_deref()
+        && seen.tables.iter().any(|table| table == "archive_deletions")
+    {
+        seen.archive_deletion_active = datastore::d1_exists(
+            &d1(
+                token,
+                account_id,
+                db,
+                &datastore::archive_deletion_active_query(),
+            )
+            .await?,
+            "active",
+        )
+        .map_err(bad)?;
+        seen.archive_maintenance_held = datastore::d1_exists(
+            &d1(
+                token,
+                account_id,
+                db,
+                &datastore::archive_maintenance_query(),
+            )
+            .await?,
+            "held",
+        )
+        .map_err(bad)?;
+    }
+    Ok(())
+}
+
 fn now() -> String {
     String::from(worker::js_sys::Date::new_0().to_iso_string())
 }
@@ -1605,6 +1693,38 @@ async fn database_bytes(t: &str, acc: &str, id: &str) -> Option<u64> {
         .ok()
         .flatten()
         .and_then(|db| db["file_size"].as_u64())
+}
+
+/// Probe the observed database directly. Older Workers and providers without page
+/// accounting can still plan using the reported allocation.
+async fn database_used_bytes(token: &str, account: &str, id: &str, allocated: u64) -> Option<u64> {
+    use pigeon_ingest::datastore_stats::{PAGE_PRAGMAS, PageStats};
+
+    let results = call(
+        token,
+        Method::Post,
+        &format!("/accounts/{account}/d1/database/{id}/query"),
+        Some(&json!({ "sql": PAGE_PRAGMAS.join("; ") })),
+    )
+    .await
+    .ok()?;
+    let field = |i: usize, key: &str| {
+        let reply = results.get(i)?;
+        let meta = reply.get("meta")?;
+        if reply["success"].as_bool() != Some(true)
+            || meta["size_after"].as_u64() != Some(allocated)
+        {
+            return None;
+        }
+        reply["results"].get(0)?.get(key)?.as_u64()
+    };
+    PageStats::validated(
+        allocated,
+        field(0, "page_count")?,
+        field(1, "page_size")?,
+        field(2, "freelist_count")?,
+    )
+    .map(|pages| pages.used_bytes)
 }
 
 async fn database_inventory(t: &str, acc: &str, id: &str) -> Result<(Vec<String>, Vec<String>)> {

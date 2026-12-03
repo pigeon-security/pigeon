@@ -835,6 +835,64 @@ archive-delete tombstones. Track actual database bytes and leave headroom for in
 applied twice changes nothing. The rows also feed decision 3's `items` and `sightings` Iceberg
 tables when Basin Pipelines exist; D1 stays the operational index.
 
+##### Capacity recovery and a compact sightings design
+
+Use `data_database_stats {"instance":"home-a"}` to check main and catalog
+capacity before a large ingest. Follow the
+[owner's capacity recovery runbook](data-browse.md#capacity-recovery) to review
+the measurement basis, approve legacy catalog cleanup where applicable, and
+measure again. Check the projected growth of both bindings before resuming.
+The main D1 safeguards include the archive deletion state and audit tombstones.
+
+Consider a compact `index_sightings` only if the main D1 still lacks the
+headroom the next ingest needs and the table plus its indexes account for most
+of the used space. One candidate uses a dictionary keyed by field type and the
+exact string value. In each sighting, store integer references for account,
+bucket, run and normalized name. Intern repeated source object keys for
+archive members and leave each top-level key inline. Materialize the original
+values at read boundaries. Keep the normalized name and size lookup exact
+through the dictionary's unique index and a sightings index on
+`(norm_name_id, size)`. The ingest engine computes same-name hints separately.
+Existing manifests can contain truncated normalized names or member paths,
+so the replacement must preserve stored values byte for byte.
+
+Keep each sighting's `id`, `sha256`, `parent_sha256`, `depth` and `rowid`
+exact. The legacy Browse file path cursor uses `rowid`, and archive deletion
+claims compare the sighting ID and SHA-256 against approved evidence. Audit
+the manifest writer, Browse, unchanged lookups, transform links and index
+repair together. Test the same archive claims, cursor pages, proof queries,
+lookup results and idempotent manifest replay before and after cutover.
+
+In a local SQLite smoke comparison with 4 KiB pages, each fixture populated
+20,000 deterministic rows using the current schema and the candidate. The
+fixtures used four source scopes, 50 runs, 64-character digests and archive
+keys repeated within 400-row groups. The compact rows decoded to the original
+rows with identical rowids. The `dbstat` totals include the table, all indexes
+and the dictionary with its unique index.
+
+| Fixture | Current bytes per sighting | Candidate bytes per sighting | Saving |
+| --- | ---: | ---: | ---: |
+| Archive members | 791.76 | 497.25 | 37.20% |
+| Equal mix of archive members and top-level objects | 719.26 | 536.58 | 25.40% |
+| Distinct top-level paths | 663.35 | 553.98 | 16.49% |
+
+This stays design-only. Every fixture falls below the roughly 40% savings
+gate, and live table composition must be checked after legacy cleanup.
+Revisit a candidate only with measured savings and a peak-space budget. A
+shadow copy needs room for the old and new table and indexes together, plus
+index-build and D1 transaction overhead. If the copy does not fit, stop before
+any schema mutation.
+
+A future migration should use a new migration ID and an owner-approved plan.
+Acquire the archive maintenance interlock before each mutating phase and
+refuse while any archive deletion is `deleting`. Keep deletion claims and
+index writers fenced through the copy and cutover. Copy by bounded rowid
+ranges with a durable cursor in the same atomic batch as each copy. Verify
+tuple parity and index readiness before switching readers and writers. Retire
+the old table only after verifying the cutover, and keep `index_blobs`,
+`archive_deletions` and `archive_delete_audit` intact. Measure again after the
+migration and verify a bounded ingest before authorizing a large one.
+
 #### 13.5 The image
 
 `src/ingest-runner/Dockerfile`, multi-stage: `rust:1-bookworm` builds

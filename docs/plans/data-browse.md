@@ -10,6 +10,7 @@ streams remain in the instance's Data bucket.
 | --- | --- | --- |
 | `data_browse_tree` | `{"instance":"home-a","limit":25}` | One level of accounts, buckets, folders, files, or archive members. Follow an entry's opaque ID with `parent`. |
 | `data_browse_stats` | `{"instance":"home-a","parent":"<folder-id>"}` | Scoped file and byte totals, MIME and kind counts, size buckets, largest files, sources, and top folders. |
+| `data_database_stats` | `{"instance":"home-a"}` | Aggregate table counts and estimated bytes for main and catalog D1, allocated bytes, and used bytes where D1 supplies valid page counters. |
 | `data_browse_file` | `{"instance":"home-a","sha256":"<64 lowercase hex characters>","view":"paths"}` | Blob metadata and one page of indexed source locations. A `sighting` ID can select an indexed entry that has no SHA-256. |
 | `data_browse_run_entries` | `{"instance":"home-a","run":"<run-id>","verdict":"failed","limit":25}` | Manifest entries with stored, duplicate, unchanged, failure, skip, or archive decisions and their reasons. |
 
@@ -43,16 +44,6 @@ key. The Worker checks the signed operation and instance binding before
 reading D1 or its own manifest bucket. Error responses omit query values
 and provider details. Catalog rows and names are omitted from logs.
 
-The repository landing deploys the Core tool surface. The owner must
-review and approve the home-a instance's current Data Worker plan to
-create and migrate the catalog database and bind it to the Worker. Check
-the new binding and reconcile pending archive deletes before requesting a
-separate owner-approved cleanup with `data_catalog_cleanup: true`. The
-cleanup plan lists the legacy projection tables it drops from the main
-database. Inventory pending archive deletes and confirm the manifests needed
-for replay are retained before approving it. Keep ingest quiesced through
-cutover. After cleanup, verify that the main database accepts an ingest
-write, since allocated file size can stay high when pages become reusable.
 To include retained history, request `instance_plan` with
 `{"instance":"home-a","data_browse_backfill":true}`. The explicit
 instance owner approves the plan. The replay stores checkpoints on the
@@ -66,6 +57,42 @@ threshold. Approve a new plan to resume a transient pause. Browse calls read dat
 Review the pinned ingest runtime and the existing Data and Jobs bindings
 in the plan. Finish this rollout before reserving a shared Sites migration
 stage, which limits incumbent Data Worker changes.
+
+## Capacity recovery
+
+The repository landing deploys the platform tools and publishes the Data
+Worker artifact. The instance owner reviews the current instance plan,
+approves it with their passkey, and applies it to install the artifact.
+Verify the standalone catalog binding before requesting a cleanup.
+
+1. Call `data_database_stats {"instance":"home-a"}` for both D1 bindings.
+   Use the table counts and byte estimates to locate the largest tables.
+   When the inventory reports a minimum count for a large table, query
+   that table directly for a full count, for example
+   `data_database_stats {"instance":"home-a","table":"index_sightings"}`.
+   The 9 GB soft watermark uses occupied pages when D1 supplies usable
+   page counters, and allocated bytes otherwise. The 10 GB D1 ceiling
+   uses allocated bytes. Cleanup can make pages reusable while the
+   allocated file size stays high. The catalog watermark gates replay
+   and archive evidence writes. Ingest planning reports the main database
+   separately.
+2. Quiesce ingest and backfill, confirm the manifests needed for replay
+   are retained, and let any active archive deletion finish or resume to
+   completion. Request the separate
+   `instance_plan {"instance":"home-a","data_catalog_cleanup":true}`.
+   Review the table counts and estimated bytes, approve the plan with
+   the instance owner's passkey, and call `instance_apply` with its ID.
+   Cleanup refuses while an archive deletion is in progress. If apply
+   reaches its batch budget, request and approve a fresh cleanup plan
+   to continue.
+3. Call `data_database_stats` again. Check both databases and the headroom
+   required by the next run. Verify a bounded ingest before resuming a
+   large one. If used bytes are unavailable and allocated size still
+   triggers the watermark, treat the write pause as unresolved.
+4. If `index_sightings` dominates and headroom is still insufficient, use
+   the benchmark and migration criteria in [ingest.md](ingest.md).
+   A future compaction needs its own owner-approved plan. There is no
+   compaction apply in this rollout.
 
 ### Compact run history (0013)
 
@@ -105,6 +132,5 @@ of the whole instance catalog.
    `data_browse_backfill` plan. The old checkpoint and part markers do not
    count as coverage of the new projection. Follow coverage as it advances;
    compare an indexed run page (`replay:false`) against manifest replay and
-   check a known file's `runs` view. The 9 GB watermark is unchanged. If D1
-   still reports an allocated size at or above it, replay stays paused;
-   verify catalog capacity rather than assuming freed pages lowered that size.
+   check a known file's `runs` view. Verify how the catalog measures against
+   the 9 GB watermark before resuming replay.

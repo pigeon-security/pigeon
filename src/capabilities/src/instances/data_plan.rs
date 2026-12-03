@@ -69,9 +69,16 @@ pub struct SeenData {
     /// The migrations recorded in its `migrations` table.
     pub applied: Vec<String>,
     pub database_bytes: Option<u64>,
+    pub database_used_bytes: Option<u64>,
     pub catalog: Option<String>,
     pub catalog_bytes: Option<u64>,
+    pub catalog_used_bytes: Option<u64>,
     pub catalog_applied: Vec<String>,
+    /// Archive maintenance state observed for a cleanup plan.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archive_deletion_active: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archive_maintenance_held: bool,
     /// The provider ID in the Worker's current CATALOG binding.
     pub bound_catalog: Option<String>,
     pub worker_exists: bool,
@@ -707,12 +714,7 @@ pub fn data_parts(
             datastore::CATALOG_MIGRATIONS.iter(),
         ));
     }
-    steps.extend(capacity(
-        &name,
-        &seen.database_bytes,
-        catalog.as_deref(),
-        &seen.catalog_bytes,
-    ));
+    steps.extend(capacity(&name, catalog.as_deref(), seen));
     let backup = settings.backup.as_ref().map(|b| b.bucket.clone());
     let backup_config = backup_generation(instance);
     if backup.is_some() {
@@ -1094,19 +1096,23 @@ fn migration_step(
     }
 }
 
-fn capacity(
-    name: &str,
-    main: &Option<u64>,
-    catalog: Option<&str>,
-    catalog_bytes: &Option<u64>,
-) -> Vec<Step> {
-    main.iter()
-        .map(|bytes| (name, *bytes))
-        .chain(catalog.zip(*catalog_bytes))
-        .map(|(name, bytes)| Step::DataCapacity {
-            database: name.to_string(),
-            bytes,
-            warn: bytes >= datastore::DATABASE_WATERMARK_BYTES,
+fn capacity(name: &str, catalog: Option<&str>, seen: &SeenData) -> Vec<Step> {
+    seen.database_bytes
+        .map(|bytes| (name, bytes, seen.database_used_bytes))
+        .into_iter()
+        .chain(
+            catalog
+                .zip(seen.catalog_bytes)
+                .map(|(name, bytes)| (name, bytes, seen.catalog_used_bytes)),
+        )
+        .map(|(name, bytes, used)| {
+            let capacity = datastore::DatabaseCapacity::new(bytes, used);
+            Step::DataCapacity {
+                database: name.to_string(),
+                bytes,
+                used_bytes: capacity.used_bytes,
+                warn: capacity.warn(),
+            }
         })
         .collect()
 }
@@ -1115,12 +1121,7 @@ fn capacity(
 pub fn catalog_cleanup(instance: &Instance, seen: &SeenData, ledger: &Ledger) -> Vec<Step> {
     let name = crate::data_store::store_name(instance);
     let catalog = datastore::catalog_name(&name);
-    let mut steps = capacity(
-        &name,
-        &seen.database_bytes,
-        Some(&catalog),
-        &seen.catalog_bytes,
-    );
+    let mut steps = capacity(&name, Some(&catalog), seen);
     let blocked = || Step::Blocked {
         why: "Complete and verify the standalone Data catalog cutover before requesting cleanup."
             .into(),
@@ -1134,6 +1135,7 @@ pub fn catalog_cleanup(instance: &Instance, seen: &SeenData, ledger: &Ledger) ->
         || !ledger.databases.contains(&catalog)
         || !ledger.workers.iter().any(|(worker, _)| worker == &name)
         || seen.bound_catalog.as_ref() != Some(catalog_id)
+        || !seen.tables.iter().any(|table| table == "archive_deletions")
         || !seen.applied.iter().any(|id| {
             matches!(
                 id.as_str(),
@@ -1148,12 +1150,18 @@ pub fn catalog_cleanup(instance: &Instance, seen: &SeenData, ledger: &Ledger) ->
         steps.push(blocked());
         return steps;
     }
+    if seen.archive_deletion_active {
+        steps.push(Step::Blocked {
+            why: "Finish the active archive deletion before Data D1 maintenance.".into(),
+        });
+        return steps;
+    }
     let tables: Vec<_> = datastore::LEGACY_CATALOG_TABLES
         .iter()
         .filter(|name| seen.tables.iter().any(|table| table == **name))
         .map(|name| name.to_string())
         .collect();
-    steps.push(if tables.is_empty() {
+    steps.push(if tables.is_empty() && !seen.archive_maintenance_held {
         Step::Ok {
             what: "legacy catalog cleanup".into(),
             name,
@@ -1167,6 +1175,44 @@ pub fn catalog_cleanup(instance: &Instance, seen: &SeenData, ledger: &Ledger) ->
         }
     });
     steps
+}
+
+/// Add measurements to the owner's preview without including changing stats in its digest.
+pub fn catalog_cleanup_measurements(
+    tables: &[String],
+    stats: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let main = stats["main"]["tables"].as_array().into_iter().flatten();
+    tables
+        .iter()
+        .map(|table| {
+            let entry = main
+                .clone()
+                .find(|entry| entry["table"].as_str() == Some(table))
+                .unwrap_or(&serde_json::Value::Null);
+            let exact = entry["row_count_exact"].as_bool() == Some(true);
+            let rows = match entry["row_count"].as_u64() {
+                Some(count) if exact => format!("{count} rows"),
+                Some(count) => format!("at least {count} rows"),
+                None => "row count unavailable".to_string(),
+            };
+            let bytes = match (
+                entry["table_bytes"].as_u64(),
+                entry["index_bytes"].as_u64(),
+                entry["estimated_payload_bytes"].as_u64(),
+            ) {
+                (Some(table), Some(indexes), _) => {
+                    format!("{} table and index bytes", table.saturating_add(indexes))
+                }
+                (_, _, Some(bytes)) if exact => format!("{bytes} estimated payload bytes"),
+                (_, _, Some(bytes)) => {
+                    format!("{bytes} estimated payload bytes at the row-count floor")
+                }
+                _ => "byte estimate unavailable".to_string(),
+            };
+            serde_json::json!(format!("{table} ({rows}, {bytes})"))
+        })
+        .collect()
 }
 
 /// Where the data Worker's builds are kept, in the platform's own account: one folder per
