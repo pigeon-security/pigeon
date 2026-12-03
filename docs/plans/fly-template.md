@@ -12,8 +12,9 @@ so `branding@1` must keep rendering the same bytes.
 
 ## What `fly@1` is
 
-`fly@1` (first released as **1.0.0**; now **1.1.0**, below) is `branding@1` 1.1.0 with one
-visual difference (and, since 1.1.0, an optional accented ending to the wordmark):
+`fly@1` (first released as **1.0.0**; now **1.2.0**, below) is `branding@1` 1.1.0 with one
+visual difference (and, since 1.1.0, an optional accented ending to the wordmark; since 1.2.0,
+an optional note after the closing's email button):
 
 - **Same content.** The same `.pigeon/site.toml` (only `template` differs) and
   `content/index.toml` (hero, familiar, outcomes, before, steps, features, story, closing,
@@ -59,6 +60,43 @@ wordmark_accent = ".test"
   carries only the newest `fly@1`, so `^1` pins (or none) take 1.1.0; an exact `=1.0.0` pin
   would be held. Smoke: `fly_template_wordmark_accent` (absent, empty, set, escaped, and
   `branding@1`'s refusal).
+
+## 1.2.0: the closing's note
+
+`fly@1` **1.2.0** (2026-12-03) adds one optional `[closing]` field to `content/index.toml`:
+
+```toml
+[closing]
+title = "Write"
+text = "Say hello."
+note = "Usually answered within a day, often sooner."
+contact = { label = "Email", email = "name@example.test" }
+```
+
+- **Drawn** after the email button, in the same row: the button, a separator `•`
+  (`aria-hidden`), then the note in the muted colour, HTML-escaped like every other field:
+  `<div class="mailrow"><a class="btn mail" …>…</a><span class="mailsep" aria-hidden="true">•</span><span class="mailnote">…</span></div>`.
+  Without a `contact`, the row holds the note alone, with no `•`.
+- **Wraps without script.** `fly1/fly.css` makes `.mailrow` a flex row
+  (`flex-wrap: wrap; align-items: center; gap: 6px 8px`) and an inline-size container
+  (`width: 100%`); a container query, `@container (max-width: 460px)`, hides the `•` and gives
+  the note `flex-basis: 100%`, so a narrow row puts the note on its own line under the button
+  with no dangling bullet. 460px is tuned so that the desktop closing card beside the story
+  (a row of about 463px) keeps a short button such as `Email name@example.test` and a note of
+  about 45 characters on one line (they need about 459px in Inter); a much longer note can still
+  wrap above 460px with the `•` at the end of the first line. The closing alone (no story) draws
+  the row under the heading and text, at the card's full width.
+- **Absent, empty or blank** draws nothing new: the closing's markup is exactly as in 1.1.0.
+  The stylesheet gains the rules either way (so its `?v=` cache-buster and the template digest
+  move with the version).
+- **`branding@1` refuses it** with a content problem
+  (``content/index.toml:<line>: [closing] `note` is drawn only by fly@1: …``, the line of the
+  `note` inside `[closing]`, not `[familiar]`'s), as it refused the unknown key before, so its
+  pages and digest are unchanged. An empty value is accepted and ignored.
+- **Versioned** as a minor: `FLY_VERSION = "1.2.0"`, a `FLY_CHANGELOG` entry, and the new digest
+  pinned in `fly_template_dispatched_versioned_and_pinned`; `^1` pins (or none) take 1.2.0, an
+  exact `=1.1.0` pin would be held. Smoke: `fly_template_closing_note` (absent, blank, set,
+  escaped, the stylesheet's rules, and `branding@1`'s refusal with its line).
 
 ## How it is built
 

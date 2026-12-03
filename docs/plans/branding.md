@@ -73,6 +73,10 @@ suite (`branding_template_output_unchanged_by_fly`).
 only: `branding@1` refuses a non-empty one with a content problem, as it refused the unknown key
 before, so its pages do not change.
 
+`fly@1` 1.2.0's `[closing] note` (a muted line after the closing's email button, past a `•`) is
+likewise `fly@1`'s only: `branding@1` refuses a non-empty one with a content problem, so its
+pages do not change.
+
 ## No script
 
 The apex is served by core under `home::CSP` (no `script-src`, `default-src 'none'`) and a

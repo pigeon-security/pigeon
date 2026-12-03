@@ -870,8 +870,21 @@ fn story(s: &Story) -> String {
     )
 }
 
-fn closing(c: &Closing, tag: &str) -> String {
-    let mail = c.contact.as_ref().map(contact).unwrap_or_default();
+fn closing(c: &Closing, tag: &str, family: Family) -> String {
+    let mut mail = c.contact.as_ref().map(contact).unwrap_or_default();
+    // `fly@1` 1.2.0: the note after the button, past a `•`, in one row that wraps the note onto
+    // its own line (and hides the `•`) when narrow (`branding@1` refuses the field).
+    if let (Family::Fly, Some(n)) = (family, c.note()) {
+        let sep = if mail.is_empty() {
+            ""
+        } else {
+            "<span class=\"mailsep\" aria-hidden=\"true\">•</span>"
+        };
+        mail = format!(
+            "<div class=\"mailrow\">{mail}{sep}<span class=\"mailnote\">{}</span></div>",
+            esc(n)
+        );
+    }
     format!(
         "<{tag} class=\"closer\" aria-labelledby=\"close-h\"><div class=\"box\"><div><h2 id=\"close-h\">{}</h2><p>{}</p></div>{mail}</div></{tag}>\n",
         esc(&c.title),
@@ -880,15 +893,15 @@ fn closing(c: &Closing, tag: &str) -> String {
 }
 
 /// The page's end: the story beside the closing invitation, or whichever there is.
-fn end(s: Option<&Story>, c: Option<&Closing>) -> String {
+fn end(s: Option<&Story>, c: Option<&Closing>, family: Family) -> String {
     match (s, c) {
         (Some(s), Some(c)) => format!(
             "<section class=\"endband\">\n{}{}</section>\n",
             story(s),
-            closing(c, "aside")
+            closing(c, "aside", family)
         ),
         (Some(s), None) => format!("<section class=\"endband solo\">\n{}</section>\n", story(s)),
-        (None, Some(c)) => closing(c, "section"),
+        (None, Some(c)) => closing(c, "section", family),
         (None, None) => String::new(),
     }
 }
@@ -915,6 +928,7 @@ pub fn index(site: &Site<'_>, index: &Index, seed: u64) -> String {
     content.push_str(&end(
         index.story.as_ref().map(|s| s.get_ref()),
         index.closing.as_ref().map(|c| c.get_ref()),
+        site.family,
     ));
     let s = site.settings;
     frame(site, &s.title, &s.description, &style, &content)

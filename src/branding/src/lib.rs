@@ -53,10 +53,11 @@ pub const CSS: &str = include_str!("v1/branding.css");
 pub const FLY_TEMPLATE: &str = "fly@1";
 
 /// The newest exact `fly` version this build carries.
-pub const FLY_VERSION: &str = "1.1.0";
+pub const FLY_VERSION: &str = "1.2.0";
 
 /// `fly@1`'s stylesheet: `branding@1`'s, then the few rules that colour the wandering walks
-/// and the wordmark's ending (`[hero] wordmark_accent`) in the accent.
+/// and the wordmark's ending (`[hero] wordmark_accent`) in the accent, and lay out the closing's
+/// note (`[closing] note`).
 pub const FLY_CSS: &str = concat!(
     include_str!("v1/branding.css"),
     include_str!("fly1/fly.css")
@@ -209,6 +210,12 @@ pub const CHANGELOG: &[Change] = &[
 /// The `fly` template's changelog, newest first.
 pub const FLY_CHANGELOG: &[Change] = &[
     Change {
+        version: "1.2.0",
+        breaking: false,
+        summary: "An optional `[closing] note`: a short line drawn after the closing's email button, in the same row, past a `•`, in the muted colour; when the row is too narrow the note wraps onto its own line and the `•` is hidden. Absent or empty draws nothing new.",
+        migration: None,
+    },
+    Change {
         version: "1.1.0",
         breaking: false,
         summary: "An optional `[hero] wordmark_accent`: text drawn right after the wordmark, in the same element, in the accent (`.wm-accent`); absent or empty draws nothing new.",
@@ -324,6 +331,25 @@ pub fn render_pinned(input: &Input, allows: &dyn Fn(&str) -> bool) -> Result<Out
                 .map(|i| i + 1),
             message: format!(
                 "[hero] `wordmark_accent` is drawn only by {FLY_TEMPLATE}: name {FLY_TEMPLATE} in `template`, or remove it"
+            ),
+        });
+    }
+    // The closing's note is `fly@1`'s (1.2.0); `branding@1` refuses it in the same way.
+    if family == Family::Branding
+        && let Some(text) = &input.index
+        && let Some(closing) = index.as_ref().and_then(|i| i.closing.as_ref())
+        && closing.get_ref().note().is_some()
+    {
+        let span = closing.span();
+        let first = line_of(text, span.start);
+        problems.push(Problem {
+            file: content::INDEX.into(),
+            line: text
+                .get(span.clone())
+                .and_then(|t| t.lines().position(|l| l.trim_start().starts_with("note")))
+                .map(|i| first + i),
+            message: format!(
+                "[closing] `note` is drawn only by {FLY_TEMPLATE}: name {FLY_TEMPLATE} in `template`, or remove it"
             ),
         });
     }

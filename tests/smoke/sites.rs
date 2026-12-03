@@ -3238,7 +3238,7 @@ fn fly_template_renders_only_wandering_walks_in_the_accent() {
     ] {
         let b = pigeon_branding::render(&branding_in).unwrap();
         let f = pigeon_branding::render(&fly_in).expect("fly@1 renders branding@1's content");
-        assert_eq!((f.template, f.version), ("fly@1", "1.1.0"));
+        assert_eq!((f.template, f.version), ("fly@1", "1.2.0"));
         assert_eq!(f.digest, pigeon_branding::fly_digest());
         assert_ne!(f.digest, b.digest);
         assert_eq!(
@@ -3334,7 +3334,7 @@ fn fly_template_wordmark_accent() {
     };
     let html = |i: &pigeon_branding::Input| -> String {
         let out = pigeon_branding::render(i).expect("renders");
-        assert_eq!((out.template, out.version), ("fly@1", "1.1.0"));
+        assert_eq!((out.template, out.version), ("fly@1", "1.2.0"));
         String::from_utf8(out.files["index.html"].0.clone()).unwrap()
     };
     // Absent or empty: no accent span; the wordmark element as it was, and the same page.
@@ -3412,6 +3412,125 @@ fn fly_template_wordmark_accent() {
     assert_eq!(a.digest, base.digest);
 }
 
+/// `fly@1` 1.2.0's `[closing] note`: a short line drawn after the closing's email button, in one
+/// row with it, past an `aria-hidden` `•`, escaped. Absent or blank, the closing is drawn exactly
+/// as in 1.1.0. The row's layout (the note on its own line, the `•` hidden, when narrow) is a
+/// container query in fly@1's stylesheet only. `branding@1` refuses the field, with its line (the
+/// example's `[familiar]` has a `note` of its own, earlier), so its page never changes.
+#[test]
+fn fly_template_closing_note() {
+    let with = |note: &'static str| {
+        move |t: &str| {
+            t.replace(
+                "text = \"Say hello.\"
+",
+                &format!(
+                    "text = \"Say hello.\"
+note = {note}
+"
+                ),
+            )
+        }
+    };
+    let fly = |index: &dyn Fn(&str) -> String| {
+        let mut i = branding_example();
+        i.site_toml = i.site_toml.replace("branding@1", "fly@1");
+        i.index = i.index.map(|t| index(&t));
+        i
+    };
+    let closer = |html: &str| -> String {
+        let (_, rest) = html.split_once("<aside class=\"closer\"").unwrap();
+        rest.split_once("</aside>").unwrap().0.to_string()
+    };
+    let html = |i: &pigeon_branding::Input| -> String {
+        let out = pigeon_branding::render(i).expect("renders");
+        assert_eq!((out.template, out.version), ("fly@1", "1.2.0"));
+        String::from_utf8(out.files["index.html"].0.clone()).unwrap()
+    };
+    let button = "<a class=\"btn mail\" href=\"mailto:hi@example.com\">Write to us <span class=\"addr\">hi@example.com</span></a>";
+
+    // Absent, empty or blank: the closing as in 1.1.0, the button straight after the text.
+    let plain = html(&fly(&|t| t.to_string()));
+    assert!(
+        plain.contains(&format!("<p>Say hello.</p></div>{button}</div></aside>")),
+        "{plain}"
+    );
+    assert!(!plain.contains("mailrow") && !plain.contains("mailnote"));
+    for empty in ["\"\"", "\"   \""] {
+        let e = html(&fly(&with(empty)));
+        assert_eq!(closer(&e), closer(&plain));
+        assert!(!e.contains("mailrow"));
+    }
+
+    // Set: the button, the separator, then the note, in one row; escaped.
+    let set = html(&fly(&with("\"Usually answered within a day.\"")));
+    assert!(
+        set.contains(&format!(
+            "<p>Say hello.</p></div><div class=\"mailrow\">{button}<span class=\"mailsep\" aria-hidden=\"true\">•</span><span class=\"mailnote\">Usually answered within a day.</span></div></div></aside>"
+        )),
+        "{set}"
+    );
+    assert_eq!(set.matches("mailnote").count(), 1);
+    assert_eq!(set.matches("•").count(), plain.matches("•").count() + 1);
+    let hostile = html(&fly(&with(r#"'<b onclick="x">&'"#)));
+    assert!(
+        hostile.contains("<span class=\"mailnote\">&lt;b onclick=&quot;x&quot;&gt;&amp;</span>")
+    );
+    assert!(!hostile.contains("<b onclick"));
+    assert!(pigeon_core::site_publish::scriptless(
+        "text/html; charset=utf-8",
+        hostile.as_bytes()
+    ));
+
+    // The row's rules are in fly@1's stylesheet only.
+    for rule in [
+        ".closer .mailrow { container-type: inline-size; width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }",
+        ".closer .mailsep, .closer .mailnote { color: var(--muted);",
+        "@container (max-width: 460px) { .closer .mailsep { display: none; } .closer .mailnote { flex-basis: 100%; } }",
+    ] {
+        assert!(pigeon_branding::FLY_CSS.contains(rule), "{rule}");
+    }
+    assert!(
+        !pigeon_branding::CSS.contains("mailrow") && !pigeon_branding::CSS.contains("mailnote")
+    );
+
+    // branding@1 refuses it, with its line (not `[familiar]`'s `note`); an empty one is ignored.
+    let mut b = branding_example();
+    b.index = b.index.map(|t| with("\"Soon.\"")(&t));
+    let line = b
+        .index
+        .as_deref()
+        .unwrap()
+        .lines()
+        .position(|l| l == "note = \"Soon.\"")
+        .unwrap()
+        + 1;
+    let refused: Vec<String> = pigeon_branding::render(&b)
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        refused,
+        [format!(
+            "content/index.toml:{line}: [closing] `note` is drawn only by fly@1: name fly@1 in `template`, or remove it"
+        )]
+    );
+    let mut empty = branding_example();
+    empty.index = empty.index.map(|t| with("\"\"")(&t));
+    let a = pigeon_branding::render(&empty).expect("an empty note is no note");
+    let base = pigeon_branding::render(&branding_example()).unwrap();
+    let text =
+        |o: &pigeon_branding::Output| String::from_utf8(o.files["index.html"].0.clone()).unwrap();
+    assert_eq!(closer(&text(&a)), closer(&text(&base)));
+    assert!(!text(&a).contains("mailrow"));
+    assert_eq!(
+        a.files["assets/branding.css"],
+        base.files["assets/branding.css"]
+    );
+    assert_eq!(a.digest, base.digest);
+}
+
 /// `fly@1`'s own problems, digest, version and changelog; pigeon-sites dispatches `fly@…` to it
 /// with its own pin (`fly`), and the home instance's apex still publishes only `landing@1` or
 /// `branding@1`.
@@ -3437,8 +3556,8 @@ fn fly_template_dispatched_versioned_and_pinned() {
         [".pigeon/site.toml: this pigeon carries no fly@2; name fly@1 in `template`"]
     );
     assert!(
-        problems(&ex, &|v| v == "1.0.0")[0]
-            .contains("carries fly@1 versions 1.1.0; the instance's pin allows none")
+        problems(&ex, &|v| v == "1.1.0")[0]
+            .contains("carries fly@1 versions 1.2.0; the instance's pin allows none")
     );
     let mut bad = ex.clone();
     bad.site_toml = bad.site_toml.replace("fly@1", "flying@1");
@@ -3452,8 +3571,8 @@ fn fly_template_dispatched_versioned_and_pinned() {
 
     // Its digest, tied to its version; its own component, which keeps the rules.
     let pinned = [(
-        "1.1.0",
-        "b12b220d61e7c82e3030a9ef82e94169fcfe361de5b737ae5dec474cee8a9a1b",
+        "1.2.0",
+        "dcdb4ada172de72e0a0b62095071ae22b31ec96ff3454c92a310bfbcba542b6f",
     )];
     assert_eq!(pigeon_branding::FLY_TEMPLATES.len(), pinned.len());
     for (t, (version, digest)) in pigeon_branding::FLY_TEMPLATES.iter().zip(pinned) {
@@ -3517,10 +3636,10 @@ fn fly_template_dispatched_versioned_and_pinned() {
         commit: "abc1234".into(),
         ..s.parts
     };
-    let got = dispatch(&parts, &|t, v| t == Template::Fly && v == "1.1.0").unwrap();
+    let got = dispatch(&parts, &|t, v| t == Template::Fly && v == "1.2.0").unwrap();
     assert_eq!(
         (got.kind, got.template, got.version),
-        (Template::Fly, "fly@1", "1.1.0")
+        (Template::Fly, "fly@1", "1.2.0")
     );
     assert_eq!(got.digest, pigeon_branding::fly_digest());
     assert_eq!(got.statics, ["robots.txt"]);

@@ -4,3 +4,8 @@
 .pin .doubt, .pin .side { fill: var(--accent); }
 /* 1.1.0: the wordmark's ending (`[hero] wordmark_accent`), in the accent. */
 .brandrow .wm .wm-accent { color: var(--accent); }
+/* 1.2.0: the closing's note (`[closing] note`): the email button, a `•`, then the note, muted, in
+   one row. Too narrow for one line, the note takes its own line and the `•` goes (no script). */
+.closer .mailrow { container-type: inline-size; width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.closer .mailsep, .closer .mailnote { color: var(--muted); font-size: 12px; line-height: 1.4; }
+@container (max-width: 460px) { .closer .mailsep { display: none; } .closer .mailnote { flex-basis: 100%; } }

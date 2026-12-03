@@ -3,9 +3,10 @@
 //! accented ending to the wordmark); since 1.1.0, quotes a reader may recognise
 //! (`familiar`), outcomes beside an example timeline (`outcomes`), a list to read before
 //! starting (`before`), a story with a photo from `static/` (`story`) and a closing invitation
-//! (`closing`); and the feature tiles and numbered steps, each with a small picture of a `kind`
-//! from a fixed set and that kind's few fields (a step's picture is optional). Unknown keys and
-//! kinds are refused, with their line, and so is anything the page cannot draw.
+//! (`closing`; for `fly@1` since its 1.2.0, with an optional note after its button); and the
+//! feature tiles and numbered steps, each with a small picture of a `kind` from a fixed set and
+//! that kind's few fields (a step's picture is optional). Unknown keys and kinds are refused,
+//! with their line, and so is anything the page cannot draw.
 
 use serde::Deserialize;
 use toml::Spanned;
@@ -193,6 +194,17 @@ pub struct Closing {
     /// The email button.
     #[serde(default)]
     pub contact: Option<Contact>,
+    /// `fly@1` since 1.2.0: a short line drawn after the email button, in the same row, past a
+    /// `•`, in the muted colour. Absent or empty draws nothing. `branding@1` refuses it.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl Closing {
+    /// The closing's note, if it has one that is not blank.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref().filter(|n| !blank(n))
+    }
 }
 
 /// The hero.
