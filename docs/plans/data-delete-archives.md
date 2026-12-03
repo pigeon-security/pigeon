@@ -38,11 +38,13 @@ A blob `X` is eligible for run `R` when all of these hold (`pigeon_ingest::archi
    part below `seq` and no line of them failed to parse.
 2. **The blob.** `index_blobs` holds `X` with kind `archive`, mime `application/zip` and key
    `blobs/sha256/aa/bb/X`; no deletion of `X` is under way.
-3. **Extracted completely.** Every line of `X` in `R` is `not_kept`; at least one has reason
-   `extracted` (the others `seen_in_run`); its flags are none but `unsafe_path`/`symlink`; and
-   it carries the **`extracted` marker** with `members > 0`. An earlier run's line that stored
-   the zip whole (often partly extracted and flagged `bomb_suspect`) proves nothing; only this
-   line from a later, successful run does.
+3. **Extracted completely.** Every line of `X` in `R` is `not_kept` or a twin. The `not_kept`
+   lines have reason `extracted` or `seen_in_run`. At least one must be `extracted`, with no
+   flags except `unsafe_path`/`symlink`, and carry the **`extracted` marker** with `members > 0`.
+   A twin is an `unchanged` or `duplicate` line of the same bytes, with reason `same_source`,
+   `in_r2` or `seen_in_run` and no flags except `unsafe_path`/`symlink`. A twin accounts for
+   its source location but does not prove extraction. An earlier run's line that stored the
+   zip whole (often partly extracted and flagged `bomb_suspect`) proves nothing either.
 4. **Every member held.** The projection holds exactly `members` distinct direct member
    sightings of `X` in `R`, their sizes adding up to `member_bytes`; none is lost (verdict
    other than `upload`/`duplicate`/`unchanged`/`not_kept`, empty hash, or a flag `encrypted`,
@@ -50,9 +52,9 @@ A blob `X` is eligible for run `R` when all of these hold (`pigeon_ingest::archi
    still in `index_blobs`; every `not_kept` member passes rules 3–4 itself (at most 8 levels,
    64 nested archives). A member that is a zip kept whole (`not_opened`, `bomb_suspect`,
    `depth_limit`, `unreadable`) counts as held: its bytes are stored.
-5. **Nothing else keeps it.** Every `index_sightings` row of `X` is one of `R`'s own `not_kept`
-   lines of it (same sighting id: same source location). The same zip at another path, or as a
-   member of another archive, that `R` did not account for refuses it (`referenced_elsewhere`);
+5. **Nothing else keeps it.** Every `index_sightings` row of `X` matches one of `R`'s own
+   `not_kept` or twin lines (same sighting id: same source location). A sighting at another
+   path or in another archive that `R` did not account for refuses it (`referenced_elsewhere`);
    so does an `items` record row (`referenced_by_record`) or a transform link from it
    (`transform_linked`).
 
@@ -117,9 +119,9 @@ is null.
 - The Worker records the approval's list once (another list under the same approval is
   refused), then for each blob: judges it again and requires the approved digest and size;
   checks the R2 object's size and `sha256` metadata; then in **one D1 transaction** inserts the
-  tombstone (`deleting`) only if the index still holds the blob and no sighting outside the
-  run's `not_kept` lines or record row names it, removes the `index_blobs` row under that
-  tombstone, and writes the audit line; then deletes the R2 object; then closes the tombstone
+  tombstone (`deleting`) only if the index still holds the blob, every sighting is in the
+  approved evidence, and no record row or transform link names it; removes the `index_blobs`
+  row under that tombstone and writes the audit line; then deletes the R2 object; then closes the tombstone
   (`deleted`) with an audit line.
 - **Consistency.** The index row goes before the object, never after, so no row ever points at
   a missing blob. Every indexed part from then on ends with a fence that removes an

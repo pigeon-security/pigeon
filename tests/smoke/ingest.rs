@@ -7342,6 +7342,183 @@ fn data_archive_delete_review_lists_only_archives_proven_redundant() {
     assert_eq!(refusal(&f), "run_not_found");
 }
 
+/// Adds a same-bytes pair to the fixture, with an optional extraction at the second location.
+fn archive_twin_case(
+    twin: ManifestLine,
+    extract: bool,
+    old_only_location: bool,
+) -> (
+    ArchiveStore,
+    pigeon_ingest::archive_delete::RunFacts,
+    Vec<String>,
+) {
+    use Reason::*;
+    use Verdict::*;
+    use pigeon_ingest::archive_delete::{projected_parts, with_projection};
+
+    let (store, mut facts) = archive_case();
+    let sha = twin.sha256.clone();
+    let old = job("old", false, 1);
+    let line = archive_case_line;
+    let original = line("t/a.zip", &[], None, &sha, Upload, New, true, None);
+    assert_eq!(twin.id, original.id);
+    let mut old_lines = vec![original];
+    if old_only_location {
+        old_lines.push(line(
+            "c/a.zip",
+            &[],
+            None,
+            &sha,
+            Duplicate,
+            InR2,
+            true,
+            None,
+        ));
+    }
+    store.index(&old, 1, &old_lines);
+    store
+        .objs
+        .borrow_mut()
+        .insert(blob_key(&sha), (1000, Some(sha.clone())));
+
+    let mut sightings = vec![twin.id.clone()];
+    let mut lines = vec![twin];
+    if extract {
+        let extracted = line(
+            "b/a.zip",
+            &[],
+            None,
+            &sha,
+            NotKept,
+            Extracted,
+            true,
+            Some(1),
+        );
+        sightings.push(extracted.id.clone());
+        lines.push(extracted);
+        lines.push(line(
+            "b/a.zip",
+            &[0],
+            Some(&sha),
+            &hash_of(0xd2),
+            Upload,
+            New,
+            false,
+            None,
+        ));
+    }
+    sightings.sort();
+    let checkpoint = facts.checkpoint.as_mut().unwrap();
+    store.index(facts.job.as_ref().unwrap(), checkpoint.seq, &lines);
+    checkpoint.seq += 1;
+    let rows = sql_rows(&store.catalog, &projected_parts(&facts.run, checkpoint.seq));
+    (store, with_projection(facts, &rows), sightings)
+}
+
+fn unchanged_archive_twin() -> ManifestLine {
+    archive_case_line(
+        "t/a.zip",
+        &[],
+        None,
+        &hash_of(0xd1),
+        Verdict::Unchanged,
+        Reason::SameSource,
+        true,
+        None,
+    )
+}
+
+fn review_archive_twin(
+    store: &ArchiveStore,
+    facts: &pigeon_ingest::archive_delete::RunFacts,
+    sha: &str,
+) -> serde_json::Value {
+    archive_review(
+        store,
+        facts,
+        pigeon_ingest::archive_delete::Review {
+            run: facts.run.clone(),
+            sha256s: Some(vec![sha.into()]),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn data_archive_delete_twin_is_eligible_and_apply_is_idempotent() {
+    use super::core::token_block_on as block;
+    use pigeon_ingest::archive_delete::{Apply, Item, apply};
+
+    let twin = unchanged_archive_twin();
+    let sha = twin.sha256.clone();
+    let (store, facts, sightings) = archive_twin_case(twin, true, false);
+    let reviewed = review_archive_twin(&store, &facts, &sha);
+    let eligible = &reviewed["eligible"][0];
+    assert_eq!(eligible["sha256"], sha, "{reviewed}");
+    assert_eq!(
+        eligible["evidence"]["sightings"],
+        serde_json::json!(sightings)
+    );
+    let plan = Apply {
+        approval: "twin-plan".into(),
+        run: facts.run.clone(),
+        items: vec![Item {
+            sha256: sha.clone(),
+            size: eligible["size"].as_u64().unwrap(),
+            evidence_digest: eligible["evidence_digest"].as_str().unwrap().into(),
+        }],
+    };
+    let applied = block(apply(&store, &facts, &plan, 20)).unwrap();
+    assert_eq!(applied["outcomes"][0]["outcome"], "deleted", "{applied}");
+    assert!(!store.objs.borrow().contains_key(&blob_key(&sha)));
+    assert_eq!(
+        store.count(&format!(
+            "SELECT COUNT(*) FROM index_blobs WHERE sha256 = '{sha}'"
+        )),
+        0
+    );
+    let again = block(apply(&store, &facts, &plan, 21)).unwrap();
+    assert_eq!(again["outcomes"][0]["outcome"], "already_deleted");
+}
+
+#[test]
+fn data_archive_delete_twin_does_not_cover_an_old_only_location() {
+    let twin = unchanged_archive_twin();
+    let sha = twin.sha256.clone();
+    let (store, facts, _) = archive_twin_case(twin, true, true);
+    let reviewed = review_archive_twin(&store, &facts, &sha);
+    assert_eq!(reviewed["refused"][0]["reason"], "referenced_elsewhere");
+    assert!(
+        reviewed["refused"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("1 other sightings")
+    );
+}
+
+#[test]
+fn data_archive_delete_twin_without_extraction_is_refused() {
+    let twin = unchanged_archive_twin();
+    let sha = twin.sha256.clone();
+    let (store, facts, _) = archive_twin_case(twin, false, false);
+    let reviewed = review_archive_twin(&store, &facts, &sha);
+    assert_eq!(reviewed["refused"][0]["reason"], "not_extracted_in_run");
+}
+
+#[test]
+fn data_archive_delete_bad_twin_is_refused() {
+    let mut twin = unchanged_archive_twin();
+    twin.flags = vec![pigeon_ingest::archive::Flag::BombSuspect];
+    let sha = twin.sha256.clone();
+    let (store, facts, _) = archive_twin_case(twin, true, false);
+    let reviewed = review_archive_twin(&store, &facts, &sha);
+    let refused = &reviewed["refused"][0];
+    assert_eq!(refused["reason"], "kept_in_run");
+    let detail = refused["detail"].as_str().unwrap();
+    assert!(detail.contains("verdict unchanged, reason same_source"));
+    assert!(!detail.contains("t/a.zip"));
+}
+
 /// The owner approves the exact list and evidence digests; the apply re-checks them, refuses a
 /// changed digest, deletes the object and its index row and keeps everything else; one stopped
 /// by an interrupted delete is fenced from re-indexing, then resumes; running it again changes

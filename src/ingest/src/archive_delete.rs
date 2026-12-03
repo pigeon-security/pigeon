@@ -694,7 +694,7 @@ pub struct BlobFacts {
     /// It and its nested archives, by SHA-256; nested ones beyond [`MAX_NESTED`] are not read.
     pub archives: BTreeMap<String, ArchiveFacts>,
     pub nested_unread: bool,
-    /// Its sightings in the index, and those the run's own `not_kept` lines account for.
+    /// Its sightings in the index, and those the run's `not_kept` or twin lines account for.
     pub sightings: u64,
     pub covered: u64,
     /// Record rows (`items`) naming it, and transform links from it.
@@ -713,7 +713,7 @@ pub struct Evidence {
     pub blake3: String,
     /// The run's manifest parts, all projected.
     pub parts: u64,
-    /// The sighting ids of the run's `not_kept` lines of it, sorted: every sighting it has.
+    /// The run's sighting ids for the blob, sorted: they cover every indexed sighting.
     pub sightings: Vec<String>,
     /// The run's `extracted` marker, which the projected members match: its direct members,
     /// their bytes, and whether the run re-opened a zip an earlier run stored whole.
@@ -731,15 +731,21 @@ pub fn evidence_digest(e: &Evidence) -> String {
     ))
 }
 
-/// Flags an archive's own line may carry and still count as extracted completely.
+/// Flags allowed on an extracted line or a twin.
 fn harmless(flag: &str) -> bool {
     matches!(flag, "" | "unsafe_path" | "symlink")
 }
 
-/// The archive rule for `sha` (`depth` levels below the candidate): every line of it in the
-/// run says `not_kept`, at least one because it was extracted, with the run's `extracted`
-/// marker (`members` > 0); the projection holds exactly that many members whose sizes add up to
-/// `member_bytes`, none lost, each held one still indexed, each nested one proven the same way.
+/// A same-bytes copy the run did not extract, with only harmless flags.
+fn is_twin(l: &ArchiveLine) -> bool {
+    matches!(l.verdict.as_str(), "unchanged" | "duplicate")
+        && matches!(l.reason.as_str(), "same_source" | "in_r2" | "seen_in_run")
+        && l.flags.split(',').all(harmless)
+}
+
+/// Every line of `sha` says `not_kept` or is a twin. At least one `not_kept` line has an
+/// `extracted` marker (`members` > 0). The projected members match its count and bytes,
+/// none are lost, each held one is still indexed, and each nested one is proven the same way.
 /// Answers `(members, member_bytes, reopened, nested)`.
 fn judge_archive(
     facts: &BlobFacts,
@@ -759,23 +765,27 @@ fn judge_archive(
             "The run did not record this archive.",
         ));
     }
-    if lines.iter().any(|l| l.verdict != "not_kept") {
+    if let Some(l) = lines
+        .iter()
+        .find(|l| l.verdict != "not_kept" && !is_twin(l))
+    {
         return Err(refuse(
             "kept_in_run",
-            "The run kept or did not settle this archive at some location.",
+            format!(
+                "The run kept or did not settle this archive at another location (verdict {}, reason {}).",
+                l.verdict, l.reason
+            ),
         ));
     }
-    let extracted: Vec<&ArchiveLine> = lines.iter().filter(|l| l.reason == "extracted").collect();
+    let not_kept = || lines.iter().filter(|l| l.verdict == "not_kept");
+    let extracted: Vec<_> = not_kept().filter(|l| l.reason == "extracted").collect();
     let Some(first) = extracted.first() else {
         return Err(refuse(
             "not_extracted_in_run",
             "The run did not extract this archive itself.",
         ));
     };
-    if lines
-        .iter()
-        .any(|l| !matches!(l.reason.as_str(), "extracted" | "seen_in_run"))
-    {
+    if not_kept().any(|l| !matches!(l.reason.as_str(), "extracted" | "seen_in_run")) {
         return Err(refuse("not_extracted_in_run", "An unexpected decision."));
     }
     for l in &extracted {
@@ -857,7 +867,7 @@ fn judge_archive(
 }
 
 /// The blob rule: the index holds it as a zip archive at its blob key, no deletion of it is
-/// under way, the archive rule holds for it, the run's `not_kept` lines account for every
+/// under way, the archive rule holds for it, the run's `not_kept` or twin lines account for every
 /// sighting of it, and no record or transform link names it.
 pub fn judge(run: &RunEvidence, f: &BlobFacts) -> Result<Evidence, Refusal> {
     let Some(blob) = &f.blob else {
@@ -1101,7 +1111,7 @@ pub async fn blob_facts<S: Store>(s: &S, run: &str, sha: &str) -> Result<BlobFac
         .get(sha)
         .into_iter()
         .flat_map(|a| &a.lines)
-        .filter(|l| l.verdict == "not_kept")
+        .filter(|l| l.verdict == "not_kept" || is_twin(l))
         .map(|l| l.sighting.as_str())
         .collect();
     approved_sightings.sort_unstable();
@@ -1241,8 +1251,8 @@ VALUES (?, ?, ?, ?, ?)",
 }
 
 /// The first step of one blob's deletion, one transaction: the tombstone, only if the index
-/// still holds the blob as approved and nothing outside the run's `not_kept` lines sights it
-/// or a record names it; then the index row, only under that tombstone; and the audit line.
+/// still holds the blob as approved, no sighting outside the evidence names it, and no record
+/// or transform link names it; then the index row, only under that tombstone; and the audit line.
 pub fn begin(approval: &str, run: &str, e: &Evidence, digest: &str, now_ms: i64) -> Vec<Statement> {
     vec![
         statement(
