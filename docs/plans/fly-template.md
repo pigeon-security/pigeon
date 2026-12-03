@@ -4,7 +4,7 @@ Status: **built** (2026-12-03) on `claude/fly-template`; not yet landed.
 
 ## Why
 
-A new linked instance, `pigeon-fly` (a Shared Sites tenant), publishes a page in the shape of
+A new linked instance, `tenant-a` (a Shared Sites tenant), publishes a page in the shape of
 pigeon.dev from its own GitHub repository, whose `.pigeon/site.toml` names `template = "fly@1"`,
 through pigeon-sites' `site_deploy`. Its hero differs from `branding@1`'s in one way: only the
 wandering dots, in pink. pigeon.dev (the home instance) keeps `branding@1`, which its record names,
@@ -59,4 +59,4 @@ only when no record names or pins it.
 ## Remaining steps (the person's)
 
 1. Land `claude/fly-template` (sites lane; no `ci/` or policy change). It deploys pigeon-sites.
-2. `site_deploy {instance: "pigeon-fly"}` once its repository names `template = "fly@1"`.
+2. `site_deploy {instance: "tenant-a"}` once its repository names `template = "fly@1"`.
