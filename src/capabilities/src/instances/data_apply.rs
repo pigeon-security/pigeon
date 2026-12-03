@@ -721,14 +721,14 @@ pub(crate) fn owned_apex_spf_usable(domain: &str, dns: &[DnsRecord], required: b
                 });
     };
     let mut terms: Vec<_> = policy.collect();
-    if spf.next().is_some()
-        || !matches!(terms.pop(), Some("~all" | "-all"))
-        || terms
+    spf.next().is_none()
+        && matches!(terms.pop(), Some("~all" | "-all"))
+        && terms
             .iter()
             .filter(|s| s.eq_ignore_ascii_case("include:_spf.mx.cloudflare.net"))
             .count()
-            != 1
-        || !terms.iter().all(|s| {
+            == 1
+        && terms.iter().all(|s| {
             s.to_ascii_lowercase()
                 .strip_prefix("include:")
                 .is_some_and(|name| {
@@ -741,10 +741,6 @@ pub(crate) fn owned_apex_spf_usable(domain: &str, dns: &[DnsRecord], required: b
                         })
                 })
         })
-    {
-        return false;
-    }
-    true
 }
 
 /// One Cloudflare routing DKIM key, `cfYYYY-N<suffix>` with `v=DKIM1` and a base64 key, alone
