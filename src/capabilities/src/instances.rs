@@ -1926,16 +1926,8 @@ impl Instances {
                 let scoped = match step {
                     plan::Step::CreateEmailRule { zone, zone_id, .. } if instance.shared_sites => {
                         Some(
-                            tenant_mail_token(
-                                instance,
-                                &account.id,
-                                token,
-                                zone,
-                                zone_id,
-                                false,
-                                false,
-                            )
-                            .await?,
+                            tenant_mail_token(instance, &account.id, token, zone, zone_id, false)
+                                .await?,
                         )
                     }
                     plan::Step::EnableEmailRouting { zone, zone_id, .. }
@@ -1952,18 +1944,9 @@ impl Instances {
                                 "The tenant's approved zone ownership changed; plan again.",
                             ));
                         }
-                        let enable = matches!(step, plan::Step::EnableEmailRouting { .. });
                         Some(
-                            tenant_mail_token(
-                                instance,
-                                &account.id,
-                                token,
-                                zone,
-                                zone_id,
-                                true,
-                                enable,
-                            )
-                            .await?,
+                            tenant_mail_token(instance, &account.id, token, zone, zone_id, true)
+                                .await?,
                         )
                     }
                     _ => None,
@@ -2339,7 +2322,6 @@ async fn tenant_mail_token(
     zone: &str,
     zone_id: &str,
     apex: bool,
-    enable: bool,
 ) -> Result<pigeon_core::tokens::Minted> {
     use pigeon_core::tokens::{self, MintRequest, Policy, Scope};
     let domain = crate::email::domain(instance).ok_or_else(|| bad("No tenant mail domain."))?;
@@ -2366,20 +2348,19 @@ async fn tenant_mail_token(
     if tenancy::evidence::exact_zone(account, zone, &rows)? != zone_id {
         return Err(bad("The mail hostname's zone changed; plan again."));
     }
-    let permissions: &[&str] = match (apex, enable) {
-        (false, _) => &["Email Routing Rules Write", "Zone Read"],
-        (true, false) => &[
+    // A link mints only the permission groups it was granted, each by its own scope: it holds
+    // `dns.write` and `zone-settings.write` (`linked::CAPABILITY_SCOPES`), not their Read
+    // scopes, so the apex token asks for the Write groups to read the zone's mail records and
+    // Email Routing too. It is still one zone's, for five minutes: narrower than the link.
+    let permissions: &[&str] = if apex {
+        &[
             "Email Routing Rules Write",
             "Zone Read",
-            "DNS Read",
-            "Zone Settings Read",
-        ],
-        (true, true) => &[
-            "Email Routing Rules Write",
-            "Zone Read",
-            "DNS Read",
+            "DNS Write",
             "Zone Settings Write",
-        ],
+        ]
+    } else {
+        &["Email Routing Rules Write", "Zone Read"]
     };
     let policy = Policy::new(Scope::Zones(vec![zone_id.into()]), permissions);
     let mut request = MintRequest::new(&format!("tenant-mail-{}", instance.id), vec![policy]);

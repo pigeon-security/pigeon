@@ -175,7 +175,7 @@ pub async fn mint(parent: &str, account: &str, request: &MintRequest) -> Result<
             match api.create(&body).await {
                 Err(error) if quota_error(&error) && attempt == 0 => {}
                 Err(error) if quota_error(&error) => return Err(capacity_error()),
-                Err(_) => return Err(Error::RustError("Cloudflare token creation failed".into())),
+                Err(error) => return Err(creation_failed(&error)),
                 Ok(token) => return Ok(token),
             }
         } else if attempt != 0 {
@@ -485,6 +485,16 @@ pub const CAPACITY_ERROR: &str = "Cloudflare token capacity unavailable";
 pub fn quota_error(error: &Error) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     message.contains("1001") && message.contains("quota")
+}
+
+/// A refused token creation, with Cloudflare's status and errors but not the path, which names
+/// the account.
+fn creation_failed(error: &Error) -> Error {
+    let text = error.to_string();
+    let why = text
+        .split_once(": ")
+        .map_or(text.as_str(), |(_, rest)| rest);
+    Error::RustError(format!("Cloudflare token creation failed ({why})"))
 }
 
 pub fn capacity_error() -> Error {
