@@ -1613,7 +1613,7 @@ fn shared_tenant_ingest_claims_only_its_own_slots_token_and_buckets() {
         .unwrap()
         .remove(0)
         .slot;
-    let publisher = data_publisher::slot_prefix("tenant-a");
+    let publisher = data_publisher::slot_prefix_for("tenant-a", None);
     let full = compute_slot("tenant-a", team, &"0".repeat(24));
     let compute = &full[..full.len() - 24];
     let claimed: Vec<(Kind, String)> = resources(&tenant_a)
@@ -2059,7 +2059,10 @@ fn shared_tenant_scaleway_ingest_claims_only_its_own_compute_namespace() {
         (Kind::Database, "tenant-a-data-catalog".into()),
         (Kind::SecretsStore, STORE.into()),
         (Kind::Secret, source.clone()),
-        (Kind::SecretPrefix, data_publisher::slot_prefix("tenant-a")),
+        (
+            Kind::SecretPrefix,
+            data_publisher::slot_prefix_for("tenant-a", None),
+        ),
         (Kind::SecretPrefix, compute.clone()),
     ];
     expected.sort();
@@ -2352,7 +2355,10 @@ fn shared_tenant_backblaze_runs_only_its_own_container() {
         (Kind::Database, "tenant-a-data-catalog".into()),
         (Kind::SecretsStore, STORE.into()),
         (Kind::Secret, source.clone()),
-        (Kind::SecretPrefix, data_publisher::slot_prefix("tenant-a")),
+        (
+            Kind::SecretPrefix,
+            data_publisher::slot_prefix_for("tenant-a", None),
+        ),
         (Kind::ContainerApp, "tenant-a-data-ingest".into()),
     ];
     expected.sort();

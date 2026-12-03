@@ -120,6 +120,10 @@ mod console;
 
 #[path = "smoke/core.rs"]
 mod core;
+/// A Data store's own name: `data.store` with `data.store_override`, and everything named
+/// from it.
+#[path = "smoke/data_store_name.rs"]
+mod data_store_name;
 /// The data Worker's email handler, which is pure: the Worker builds for wasm32 only, so the
 /// suite compiles the one file natively against stand-in bindings (tests/smoke/console.rs, `email`).
 #[path = "../src/data-worker/src/mail.rs"]

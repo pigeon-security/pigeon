@@ -2024,7 +2024,7 @@ fn multipart_enable_manual_key_lifecycle_and_canary() {
         data_plan::{SeenData, data_steps},
         data_publisher::{
             LIFECYCLE_MAX_AGE, LIFECYCLE_RULE, credential, lifecycle_ok, lifecycle_with_ours,
-            listing_scoped, slot_for, slot_prefix, stale_slots,
+            listing_scoped, slot_for, slot_prefix_for, stale_slots,
         },
         plan::{Ledger, Step, describe},
         record::Instance,
@@ -2056,8 +2056,8 @@ fn multipart_enable_manual_key_lifecycle_and_canary() {
             &fingerprint[..24]
         )
     );
-    assert!(slot.starts_with(&slot_prefix("example")));
-    assert!(!slot.starts_with(&slot_prefix("other")));
+    assert!(slot.starts_with(&slot_prefix_for("example", None)));
+    assert!(!slot.starts_with(&slot_prefix_for("other", None)));
 
     // A manual key is refused unless ListBuckets is refused or shows only the Data bucket.
     let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -2077,11 +2077,15 @@ fn multipart_enable_manual_key_lifecycle_and_canary() {
     // Stale slots: this instance's other publisher slots only.
     let listed = json!([
         {"id": "1", "name": slot},
-        {"id": "2", "name": format!("{}{}", slot_prefix("example"), "0".repeat(24))},
-        {"id": "3", "name": format!("{}{}", slot_prefix("other"), "0".repeat(24))},
+        {"id": "2", "name": format!("{}{}", slot_prefix_for("example", None), "0".repeat(24))},
+        {"id": "3", "name": format!("{}{}", slot_prefix_for("other", None), "0".repeat(24))},
         {"id": "4", "name": "UNRELATED"},
     ]);
-    let stale = stale_slots(&listed, "example", &slot);
+    let example: Instance = serde_json::from_value(
+        json!({"id": "example", "title": "example", "account": {"kind": "linked"}}),
+    )
+    .unwrap();
+    let stale = stale_slots(&listed, &example, &slot);
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].0, "2");
 

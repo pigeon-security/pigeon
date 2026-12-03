@@ -377,7 +377,11 @@ pub fn store_override(record: &Instance) -> Option<&str> {
     if !s.store_override || record.account == AccountRef::Home || inline(record) {
         return None;
     }
-    s.store.as_deref()
+    // The derived name spelled out with the override changes nothing: its slots, audit bucket
+    // and proof stay those of a store without a name of its own.
+    s.store
+        .as_deref()
+        .filter(|name| *name != derived_store_name(record))
 }
 
 /// Whether the record's store carries a name of its own ([`store_override`]). Its key slots
@@ -716,12 +720,12 @@ const STORE_SETTINGS: &[crate::console::options::Setting] = {
     ]
 };
 
-/// Where it runs, its name, then large-file uploads.
+/// Where it runs, large-file uploads, then its name.
 const ALL_SETTINGS: &[crate::console::options::Setting] = &[
     SETTINGS[0],
+    MULTIPART_SETTINGS[0],
     STORE_SETTINGS[0],
     STORE_SETTINGS[1],
-    MULTIPART_SETTINGS[0],
 ];
 
 /// The data store's options (docs/plans/capability-options.md).
