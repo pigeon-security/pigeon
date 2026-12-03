@@ -16,7 +16,8 @@ The person's words (2026-11-27): any instance with a dedicated zone may enable `
 home-a.example.test, whose apex redirects to incumbent-a.example.test) must be able to. Add a placement
 choice for the data Worker: `inline` (the email handler and the signed `/data/call` ops run in
 the instance's own Worker, such as `incumbent-a`) or `own_worker` (a Worker of its own,
-`{instance}-data`, as `pigeon-data` on home). The person's configuration:
+`{instance}-data`, as `pigeon-data` on home, or a name the record sets: "The store's name"
+below). The person's configuration:
 
 | Instance | Placement | The store's Worker | Bucket and D1 |
 | --- | --- | --- | --- |
@@ -105,6 +106,58 @@ not change.
 12. **The email tools and the Email tab** reach the store through the Directory's
     `data_url`/`data_key`, whichever placement wrote them, so they need no per-placement code;
     the linked refusal in `data_store::reach` goes.
+
+## The store's name
+
+The store's Worker, R2 bucket and main D1 database share one name. By default it is
+`{instance}-data` (`pigeon-data` on home). A record can set its own:
+
+```json
+"capabilities": { "data": { "placement": "own_worker",
+  "store": "space-tenant-a-data", "store_override": true } }
+```
+
+- `data.store` names the store. Without `store_override` it must be absent or equal
+  `{instance}-data`; any other value is refused with "set store_override to keep another
+  name", as for the Worker and the bucket.
+- With `store_override: true` the name must be lowercase letters, digits and `-`, 3 to 52
+  characters, and must not start or end with `-`. 52 leaves room for `-backup-dlq`, the
+  longest suffix made from it, within 63. It is never `pigeon-data` or anything starting
+  `pigeon-`.
+- Home refuses the override: its store stays `pigeon-data`.
+- `inline` placement refuses it. An inline store's Worker is the instance's own Worker;
+  renaming an inline store's bucket and D1 is out of scope.
+- Only `data` takes `store` and `store_override`. Under any other capability they are refused.
+- Changing `data.store` once the store exists is refused: it would leave the old bucket, D1,
+  B2 key and data behind. Setting it before the first plan is allowed, and setting it to the
+  name already in use changes nothing. Nothing is ever renamed in place, and an existing
+  resource under the new name is never adopted.
+
+Every name made from the store follows it. For `data.store: "space-tenant-a-data"` on an
+instance whose `worker` is `space-tenant-a`:
+
+| Resource | Name |
+| --- | --- |
+| Data Worker, R2 bucket, main D1 | `space-tenant-a-data` |
+| Catalog D1 | `space-tenant-a-data-catalog` |
+| Backup queue and its DLQ | `space-tenant-a-data-backup`, `space-tenant-a-data-backup-dlq` |
+| Ingest Container app | `application_name("space-tenant-a-data")` (`space-tenant-a-data-ingest`) |
+| B2 key slot | `SPACE_TENANT_A_DATA_B2_KEY` |
+| Publisher credential slots | `SPACE_TENANT_A_DATA_PUBLISH_<fp24>` |
+| Jobs audit bucket (default) | `space-tenant-a-data-audit` |
+
+Without the override every name is as before: `{instance}-data` and the names made from it,
+the B2 slot `DATA_B2_{STORE}` (`DATA_B2_TENANT_A_DATA`, `DATA_B2_PIGEON_DATA` on home), the
+publisher slots `DATA_R2_PUBLISH_<hash16>_<fp24>` and the audit bucket `{instance}-jobs-audit`.
+Some names never follow the store: the Directory keys `data_key:{instance}` and
+`data_url:{instance}`, the `INSTANCE` binding, the site Worker and the site bucket. Existing
+stores, `DATA_B2_*` keys and publisher slots are never moved.
+
+**Order.** Set `data.store` before ingest, or in the same edit. Adding ingest writes the
+default audit bucket into the record, named from the store as it is then.
+
+A shared tenant's store name is reserved like its other names
+([shared-data-tenants.md](shared-data-tenants.md)).
 
 ## What the person does (after this lands)
 

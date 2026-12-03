@@ -28,7 +28,8 @@ reserved.
 2. **Slots are claimed by namespace, derived from the instance id.** `tenancy::secret_resources`
    reserves, as the tenant's own:
    - `Kind::SecretPrefix` `DATA_R2_PUBLISH_<sha256(id)[..16]>_` (minted publisher,
-     `data_publisher::slot_prefix`), with `data.multipart_mint`;
+     `data_publisher::slot_prefix`), with `data.multipart_mint`; `{STORE}_PUBLISH_` for a store
+     with a name of its own ([linked-data.md](linked-data.md#the-stores-name));
    - `Kind::SecretPrefix` `DO_COMPUTE_<hmac(id:team)[..12]>_` (compute generations,
      `tenancy::compute_prefix`), with `cloud.digitalocean.team_id`;
    - `Kind::Secret` `INGEST_SRC_<sha256(id, account, connection, scope, generation)[..40]>` for
@@ -46,7 +47,8 @@ reserved.
    key (`connections::store_owned`), and, inside a reviewed plan, the publisher mint and slot
    removal. The tenant's link still needs the **Secrets Store Write** scope for these.
 4. **Jobs audit bucket.** A tenant's `jobs.audit_bucket` must be its default,
-   `jobs_audit::default_bucket(id)` (`{instance}-jobs-audit`), and is claimed as its
+   `jobs_audit::default_bucket(id)` (`{instance}-jobs-audit`; `{store}-audit` for a store with
+   a name of its own, so set `data.store` before or with ingest), and is claimed as its
    `Kind::Bucket`. Jobs setup reserves it in the inventory (`cf.tenancy.jobs_audit`) before it
    creates it, reuses an existing bucket only when that claim is already the tenant's (an
    existing name is never adopted), and `instance.jobs_audit_save` saves the record only with the
@@ -103,7 +105,8 @@ No D1 migration and no Data Worker change: the Worker already binds slots by nam
    ```
 
 3. Set up Jobs from the instance's Capabilities console: it reserves and creates
-   `{instance}-jobs-audit` and saves `"jobs": { "audit_bucket": "{instance}-jobs-audit" }`.
+   `{instance}-jobs-audit` and saves `"jobs": { "audit_bucket": "{instance}-jobs-audit" }`
+   (`{store}-audit` for a store with a name of its own; set `data.store` before this step).
 4. Save the DigitalOcean API token and the Spaces read key (sealed per instance, as before).
 5. Plan and approve: the apply creates the account's Secrets Store if there is none, reserves the
    claims, sets the lifecycle rule and mints the publisher token (the next plan mints if the

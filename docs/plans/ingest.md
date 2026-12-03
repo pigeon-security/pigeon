@@ -1232,7 +1232,9 @@ limited to its existing private Data bucket. Calculate the lowercase SHA-256
 of the exact JSON bytes and put only that fingerprint in
 `data.multipart_publisher`. In the same account's Secrets Store, write the
 exact JSON with the Workers service scope under the slot
-`DATA_R2_PUBLISH_<instance-hash-prefix>_<credential-hash-prefix>`.
+`DATA_R2_PUBLISH_<instance-hash-prefix>_<credential-hash-prefix>`
+(`{STORE}_PUBLISH_<credential-hash-prefix>` when the record sets the store's own name,
+[linked-data.md](linked-data.md#the-stores-name)).
 The first prefix is the first 16 hex characters of the SHA-256 of the
 instance ID. The second is the first 24 hex characters of the credential
 fingerprint. The linked Data plan checks the bucket's privacy and pins the

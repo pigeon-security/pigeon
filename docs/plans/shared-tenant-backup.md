@@ -17,7 +17,7 @@ unchanged.
 
 1. **Record rules.** `tenancy::profile_problem` now admits `data.backup` on a tenant's
    `own_worker` Data store when the record also has Jobs with its own default audit bucket
-   (`{instance}-jobs-audit`, already claimed as in [shared-tenant-ingest.md](shared-tenant-ingest.md)
+   (`{instance}-jobs-audit`, or `{store}-audit` for a store with its own name; already claimed as in [shared-tenant-ingest.md](shared-tenant-ingest.md)
    decision 4): the backup's terminal receipts go there (`data_store::backup_audit_bucket`), and
    the plan verifies the bucket is private before it binds it, as for any linked backup. Still
    refused: a hand-made multipart publisher, external read, whole-zone mail, historical mail
@@ -31,7 +31,9 @@ unchanged.
    is not in the instance's ledger as a conflict, and a backup queue that another Worker
    consumes as a conflict. Nothing new was needed there.
 4. **The key slot is claimed.** The B2 key lives in `DATA_B2_{STORE}` (for `tenant-a`,
-   `DATA_B2_TENANT_A_DATA`), derived from the instance's own store name, claimed as its
+   `DATA_B2_TENANT_A_DATA`), derived from the instance's own store name, or in `{STORE}_B2_KEY`
+   when the record sets the store's name with `store_override` (`SPACE_TENANT_A_DATA_B2_KEY`
+   for `space-tenant-a-data`, [linked-data.md](linked-data.md#the-stores-name)). It is claimed as its
    `Kind::Secret` in the account's one Secrets Store (`tenancy::tenant_backup_slot`, in
    `linked_secret_resources`). `Group::permits_secret` therefore lets only that tenant write or
    bind it. The incumbent's backup slot is unchanged and unclaimed, as before.
@@ -71,7 +73,7 @@ No D1 migration, no Data Worker change and no policy or CI change.
 3. Re-link the tenant if its link lacks **Queues Write** or **Secrets Store Write** (beside
    **D1 Write** and the scopes it already needs). Admission is not reviewed again.
 4. Set up Jobs from the instance's Capabilities console if it has none: it reserves and creates
-   `{instance}-jobs-audit`.
+   `{instance}-jobs-audit` (`{store}-audit` for a store with a name of its own).
 5. Propose the record change (owner approves), keeping every other field:
 
    ```json
@@ -81,7 +83,8 @@ No D1 migration, no Data Worker change and no policy or CI change.
    ```
 
 6. Propose `data-backup-key-set` for the instance (`card_propose`); the person pastes the key
-   on the card and approves it. It is checked and stored in `DATA_B2_{STORE}`.
+   on the card and approves it. It is checked and stored in `DATA_B2_{STORE}` (`{STORE}_B2_KEY`
+   with `store_override`).
 7. `instance_plan`, review (the two queue claims and the key slot, the queues, the Data Worker
    upload with `backup`, the consumer, the bucket notification and the inventory), approve and
    apply.

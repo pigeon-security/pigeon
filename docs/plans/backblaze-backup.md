@@ -34,7 +34,9 @@ A linked backup uses the same Data plan for an inline Worker or a Worker of its 
 instance's private Jobs audit bucket and its linked Secrets Store first. Re-link with Queues
 Write and Secrets Store Write for backup, in addition to the permissions Data already needs.
 Store the dedicated B2 credential at `DATA_B2_<UPPERCASE_STORE_NAME>`, replacing hyphens with
-underscores. Name the approved backup endpoint and bucket in the Data record. The plan verifies
+underscores. A store with a name of its own (`data.store` with `store_override`,
+[linked-data.md](linked-data.md#the-stores-name)) uses `<UPPERCASE_STORE_NAME>_B2_KEY` instead, such as
+`SPACE_TENANT_A_DATA_B2_KEY`. Name the approved backup endpoint and bucket in the Data record. The plan verifies
 the Jobs bucket's privacy and refuses a linked backup until the credential exists. Review and
 apply the instance plan with your passkey.
 

@@ -61,7 +61,8 @@ any `ingest_runtime`, backup, email and mail import.
                  "bucket": "<source-bucket>", "prefix": "<prefix/>" } } } }
    ```
 
-3. Set up Jobs from the Capabilities console (`{instance}-jobs-audit`).
+3. Set up Jobs from the Capabilities console (`{instance}-jobs-audit`, or `{store}-audit` for a store with a name of its
+   own: set `data.store` first, [linked-data.md](linked-data.md#the-stores-name)).
 4. Save the Scaleway Object Storage read key for the connection, plan and approve (the store is
    created if there is none, the claims reserved, the publisher minted).
 5. **Use owning account** for the connection (sets `source_generations.<name>`), then **Set**

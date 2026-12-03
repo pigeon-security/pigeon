@@ -53,6 +53,10 @@ reserves the proposed claims before an approved apply writes to Cloudflare.
 Existing unowned resources and sibling-owned resources are conflicts.
 Hostnames must be in reviewed incumbent zones, and new zones require
 re-review. The Data Worker can redeploy with its approved, digest-pinned
-runner and its own Container application. To add a Jobs audit bucket,
+runner and its own Container application. A Data store may carry a name of
+its own (`data.store` with `data.store_override`); the names made from it
+are reserved like any other, and a name a sibling or the incumbent holds is
+refused at proposal with its owner named. See
+[Data-only tenants](shared-data-tenants.md#the-stores-name). To add a Jobs audit bucket,
 save the instance’s default bucket in the record, complete re-review,
 and approve the instance plan that creates the private bucket.

@@ -21,7 +21,9 @@ lets a run pick up exactly the files an earlier run skipped.
 The Data Worker's credential is unchanged: the exact JSON
 `{"account":…,"bucket":…,"keys":"ACCESS_KEY_ID:SECRET"}`, its lowercase SHA-256 the
 fingerprint, written to the linked Secrets Store (Workers scope) as
-`DATA_R2_PUBLISH_<sha256(instance)[:16]>_<fingerprint[:24]>`. Both paths share one builder
+`DATA_R2_PUBLISH_<sha256(instance)[:16]>_<fingerprint[:24]>`, or
+`{STORE}_PUBLISH_<fingerprint[:24]>` for a store with a name of its own
+(`SPACE_TENANT_A_DATA_PUBLISH_<fp24>`, [linked-data.md](linked-data.md#the-stores-name)). Both paths share one builder
 (`data_publisher::credential`), so the JSON, fingerprint and slot can only be computed one way.
 
 **Manual.** Console › Instances › *instance* › Capabilities › Data ingest › **Enable large-file
@@ -70,7 +72,7 @@ leaves the scope ungranted and uses the manual path.
 
 A new credential is a new fingerprint and a new slot, planned like any other. Once a plan binds
 the current publisher, the same plan (after the upload step, so nothing is removed if the upload
-fails) removes every other `DATA_R2_PUBLISH_<instance-hash>_*` slot and, on the automatic path,
+fails) removes every other `DATA_R2_PUBLISH_<instance-hash>_*` (or `{STORE}_PUBLISH_*`) slot and, on the automatic path,
 revokes each earlier minted token (`DELETE /accounts/{id}/tokens/{token}`), recording each
 revoke in the audit.
 

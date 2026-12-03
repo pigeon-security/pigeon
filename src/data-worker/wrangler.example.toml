@@ -55,7 +55,7 @@ enabled = false
 # [[secrets_store_secrets]]
 # binding = "B2_KEYS"
 # store_id = "{secrets-store-id}"
-# secret_name = "DATA_B2_{STORE}"
+# secret_name = "DATA_B2_{STORE}"   # "{STORE}_B2_KEY" when the record sets data.store with store_override
 #
 # The backup queue, fed by an R2 event notification on the whole bucket (object-create):
 # [[queues.consumers]]

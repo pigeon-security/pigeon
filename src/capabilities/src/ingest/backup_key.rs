@@ -5,7 +5,8 @@
 //! the record approves, and exactly the scope the Data Worker requires before every copy
 //! (`pigeon_ingest::datastore::backup_key_scope`): the approved bucket alone, file reads and
 //! writes, read-only inspection, and no deletion, retention change or governance bypass. It is
-//! then written to the instance's `DATA_B2_{STORE}` slot and dropped. In a shared account the
+//! then written to the instance's `DATA_B2_{STORE}` slot (`{STORE}_B2_KEY` for a store with a
+//! name of its own, `data_store::b2_slot`) and dropped. In a shared account the
 //! slot is the instance's own claim ([`crate::instances::tenancy::require_secret`]). Nothing here
 //! binds it; the approved Data plan does, and the Data Worker checks the key, the bucket's
 //! privacy and its default Governance retention again before it copies anything.
@@ -191,7 +192,8 @@ pub(super) async fn probe_write(cx: &Context<'_>, w: &Write<'_>) -> Result<Value
 }
 
 /// The same checks as [`probe_write`], refused at the first failure; then the key is stored in
-/// the instance's `DATA_B2_{STORE}` slot of its owning account's Secrets Store.
+/// the instance's `DATA_B2_{STORE}` slot (`{STORE}_B2_KEY` for a store with a name of its own)
+/// of its owning account's Secrets Store.
 pub(super) async fn save(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
     let (record, backup) = target(cx.env, w.text()).await?;
     let pair = crate::arg(&w.change, "value")?;
