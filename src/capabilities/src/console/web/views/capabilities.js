@@ -612,6 +612,103 @@
     return node;
   }
 
+  // Both Cloudflare panels use the same reviews and pass the exact server target to Home.
+  function sharedSitesReviews(ctx, record, link) {
+    if (!record?.shared_sites || link.status !== "linked" || link.error) return null;
+    const instance = record.id;
+    const status = el("p", { class: "muted", role: "status" });
+    const admit = button("Review shared Sites admission", async () => {
+      admit.disabled = true;
+      status.textContent = "Checking shared Sites admission…";
+      try {
+        const review = await ctx.op("shared_sites_status", { instance });
+        if (ctx.signal?.aborted) return;
+        if (review.admitted) {
+          status.textContent = "This tenant is admitted to its shared Sites account.";
+          return;
+        }
+        if (!review.target) throw new Error("Link this instance to its exact account first.");
+        status.textContent = "";
+        compose({
+          space: instance,
+          title: "Admit a shared Sites tenant",
+          effect: "Confirms administrator membership and admits this instance to the account’s Sites inventory.",
+          action: "shared-sites-admit", id: review.target,
+        });
+      } catch (err) {
+        status.textContent = err.message || String(err);
+      } finally {
+        admit.disabled = false;
+      }
+    });
+    const zones = record.zones || [];
+    return el("div", {}, el("div", { class: "toolbar" }, admit,
+      zones.length ? button("Review zone ownership", () => reviewZoneOwnership(ctx, instance, zones)) : null),
+    status);
+  }
+
+  function reviewZoneOwnership(ctx, instance, zones) {
+    let ready = null;
+    const result = el("div", {});
+    const zone = el("select", { class: "input", on: { change: clear } },
+      zones.map((name) => el("option", { value: name, text: name })));
+    const propose = button("Propose on Home", () => {
+      if (!ready) return;
+      review.close();
+      compose({
+        space: instance,
+        title: "Reserve the reviewed zone",
+        effect: "Reserves the whole zone in Pigeon and allows the tenant to plan whole-zone Email Routing. An instance plan applies any Cloudflare changes separately.",
+        action: "shared-sites-zone-own", id: ready.target,
+      });
+    }, { variant: "primary", disabled: true });
+    function clear() {
+      ready = null;
+      propose.disabled = true;
+      result.replaceChildren();
+      review.say("");
+    }
+    const check = button("Check zone", async () => {
+      clear();
+      check.disabled = true;
+      zone.disabled = true;
+      review.busy = true;
+      review.say("Checking zone ownership…");
+      try {
+        const proof = await ctx.op("shared_sites_zone_review", { instance, zone: zone.value });
+        if (ctx.signal?.aborted) {
+          review.close();
+          return;
+        }
+        const checks = proof.checks || [];
+        result.replaceChildren(facts([
+          ["Zone", code(proof.zone)],
+          ["Cloudflare account", code(proof.account)],
+          ...checks.map(({ label, ok }) => [label, pill(ok ? "Passed" : "Failed", ok ? "ok" : "bad")]),
+        ]));
+        if (proof.owned) {
+          review.say("This tenant already owns the zone.");
+          return;
+        }
+        ready = proof.target && checks.every(({ ok }) => ok) ? proof : null;
+        propose.disabled = !ready;
+        review.say(ready ? "Checks passed. The reservation needs a passkey approval on Home."
+          : "This zone is unavailable for approval.", !ready);
+      } catch (err) {
+        review.say(err.message || String(err), true);
+      } finally {
+        check.disabled = false;
+        zone.disabled = false;
+        review.busy = false;
+      }
+    });
+    const review = dialog({
+      title: "Review zone ownership",
+      body: [field({ label: "Zone", control: zone }), result],
+      actions: [check, propose],
+    });
+  }
+
   function linkPanel(ctx, inst, d, record) {
     if (inst.home) return panel("Cloudflare link", el("p", { class: "muted", text: "The home account runs the platform itself. It needs no link." }));
     const l = d?.link || {};
@@ -633,20 +730,6 @@
       action: "linked-unlink", id: inst.id, danger: true,
       onDone: () => setTimeout(ctx.refresh, 0),
     }), { variant: "danger" }) : null;
-    const admit = record.shared_sites && linked ? button("Review shared Sites admission", async () => {
-      try {
-        const review = await ctx.op("shared_sites_status", { instance: inst.id });
-        if (review.admitted) { status.textContent = "This tenant is admitted to its shared Sites account."; return; }
-        if (!review.target) throw new Error("Link this instance to its exact account first.");
-        compose({
-          title: "Admit a shared Sites tenant",
-          target: [["Instance", code(inst.id)], ["Cloudflare account", code(review.target.account)]],
-          effect: "Confirms administrator membership and admits this instance to the account's Sites inventory.",
-          action: "shared-sites-admit", id: review.target,
-          onDone: () => setTimeout(ctx.refresh, 0),
-        });
-      } catch (err) { status.textContent = err.message || String(err); }
-    }) : null;
     const convert = !record.shared_sites && linked && !d?.incumbent ? button("Review shared Sites conversion", async () => {
       convert.disabled = true;
       status.textContent = "Verifying the live Cloudflare resources…";
@@ -717,7 +800,8 @@
       ]),
       l.status === "refresh failed" ? el("p", { class: "bad-text", text: "The platform couldn’t refresh this account’s access. Link again to restore it." }) : null,
       l.error ? el("p", { class: "bad-text", text: l.error }) : null,
-      el("div", { class: "toolbar" }, link, unlink, admit, convert, rereview), status);
+      el("div", { class: "toolbar" }, link, unlink, convert, rereview), status,
+      sharedSitesReviews(ctx, record, l));
   }
 
   function overview(ctx) {
@@ -777,5 +861,6 @@
       put: (o) => putRecord(ctx, o), offerPut,
     }),
     entry: (field) => { if (field) ENTRY_PATHS.add(field); },
+    sharedSitesReviews,
   });
 })();

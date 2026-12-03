@@ -297,8 +297,29 @@ pub async fn observe(
                     parse_destination(row).ok_or_else(|| bad("Cloudflare returned a forward destination without an email address; plan again"))
                 }).collect::<Result<Vec<_>>>()?;
             }
-        } else if !instance.shared_sites && zone.eq_ignore_ascii_case(&domain) {
-            observe_mail(token, a, &domain, &mut seen).await?;
+        } else if zone.eq_ignore_ascii_case(&domain) {
+            if !instance.shared_sites {
+                observe_mail(token, a, &domain, &mut seen).await?;
+            } else if let Some(id) =
+                group.and_then(|group| group.tenant_zone(&instance.id, &domain))
+            {
+                let zones = call(
+                    token,
+                    Method::Get,
+                    &format!("/zones?account.id={a}&name={domain}"),
+                    None,
+                )
+                .await?;
+                if super::tenancy::evidence::exact_zone(a, &domain, &zones)? != id {
+                    return Err(bad(
+                        "The owned mail zone changed; review its ownership again.",
+                    ));
+                }
+                seen.zone_id = Some(id.into());
+                seen.owned_apex_mail = true;
+                observe_owned_apex_mail(token, &domain, id, &mut seen).await?;
+                observe_destinations(token, a, &mut seen).await?;
+            }
         }
     }
     Ok(seen)
@@ -661,6 +682,18 @@ pub fn subdomain_mail_dns(domain: &str, zone: &str, dns: &[DnsRecord]) -> bool {
     {
         return false;
     }
+    if !owned_apex_spf_usable(domain, dns, true) {
+        return false;
+    }
+    cloudflare_dkim(&format!("._domainkey.{domain}"), dns)
+        || (domain
+            .strip_suffix(zone)
+            .is_some_and(|label| label.len() > 1 && label.ends_with('.'))
+            && cloudflare_dkim(&format!("._domainkey.{zone}"), dns))
+}
+
+/// A live route requires Cloudflare's include. Before enabling routing, no SPF is also safe.
+pub(crate) fn owned_apex_spf_usable(domain: &str, dns: &[DnsRecord], required: bool) -> bool {
     let texts: Vec<_> = dns
         .iter()
         .filter(|r| r.name == domain && r.kind == "TXT")
@@ -675,7 +708,17 @@ pub fn subdomain_mail_dns(domain: &str, zone: &str, dns: &[DnsRecord]) -> bool {
             .then_some(terms)
     });
     let Some(policy) = spf.next() else {
-        return false;
+        return !required
+            && dns
+                .iter()
+                .filter(|r| r.name == domain && r.kind == "TXT")
+                .all(|r| {
+                    !r.content
+                        .trim_start()
+                        .trim_start_matches('"')
+                        .to_ascii_lowercase()
+                        .starts_with("v=spf1")
+                });
     };
     let mut terms: Vec<_> = policy.collect();
     if spf.next().is_some()
@@ -701,11 +744,7 @@ pub fn subdomain_mail_dns(domain: &str, zone: &str, dns: &[DnsRecord]) -> bool {
     {
         return false;
     }
-    cloudflare_dkim(&format!("._domainkey.{domain}"), dns)
-        || (domain
-            .strip_suffix(zone)
-            .is_some_and(|label| label.len() > 1 && label.ends_with('.'))
-            && cloudflare_dkim(&format!("._domainkey.{zone}"), dns))
+    true
 }
 
 /// One Cloudflare routing DKIM key, `cfYYYY-N<suffix>` with `v=DKIM1` and a base64 key, alone
@@ -810,6 +849,145 @@ async fn literal_rules(
         rules.extend(parsed);
     }
     Ok((rules, ids))
+}
+
+const CATCH_ALL_NAME: &str = "pigeon: every address to the data Worker";
+
+/// Only authoritative apex DNS and routing evidence is relevant to an owned zone's catch-all.
+async fn observe_owned_apex_mail(
+    token: &str,
+    zone: &str,
+    zone_id: &str,
+    seen: &mut SeenData,
+) -> Result<()> {
+    let suffix = format!("._domainkey.{zone}");
+    let mut ids = std::collections::BTreeSet::new();
+    for filter in [
+        format!("name.exact={zone}"),
+        format!("type=TXT&name.endswith={suffix}"),
+    ] {
+        let path = format!("/zones/{zone_id}/dns_records?{filter}");
+        for row in mail_list(token, &path).await? {
+            let invalid =
+                || bad("Cloudflare returned incomplete or inconsistent apex mail DNS evidence.");
+            let id = mail_id(&row["id"]).ok_or_else(invalid)?;
+            let name = row["name"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let kind = row["type"].as_str().ok_or_else(invalid)?;
+            let content = row["content"].as_str().ok_or_else(invalid)?;
+            let apex_mail = name == zone && matches!(kind, "MX" | "TXT");
+            let apex_dkim = kind == "TXT"
+                && name
+                    .strip_suffix(&suffix)
+                    .is_some_and(|label| !label.is_empty() && !label.contains('.'));
+            if apex_mail || apex_dkim {
+                if !ids.insert(id.to_ascii_lowercase())
+                    || row["meta"]["shadowed_by"]
+                        .as_array()
+                        .is_some_and(|ids| !ids.is_empty())
+                {
+                    return Err(invalid());
+                }
+                seen.dns.push(DnsRecord {
+                    id: id.into(),
+                    name,
+                    kind: kind.into(),
+                    content: content.into(),
+                });
+            }
+        }
+    }
+    let routing = get(token, &format!("/zones/{zone_id}/email/routing")).await?;
+    if let Some(routing) = routing {
+        seen.routing_enabled = routing["enabled"].as_bool().ok_or_else(|| {
+            bad("Cloudflare did not report whether apex Email Routing is enabled.")
+        })?;
+    }
+    if !seen.routing_enabled {
+        let wanted = get(token, &format!("/zones/{zone_id}/email/routing/dns"))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
+        seen.routing_dns = routing_records(&wanted);
+    }
+
+    if let Some(rule) = get(
+        token,
+        &format!("/zones/{zone_id}/email/routing/rules/catch_all"),
+    )
+    .await?
+    {
+        match rule["enabled"].as_bool() {
+            Some(false) => (),
+            Some(true) => {
+                if rule["name"] == CATCH_ALL_NAME
+                    && let Some([matcher]) = rule["matchers"].as_array().map(Vec::as_slice)
+                    && matcher["type"] == "all"
+                    && let Some([action]) = rule["actions"].as_array().map(Vec::as_slice)
+                    && action["type"] == "worker"
+                    && let Some([worker]) = action["value"].as_array().map(Vec::as_slice)
+                    && let Some(worker) = worker.as_str().filter(|name| !name.is_empty())
+                {
+                    seen.catch_all = Some(worker.into());
+                } else {
+                    seen.catch_all_other = true;
+                }
+            }
+            None => {
+                return Err(bad(
+                    "Cloudflare returned an unrecognized apex catch-all rule.",
+                ));
+            }
+        }
+    }
+    seen.email_rules = Some(literal_rules(token, zone_id).await?.0);
+    Ok(())
+}
+
+async fn recheck_owned_apex_mail(
+    a: &Apply<'_>,
+    instance: &Instance,
+    zone: &str,
+    zone_id: &str,
+    adds: Option<&[String]>,
+) -> Result<()> {
+    if crate::email::tenant_apex(instance).as_deref() != Some(zone)
+        || !super::tenancy::group(a.env, a.account_id)
+            .await?
+            .is_some_and(|group| {
+                a.shared_token.is_some_and(|token| {
+                    group.owns_active_tenant_zone(&instance.id, token, zone, zone_id)
+                })
+            })
+    {
+        return Err(bad(
+            "The tenant's approval no longer covers this mail zone; plan again.",
+        ));
+    }
+    let mut seen = SeenData::default();
+    observe_owned_apex_mail(a.token, zone, zone_id, &mut seen).await?;
+    if let Some(reason) = data_plan::owned_apex_conflict(zone, &seen) {
+        return Err(bad(reason));
+    }
+    if seen.catch_all.is_some() || seen.catch_all_other {
+        return Err(bad(
+            "The apex catch-all already has an enabled action; review it and plan again.",
+        ));
+    }
+    if let Some(adds) = adds {
+        if seen.routing_enabled || data_plan::routing_adds(&seen.routing_dns, &seen.dns) != adds {
+            return Err(bad(
+                "Apex Email Routing or its planned DNS writes changed; plan again.",
+            ));
+        }
+    } else if !seen.routing_enabled {
+        return Err(bad("Apex Email Routing is not enabled; plan again."));
+    }
+    Ok(())
 }
 
 /// The email domain's zone, its mail records, Email Routing, the catch-all and the account's
@@ -1399,11 +1577,13 @@ pub async fn run(
                 .await?;
                 format!("deleted stale {kind} {name}")
             }
-            Step::EnableEmailRouting { zone, zone_id, .. } => {
+            Step::EnableEmailRouting {
+                zone,
+                zone_id,
+                adds,
+            } => {
                 if instance.shared_sites {
-                    return Err(bad(
-                        "Onboard tenant mail in the Cloudflare dashboard, not with zone-wide enablement",
-                    ));
+                    recheck_owned_apex_mail(a, instance, zone, zone_id, Some(adds)).await?;
                 }
                 call(
                     t,
@@ -1420,22 +1600,26 @@ pub async fn run(
                 worker,
             } => {
                 if instance.shared_sites {
-                    return Err(bad(
-                        "Tenant mail does not change the governing zone's catch-all",
-                    ));
+                    if crate::data_store::worker(instance).as_deref() != Some(worker) {
+                        return Err(bad("The tenant catch-all must use its own Data Worker."));
+                    }
+                    recheck_owned_apex_mail(a, instance, zone, zone_id, None).await?;
                 }
                 call(
                     t,
                     Method::Put,
                     &format!("/zones/{zone_id}/email/routing/rules/catch_all"),
                     Some(&json!({
-                        "name": "pigeon: every address to the data Worker",
+                        "name": CATCH_ALL_NAME,
                         "enabled": true,
                         "matchers": [{ "type": "all" }],
                         "actions": [{ "type": "worker", "value": [worker] }],
                     })),
                 )
                 .await?;
+                if instance.shared_sites && !ledger.tenant_catch_alls.contains(zone_id) {
+                    ledger.tenant_catch_alls.push(zone_id.clone());
+                }
                 format!("catch-all of {zone} sends to {worker}")
             }
             Step::CreateEmailRule {

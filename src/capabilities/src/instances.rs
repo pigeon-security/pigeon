@@ -217,7 +217,14 @@ impl Instances {
             reserved_workers: &workers,
             platform_worker: cx.hosted.worker,
         };
-        let mut problems = record::validate(&record, &others, &rules);
+        let group = match (
+            crate::email::tenant_apex(&record),
+            tenancy::linked_id(&record),
+        ) {
+            (Some(_), Some(account)) => tenancy::group(cx.env, account).await?,
+            _ => None,
+        };
+        let mut problems = record::validate_in(&record, &others, &rules, group.as_ref());
         problems.extend(record::account_change(current.as_ref(), &record));
         let carried: Vec<pigeon_core::versions::Component> = cx
             .hosted
@@ -1241,7 +1248,9 @@ impl Instances {
             String::new()
         };
         let built = data_apply::artifact(cx.account).await?;
-        let secret_group = if reviewed_incumbent && owned_sources {
+        let group = if (reviewed_incumbent && owned_sources)
+            || crate::email::tenant_apex(instance).is_some()
+        {
             tenancy::group(cx.env, &account.id).await?
         } else {
             None
@@ -1252,7 +1261,7 @@ impl Instances {
             &secrets_store,
             instance,
             built.as_ref(),
-            secret_group.as_ref(),
+            group.as_ref(),
         )
         .await
         .map_err(|e| {
@@ -1805,12 +1814,50 @@ impl Instances {
                 // A linked bearer can span the whole account. Never use it to write a
                 // tenant's zone rules. Resolve the approved name to its exact zone ID
                 // again before minting, then discard the one-zone credential.
-                let scoped = if let plan::Step::CreateEmailRule { zone, zone_id, .. } = step
-                    && instance.shared_sites
-                {
-                    Some(tenant_mail_token(instance, &account.id, token, zone, zone_id).await?)
-                } else {
-                    None
+                let scoped = match step {
+                    plan::Step::CreateEmailRule { zone, zone_id, .. } if instance.shared_sites => {
+                        Some(
+                            tenant_mail_token(
+                                instance,
+                                &account.id,
+                                token,
+                                zone,
+                                zone_id,
+                                false,
+                                false,
+                            )
+                            .await?,
+                        )
+                    }
+                    plan::Step::EnableEmailRouting { zone, zone_id, .. }
+                    | plan::Step::SetCatchAll { zone, zone_id, .. }
+                        if instance.shared_sites =>
+                    {
+                        let group = tenancy::group(cx.env, &account.id).await?;
+                        if !group.is_some_and(|group| {
+                            shared_token.is_some_and(|active| {
+                                group.owns_active_tenant_zone(id, active, zone, zone_id)
+                            })
+                        }) {
+                            return Err(bad(
+                                "The tenant's approved zone ownership changed; plan again.",
+                            ));
+                        }
+                        let enable = matches!(step, plan::Step::EnableEmailRouting { .. });
+                        Some(
+                            tenant_mail_token(
+                                instance,
+                                &account.id,
+                                token,
+                                zone,
+                                zone_id,
+                                true,
+                                enable,
+                            )
+                            .await?,
+                        )
+                    }
+                    _ => None,
                 };
                 let apply = data_apply::Apply {
                     env: cx.env,
@@ -2181,13 +2228,19 @@ async fn tenant_mail_token(
     link: &str,
     zone: &str,
     zone_id: &str,
+    apex: bool,
+    enable: bool,
 ) -> Result<pigeon_core::tokens::Minted> {
     use pigeon_core::tokens::{self, MintRequest, Policy, Scope};
     let domain = crate::email::domain(instance).ok_or_else(|| bad("No tenant mail domain."))?;
     if !instance.shared_sites
         || !record::dns_name(zone)
-        || !domain.ends_with(&format!(".{zone}"))
-        || data_plan::mail_zone(&domain, &instance.zones) != Some(zone)
+        || if apex {
+            domain != zone || crate::email::tenant_apex(instance).as_deref() != Some(zone)
+        } else {
+            !domain.ends_with(&format!(".{zone}"))
+                || data_plan::mail_zone(&domain, &instance.zones) != Some(zone)
+        }
     {
         return Err(bad(
             "The tenant has not claimed a mail hostname in this zone.",
@@ -2203,10 +2256,22 @@ async fn tenant_mail_token(
     if tenancy::evidence::exact_zone(account, zone, &rows)? != zone_id {
         return Err(bad("The mail hostname's zone changed; plan again."));
     }
-    let policy = Policy::new(
-        Scope::Zones(vec![zone_id.into()]),
-        &["Email Routing Rules Write", "Zone Read"],
-    );
+    let permissions: &[&str] = match (apex, enable) {
+        (false, _) => &["Email Routing Rules Write", "Zone Read"],
+        (true, false) => &[
+            "Email Routing Rules Write",
+            "Zone Read",
+            "DNS Read",
+            "Zone Settings Read",
+        ],
+        (true, true) => &[
+            "Email Routing Rules Write",
+            "Zone Read",
+            "DNS Read",
+            "Zone Settings Write",
+        ],
+    };
+    let policy = Policy::new(Scope::Zones(vec![zone_id.into()]), permissions);
     let mut request = MintRequest::new(&format!("tenant-mail-{}", instance.id), vec![policy]);
     request.ttl_secs = 300;
     tokens::mint(link, account, &request).await
@@ -2440,6 +2505,11 @@ impl Capability for Instances {
                 input_schema: json!({"type":"object","properties":{"instance":{"type":"string"}},"required":["instance"]}),
             },
             Tool {
+                name: tenancy::zone::TOOL,
+                description: "Review whether an admitted Shared Sites tenant may reserve a listed zone. Checks the linked administrator, exact active zone and sibling claims. A separate passkey approval is required to record the reservation.",
+                input_schema: json!({"type":"object","properties":{"instance":{"type":"string"},"zone":{"type":"string"}},"required":["instance","zone"]}),
+            },
+            Tool {
                 name: tenancy::conversion::TOOL,
                 description: "Dry-run review of converting a dedicated linked account to shared Sites. \
                     The connected administrator must own its exact OAuth link. Reads the existing \
@@ -2578,6 +2648,15 @@ impl Capability for Instances {
                     )
                     .await
                 }
+                tenancy::zone::TOOL => {
+                    tenancy::zone::status(
+                        cx,
+                        &self.passkeys.host,
+                        arg(args, "instance")?,
+                        arg(args, "zone")?,
+                    )
+                    .await
+                }
                 tenancy::STATUS => tenancy::status(cx.env, arg(args, "instance")?).await,
                 "instance_subdomains" => subdomains(cx.env, &self.zone).await,
                 "instance_apply" => self.apply(cx, args).await,
@@ -2595,6 +2674,9 @@ impl Capability for Instances {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == tenancy::zone::ACTION {
+                return tenancy::zone::write(cx, &self.passkeys.host, w, false).await;
+            }
             if w.action.id == tenancy::conversion::ACTION {
                 return tenancy::conversion::write(cx, &self.passkeys.host, w, false).await;
             }
@@ -2622,6 +2704,9 @@ impl Capability for Instances {
         w: &'a crate::console::write::Write<'a>,
     ) -> Call<'a> {
         Box::pin(async move {
+            if w.action.id == tenancy::zone::ACTION {
+                return tenancy::zone::write(cx, &self.passkeys.host, w, true).await;
+            }
             if w.action.id == tenancy::conversion::ACTION {
                 return tenancy::conversion::write(cx, &self.passkeys.host, w, true).await;
             }

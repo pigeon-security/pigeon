@@ -2066,6 +2066,7 @@ impl Directory {
             }
             "cf.tenancy.convert" => self.convert_sites(a, t)?,
             "cf.tenancy.rereview" => self.rereview_sites(a, t)?,
+            crate::instances::tenancy::zone::OP => self.own_tenant_zone(a, t)?,
             "cf.tenancy.dedicated.begin" | "cf.tenancy.dedicated.finish" => {
                 self.dedicated_sites_write(op == "cf.tenancy.dedicated.begin", a, t)?
             }
@@ -2323,6 +2324,9 @@ impl Directory {
                     let stored = self.setting_value(&tenancy::key(account), t)?;
                     let group: Option<tenancy::Group> =
                         stored.map(|raw| serde_json::from_str(&raw)).transpose()?;
+                    if let Some(reason) = tenancy::profile_problem_in(&next, group.as_ref()) {
+                        return Err(bad(reason));
+                    }
                     if let Some(group) = group {
                         if (!next.shared_sites && !incumbent) || group.active.is_some() {
                             return Err(bad(
@@ -2372,14 +2376,15 @@ impl Directory {
                     let reserved = record.shared_sites
                         && next.shared_sites
                         && next.account == record.account
-                        && instances::tenancy::profile_problem(&next).is_none()
                         && match (
                             instances::tenancy::linked_id(record),
                             crate::jobs_audit::configured_bucket(&next),
                         ) {
                             (Some(account), Some(bucket)) => {
                                 self.linked_group(account, t)?.is_some_and(|group| {
-                                    group.jobs_audit_claim(record, bucket) == Ok(true)
+                                    instances::tenancy::profile_problem_in(&next, Some(&group))
+                                        .is_none()
+                                        && group.jobs_audit_claim(record, bucket) == Ok(true)
                                 })
                             }
                             _ => false,

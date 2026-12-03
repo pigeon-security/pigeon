@@ -118,6 +118,9 @@ pub struct SeenData {
     pub source_slots: Vec<String>,
     /// The governing zone id, when it is in the account.
     pub zone_id: Option<String>,
+    /// Whether this exact apex and provider zone ID are reserved to the tenant.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub owned_apex_mail: bool,
     /// The governing zone name, needed when mail is on a subdomain of that zone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
@@ -461,6 +464,38 @@ fn subdomain_mail_steps(
     destination_steps(config, seen, steps);
 }
 
+pub(crate) fn owned_apex_conflict(zone: &str, seen: &SeenData) -> Option<String> {
+    let review = subdomain_dns_review(zone, &seen.dns);
+    if !review.foreign_mx.is_empty() {
+        return Some(format!(
+            "{zone} has non-Cloudflare apex MX records. Review the mail cutover in Cloudflare first."
+        ));
+    }
+    let rules = seen.email_rules.as_ref()?;
+    if rules.iter().any(|rule| {
+        rule.enabled
+            && rule
+                .address
+                .rsplit_once('@')
+                .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(zone))
+    }) {
+        return Some(format!(
+            "{zone} has an enabled literal apex rule that could intercept the catch-all. Review it in Cloudflare."
+        ));
+    }
+    if !super::data_apply::owned_apex_spf_usable(zone, &seen.dns, seen.routing_enabled) {
+        return Some(format!(
+            "{zone} needs a single Cloudflare-compatible apex SPF policy. Verify it in Cloudflare."
+        ));
+    }
+    if seen.routing_enabled && !super::data_apply::subdomain_mail_dns(zone, zone, &seen.dns) {
+        return Some(format!(
+            "{zone} is missing Cloudflare's apex MX, SPF or DKIM. Verify Email Routing DNS in Cloudflare."
+        ));
+    }
+    None
+}
+
 /// What to do about the email domain's mail records and routing.
 fn mail_steps(
     config: &EmailConfig,
@@ -476,7 +511,23 @@ fn mail_steps(
         });
         return;
     };
-    let review = dns_review(&zone, &seen.dns);
+    if seen.owned_apex_mail {
+        if seen.email_rules.is_none() {
+            steps.push(Step::Blocked {
+                why: format!("could not verify the complete Email Routing rule list for {zone}"),
+            });
+            return;
+        }
+        if let Some(why) = owned_apex_conflict(&zone, seen) {
+            steps.push(Step::Blocked { why });
+            return;
+        }
+    }
+    let review = if seen.owned_apex_mail {
+        subdomain_dns_review(&zone, &seen.dns)
+    } else {
+        dns_review(&zone, &seen.dns)
+    };
     if !review.foreign_mx.is_empty() {
         let mx: Vec<String> = review
             .foreign_mx
@@ -493,6 +544,13 @@ fn mail_steps(
         return;
     }
     for (r, why) in &review.stale {
+        if seen.owned_apex_mail {
+            steps.push(Step::Ok {
+                what: format!("{} record", r.kind),
+                name: format!("{} ({why}, kept)", r.name),
+            });
+            continue;
+        }
         steps.push(Step::RemoveStaleDns {
             zone_id: zone_id.clone(),
             id: r.id.clone(),
@@ -521,20 +579,29 @@ fn mail_steps(
         }
     });
     steps.push(match (&seen.catch_all, seen.catch_all_other) {
-        (Some(w), _) if w == worker => Step::Ok {
-            what: "catch-all".into(),
-            name: zone.clone(),
-        },
-        (Some(w), _) if !ledger.email_zones.contains(&zone) => Step::Conflict {
-            what: "catch-all".into(),
-            name: zone.clone(),
-            why: format!("it sends to Worker {w}, which pigeon did not set"),
-        },
-        (None, true) if !ledger.email_zones.contains(&zone) => Step::Conflict {
-            what: "catch-all".into(),
-            name: zone.clone(),
-            why: "it is enabled with another action, which pigeon did not set".into(),
-        },
+        (Some(w), _)
+            if w == worker
+                && (!seen.owned_apex_mail || ledger.tenant_catch_alls.contains(&zone_id)) =>
+        {
+            Step::Ok {
+                what: "catch-all".into(),
+                name: zone.clone(),
+            }
+        }
+        (Some(w), _) if seen.owned_apex_mail || !ledger.email_zones.contains(&zone) => {
+            Step::Conflict {
+                what: "catch-all".into(),
+                name: zone.clone(),
+                why: format!("it sends to Worker {w}, which pigeon did not set"),
+            }
+        }
+        (None, true) if seen.owned_apex_mail || !ledger.email_zones.contains(&zone) => {
+            Step::Conflict {
+                what: "catch-all".into(),
+                name: zone.clone(),
+                why: "it is enabled with another action, which pigeon did not set".into(),
+            }
+        }
         _ => Step::SetCatchAll {
             zone: zone.clone(),
             zone_id,
@@ -1054,7 +1121,10 @@ pub fn data_parts(
             Some(zone) if !zone.eq_ignore_ascii_case(&config.domain) && instance.shared_sites => {
                 subdomain_mail_steps(&config, zone, &worker, seen, ledger, &mut steps);
             }
-            Some(zone) if zone.eq_ignore_ascii_case(&config.domain) && !instance.shared_sites => {
+            Some(zone)
+                if zone.eq_ignore_ascii_case(&config.domain)
+                    && (!instance.shared_sites || seen.owned_apex_mail) =>
+            {
                 mail_steps(&config, &worker, seen, ledger, &mut steps);
             }
             _ => steps.push(Step::Blocked {
@@ -1062,7 +1132,7 @@ pub fn data_parts(
                     "mail domain {} must be {} a listed zone",
                     config.domain,
                     if instance.shared_sites {
-                        "a subdomain of"
+                        "an owned apex or a subdomain of"
                     } else {
                         "the apex of"
                     },

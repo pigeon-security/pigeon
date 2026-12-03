@@ -17,6 +17,8 @@ pub(crate) mod conversion;
 pub mod evidence;
 mod moving;
 pub(crate) mod secret_write;
+pub(crate) mod zone;
+pub use zone::TenantZone;
 
 pub const ADMIT: &str = "shared-sites-admit";
 pub const STATUS: &str = "shared_sites_status";
@@ -34,6 +36,11 @@ pub fn linked_id(record: &Instance) -> Option<&str> {
 }
 
 pub fn profile_problem(record: &Instance) -> Option<&'static str> {
+    profile_problem_in(record, None)
+}
+
+/// Checks an apex tenant mail edit against the authoritative account inventory.
+pub fn profile_problem_in(record: &Instance, group: Option<&Group>) -> Option<&'static str> {
     if !record.shared_sites {
         return None;
     }
@@ -58,8 +65,17 @@ pub fn profile_problem(record: &Instance) -> Option<&'static str> {
         && (!crate::email::enabled(record) || !crate::email::field_problems(record).is_empty())
     {
         return Some(
-            "Shared tenant mail needs a valid Data email configuration on its own subdomain.",
+            "Shared tenant mail needs valid Data email configuration on its own subdomain or owned zone.",
         );
+    }
+    if let Some(domain) = crate::email::tenant_apex(record)
+        && !group.is_some_and(|group| {
+            linked_id(record) == Some(group.account_id.as_str())
+                && group.members.contains(&record.id)
+                && group.tenant_zone(&record.id, &domain).is_some()
+        })
+    {
+        return Some("Shared tenant mail on a zone apex needs an owned zone.");
     }
     if let Some(reason) = data_problem(record) {
         return Some(reason);
@@ -511,6 +527,9 @@ pub struct Group {
     /// Instances moved out of this account, whose names stay reserved until cleanup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub departed: Vec<Departed>,
+    /// Admitted tenants with exclusive authority over a verified Cloudflare zone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tenant_zones: Vec<TenantZone>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -521,6 +540,8 @@ pub struct Proof {
     pub record_version: u64,
     pub revision: u64,
     pub resources: Vec<Resource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tenant_zones: Vec<TenantZone>,
 }
 
 /// The reviewed inventory and the independent OAuth consent generation used to observe it.
@@ -618,6 +639,7 @@ impl Group {
             incumbent: None,
             residents: Vec::new(),
             departed: Vec::new(),
+            tenant_zones: Vec::new(),
         }
     }
 
@@ -971,6 +993,11 @@ impl Group {
                     && !(claim.owner == SHARED && claim.resource.kind == Kind::SecretsStore)
                     && overlaps(&claim.resource, resource)
             })
+            .or_else(|| {
+                (resource.kind == Kind::Domain)
+                    .then(|| self.tenant_domain_conflict(instance, &resource.id))
+                    .flatten()
+            })
     }
 
     /// Whether `record` may write, bind or remove Secrets Store slot `slot` in this account: a
@@ -993,7 +1020,7 @@ impl Group {
         }
         record.shared_sites
             && self.members.contains(&record.id)
-            && profile_problem(record).is_none()
+            && profile_problem_in(record, Some(self)).is_none()
             && resources(record)
                 .iter()
                 .any(|resource| covers(resource, slot))
@@ -1015,6 +1042,16 @@ impl Group {
         self.active
             .as_ref()
             .is_some_and(|active| active.instance == instance && active.token == token)
+    }
+
+    pub(crate) fn owns_active_tenant_zone(
+        &self,
+        instance: &str,
+        token: &str,
+        zone: &str,
+        zone_id: &str,
+    ) -> bool {
+        self.active_for(instance, token) && self.tenant_zone(instance, zone) == Some(zone_id)
     }
 
     /// Records the id of the Secrets Store the active apply of `instance` just created.
@@ -1071,6 +1108,9 @@ impl Group {
             // the proof (a Domain resource can also come from a Sites target).
             Step::WriteEmailConfig { .. } | Step::CreateEmailRule { .. } | Step::AddDestination { .. } => {
                 let config = crate::email::config(record).ok_or("No tenant mail configuration.")?;
+                if crate::email::tenant_apex(record).is_some() && self.tenant_zone(&record.id, &config.domain).is_none() {
+                    return refused("The tenant does not own the approved apex mail zone.");
+                }
                 let owns = |kind, name| proof.resources.contains(&Resource::new(kind, name));
                 let store = crate::data_store::store_name(record);
                 let allowed = owns(Kind::Domain, &config.domain) && match step {
@@ -1080,12 +1120,21 @@ impl Group {
                             && super::data_plan::mail_zone(domain, &record.zones) == Some(zone)
                             && domain != zone && cloudflare_id(zone_id)
                             && !self.reserved_zone(zone_id)
+                            && self.tenant_zones.iter().all(|owned| owned.instance == record.id || owned.zone_id != *zone_id)
                             && config.addresses.iter().any(|a| address == &format!("{}@{domain}", a.local))
                     }
                     Step::AddDestination { email } => config.destinations().contains(email),
                     _ => false,
                 };
                 return if allowed { Ok(()) } else { refused("The mail step is outside the tenant's approved domain, addresses, Data Worker or zone.") };
+            }
+            Step::EnableEmailRouting { zone, zone_id, .. } | Step::SetCatchAll { zone, zone_id, .. } => {
+                if crate::email::tenant_apex(record).as_deref() != Some(zone)
+                    || self.tenant_zone(&record.id, zone) != Some(zone_id)
+                {
+                    return refused("The tenant does not own the approved apex mail zone.");
+                }
+                return permit_step(proof, step);
             }
             Step::AttachDomain { hostname, .. } if crate::email::domain(record).as_ref() == Some(hostname)
                 && !record.sites.iter().flat_map(|s| &s.targets).any(|t| matches!(t, Target::Domain { hostname: h } | Target::PathMount {hostname: h, ..} if h == hostname))
@@ -1211,6 +1260,7 @@ impl Group {
                 record_version: record.version,
                 revision: self.revision,
                 resources: resources.into_iter().collect(),
+                tenant_zones: Vec::new(),
             });
         }
         if !record.shared_sites
@@ -1219,7 +1269,7 @@ impl Group {
         {
             return Err("This instance has not been admitted to this shared Sites account.".into());
         }
-        if let Some(reason) = profile_problem(record) {
+        if let Some(reason) = profile_problem_in(record, Some(self)) {
             return Err(reason.into());
         }
         if self.active.is_some() {
@@ -1263,6 +1313,12 @@ impl Group {
             record_version: record.version,
             revision: self.revision,
             resources,
+            tenant_zones: self
+                .tenant_zones
+                .iter()
+                .filter(|zone| zone.instance == record.id)
+                .cloned()
+                .collect(),
         })
     }
 
@@ -1296,9 +1352,13 @@ impl Group {
                 }
             } else {
                 if let Step::AttachDomain { zone_id, .. } = step
-                    && self.reserved_zone(zone_id)
+                    && (self.reserved_zone(zone_id)
+                        || self
+                            .tenant_zones
+                            .iter()
+                            .any(|zone| zone.instance != record.id && zone.zone_id == *zone_id))
                 {
-                    return Err("This Cloudflare zone is reserved to the incumbent.".into());
+                    return Err("This Cloudflare zone is reserved to another instance.".into());
                 }
                 self.permit_tenant_step(record, &proof, step)?;
             }
@@ -1680,7 +1740,25 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
         && has(Kind::Bucket, &data)
         && has(Kind::Queue, &backup_queue)
         && has(Kind::Queue, &backup_dlq);
+    let owns_zone = |zone: &str, zone_id: &str| {
+        proof.tenant_zones.iter().any(|claim| {
+            claim.instance == proof.instance && claim.zone == zone && claim.zone_id == zone_id
+        })
+    };
     let allowed = match step {
+        Step::EnableEmailRouting { zone, zone_id, .. } => {
+            owns_zone(zone, zone_id) && has(Kind::Domain, zone)
+        }
+        Step::SetCatchAll {
+            zone,
+            zone_id,
+            worker,
+        } => {
+            owns_zone(zone, zone_id)
+                && has(Kind::Domain, zone)
+                && worker == &data
+                && has(Kind::Worker, worker)
+        }
         Step::CreateQueue {
             name,
             consumer,
@@ -2367,24 +2445,6 @@ pub(crate) async fn review(
     if account.id != account_id {
         return Err(bad("The linked account changed."));
     }
-    let token = account
-        .bearer
-        .as_deref()
-        .ok_or_else(|| bad("The linked OAuth grant is unavailable."))?;
-    let memberships = pigeon_core::cloudflare::call(
-        token,
-        worker::Method::Get,
-        "/memberships?status=accepted&per_page=50",
-        None,
-    )
-    .await
-    .map_err(|_| {
-        bad("Cloudflare administrator membership could not be verified with this OAuth grant.")
-    })?;
-    if !provider_admin(&memberships, account_id) {
-        return Err(bad(
-            "Cloudflare did not confirm administrator membership in this exact account.",
-        ));
-    }
+    conversion::verify_admin(&account).await?;
     Ok(json!({"instance":instance,"account":account_id,"scope":"Shared Sites"}))
 }

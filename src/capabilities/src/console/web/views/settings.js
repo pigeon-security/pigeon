@@ -20,7 +20,7 @@
  * old control made, an area's Enable or Disable and the forwarding each the record change the
  * platform plans (app_area_plan, app_email_forward_plan) through instance-put, and Home opens
  * on that card. Where a card is already open for it, the control says so and opens that card.
- * Overview has the space's Cloudflare account, with Relink…, on every linked space. */
+ * Overview has the space's Cloudflare account, with Relink… and shared Sites reviews. */
 (() => {
   "use strict";
   const shell = window.pigeonShell;
@@ -159,7 +159,7 @@
       });
     }
 
-    // ---- The Cloudflare account this space is linked to, with Relink… (a card on Home).
+    // ---- The Cloudflare account, with link and shared Sites reviews that propose cards on Home.
     function accountPanel() {
       const head = el("div", { class: "section-head" }, el("h3", { text: "Cloudflare account" }));
       const body = el("div", {}, loading());
@@ -169,8 +169,10 @@
         writes: [{ action: "linked-relink", target: id, change: null }], label: "Relink…",
       });
       op("app_linked_details", { instance: id }).then((d) => {
+        if (signal.aborted) return;
         const l = d?.link || {};
         const ok = l.status === "linked" && !l.error;
+        const reviews = records?.sharedSitesReviews(viewCtx, record, l);
         head.replaceChildren(el("h3", { text: "Cloudflare account" }), pill(l.status ? l.status.replace(/^./, (c) => c.toUpperCase()) : "Unknown", ok ? "ok" : l.status === "not linked" ? "warn" : "bad"),
           el("span", { class: "grow" }), relink);
         body.replaceChildren(facts([
@@ -178,7 +180,7 @@
           ["Scopes", l.scope ? el("span", { class: "toolbar" }, String(l.scope).split(/[\s,]+/).filter(Boolean).map((x) => tag(x))) : "—"],
           ["Linked", [l.linked_ms ? when(l.linked_ms) + " UTC" : "—", l.linked_by ? `, by ${l.linked_by}` : ""].join("")],
           l.access_expires_ms ? ["Access expires", `${when(l.access_expires_ms)} UTC`] : null,
-        ].filter(Boolean)), ...(l.error ? [el("p", { class: "bad-text", text: l.error })] : []));
+        ].filter(Boolean)), ...[l.error && el("p", { class: "bad-text", text: l.error }), reviews].filter(Boolean));
       }, (err) => { head.append(el("span", { class: "grow" }), relink); body.replaceChildren(fail(err)); });
       head.append(el("span", { class: "grow" }), relink);
       return el("section", { class: "panel" }, head, body);

@@ -1234,6 +1234,151 @@ fn core_tenant_mail_permits_only_the_declared_literal_rule() {
 }
 
 #[test]
+fn owned_tenant_apex_permits_exact_mail_and_keeps_other_restrictions() {
+    use pigeon_capabilities::{
+        email,
+        instances::tenancy::{self, Group, TenantZone},
+    };
+
+    let mut record = mail_tenant("tenant-a", MAIL_ZONE);
+    let mail = record.capabilities.get_mut(email::NAME).unwrap();
+    mail.domain = None;
+    mail.addresses.clear();
+    mail.recipient_mailboxes = true;
+    mail.forward =
+        serde_json::from_value(json!({"to":"user@example.test","skip":["billing"]})).unwrap();
+
+    let mut group = Group::new("a".repeat(32));
+    group.admit("tenant-a", group.revision).unwrap();
+    assert!(tenancy::profile_problem_in(&record, Some(&group)).is_some());
+    group.tenant_zones.push(TenantZone {
+        instance: record.id.clone(),
+        zone: MAIL_ZONE.into(),
+        zone_id: MAIL_ZONE_ID.into(),
+    });
+    assert!(tenancy::profile_problem_in(&record, Some(&group)).is_none());
+    let mut ambiguous = record.clone();
+    ambiguous.zones.push(MAIL_DOMAIN.into());
+    assert!(tenancy::profile_problem_in(&ambiguous, Some(&group)).is_some());
+    let config = email::config(&record).unwrap();
+    assert!(config.recipient_mailboxes);
+    assert_eq!(config.forward_skip, ["billing"]);
+
+    let enable = Step::EnableEmailRouting {
+        zone: MAIL_ZONE.into(),
+        zone_id: MAIL_ZONE_ID.into(),
+        adds: vec![],
+    };
+    let route = Step::SetCatchAll {
+        zone: MAIL_ZONE.into(),
+        zone_id: MAIL_ZONE_ID.into(),
+        worker: MAIL_WORKER.into(),
+    };
+    let draft = Step::WriteEmailConfig {
+        database: MAIL_WORKER.into(),
+        digest: config.digest(),
+    };
+    group.prepare(&record, &[enable, route, draft]).unwrap();
+
+    for step in [
+        Step::SetCatchAll {
+            zone: MAIL_ZONE.into(),
+            zone_id: MAIL_ZONE_ID.into(),
+            worker: "incumbent-a-data".into(),
+        },
+        Step::SetCatchAll {
+            zone: MAIL_ZONE.into(),
+            zone_id: "b".repeat(32),
+            worker: MAIL_WORKER.into(),
+        },
+        Step::SetCatchAll {
+            zone: MAIL_DOMAIN.into(),
+            zone_id: MAIL_ZONE_ID.into(),
+            worker: MAIL_WORKER.into(),
+        },
+        Step::AddDestination {
+            email: "other@example.test".into(),
+        },
+        Step::CreateEmailRule {
+            zone: MAIL_ZONE.into(),
+            zone_id: MAIL_ZONE_ID.into(),
+            worker: MAIL_WORKER.into(),
+            domain: MAIL_ZONE.into(),
+            address: "user@example.test".into(),
+        },
+        Step::RemoveStaleDns {
+            zone_id: MAIL_ZONE_ID.into(),
+            id: "existing".into(),
+            name: MAIL_ZONE.into(),
+            kind: "TXT".into(),
+            content: "fixture".into(),
+            why: "fixture".into(),
+        },
+    ] {
+        assert!(
+            group.prepare(&record, std::slice::from_ref(&step)).is_err(),
+            "{step:?}"
+        );
+    }
+}
+
+#[test]
+fn owned_tenant_apex_plan_blocks_foreign_mail_and_unmanaged_routes() {
+    use pigeon_capabilities::instances::data_plan::{
+        DnsRecord, SeenData, SeenEmailRule, data_steps,
+    };
+
+    let record = mail_tenant("tenant-a", MAIL_ZONE);
+    let mut seen = SeenData {
+        zone_id: Some(MAIL_ZONE_ID.into()),
+        owned_apex_mail: true,
+        email_rules: Some(Vec::new()),
+        ..SeenData::default()
+    };
+    let ledger = Ledger::default();
+    let steps = data_steps(&record, &seen, &ledger, None);
+    assert!(steps.iter().any(
+        |step| matches!(step, Step::EnableEmailRouting { zone_id, .. } if zone_id == MAIL_ZONE_ID)
+    ));
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, Step::SetCatchAll { worker, .. } if worker == MAIL_WORKER))
+    );
+
+    seen.dns.push(DnsRecord {
+        id: "fixture".into(),
+        name: MAIL_ZONE.into(),
+        kind: "MX".into(),
+        content: "mx.example.test".into(),
+    });
+    assert!(data_steps(&record, &seen, &ledger, None).iter().any(
+        |step| matches!(step, Step::Blocked { why } if why.contains("non-Cloudflare apex MX"))
+    ));
+    seen.dns.clear();
+
+    seen.email_rules = Some(vec![SeenEmailRule {
+        id: "fixture".into(),
+        address: "user@example.test".into(),
+        enabled: true,
+        worker: None,
+    }]);
+    assert!(
+        data_steps(&record, &seen, &ledger, None)
+            .iter()
+            .any(|step| matches!(step, Step::Blocked { why } if why.contains("literal apex rule")))
+    );
+    seen.email_rules = Some(Vec::new());
+
+    seen.catch_all = Some(MAIL_WORKER.into());
+    assert!(
+        data_steps(&record, &seen, &ledger, None)
+            .iter()
+            .any(|step| matches!(step, Step::Conflict { what, .. } if what == "catch-all"))
+    );
+}
+
+#[test]
 fn incumbent_review_without_zone_names_is_due_again_and_then_guards_tenant_mail() {
     use pigeon_capabilities::instances::tenancy::{Group, IncumbentReview, evidence::Evidence};
 
@@ -3339,4 +3484,151 @@ fn backup_key_checks_need_the_exact_backup_scope() {
         &backup
     )));
     assert!(!ok(key_checks(401, "{\"code\":\"unauthorized\"}", &backup)));
+}
+
+#[test]
+fn tenant_zone_reservation_rechecks_conflicts_and_exact_inventory_revision() {
+    use pigeon_capabilities::instances::tenancy::Group;
+
+    let account = "00000000000000000000000000000001";
+    let zone_id = "00000000000000000000000000000002";
+    let zone = "example.test";
+    let mut owner = shared(tenant(
+        "tenant-a",
+        account,
+        "tenant-a",
+        "example-source-bucket",
+        zone,
+    ));
+    owner.zones = vec![zone.into()];
+    let mut sibling = shared(tenant(
+        "home-a",
+        account,
+        "home-a",
+        "example-backup-bucket",
+        "www.example.test",
+    ));
+    sibling.zones = vec![zone.into()];
+
+    let mut group = Group::new(account.into());
+    assert!(group.check_tenant_zone(&owner, zone, zone_id, 0).is_err());
+    group.admit(&owner.id, group.revision).unwrap();
+    group.admit(&sibling.id, group.revision).unwrap();
+    let reviewed = group.revision;
+    let mut unlisted = owner.clone();
+    unlisted.zones.clear();
+    assert!(
+        group
+            .check_tenant_zone(&unlisted, zone, zone_id, reviewed)
+            .unwrap_err()
+            .contains("listed")
+    );
+
+    let mut before = group.clone();
+    let steps = initial_plan(&sibling, account, "www.example.test");
+    let sibling_proof = group.prepare(&sibling, &steps).unwrap();
+    group.reserve(&sibling, &sibling_proof, "apply").unwrap();
+    assert!(group.finish("apply"));
+    assert!(
+        group
+            .reserve_tenant_zone(&owner, zone, zone_id, reviewed)
+            .unwrap_err()
+            .contains("changed")
+    );
+    assert!(
+        group
+            .reserve_tenant_zone(&owner, zone, zone_id, group.revision)
+            .unwrap_err()
+            .contains("www.example.test")
+    );
+    assert_eq!(group.tenant_zone(&owner.id, zone), None);
+
+    before
+        .reserve_tenant_zone(&owner, zone, zone_id, reviewed)
+        .unwrap();
+    assert_eq!(before.tenant_zone(&owner.id, zone), Some(zone_id));
+    assert!(before.reserve(&sibling, &sibling_proof, "apply").is_err());
+    assert!(
+        before
+            .prepare(&sibling, &steps)
+            .unwrap_err()
+            .contains("tenant-a")
+    );
+    assert!(
+        before
+            .reserve_tenant_zone(&sibling, zone, zone_id, before.revision)
+            .unwrap_err()
+            .contains("tenant-a")
+    );
+}
+
+#[test]
+fn tenant_zone_ownership_cannot_overlap_a_reserved_incumbent_zone() {
+    use pigeon_capabilities::instances::tenancy::Group;
+
+    let account = "00000000000000000000000000000001";
+    let zone_id = "00000000000000000000000000000002";
+    let zone = "example.test";
+    let incumbent = tenant(
+        "incumbent-a",
+        account,
+        "incumbent-a",
+        "example-source-bucket",
+        zone,
+    );
+    let ledger = Ledger {
+        workers: vec![("incumbent-a".into(), "current".into())],
+        buckets: vec!["example-source-bucket".into()],
+        domains: vec![zone.into()],
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&incumbent, &ledger, None).unwrap();
+    let footprint = group.incumbent.as_mut().unwrap();
+    footprint.zones.insert(zone_id.into());
+    footprint.zone_names.insert(zone.into());
+
+    let mut record = shared(tenant(
+        "tenant-a",
+        account,
+        "tenant-a",
+        "example-backup-bucket",
+        zone,
+    ));
+    record.zones = vec![zone.into()];
+    group.admit(&record.id, group.revision).unwrap();
+    assert!(
+        group
+            .reserve_tenant_zone(&record, zone, zone_id, group.revision)
+            .unwrap_err()
+            .contains("incumbent-a")
+    );
+}
+
+#[test]
+fn tenant_zone_action_passkey_binds_exact_review_evidence() {
+    use pigeon_capabilities::console::write::{Policy, action, digest};
+
+    let action = action("shared-sites-zone-own").unwrap();
+    assert_eq!(action.policy, Policy::Passkey);
+    let evidence = json!({
+        "instance":"tenant-a", "account":"00000000000000000000000000000001",
+        "zone":"example.test", "zone_id":"00000000000000000000000000000002",
+        "version":7, "linked_ms":100, "revision":11,
+    });
+    let target = action.target(&evidence).unwrap();
+    let initial = digest(action, "admin", &target, &json!(null), None);
+    for (key, value) in [
+        ("version", json!(8)),
+        ("linked_ms", json!(101)),
+        ("revision", json!(12)),
+        ("zone_id", json!("00000000000000000000000000000003")),
+    ] {
+        let mut changed = evidence.clone();
+        changed[key] = value;
+        let changed = action.target(&changed).unwrap();
+        assert_ne!(
+            digest(action, "admin", &changed, &json!(null), None),
+            initial
+        );
+    }
 }

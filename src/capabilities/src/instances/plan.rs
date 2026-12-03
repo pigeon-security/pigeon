@@ -65,6 +65,9 @@ pub struct Ledger {
     /// Zones pigeon turned Email Routing on for, and whose catch-all it set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub email_zones: Vec<String>,
+    /// The exact tenant zone IDs whose catch-all the plan successfully configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tenant_catch_alls: Vec<String>,
     /// Literal Email Routing rules pigeon created, as `(zone_id, rule_id)` pairs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub email_rules: Vec<(String, String)>,

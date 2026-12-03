@@ -1249,8 +1249,17 @@ fn uses_platform_label(
 
 /// Finds every problem with a record. An empty list means the record is valid.
 pub fn validate(instance: &Instance, others: &[Instance], rules: &Rules) -> Vec<String> {
+    validate_in(instance, others, rules, None)
+}
+
+pub(crate) fn validate_in(
+    instance: &Instance,
+    others: &[Instance],
+    rules: &Rules,
+    group: Option<&super::tenancy::Group>,
+) -> Vec<String> {
     let mut problems = Vec::new();
-    if let Some(reason) = super::tenancy::profile_problem(instance) {
+    if let Some(reason) = super::tenancy::profile_problem_in(instance, group) {
         problems.push(reason.into());
     }
 

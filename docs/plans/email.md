@@ -35,7 +35,7 @@ The person's design (2026-11-26), followed here:
 | Decision | Value |
 | --- | --- |
 | Which addresses | a **catch-all** on the zone, plus **listed addresses** that each get their own mailbox |
-| The old provider | the old provider's **MX records are deleted**; mail lost in the meantime is accepted. SPF, DKIM or DMARC TXT records may remain and are listed by the plan as stale |
+| The old provider | **Non-Cloudflare MX records block the plan.** The owner coordinates the mail cutover before removing them. The plan lists recognized stale SPF, DKIM or DMARC TXT records separately. |
 | Retention | **forever**: there is no delete tool; spam is kept in `catch-all` |
 | Forwarding scope | **selectable**, default **listed** (`forward.scope = "listed"`); `"all"` includes catch-all |
 | First listed addresses | `cloudflare`, `buildkite`, `apple` (all `@pigeon.dev`) |
@@ -230,7 +230,7 @@ home's plans may do and is the person's decision: see Follow-ups.
 
 ## Shared tenant subdomains
 
-A shared tenant receives mail on a **hostname**, not on its parent zone. For the record v7
+A shared tenant without a zone reservation receives mail on a hostname below its zone. For the record v7
 edit and example address, see [shared Data tenants](shared-data-tenants.md#mail-on-a-tenant-hostname).
 The record must name at least one local part. Use `data.email.forward.scope: "listed"` or omit
 forwarding. A zone catch-all cannot express “all mail for just this tenant”.
@@ -259,6 +259,16 @@ forwarding. A zone catch-all cannot express “all mail for just this tenant”.
    Cloudflare sends it. Send a test message and check the listed mailbox in Email.
 
 This path never modifies the zone catch-all. Dedicated whole-zone routing is unchanged.
+
+## Shared tenant zones
+
+An admitted tenant with an approved zone reservation can use whole-zone
+Email Routing on that zone. The approved instance plan sends the catch-all
+to the tenant's own Data Worker and scopes the rules credential to the
+verified zone. Configure `recipient_mailboxes` to store mail by recipient.
+Use `forward.to` for a verified destination and `forward.skip` for mailboxes
+that should store without forwarding. See [Tenant zone ownership](tenant-zone-ownership.md)
+for the owner workflow.
 
 ## Tools
 

@@ -117,6 +117,12 @@ impl Group {
         }
         let zones: BTreeSet<String> = record.zones.iter().cloned().collect();
         for zone in &zones {
+            if let Some(owner) = self.tenant_zone_conflict(&record.id, zone, None) {
+                return Err(format!(
+                    "Zone {zone} overlaps a zone reserved to {}.",
+                    owner.instance
+                ));
+            }
             let inside = |name: &str| name == zone || name.ends_with(&format!(".{zone}"));
             if let Some(other) = self.reserved().find(|owner| {
                 owner

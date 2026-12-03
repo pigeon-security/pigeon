@@ -70,6 +70,7 @@ pub enum Target {
     SharedSitesAdmission,
     SharedSitesConversion,
     SharedSitesIncumbentReview,
+    SharedSitesZoneOwnership,
     /// A person's name, as an invite takes it.
     Name,
     /// `on` or `off`.
@@ -244,6 +245,17 @@ pub const ACTIONS: &[Action] = &[
             Cap("instances"),
             false,
             Target::SharedSitesIncumbentReview,
+            Change::Nothing,
+        ),
+    ),
+    card(
+        CardKind::Record,
+        act(
+            crate::instances::tenancy::zone::ACTION,
+            "Reserve a zone for a shared Sites tenant",
+            Cap("instances"),
+            false,
+            Target::SharedSitesZoneOwnership,
             Change::Nothing,
         ),
     ),
@@ -923,6 +935,15 @@ impl Action {
                 }
                 json!(target)
             }
+            Target::SharedSitesZoneOwnership => {
+                use crate::instances::tenancy::zone::Target;
+                let target: Target = serde_json::from_value(raw.clone())
+                    .map_err(|_| "Select a reviewed tenant zone.")?;
+                if !instance_like(&target.instance) || !target.valid() {
+                    return Err("The tenant zone ownership review is invalid.".into());
+                }
+                json!(target)
+            }
             Target::DigitalOceanTeam => {
                 let o = raw
                     .as_object()
@@ -1376,6 +1397,14 @@ impl Action {
                 v["ownership"]["instance"].as_str().unwrap_or(""),
                 v["ownership"]["account"].as_str().unwrap_or(""),
                 v["ownership"]["version"],
+                v["revision"],
+            ),
+            v if self.target == Target::SharedSitesZoneOwnership => format!(
+                "{} / {} / Cloudflare account {} (record version {}, inventory revision {})",
+                v["instance"].as_str().unwrap_or(""),
+                v["zone"].as_str().unwrap_or(""),
+                v["account"].as_str().unwrap_or(""),
+                v["version"],
                 v["revision"],
             ),
             v if self.target == Target::DigitalOceanTeam => format!(

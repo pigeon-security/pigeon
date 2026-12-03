@@ -71,7 +71,7 @@ fn proof_digest(inventory: &Inventory) -> String {
     hash(&canonical(&json!(inventory)))
 }
 
-async fn verify_admin(account: &Account) -> Result<&str> {
+pub(super) async fn verify_admin(account: &Account) -> Result<&str> {
     let token = account
         .bearer
         .as_deref()
@@ -620,6 +620,14 @@ impl Group {
             return Err("A reserved zone changed or disappeared.".into());
         }
         for zone in &provider.zones {
+            if let Some(owner) =
+                group.tenant_zone_conflict(&record.id, &zone.name, Some(&zone.zone_id))
+            {
+                return Err(format!(
+                    "Zone {} overlaps a zone reserved to {}.",
+                    zone.name, owner.instance
+                ));
+            }
             for claim in &group.claims {
                 if claim.owner != record.id
                     && claim.resource.kind == Kind::Domain

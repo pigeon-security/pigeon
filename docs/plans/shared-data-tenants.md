@@ -60,6 +60,10 @@ Cloudflare puts no DKIM key on a routed subdomain, so its apex key
 `cf2024-1._domainkey.example.test` counts for it. See [Email: shared tenant subdomains](email.md#shared-tenant-subdomains) for the
 link grants and Cloudflare onboarding steps.
 
+An admitted tenant can also receive mail on a zone it owns. The owner must
+approve the zone reservation before configuring apex mail. See
+[Tenant zone ownership](tenant-zone-ownership.md) for the review and setup.
+
 ## Not yet
 
 Jobs, DigitalOcean ingest and the minted multipart publisher are built in
@@ -68,7 +72,7 @@ Jobs, DigitalOcean ingest and the minted multipart publisher are built in
 - **Scaleway on a Container.** Scaleway on a Scaleway Instance is
   [shared-tenant-scaleway.md](shared-tenant-scaleway.md); Backblaze in a Container on the
   tenant's own Data Worker is [shared-tenant-backblaze.md](shared-tenant-backblaze.md).
-- **Whole-zone email**, historical mail import, external read, a hand-made multipart
+- Historical mail import for shared tenants, external read, a hand-made multipart
   publisher and the general Secrets capability.
 
 The B2 backup, on the tenant's own queues, key slot and Jobs audit bucket, is built in

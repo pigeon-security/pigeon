@@ -9,6 +9,7 @@ use crate::{
         tenancy::{
             self,
             conversion::{self, ReviewTarget, Target},
+            zone,
         },
     },
     linked::{self, AccountUse, Link},
@@ -112,6 +113,46 @@ impl Directory {
         let group = conversion::keep_review(group, &record, &args["inventory"], &target, time)?;
         self.setting_keep(
             &tenancy::key(&ownership.account),
+            &tenancy::value(&group)?,
+            time.saturating_add(instances::KEPT_MS),
+        )?;
+        Ok(json!(true))
+    }
+
+    pub(super) fn own_tenant_zone(&self, args: &Value, time: i64) -> Result<Value> {
+        let target: zone::Target = serde_json::from_value(args["target"].clone())?;
+        let person = args["person"].as_str().unwrap_or_default();
+        if !target.valid() || !self.admins()?.iter().any(|admin| admin == person) {
+            return Ok(json!(false));
+        }
+        let Some(record) = self.setting_value(&instances::key(&target.instance), time)? else {
+            return Ok(json!(false));
+        };
+        let record: Instance = serde_json::from_str(&record)?;
+        let Some(link) = self
+            .setting_value(&linked::key(&target.instance), time)?
+            .filter(|link| !link.is_empty())
+        else {
+            return Ok(json!(false));
+        };
+        let link: Link = serde_json::from_str(&link)?;
+        if !target.matches(person, &record, &link)
+            || self
+                .setting_value(&linked::revoke_key(&target.account), time)?
+                .is_some()
+        {
+            return Ok(json!("The record or OAuth link changed. Review again."));
+        }
+        let Some(mut group) = self.linked_group(&target.account, time)? else {
+            return Ok(json!(false));
+        };
+        if let Err(reason) =
+            group.reserve_tenant_zone(&record, &target.zone, &target.zone_id, target.revision)
+        {
+            return Ok(json!(reason));
+        }
+        self.setting_keep(
+            &tenancy::key(&target.account),
             &tenancy::value(&group)?,
             time.saturating_add(instances::KEPT_MS),
         )?;

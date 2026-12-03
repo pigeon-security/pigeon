@@ -86,6 +86,20 @@ pub fn domain(record: &Instance) -> Option<String> {
         .map(|d| d.to_ascii_lowercase())
 }
 
+/// An apex email request is syntactically distinct from listed mail on a tenant subdomain.
+pub fn tenant_apex(record: &Instance) -> Option<String> {
+    record
+        .shared_sites
+        .then(|| domain(record))
+        .flatten()
+        .filter(|domain| {
+            record
+                .zones
+                .iter()
+                .any(|zone| zone.eq_ignore_ascii_case(domain))
+        })
+}
+
 /// The data Worker's configuration for `record`, as the plan's `WriteEmailConfig` writes it:
 /// `None` when mail is off or there is no domain.
 pub fn config(record: &Instance) -> Option<EmailConfig> {
@@ -136,16 +150,23 @@ pub fn field_problems(record: &Instance) -> Vec<(String, String)> {
     let Some(s) = settings(record) else {
         return out;
     };
+    if record.shared_sites && record.zones.len() > 1 && s.domain.is_none() {
+        out.push((
+            "domain".into(),
+            "Specify the tenant's email domain when more than one zone is listed.".into(),
+        ));
+    }
+    let tenant_subdomain = record.shared_sites && tenant_apex(record).is_none();
     match domain(record) {
         Some(d) if record.shared_sites => {
             let zone = crate::instances::data_plan::mail_zone(&d, &record.zones);
-            if s.domain.is_none()
-                || !crate::instances::record::dns_name(&d)
-                || zone.is_none_or(|zone| zone.eq_ignore_ascii_case(&d))
+            if !crate::instances::record::dns_name(&d)
+                || (tenant_subdomain && s.domain.is_none())
+                || zone.is_none()
                 || d == "pigeon.dev"
                 || d.ends_with(".pigeon.dev")
             {
-                out.push(("domain".into(), format!("Tenant email domain {d} must be strictly below a listed zone and outside pigeon.dev.")));
+                out.push(("domain".into(), format!("Tenant email domain {d} must be on an owned zone or strictly below a listed zone, and outside pigeon.dev.")));
             }
         }
         None => out.push((
@@ -158,7 +179,7 @@ pub fn field_problems(record: &Instance) -> Vec<(String, String)> {
         )),
         Some(_) => {}
     }
-    if record.shared_sites {
+    if tenant_subdomain {
         if s.addresses.is_empty() {
             out.push((
                 "addresses".into(),
@@ -166,11 +187,11 @@ pub fn field_problems(record: &Instance) -> Vec<(String, String)> {
             ));
         }
         if s.forward.as_ref().and_then(|f| f.scope) == Some(ForwardScope::All) {
-            out.push(("forward.scope".into(), "Tenant email can forward only listed addresses; a catch-all would affect the zone apex.".into()));
+            out.push(("forward.scope".into(), "Tenant email on a subdomain can forward only listed addresses; a catch-all would affect the zone apex.".into()));
         }
     }
     if s.recipient_mailboxes {
-        if record.shared_sites {
+        if tenant_subdomain {
             out.push((
                 "recipient_mailboxes".into(),
                 "Recipient mailboxes require a dedicated email zone.".into(),

@@ -20,6 +20,7 @@ use crate::{Context, approvals, dispatch, dispatch_checked};
 /// tools still check their own types and ranges.
 pub const READS: &[(&str, &[&str])] = &[
     ("shared_sites_status", &["instance"]),
+    (crate::instances::tenancy::zone::TOOL, &["instance", "zone"]),
     // The timeline (docs/plans/console-timeline.md): one space's, or every space's.
     (
         crate::timeline::LIST,
