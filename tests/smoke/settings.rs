@@ -641,6 +641,7 @@ fn settings_view_names_only_listed_reads_and_writes() {
         "data_email_status",
         "data_email_mailboxes",
         "data_ingest_connections",
+        "app_mail_backfill_accounts",
         "data_read_list_buckets",
         "source_resolve_revision",
         "ci_jobs",

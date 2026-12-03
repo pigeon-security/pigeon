@@ -8,7 +8,7 @@ use worker::{Env, Error, Result};
 
 use super::*;
 use crate::Context;
-use crate::console::write::{self as console_write, Change, Step};
+use crate::console::write::{self as console_write, Step};
 use crate::membership::{self, Access, Role};
 use crate::users::{User, directory};
 
@@ -215,8 +215,14 @@ pub async fn check(cx: &Context<'_>, person: &User, body: &Value) -> Result<Valu
     for (i, w) in p.writes.iter().enumerate() {
         let n = i + 1;
         let a = card_action(&w.action).map_err(bad)?;
-        let raw = if a.change == Change::Secret {
+        let secret = needs_secret(a, &w.target);
+        let raw = if secret {
             values["values"][i.to_string()].clone()
+        } else if a.id == console_write::MAIL_BACKFILL_START {
+            if !values["values"][i.to_string()].is_null() {
+                return Err(bad("A Proton Mail export does not take a password."));
+            }
+            json!({})
         } else {
             // What the platform bound at the last check is bound again now.
             let mut c = w.change.clone();
@@ -225,15 +231,19 @@ pub async fn check(cx: &Context<'_>, person: &User, body: &Value) -> Result<Valu
             }
             c
         };
-        if a.change == Change::Secret && raw.is_null() {
+        if secret && raw.is_null() {
             return Err(bad(format!(
                 "Type the value for write {n} ({}) to check it.",
                 a.title
             )));
         }
-        let change = console_write::checked_change(cx, a, &w.target, &raw, Step::Finish)
-            .await
-            .map_err(|e| bad(format!("Write {n} ({}): {e}", a.title)))?;
+        let change = if a.id == console_write::MAIL_BACKFILL_START && !secret {
+            raw
+        } else {
+            console_write::checked_change(cx, a, &w.target, &raw, Step::Finish)
+                .await
+                .map_err(|e| bad(format!("Write {n} ({}): {e}", a.title)))?
+        };
         let live = console_write::Write {
             action: a,
             target: w.target.clone(),
@@ -242,7 +252,7 @@ pub async fn check(cx: &Context<'_>, person: &User, body: &Value) -> Result<Valu
         };
         console_write::check_person(cx, &live).await?;
         checks.extend(probed(console_write::probe(cx, &live).await, &mut seen));
-        let kept = if a.change == Change::Secret {
+        let kept = if secret {
             json!({ "digest": console_write::secret_digest(&live.change) })
         } else {
             live.change
@@ -360,6 +370,9 @@ pub async fn approve(cx: &Context<'_>, w: &console_write::Write<'_>) -> Result<V
             person,
         };
         let done = match console_write::check_person(cx, &live).await {
+            Ok(()) if a.id == console_write::MAIL_BACKFILL_START => {
+                console_write::start_mail_backfill(cx, &live, id).await
+            }
             Ok(()) => console_write::make(cx, &live).await,
             Err(e) => Err(e),
         };
@@ -433,7 +446,9 @@ pub fn propose_tool() -> pigeon_core::mcp::Tool {
         name: PROPOSE_TOOL,
         description: "Ask the person for a change to a space as an approval card on the console's \
                       Home: one console write (`action`, its `target` and, when you know it, its \
-                      `change`; never a secret's value, which the person types). The card is \
+                      `change`; the person types any secret). To import a historical inbox, use \
+                      `data-mail-backfill-start` with target `{instance, account}` and omit change. \
+                      The card is \
                       checked on the server and the person approves it with their passkey; \
                       nothing changes until then. Answers the card's id; `approvals_status \
                       {\"id\"}` answers where it stands (draft, failed, waiting, ready, \

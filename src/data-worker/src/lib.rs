@@ -21,6 +21,9 @@ mod digitalocean_compute;
 mod immutable_multipart;
 mod ingest_job;
 pub mod mail;
+mod mail_backfill;
+mod mail_backfill_imap;
+mod mail_backfill_store;
 mod mail_import;
 mod managed_dest;
 mod scaleway_compute;
@@ -106,6 +109,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 Err(_) => return Response::empty().map(|r| r.with_status(404)),
             };
             store::call(&env, &body).await
+        }
+        (Method::Post, pigeon_ingest::mail_backfill::PATH) => {
+            mail_backfill::control(&env, &mut req).await
         }
         (Method::Post, mail_import::PATH) => mail_import::receive(&mut req, &env).await,
         (Method::Post, mail_import::TERMINAL_PATH) => mail_import::terminal(&mut req, &env).await,

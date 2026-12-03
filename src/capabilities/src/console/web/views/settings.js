@@ -326,13 +326,25 @@
             { label: "Host", cls: "mono", cell: (x) => x.host || x.from || "—" },
             { label: "Goes to", cls: "mono", cell: (x) => x.to || x.url || "—" },
           ] });
-        case "data": return dataTable({ label: "Buckets", noun: "buckets", empty: "No buckets in the record.", signal,
-          load: [
-            ...(r.sites || []).map((s) => ({ name: s.bucket, use: `Site releases for ${s.name}` })),
-            getAt(r, "jobs.audit_bucket") && { name: getAt(r, "jobs.audit_bucket"), use: "Job audit" },
-            getAt(r, "data.backup.bucket") && { name: getAt(r, "data.backup.bucket"), use: "Backup (B2)" },
-          ].filter(Boolean),
-          columns: [{ label: "Bucket", cls: "mono", cell: (b) => b.name }, { label: "Used for", cell: (b) => b.use }] });
+        case "data": return el("div", {},
+          dataTable({ label: "Buckets", noun: "buckets", empty: "No buckets in the record.", signal,
+            load: [
+              ...(r.sites || []).map((s) => ({ name: s.bucket, use: `Site releases for ${s.name}` })),
+              getAt(r, "jobs.audit_bucket") && { name: getAt(r, "jobs.audit_bucket"), use: "Job audit" },
+              getAt(r, "data.backup.bucket") && { name: getAt(r, "data.backup.bucket"), use: "Backup (B2)" },
+            ].filter(Boolean),
+            columns: [{ label: "Bucket", cls: "mono", cell: (b) => b.name }, { label: "Used for", cell: (b) => b.use }] }),
+          later(() => op("app_mail_backfill_accounts", { instance: id }), (d) => dataTable({
+            label: "Connected email accounts", noun: "accounts", empty: "No historical inbox imports yet.", signal,
+            load: d?.accounts || [],
+            columns: [
+              { label: "Account", cls: "mono", cell: (a) => a.account },
+              { label: "Provider", cell: (a) => ({ gmail: "Gmail", icloud: "iCloud Mail", fastmail: "Fastmail", proton: "Proton Mail" })[a.provider] || a.provider || "—" },
+              { label: "Last import", cell: (a) => [a.dry_run && "Dry run", String(a.state || a.status || "—").replaceAll("_", " ")].filter(Boolean).join(" · ") },
+              { label: "Credential", cell: (a) => a.provider === "proton" ? "Staged export" : ({ available: "Set for run", released: "Released" })[a.credential_state] || "—" },
+              { label: "Updated (UTC)", cell: (a) => when(a.updated_ms) },
+            ],
+          })));
         case "data-read": {
           const store = getAt(r, "data.read.store");
           return el("div", {},

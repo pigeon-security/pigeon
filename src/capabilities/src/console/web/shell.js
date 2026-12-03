@@ -53,7 +53,7 @@
     "data_read_list_objects", "source_resolve_revision", "source_read_file", "ci_jobs",
     "observability_worker_metrics", "jobs_list", "digitalocean_status", "digitalocean_verify",
     "data_email_mailboxes", "data_email_list", "data_email_get", "data_email_status", "data_read_list_buckets", "data_read_get_object",
-    "data_ingest_connections", "data_ingest_connection_verify",
+    "data_ingest_connections", "data_ingest_connection_verify", "app_mail_backfill_accounts",
     "digitalocean_spaces_status", "digitalocean_spaces_verify", "digitalocean_droplet_status",
     "ai_agents_compare",
     "site_releases", "app_site_hosts", "app_site_visitors", "capabilities_versions", "capabilities_upgrade_plan",
@@ -79,7 +79,7 @@
     // Access and Platform.
     "secret-set", "apple-adopt", "apple-identity", "token-issue", "token-revoke", "invite", "passkey-remove", "person-admin", "member-set", "user-remove",
     "app-disconnect", "app-group-disconnect", "model-defaults", "agents-config", "digitalocean-token-set", "digitalocean-spaces-key-set", "data-ingest-connection-key-set", "data-multipart-key-set", "data-backup-key-set", "data-ingest-scaleway-compute-register", "data-ingest-digitalocean-compute-register", "digitalocean-droplet-token-set",
-    "data-ingest-plan"]);
+    "data-ingest-plan", "data-mail-backfill-start"]);
 
   // The open drawer's declared names: only from an answer op("capability_options") returned.
   const served = new WeakSet();
@@ -718,10 +718,15 @@
     approve(card, { onDone } = {}) {
       const values = secretValues(card.id);
       const targetText = (t) => (typeof t === "string" ? t : Object.values(t || {}).filter((v) => v != null).join(" / "));
+      const writeText = (w) => {
+        if (w.action !== "data-mail-backfill-start") return `${w.action} on ${targetText(w.target)}`;
+        const { account, provider, dry_run, export_prefix } = w.target;
+        return [dry_run ? "Dry run" : "Import", account, provider, "Inbox", export_prefix].filter(Boolean).join(" · ");
+      };
       return confirm({
         title: `Approve: ${card.title}`,
         target: [[card.label || "Card", card.title], ["Space", code(card.space)], ["Card", code(card.id)]],
-        diff: (card.writes || []).map((w) => ({ op: "add", text: `${w.action} on ${targetText(w.target)}` })),
+        diff: (card.writes || []).map((w) => ({ op: "add", text: writeText(w) })),
         effect: "Your passkey signs this card: its writes, the check results and the steps. pigeon makes the writes in order, now, as you.",
         action: "card-approve", id: card.id, change: values ? { values } : {},
         // Fixture mode sends nothing, so it hashes nothing (a plain-http harness has no

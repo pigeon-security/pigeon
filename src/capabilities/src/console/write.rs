@@ -65,6 +65,8 @@ pub enum Target {
     /// A compute key to store and register at once: `{instance, name, version, generation}`,
     /// the generation being the compute key's active one (or null), with no fingerprint yet.
     IngestComputeStore,
+    /// An account's historical inbox, scoped to a space and a supported provider.
+    MailBackfill,
     SharedSitesAdmission,
     SharedSitesConversion,
     SharedSitesIncumbentReview,
@@ -135,6 +137,8 @@ pub enum Change {
 
 /// The most writes an approval card holds, and so the most values `card-approve` takes.
 pub const MAX_CARD_WRITES: usize = 8;
+
+pub const MAIL_BACKFILL_START: &str = "data-mail-backfill-start";
 
 /// The most grants one app's disconnect names.
 pub const MAX_MEMBERS: usize = 100;
@@ -306,6 +310,17 @@ pub const ACTIONS: &[Action] = &[
             Cap(crate::ingest::NAME),
             false,
             Target::IngestConnection,
+            Change::Secret,
+        ),
+    ),
+    card(
+        CardKind::Credential,
+        act(
+            MAIL_BACKFILL_START,
+            "Start a historical inbox import",
+            Cap("console"),
+            false,
+            Target::MailBackfill,
             Change::Secret,
         ),
     ),
@@ -926,6 +941,47 @@ impl Action {
                     .ok_or("the target needs the approved record version")?;
                 json!({"instance": instance, "team_id": team, "version": version})
             }
+            Target::MailBackfill => {
+                let o = raw
+                    .as_object()
+                    .ok_or("expected a historical inbox target")?;
+                only(
+                    o,
+                    &[
+                        "instance",
+                        "account",
+                        "provider",
+                        "export_prefix",
+                        "dry_run",
+                    ],
+                    true,
+                )?;
+                let instance = raw["instance"]
+                    .as_str()
+                    .filter(|id| instance_like(id))
+                    .ok_or("expected an instance ID")?;
+                let account = optional_mail_field(raw, "account", 254)?;
+                let provider = optional_mail_field(raw, "provider", 20)?;
+                use pigeon_ingest::mail_backfill as wire;
+                if account.is_some_and(|a| !wire::valid_account(a)) {
+                    return Err("enter the mailbox username".into());
+                }
+                if provider.is_some_and(|p| !wire::PROVIDERS.contains(&p)) {
+                    return Err("choose Gmail, iCloud Mail, Fastmail, or Proton Mail".into());
+                }
+                let prefix = optional_mail_field(raw, "export_prefix", 150)?;
+                if prefix.is_some_and(|p| wire::export_id(p).is_none()) {
+                    return Err(
+                        "expected a Proton export prefix such as mail-exports/example/".into(),
+                    );
+                }
+                let dry_run = match &raw["dry_run"] {
+                    Value::Bool(on) => *on,
+                    Value::Null => false,
+                    _ => return Err("dry_run must be true or false".into()),
+                };
+                json!({"instance": instance, "account": account, "provider": provider, "export_prefix": prefix, "dry_run": dry_run})
+            }
             Target::IngestConnection | Target::IngestCompute | Target::IngestComputeStore => {
                 let object = raw
                     .as_object()
@@ -1518,6 +1574,86 @@ pub async fn probe(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
             Ok(json!({ "checks": [check] }))
         }
     }
+}
+
+fn optional_mail_field<'a>(
+    target: &'a Value,
+    name: &str,
+    limit: usize,
+) -> std::result::Result<Option<&'a str>, String> {
+    let value = &target[name];
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| {
+            !text.is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
+        })
+        .map(Some)
+        .ok_or_else(|| format!("invalid mailbox {name}"))
+}
+
+fn mail_backfill_target(target: &Value) -> Result<(&str, &str, &str, Option<&str>)> {
+    let instance = target["instance"]
+        .as_str()
+        .ok_or_else(|| bad("expected an instance"))?;
+    let provider = target["provider"]
+        .as_str()
+        .ok_or_else(|| bad("choose the email provider"))?;
+    let account = target["account"]
+        .as_str()
+        .ok_or_else(|| bad("enter the mailbox username"))?;
+    let prefix = target["export_prefix"].as_str();
+    if (provider == "proton") != prefix.is_some() {
+        return Err(bad(
+            "a Proton Mail import requires a staged export; only Proton Mail uses this prefix",
+        ));
+    }
+    Ok((instance, provider, account, prefix))
+}
+
+pub(super) async fn probe_mail_backfill(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
+    let (instance, provider, account, prefix) = mail_backfill_target(&w.target)?;
+    if !pigeon_ingest::mail_backfill::valid_input(
+        provider,
+        account,
+        w.change["value"].as_str(),
+        prefix,
+    ) {
+        return Err(bad("Check the mailbox username and provider credential."));
+    }
+    crate::mail_backfill::probe(cx, instance).await
+}
+
+pub async fn start_mail_backfill(cx: &Context<'_>, w: &Write<'_>, approval: &str) -> Result<Value> {
+    let (instance, provider, account, prefix) = mail_backfill_target(&w.target)?;
+    let password = w.change["value"].as_str();
+    let dry_run = w.target["dry_run"] == true;
+    let data = crate::mail_backfill::start(
+        cx,
+        crate::mail_backfill::Start {
+            instance,
+            provider,
+            account,
+            password,
+            export_prefix: prefix,
+            approval,
+            dry_run,
+        },
+    )
+    .await?;
+    let mode = if dry_run {
+        "Historical inbox dry run"
+    } else {
+        "Historical inbox import"
+    };
+    let message = data["run"].as_str().map_or_else(
+        || format!("{mode} queued."),
+        |run| format!("{mode} queued as {run}."),
+    );
+    Ok(json!({"message": message, "data": data}))
 }
 
 /// An ingest plan's checks for its card: the person's policy (asked before this is called), then

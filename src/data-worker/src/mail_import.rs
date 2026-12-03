@@ -94,9 +94,22 @@ pub async fn receive(req: &mut Request, env: &Env) -> Result<Response> {
     let Ok(source) = serde_json::from_slice(metadata) else {
         return invalid();
     };
+    if !matches!(source, pigeon_email::Source::Imap { .. }) {
+        return invalid();
+    }
     let raw = &body[4 + length..];
-    match mail::import(&store::Runtime { env }, raw, source, &store::now_rfc3339()).await {
-        Ok((id, duplicate)) => json_answer(200, json!({ "id": id, "duplicate": duplicate })),
+    match mail::import(
+        &store::Runtime::new(env),
+        raw,
+        source,
+        &store::now_rfc3339(),
+    )
+    .await
+    {
+        Ok(imported) => json_answer(
+            200,
+            json!({ "id": imported.id, "duplicate": imported.duplicate }),
+        ),
         Err(mail::NOT_STORED) => json_answer(503, json!({ "error": mail::NOT_STORED })),
         Err(mail::TOO_LARGE) => json_answer(413, json!({ "error": mail::TOO_LARGE })),
         Err(_) => invalid(),

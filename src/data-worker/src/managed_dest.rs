@@ -5,7 +5,7 @@ use pigeon_ingest::{decide::Head, managed_destination as wire, unchanged};
 use serde_json::json;
 use std::collections::HashMap;
 use worker::{
-    Bucket, Conditional, Env, HttpMetadata, Request, Response, Result, console_log,
+    Bucket, Conditional, Env, HttpMetadata, Object, Request, Response, Result, console_log,
     wasm_bindgen::JsValue,
 };
 
@@ -172,13 +172,7 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
             let Some(object) = bucket.head(&key).await? else {
                 return error(404, "payload absent");
             };
-            let fields = object.custom_metadata()?;
-            let head = Head {
-                size: object.size(),
-                sha256: fields.get("sha256").cloned(),
-                blake3: fields.get("blake3").cloned(),
-            };
-            Response::from_json(&head)
+            Response::from_json(&head_of(&object)?)
         }
         // Up to 500 payload identities in one request, a hint for the runner's decisions. Once
         // the index migration is applied, the D1 `index_blobs` rows answer first (a row is made
@@ -203,14 +197,7 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
                     futures_util::future::join_all(chunk.iter().map(|key| bucket.head(key))).await;
                 for object in found {
                     heads.push(match object? {
-                        Some(object) => {
-                            let fields = object.custom_metadata()?;
-                            Some(Head {
-                                size: object.size(),
-                                sha256: fields.get("sha256").cloned(),
-                                blake3: fields.get("blake3").cloned(),
-                            })
-                        }
+                        Some(object) => Some(head_of(&object)?),
                         None => None,
                     });
                 }
@@ -350,11 +337,7 @@ pub async fn fetch(req: &mut Request, env: &Env) -> Result<Response> {
             let Some(existing) = bucket.head(&key).await? else {
                 return error(409, "payload changed during conditional write");
             };
-            let fields = existing.custom_metadata()?;
-            if existing.size() == expected
-                && fields.get("sha256") == Some(&sha)
-                && fields.get("blake3") == Some(&blake)
-            {
+            if head_of(&existing)?.matches_bytes(expected, &sha, Some(&blake)) {
                 return json_answer(200, json!({"created": false}));
             }
             error(409, "existing payload identity differs")
@@ -533,11 +516,7 @@ async fn put_one(bucket: &Bucket, item: &wire::PutItem, bytes: &[u8]) -> Result<
             "payload changed during conditional write",
         ));
     };
-    let fields = existing.custom_metadata()?;
-    if existing.size() == item.size
-        && fields.get("sha256") == Some(&item.sha256)
-        && fields.get("blake3") == Some(&item.blake3)
-    {
+    if head_of(&existing)?.matches_bytes(item.size, &item.sha256, Some(&item.blake3)) {
         return Ok(PutResult {
             status: 200,
             created: false,
@@ -638,7 +617,21 @@ async fn known(env: &Env, keys: &[String]) -> HashMap<String, Head> {
     wire::known_heads(&rows)
 }
 
-fn create_only() -> Conditional {
+/// Older live email and historical imports supplied an R2 checksum instead of custom metadata.
+pub(crate) fn head_of(object: &Object) -> Result<Head> {
+    let metadata = object.custom_metadata()?;
+    let checksum = object.checksum().sha256;
+    Ok(Head {
+        size: object.size(),
+        sha256: checksum
+            .as_deref()
+            .map(pigeon_core::sign::hex)
+            .or_else(|| metadata.get("sha256").cloned()),
+        blake3: metadata.get("blake3").cloned(),
+    })
+}
+
+pub(crate) fn create_only() -> Conditional {
     Conditional {
         etag_does_not_match: Some("*".into()),
         ..Default::default()

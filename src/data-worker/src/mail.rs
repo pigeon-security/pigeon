@@ -7,19 +7,26 @@
 //! It names no crate of its own (`crate::`): the smoke suite includes it by path.
 
 use pigeon_email::{ContentRef, Message, Source};
-use pigeon_ingest::datastore::{self, Auth, EmailConfig, SOURCE_EMAIL_ROUTING};
+use pigeon_ingest::datastore::{
+    self, Auth, EmailConfig, SOURCE_EMAIL_ROUTING, SOURCE_IMAP, SOURCE_PROTON_EXPORT,
+};
 use pigeon_ingest::index::Statement;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Published {
+    Present,
+    Created,
+    WouldCreate,
+}
 
 /// What the handler needs of the runtime. Each answer's error is a short reason that names no
 /// content.
 #[allow(async_fn_in_trait)] // Workers futures are not `Send`; nothing here needs it.
 pub trait Bindings {
-    /// Whether the bucket holds `key`.
-    async fn has(&self, key: &str) -> Result<bool, String>;
-    /// Writes `bytes` at `key`, checked against `sha256` by R2.
-    async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<(), String>;
+    /// Publishes `bytes` create-only, or checks their presence in a dry run.
+    async fn publish(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<Published, String>;
     /// Runs `statements` as one D1 batch.
     async fn run(&self, statements: Vec<Statement>) -> Result<(), String>;
     /// The handler's configuration, if the plan wrote one.
@@ -307,6 +314,14 @@ pub fn log_line(id: &str, size: u64, mailbox: &str, outcome: &str) -> String {
     format!("email {id} size={size} mailbox={mailbox} outcome={outcome}")
 }
 
+struct PreparedMail {
+    duplicate: bool,
+    bytes_written: u64,
+    parsed: bool,
+    auth: Option<Auth>,
+    rows: Vec<Statement>,
+}
+
 /// Stores original bytes, repairs any interrupted extraction, and returns rows to commit with
 /// the source sighting in one transaction.
 async fn store_message<B: Bindings>(
@@ -315,36 +330,41 @@ async fn store_message<B: Bindings>(
     content: &ContentRef,
     source: Source,
     at: &str,
-) -> Result<(bool, Option<Auth>, Vec<Statement>), &'static str> {
+) -> Result<PreparedMail, &'static str> {
     let id = content.sha256.as_str();
-    let key = content.key();
-    let duplicate = match b.has(&key).await {
-        Ok(d) => d,
-        Err(_) => return Err(NOT_STORED),
+    let key = pigeon_ingest::blob_key(id);
+    let published = b.publish(&key, raw, id).await.map_err(|_| NOT_STORED)?;
+    let duplicate = published == Published::Present;
+    let mut bytes_written = if published == Published::Created {
+        content.size
+    } else {
+        0
     };
     let parsed = pigeon_email::parse(raw, source);
     let auth = parsed.as_ref().ok().and_then(|p| auth_of(&p.message));
     let mut rows = Vec::new();
-    if !duplicate && b.put(&key, raw, id).await.is_err() {
-        return Err(NOT_STORED);
-    }
     match &parsed {
         Ok(p) => {
             for (content, bytes) in &p.blobs {
-                let k = content.key();
-                let held = b.has(&k).await.map_err(|_| NOT_STORED)?;
-                if !held && b.put(&k, bytes, &content.sha256).await.is_err() {
-                    return Err(NOT_STORED);
+                let k = pigeon_ingest::blob_key(&content.sha256);
+                if b.publish(&k, bytes, &content.sha256)
+                    .await
+                    .map_err(|_| NOT_STORED)?
+                    == Published::Created
+                {
+                    bytes_written += content.size;
                 }
             }
             let text_ref = match &p.message.text {
                 Some(t) => {
                     let k = text_key(id);
                     let sha = datastore::sha256_hex(t.as_bytes());
-                    if !b.has(&k).await.map_err(|_| NOT_STORED)?
-                        && b.put(&k, t.as_bytes(), &sha).await.is_err()
+                    if b.publish(&k, t.as_bytes(), &sha)
+                        .await
+                        .map_err(|_| NOT_STORED)?
+                        == Published::Created
                     {
-                        return Err(NOT_STORED);
+                        bytes_written += t.len() as u64;
                     }
                     Some(k)
                 }
@@ -402,7 +422,26 @@ async fn store_message<B: Bindings>(
             at,
         )),
     }
-    Ok((duplicate, auth, rows))
+    Ok(PreparedMail {
+        duplicate,
+        bytes_written,
+        parsed: parsed.is_ok(),
+        auth,
+        rows,
+    })
+}
+
+#[derive(Debug)]
+pub struct Imported {
+    pub id: String,
+    pub duplicate: bool,
+    pub bytes_written: u64,
+    /// False when the original was kept but MIME parsing could not produce its parts.
+    pub parsed: bool,
+}
+
+fn source_field(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
 }
 
 /// Commits one historical message and all its attachments without invoking delivery or forwarding.
@@ -411,51 +450,73 @@ pub async fn import<B: Bindings>(
     raw: &[u8],
     source: Source,
     at: &str,
-) -> Result<(String, bool), &'static str> {
-    let Source::Imap {
-        server,
-        account,
-        mailbox,
-        uid_validity,
-        uid,
-    } = &source
-    else {
-        return Err("unsupported historical source");
-    };
+) -> Result<Imported, &'static str> {
     if raw.is_empty() || raw.len() as u64 > datastore::MAX_MESSAGE {
         return Err(TOO_LARGE);
     }
-    let fields = [server.as_str(), account.as_str(), mailbox.as_str()];
-    if fields
-        .iter()
-        .any(|s| s.is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
-        || *uid_validity == 0
-        || *uid == 0
-    {
-        return Err("invalid IMAP source");
-    }
+    let (kind, account, locator) = match &source {
+        Source::Imap {
+            server,
+            account,
+            mailbox,
+            uid_validity,
+            uid,
+        } if [server, account, mailbox]
+            .into_iter()
+            .all(|s| source_field(s))
+            && *uid_validity > 0
+            && *uid > 0 =>
+        {
+            (
+                SOURCE_IMAP,
+                account.clone(),
+                json!([server, account, mailbox, uid_validity, uid]),
+            )
+        }
+        Source::ProtonExport {
+            account,
+            export_id,
+            entry,
+        } if [account, export_id, entry]
+            .into_iter()
+            .all(|s| source_field(s)) =>
+        {
+            (
+                SOURCE_PROTON_EXPORT,
+                account.clone(),
+                json!([account, export_id, entry]),
+            )
+        }
+        _ => return Err("invalid historical source"),
+    };
     let mut hasher = Hasher::default();
     hasher.update(raw);
     let content = hasher.finish();
-    let locator = json!([server, account, mailbox, uid_validity, uid]).to_string();
-    let account = account.clone();
-    let extra = serde_json::to_string(&source).map_err(|_| NOT_STORED)?;
-    let (duplicate, _, mut rows) = store_message(b, raw, &content, source, at).await?;
-    rows.push(Statement {
+    let mut extra = serde_json::to_value(&source).map_err(|_| NOT_STORED)?;
+    if kind == SOURCE_PROTON_EXPORT {
+        extra["mailbox"] = json!("INBOX");
+    }
+    let mut prepared = store_message(b, raw, &content, source, at).await?;
+    prepared.rows.push(Statement {
         sql: "INSERT OR IGNORE INTO sightings (item_id, source, account, locator, seen_at, extra) \
               VALUES (?, ?, ?, ?, ?, ?)"
             .into(),
         params: vec![
             json!(content.sha256),
-            json!("imap"),
+            json!(kind),
             json!(account),
-            json!(locator),
+            json!(locator.to_string()),
             json!(at),
-            json!(extra),
+            json!(extra.to_string()),
         ],
     });
-    b.run(rows).await.map_err(|_| NOT_STORED)?;
-    Ok((content.sha256, duplicate))
+    b.run(prepared.rows).await.map_err(|_| NOT_STORED)?;
+    Ok(Imported {
+        id: content.sha256,
+        duplicate: prepared.duplicate,
+        bytes_written: prepared.bytes_written,
+        parsed: prepared.parsed,
+    })
 }
 
 /// Receives one message: configuration, mailbox, bytes, rows, forward decision. Anything that
@@ -476,18 +537,18 @@ pub async fn receive<B: Bindings>(b: &B, m: &Incoming<'_>) -> Verdict {
         envelope_from: m.envelope_from.to_string(),
         envelope_to: m.envelope_to.to_string(),
     };
-    let (duplicate, auth, mut rows) = match store_message(b, m.raw, &m.content, source, at).await {
+    let mut prepared = match store_message(b, m.raw, &m.content, source, at).await {
         Ok(stored) => stored,
         Err(reason) => return Verdict::Reject(reason.into()),
     };
-    rows.push(sighting_row(
+    prepared.rows.push(sighting_row(
         &id,
         m.envelope_to,
         at,
         &mailbox,
-        auth.as_ref(),
+        prepared.auth.as_ref(),
     ));
-    if b.run(rows).await.is_err() {
+    if b.run(prepared.rows).await.is_err() {
         return Verdict::Reject(NOT_STORED.into());
     }
     let looped = config.looped(&m.loop_marks);
@@ -501,7 +562,7 @@ pub async fn receive<B: Bindings>(b: &B, m: &Incoming<'_>) -> Verdict {
         item_id: id,
         size: m.content.size,
         mailbox,
-        duplicate,
+        duplicate: prepared.duplicate,
         forward,
         looped,
     })

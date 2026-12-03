@@ -1,7 +1,9 @@
 # Mail connectors: Gmail, Fastmail, iCloud and Proton Mail into the data pipeline
 
-Status: **designed** (2026-11-22). Nothing is built, deployed or enabled; no credential exists.
-Branch `claude/ai-agent-AFc1coPrsJTT` (docs only).
+Original design: 2026-11-22, branch `claude/ai-agent-AFc1coPrsJTT`.
+See [Historical Inbox import through Approvals](#historical-inbox-import-through-approvals)
+for the Cloudflare backfill and [Local IMAP backfill and forwarding](#local-imap-backfill-and-forwarding)
+for the separate uploader.
 
 Related plans: [email.md](email.md) (new mail, and the schema every connector produces),
 [ingest.md](ingest.md) (the pipeline), [data-worker.md](data-worker.md) (where connectors run).
@@ -208,7 +210,43 @@ with the person's passkey:
 | 5 | Fastmail | person sets the token | agent, person |
 | 6 | Counts and gaps in `data_status`; optional Gmail push; optional Proton through Tunnel and Workers VPC | | agent |
 
-## IMAP backfill and forwarding
+## Historical Inbox import through Approvals
+
+Apply the latest standalone Data plan with **Data Ingest Email**, its ingest runtime binding,
+and a private Jobs audit bucket. Ask an agent to propose one import per account with `card_propose`:
+
+```json
+{
+  "instance": "tenant-a",
+  "action": "data-mail-backfill-start",
+  "target": { "instance": "tenant-a", "account": "user@example.test" }
+}
+```
+
+Open the card on Home, confirm the username, and choose Gmail, iCloud Mail, Fastmail, or
+Proton Mail. Enable **Dry run** to check byte matches and write a Jobs audit without storing
+email or attachment payloads. For an IMAP account, enter the provider's app password on the card and approve
+with your passkey. The Cloudflare Worker reads only the account's Inbox. For Proton Mail,
+prepare an Inbox-only export and generate its manifest locally:
+
+```sh
+python3 src/data-worker/tools/mail-export-manifest.py /path/to/inbox-export
+```
+
+Using your private Data bucket admin access, upload the Inbox `.eml` files and
+`manifest.jsonl` together under `mail-exports/<id>/`. Enter that prefix on the card and
+approve it. Keep the export and manifest unchanged while the import runs. The Worker
+reports the last import for each account in **Settings → Data → Connected email accounts**.
+Use `data_email_list` with `source: "imap"` or `source: "proton_export"` to read committed
+sightings from the corresponding import path.
+
+The Worker resumes from its saved UID and UIDVALIDITY or Proton manifest offset after each
+batch. A provider-wide cooldown follows throttling. A write run waits at the Data database
+watermark. The private Jobs bucket receives redacted progress and a terminal receipt.
+A message above the 25 MiB import limit or with unparseable MIME is reported as unresolved.
+Gmail accounts ineligible for app passwords require a different connection method.
+
+## Local IMAP backfill and forwarding
 
 Enable **Data Ingest Email** in the instance's Capabilities view, recorded under
 `data.email_import`. It requires Data and runs in the same Worker. Approve the

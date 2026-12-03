@@ -220,6 +220,9 @@ pub fn write_need(action: &Action, target: &Value) -> Need {
             Role::Owner,
         );
     }
+    if action.target == Target::MailBackfill {
+        return Need::On(target["instance"].as_str().map(str::to_owned), Role::Owner);
+    }
     let instance = match action.target {
         Target::Instance => target.as_str(),
         Target::Site

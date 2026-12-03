@@ -778,7 +778,8 @@ impl Email {
             Value::Null => DataCall::List(q),
             value if value.as_str() == Some("routed") => DataCall::List(q),
             value if value.as_str() == Some("imap") => DataCall::ListImported(q),
-            _ => return Err(bad("`source` is `routed` or `imap`")),
+            value if value.as_str() == Some("proton_export") => DataCall::ListProtonExport(q),
+            _ => return Err(bad("`source` is `routed`, `imap`, or `proton_export`")),
         };
         let mut out = crate::data_store::call(cx.env, &record, call).await?;
         out["instance"] = json!(record.id);
@@ -968,7 +969,7 @@ impl Capability for Email {
                 json!({
                     "instance": instance,
                     "mailbox": { "type": "string", "description": "A recipient or listed mailbox, catch-all or IMAP folder name." },
-                    "source": { "type": "string", "enum": ["routed", "imap"], "description": "Email Routing by default. Use imap to read historical imports." },
+                    "source": { "type": "string", "enum": ["routed", "imap", "proton_export"], "description": "Email Routing by default. Choose imap or proton_export to read historical imports." },
                     "since": { "type": "string", "description": "RFC 3339: messages received at or after it." },
                     "from": { "type": "string", "description": "A sender address or domain." },
                     "cursor": { "type": "string", "description": "`next` from the page before." },

@@ -82,6 +82,12 @@ pub enum Source {
         /// The message UID in the mailbox.
         uid: u32,
     },
+    /// An Inbox message from a Proton Mail export.
+    ProtonExport {
+        account: String,
+        export_id: String,
+        entry: String,
+    },
     /// The Gmail API.
     Gmail {
         /// The account name.

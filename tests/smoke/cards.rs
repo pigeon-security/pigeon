@@ -934,3 +934,86 @@ fn cards_reads_timeline_and_card_propose() {
         .is_err()
     );
 }
+
+#[test]
+fn historical_inbox_approval_binds_provider_account_and_credential() {
+    use pigeon_capabilities::membership::{Need, write_need};
+    let action = console_write::MAIL_BACKFILL_START;
+    let propose = |target: Value, change: Value| {
+        cards::agent_proposal(
+            &json!({ "instance": "sandbox", "action": action, "target": target, "change": change }),
+            "Codex",
+            None,
+        )
+    };
+    let target = json!({ "instance": "sandbox", "account": "user@example.test" });
+    let start = console_write::action(action).unwrap();
+    let draft = propose(target.clone(), Value::Null).unwrap();
+    assert_eq!(draft.who, Who::Owner);
+    assert_eq!(
+        write_need(start, &draft.writes[0].target),
+        Need::On(Some("sandbox".into()), Role::Owner)
+    );
+    let inputs = cards::inputs(&draft.writes);
+    assert_eq!(inputs[0].value, "user@example.test");
+    assert_eq!(inputs[1].choices, ["gmail", "icloud", "fastmail", "proton"]);
+    assert!(inputs[1].value.is_null(), "the user must choose a provider");
+    assert_eq!(inputs[2].path, "target.dry_run");
+    assert_eq!(inputs[2].value, false);
+    assert!(propose(target.clone(), json!({"value": "mail-password"})).is_err());
+    assert!(
+        propose(
+            json!({"instance": "sandbox", "password": "mail-password"}),
+            Value::Null
+        )
+        .is_err()
+    );
+    assert!(
+        propose(
+            json!({"instance": "sandbox", "provider": "other"}),
+            Value::Null
+        )
+        .is_err()
+    );
+    assert!(
+        propose(
+            json!({"instance": "sandbox", "provider": "proton", "export_prefix": "mail-exports/../"}),
+            Value::Null
+        )
+        .is_err()
+    );
+
+    let mut gmail = propose(
+        json!({"instance": "sandbox", "account": "user@example.test", "provider": "gmail"}),
+        Value::Null,
+    )
+    .unwrap();
+    let password = "mail-password";
+    checked(&mut gmail, password, &[ok_probe()]);
+    assert!(!serde_json::to_string(&gmail).unwrap().contains(password));
+    let value = json!({"0": {"value": password}});
+    assert_eq!(
+        approved_changes(&gmail, &value).unwrap(),
+        vec![value["0"].clone()]
+    );
+    assert!(approved_changes(&gmail, &json!({"0": {"value": "another"}})).is_err());
+    let digest_at_check = writes_digest(&gmail.writes);
+    gmail.writes[0].target["dry_run"] = json!(true);
+    assert_ne!(writes_digest(&gmail.writes), digest_at_check);
+    gmail.writes[0].target["dry_run"] = json!(false);
+    gmail.writes[0].target["provider"] = json!("icloud");
+    assert_ne!(writes_digest(&gmail.writes), digest_at_check);
+
+    let mut proton = propose(
+        json!({"instance": "sandbox", "account": "user@example.test", "provider": "proton", "export_prefix": "mail-exports/example/"}),
+        Value::Null,
+    )
+    .unwrap();
+    assert!(!cards::needs_secret(start, &proton.writes[0].target));
+    proton.writes[0].change = json!({});
+    assert_eq!(
+        approved_changes(&proton, &Value::Null).unwrap(),
+        vec![json!({})]
+    );
+    assert!(approved_changes(&proton, &value).is_err());
+}

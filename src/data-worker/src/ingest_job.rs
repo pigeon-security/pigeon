@@ -55,6 +55,9 @@ impl DurableObject for IngestJob {
             crate::browse_backfill::INTERNAL_PATH => {
                 crate::browse_backfill::command(&self.env, self.state.storage(), &mut req).await
             }
+            crate::mail_backfill::INTERNAL_PATH => {
+                crate::mail_backfill::command(&self.env, self.state.storage(), &mut req).await
+            }
             "/ready" => json_answer(
                 200,
                 json!({
@@ -91,6 +94,7 @@ impl DurableObject for IngestJob {
             return Response::empty();
         }
         let Some(mut run) = self.run().await? else {
+            crate::mail_backfill::alarm(&self.env, self.state.storage()).await?;
             return Response::empty();
         };
         if run.terminal.is_none() {

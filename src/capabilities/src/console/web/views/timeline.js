@@ -363,6 +363,18 @@
     const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     const dirty = (c, ui) => [...ui.edits].some(([i, v]) => !sameValue(v, inputs(c)[i]?.value));
     const valueOf = (c, ui, i) => (ui.edits.has(i) ? ui.edits.get(i) : inputs(c)[i]?.value);
+    const isMailBackfill = (write) => write?.action === "data-mail-backfill-start";
+    const providerName = (id) => ({ gmail: "Gmail", icloud: "iCloud Mail", fastmail: "Fastmail", proton: "Proton Mail" })[id] || id;
+    function showInput(c, ui, field) {
+      if (!isMailBackfill(c.writes?.[field.write])) return true;
+      const i = inputs(c).findIndex((input) => input.write === field.write && input.path === "target.provider");
+      const provider = valueOf(c, ui, i);
+      if (field.kind === "secret") return provider != null && provider !== "proton";
+      if (field.path === "target.export_prefix") return provider === "proton";
+      return true;
+    }
+    const missingSecret = (c, ui) => inputs(c).some((i) =>
+      i.kind === "secret" && i.required && showInput(c, ui, i) && !cards.has(c.id, i.write));
     // The state a card shows: as answered, or Checking while it is, or Draft once an input
     // changed since its checks.
     function shownState(c, ui) {
@@ -399,7 +411,7 @@
       at[last] = v;
     }
     async function editedWrites(c, ui) {
-      const writes = (c.writes || []).map((w) => ({ action: w.action, target: w.target, change: w.change == null ? null : JSON.parse(JSON.stringify(w.change)) }));
+      const writes = (c.writes || []).map((w) => ({ action: w.action, target: JSON.parse(JSON.stringify(w.target)), change: w.change == null ? null : JSON.parse(JSON.stringify(w.change)) }));
       const byWrite = new Map();
       for (const [i, v] of ui.edits) {
         const input = inputs(c)[i];
@@ -417,6 +429,9 @@
           if (!record) throw new Error(`The record of ${write.target} couldn’t be read.`);
           for (const [path, v] of sets) setPath(record, path, v);
           write.change = { record: JSON.stringify(record) };
+        } else if (isMailBackfill(write)) {
+          for (const [path, v] of sets) setPath(write.target, path.slice("target.".length), v === "" ? null : v);
+          if (write.target.provider !== "proton") delete write.target.export_prefix;
         } else {
           write.change = write.change && typeof write.change === "object" && !("digest" in write.change) ? write.change : {};
           for (const [path, v] of sets) setPath(write.change, path, v);
@@ -573,8 +588,11 @@
       } else if (input.kind === "choice") {
         const select = el("select", { class: "input", id, disabled: locked },
           now == null ? el("option", { value: "", text: "Choose…", selected: true }) : null,
-          (input.choices || []).map((ch) => el("option", { value: ch, text: ch, selected: String(now) === ch })));
-        select.addEventListener("change", () => set(select.value || null, true));
+          (input.choices || []).map((ch) => el("option", { value: ch, text: input.path === "target.provider" ? providerName(ch) : ch, selected: String(now) === ch })));
+        select.addEventListener("change", () => {
+          if (input.path === "target.provider") cards.remember(c.id, input.write, null);
+          set(select.value || null, true);
+        });
         node = el("label", { class: "field", for: id }, el("span", { text: input.label }), select, hint, err);
       } else {
         const box = el("input", { type: input.kind === "number" ? "number" : "text", class: input.kind === "number" ? "input num" : "input mono", id,
@@ -649,7 +667,7 @@
             return [note(c.who === "operator" ? "Only an owner’s or an operator’s passkey approves this kind of card." : "Only the owner’s passkey approves this kind of card."),
               button("Approve with passkey", null, { variant: "primary", size: "sm", icon: "key", disabled: true })];
           }
-          const missing = inputs(c).some((i) => i.kind === "secret" && i.required && !cards.has(c.id, i.write));
+          const missing = missingSecret(c, ui);
           const ok = button("Approve with passkey", () => approve(r), { variant: "primary", size: "sm", icon: "key", disabled: blocked() || missing, "data-act": "approve" });
           return [note(missing ? "Type the secret again above: pigeon never stored it, and your passkey sends it once." : "Your passkey signs this card: the fields, the check results and the steps."),
             button("Deny", () => deny(r), { variant: "danger", size: "sm" }), ok];
@@ -696,10 +714,11 @@
         const onProblem = () => {
           const b = foot?.querySelector("[data-act]");
           if (!b) return;
-          const missing = b.dataset.act === "approve" && inputs(c).some((i) => i.kind === "secret" && i.required && !cards.has(c.id, i.write));
+          const missing = b.dataset.act === "approve" && missingSecret(c, ui);
           b.disabled = blocked() || missing;
         };
         const list = inputs(c).map((input, i) => {
+          if (!showInput(c, ui, input)) return null;
           // A secret is asked for while it can still be sent: before checks, and at approve.
           if (input.kind === "secret" && locked) return null;
           const f = inputNode(c, ui, input, i, locked, onProblem);

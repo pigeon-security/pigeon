@@ -3920,6 +3920,7 @@ mod email {
         blobs: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_put: Cell<bool>,
         fail_db: Cell<bool>,
+        dry_run: Cell<bool>,
     }
 
     impl Store {
@@ -3931,6 +3932,7 @@ mod email {
                 blobs: RefCell::new(BTreeMap::new()),
                 fail_put: Cell::new(false),
                 fail_db: Cell::new(false),
+                dry_run: Cell::new(false),
             };
             for m in datastore::MIGRATIONS {
                 store.exec(datastore::migration_statements(m, "2026-11-26T00:00:00Z"));
@@ -3985,21 +3987,35 @@ mod email {
     }
 
     impl mail::Bindings for Store {
-        async fn has(&self, key: &str) -> Result<bool, String> {
-            Ok(self.blobs.borrow().contains_key(key))
-        }
-
-        async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<(), String> {
+        async fn publish(
+            &self,
+            key: &str,
+            bytes: &[u8],
+            sha256: &str,
+        ) -> Result<mail::Published, String> {
+            if let Some(held) = self.blobs.borrow().get(key) {
+                return if held == bytes {
+                    Ok(mail::Published::Present)
+                } else {
+                    Err("R2 identity conflict".into())
+                };
+            }
+            if self.dry_run.get() {
+                return Ok(mail::Published::WouldCreate);
+            }
             if self.fail_put.get() {
                 return Err("R2 put failed".into());
             }
             // R2 checks the SHA-256 it is given.
             assert_eq!(datastore::sha256_hex(bytes), sha256, "{key}");
             self.blobs.borrow_mut().insert(key.into(), bytes.to_vec());
-            Ok(())
+            Ok(mail::Published::Created)
         }
 
         async fn run(&self, statements: Vec<Statement>) -> Result<(), String> {
+            if self.dry_run.get() {
+                return Ok(());
+            }
             if self.fail_db.get() {
                 return Err("D1 batch failed".into());
             }
@@ -4170,8 +4186,10 @@ mod email {
         assert!(ready(mail::import(&store, &raw, source("INBOX"), at)).is_err());
         assert_eq!(store.count("SELECT COUNT(*) FROM items"), 0);
         store.fail_db.set(false);
-        let (id, duplicate) = ready(mail::import(&store, &raw, source("INBOX"), at)).unwrap();
-        assert!(duplicate);
+        let imported = ready(mail::import(&store, &raw, source("INBOX"), at)).unwrap();
+        let id = imported.id;
+        assert!(imported.duplicate);
+        assert!(imported.parsed);
         assert_eq!(store.blobs.borrow()[&pigeon_ingest::blob_key(&id)], raw);
         ready(mail::import(&store, &raw, source("Archive"), at)).unwrap();
         ready(mail::import(&store, &raw, source("INBOX"), at)).unwrap();
@@ -4194,7 +4212,9 @@ mod email {
             uid_validity: 27,
             uid: 45,
         };
-        let (second_id, _) = ready(mail::import(&store, &follow_up, second, at)).unwrap();
+        let second_id = ready(mail::import(&store, &follow_up, second, at))
+            .unwrap()
+            .id;
         let query = datastore::ListQuery {
             limit: Some(1),
             ..Default::default()
@@ -4220,6 +4240,73 @@ mod email {
         let files = store.rows(&detail[3]);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0]["filename"], "invoice.pdf");
+    }
+
+    #[test]
+    fn proton_and_imap_reuse_blobs_already_in_the_bucket() {
+        let store = Store::new(None);
+        let raw = message("archive", "user@example.test");
+        let pdf = b"%PDF-1.4\n";
+        let attachment = datastore::sha256_hex(pdf);
+        let raw_id = datastore::sha256_hex(&raw);
+        store
+            .blobs
+            .borrow_mut()
+            .insert(pigeon_ingest::blob_key(&raw_id), raw.clone());
+        store
+            .blobs
+            .borrow_mut()
+            .insert(pigeon_ingest::blob_key(&attachment), pdf.to_vec());
+        let proton = pigeon_email::Source::ProtonExport {
+            account: "user@example.test".into(),
+            export_id: "batch-one".into(),
+            entry: "message.eml".into(),
+        };
+        let at = "2026-11-26T09:00:01Z";
+        store.dry_run.set(true);
+        let dry_raw = message("missing", "user@example.test");
+        let missing = ready(mail::import(&store, &dry_raw, proton.clone(), at)).unwrap();
+        assert!(!missing.duplicate);
+        assert_eq!(missing.bytes_written, 0);
+        let dry = ready(mail::import(&store, &raw, proton.clone(), at)).unwrap();
+        assert!(dry.duplicate);
+        assert_eq!(dry.bytes_written, 0);
+        assert_eq!(store.blobs.borrow().len(), 2);
+        assert_eq!(store.count("SELECT COUNT(*) FROM sightings"), 0);
+        store.dry_run.set(false);
+        let imported = ready(mail::import(&store, &raw, proton.clone(), at)).unwrap();
+        assert!(imported.duplicate);
+        assert!(imported.bytes_written > 0);
+        assert!(
+            store
+                .blobs
+                .borrow()
+                .contains_key(&pigeon_ingest::blob_key(&attachment))
+        );
+        let replayed = ready(mail::import(&store, &raw, proton, at)).unwrap();
+        assert_eq!(replayed.bytes_written, 0);
+        let imap = pigeon_email::Source::Imap {
+            server: "imap.example.test".into(),
+            account: "other@example.test".into(),
+            mailbox: "INBOX".into(),
+            uid_validity: 1,
+            uid: 2,
+        };
+        let reused = ready(mail::import(&store, &raw, imap, at)).unwrap();
+        assert!(reused.duplicate);
+        assert_eq!(reused.bytes_written, 0);
+        assert_eq!(store.count("SELECT COUNT(*) FROM emails"), 1);
+        let query = datastore::ListQuery::default();
+        let imap = store.rows(&datastore::imported_list_query(&query));
+        assert_eq!(imap.len(), 1);
+        assert_eq!(imap[0]["source"], "imap");
+        let rows = store.rows(&datastore::proton_export_list_query(&query));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["source"], "proton_export");
+        assert_eq!(
+            datastore::list_answer(&rows, None)["messages"][0]["mailbox"],
+            "INBOX"
+        );
     }
 
     /// The handler on a stand-in: a listed address lands in its mailbox and anything else in

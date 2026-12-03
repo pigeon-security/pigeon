@@ -16,6 +16,22 @@ pub struct Head {
     pub blake3: Option<String>,
 }
 
+impl Head {
+    /// An attested match. Compare BLAKE3 too when both sides carry it.
+    pub fn matches_bytes(&self, size: u64, sha256: &str, blake3: Option<&str>) -> bool {
+        self.size == size
+            && self
+                .sha256
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(sha256))
+            && self
+                .blake3
+                .as_deref()
+                .zip(blake3)
+                .is_none_or(|(held, incoming)| held.eq_ignore_ascii_case(incoming))
+    }
+}
+
 /// What is known about the blob's key before deciding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
@@ -101,15 +117,8 @@ pub fn decide(metrics: &Metrics, lookup: &Lookup, dry_run: bool) -> Decision {
         Lookup::Absent => (Verdict::Upload, Reason::New),
         Lookup::Present(head) => match &head.sha256 {
             None => (Verdict::Upload, Reason::Unattested),
-            Some(sha) => {
-                let blake_ok = match &head.blake3 {
-                    Some(b) => b.eq_ignore_ascii_case(&metrics.blake3),
-                    None => true,
-                };
-                if head.size == metrics.size
-                    && sha.eq_ignore_ascii_case(&metrics.sha256)
-                    && blake_ok
-                {
+            Some(_) => {
+                if head.matches_bytes(metrics.size, &metrics.sha256, Some(&metrics.blake3)) {
                     (Verdict::Duplicate, Reason::InR2)
                 } else {
                     (Verdict::Conflict, Reason::Mismatch)

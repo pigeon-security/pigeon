@@ -424,10 +424,11 @@ pub fn run_budget(source_bytes: u64, source_objects: u64, dry_run: bool) -> (u64
 }
 
 pub fn hashes(body: &[u8]) -> (String, String) {
-    (
-        format!("{:x}", Sha256::digest(body)),
-        blake3::hash(body).to_hex().to_string(),
-    )
+    (format!("{:x}", Sha256::digest(body)), blake3_hex(body))
+}
+
+pub fn blake3_hex(body: &[u8]) -> String {
+    blake3::hash(body).to_hex().to_string()
 }
 
 /// A Worker origin without a port, path, credentials or query.

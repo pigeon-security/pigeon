@@ -7,7 +7,9 @@ use futures_util::StreamExt;
 use pigeon_ingest::datastore::{self, CallRequest, DataCall, EmailConfig};
 use pigeon_ingest::datastore_stats::{self, PageStats};
 use pigeon_ingest::index::Statement;
+use pigeon_ingest::managed_destination::blake3_hex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use worker::js_sys::Reflect;
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::wasm_bindgen_futures::JsFuture;
@@ -16,7 +18,7 @@ use worker::{
     console_log,
 };
 
-use crate::mail::{self, Bindings, Verdict};
+use crate::mail::{self, Bindings, Published, Verdict};
 
 /// The data bucket, `{instance}-data`.
 const DATA: &str = "DATA";
@@ -318,49 +320,64 @@ async fn database_stats(env: &Env, selected: Option<&str>) -> Value {
 
 /// Size at the start of a bounded write. Leave the replay checkpoint untouched when paused.
 pub(crate) async fn catalog_capacity_issue(env: &Env) -> Result<Option<String>> {
+    capacity_issue(&catalog_db(env)?, "Catalog").await
+}
+
+pub(crate) async fn mail_capacity_issue(env: &Env) -> Result<Option<String>> {
+    capacity_issue(&env.d1(DB)?, "Mail").await
+}
+
+async fn capacity_issue(db: &D1Database, label: &str) -> Result<Option<String>> {
     let watermark = datastore::DATABASE_WATERMARK_BYTES;
-    let db = catalog_db(env)?;
-    let allocated = database_size(&db).await?;
+    let allocated = database_size(db).await?;
     if allocated < watermark {
         return Ok(None);
     }
-    let page_stats = database_pages(&db).await;
+    let page_stats = database_pages(db).await;
     let (bytes, basis) = match page_stats {
         Some((_, pages)) => (pages.used_bytes, "used"),
         None => (allocated, "allocated"),
     };
     Ok((bytes >= watermark).then(|| {
-        format!("Catalog writes paused: D1 has {bytes} {basis} bytes, at or above the {watermark}-byte watermark.")
+        format!("{label} writes paused: D1 has {bytes} {basis} bytes, at or above the {watermark}-byte watermark.")
     }))
 }
 
 /// The handler's bindings in the Workers runtime.
 pub struct Runtime<'a> {
-    pub env: &'a Env,
+    env: &'a Env,
+    dry_run: bool,
+}
+
+impl<'a> Runtime<'a> {
+    pub fn new(env: &'a Env) -> Self {
+        Self {
+            env,
+            dry_run: false,
+        }
+    }
+
+    pub fn dry_run(env: &'a Env) -> Self {
+        Self { env, dry_run: true }
+    }
 }
 
 impl Bindings for Runtime<'_> {
-    async fn has(&self, key: &str) -> std::result::Result<bool, String> {
-        let bucket = self.env.bucket(DATA).map_err(|_| "no bucket".to_string())?;
-        bucket
-            .head(key)
+    async fn publish(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        sha256: &str,
+    ) -> std::result::Result<Published, String> {
+        publish(self.env, key, bytes, sha256, self.dry_run)
             .await
-            .map(|o| o.is_some())
-            .map_err(|_| "R2 head failed".into())
-    }
-
-    async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> std::result::Result<(), String> {
-        let bucket = self.env.bucket(DATA).map_err(|_| "no bucket".to_string())?;
-        bucket
-            .put(key, bytes.to_vec())
-            .sha256(unhex(sha256))
-            .execute()
-            .await
-            .map(|_| ())
-            .map_err(|_| "R2 put failed".into())
+            .map_err(|_| "R2 could not confirm the blob".into())
     }
 
     async fn run(&self, statements: Vec<Statement>) -> std::result::Result<(), String> {
+        if self.dry_run {
+            return Ok(());
+        }
         batch(self.env, statements)
             .await
             .map_err(|_| "D1 batch failed".into())
@@ -378,6 +395,76 @@ impl Bindings for Runtime<'_> {
             .map(Some)
             .map_err(|_| "the configuration is not readable".into())
     }
+}
+
+async fn publish(
+    env: &Env,
+    key: &str,
+    bytes: &[u8],
+    sha256: &str,
+    dry_run: bool,
+) -> Result<Published> {
+    use crate::managed_dest::{create_only, head_of};
+
+    let bucket = env.bucket(DATA)?;
+    let size = bytes.len() as u64;
+    let blake3 = blake3_hex(bytes);
+    let held = match bucket.head(key).await? {
+        Some(object) => object,
+        None if dry_run => return Ok(Published::WouldCreate),
+        None => {
+            let metadata = HashMap::from([
+                ("sha256".into(), sha256.to_owned()),
+                ("blake3".into(), blake3.clone()),
+                ("size".into(), size.to_string()),
+            ]);
+            let written = bucket
+                .put(key, bytes.to_vec())
+                .sha256(unhex(sha256))
+                .custom_metadata(metadata)
+                .only_if(create_only())
+                .execute()
+                .await?;
+            if written.is_some() {
+                return Ok(Published::Created);
+            }
+            bucket
+                .head(key)
+                .await?
+                .ok_or_else(|| fail("a conditional write lost its object"))?
+        }
+    };
+    let head = head_of(&held)?;
+    if head.matches_bytes(size, sha256, Some(&blake3)) {
+        return Ok(Published::Present);
+    }
+    if head.sha256.is_none() && head.size == size {
+        // Objects from older clients may have no attestation. Verify their bytes without
+        // rewriting the existing key or allocating a second complete message in memory.
+        let object = bucket
+            .get(key)
+            .only_if(worker::Conditional {
+                etag_matches: Some(held.etag()),
+                ..Default::default()
+            })
+            .execute()
+            .await?;
+        if let Some(body) = object.as_ref().and_then(worker::Object::body) {
+            let mut stream = body.stream()?;
+            let mut hash = mail::Hasher::default();
+            while let Some(part) = stream.next().await {
+                hash.update(&part?);
+                if hash.size() > size {
+                    return Err(fail("existing payload identity differs"));
+                }
+            }
+            let actual = hash.finish();
+            if actual.size == size && actual.sha256 == sha256 {
+                return Ok(Published::Present);
+            }
+        }
+    }
+    Err(fail("existing payload identity differs"))
 }
 
 /// Email Routing's handler: stream and hash the bytes, store them once with their rows, then
@@ -407,7 +494,7 @@ pub async fn email(message: ForwardableEmailMessage, env: &Env) -> Result<()> {
         raw.extend_from_slice(&chunk);
     }
     let content = hasher.finish();
-    let runtime = Runtime { env };
+    let runtime = Runtime::new(env);
     let incoming = mail::Incoming {
         envelope_from: &envelope_from,
         envelope_to: &envelope_to,
@@ -478,7 +565,7 @@ pub async fn answer(env: &Env, call: &DataCall) -> Result<Value> {
             let q = datastore::status_queries();
             let counts = rows(env, &q[0]).await?;
             let deliveries = rows(env, &q[1]).await?;
-            let config = Runtime { env }.config().await.ok().flatten();
+            let config = Runtime::new(env).config().await.ok().flatten();
             Ok(json!({
                 "configured": config.is_some(),
                 "config_digest": config.as_ref().map(EmailConfig::digest),
@@ -495,6 +582,10 @@ pub async fn answer(env: &Env, call: &DataCall) -> Result<Value> {
         }
         DataCall::ListImported(q) => {
             let found = rows(env, &datastore::imported_list_query(q)).await?;
+            Ok(datastore::list_answer(&found, q.limit))
+        }
+        DataCall::ListProtonExport(q) => {
+            let found = rows(env, &datastore::proton_export_list_query(q)).await?;
             Ok(datastore::list_answer(&found, q.limit))
         }
         DataCall::Get { id } => {

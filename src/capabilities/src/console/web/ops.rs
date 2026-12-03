@@ -123,6 +123,7 @@ pub const READS: &[(&str, &[&str])] = &[
     ("observability_worker_metrics", &["instance", "hours"]),
     ("data_ingest_report", &["instance", "run"]),
     ("data_ingest_connections", &["instance"]),
+    ("app_mail_backfill_accounts", &["instance"]),
     ("data_ingest_connection_verify", &["instance", "connection"]),
     // Data's large-file key: its state and verify (capability options, phase 5).
     ("data_ingest_multipart_check", &["instance"]),
@@ -547,6 +548,12 @@ pub(super) async fn serve(
                 crate::jobs_audit::configuration_plan(cx.env, host, &record).await
             }
             "app_inbox" => inbox(&person_cx, args).await,
+            "app_mail_backfill_accounts" => {
+                let instance = args["instance"]
+                    .as_str()
+                    .ok_or_else(|| bad("expected an instance ID"))?;
+                crate::mail_backfill::accounts(&person_cx, instance).await
+            }
             APP_CARDS => crate::cards::app_cards(cx.env, &caller.user, args).await,
             "app_proxy_tokens" => proxy_tokens(&person_cx).await,
             "app_people" => people(&person_cx, &caller.user.id).await,

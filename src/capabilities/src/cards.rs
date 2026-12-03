@@ -204,7 +204,7 @@ pub struct Input {
     /// `secret` (sent at check and again at approve, never stored), `text`, `number`, `toggle`,
     /// `choice` or `multi` (several of `choices`).
     pub kind: String,
-    /// Where in the write's change the value goes, dotted: `value`, `tools`, `set.planner`.
+    /// Where the value goes: dotted in the change, or under `target.` for a target field.
     pub path: String,
     pub label: String,
     #[serde(default)]
@@ -398,6 +398,13 @@ pub fn parse_writes(raw: &Value) -> std::result::Result<Vec<Write>, String> {
                 console_write::MAX_CARD_WRITES
             )
         })?;
+    if list.len() != 1
+        && list
+            .iter()
+            .any(|w| w["action"] == console_write::MAIL_BACKFILL_START)
+    {
+        return Err("A historical inbox import needs its own approval card.".into());
+    }
     list.iter()
         .enumerate()
         .map(|(i, w)| {
@@ -450,7 +457,7 @@ pub fn who_of(kind: Kind, writes: &[Write]) -> Who {
 fn target_text(target: &Value) -> String {
     match target {
         Value::String(s) => s.clone(),
-        v => [&v["instance"], &v["name"], &v["site"]]
+        v => [&v["instance"], &v["name"], &v["site"], &v["account"]]
             .into_iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>()
@@ -701,6 +708,48 @@ pub fn inputs(writes: &[Write]) -> Vec<Input> {
             },
             choices: Vec::new(),
         };
+        if a.id == console_write::MAIL_BACKFILL_START {
+            let field = |kind: &str, key: &str, label: &str, hint: &str| {
+                let mut field = input(kind, &format!("target.{key}"), label, hint);
+                field.value = w.target[key].clone();
+                field
+            };
+            out.push(field(
+                "text",
+                "account",
+                "Mailbox username",
+                "The provider’s sign-in name.",
+            ));
+            let mut provider = field(
+                "choice",
+                "provider",
+                "Email provider",
+                "Import the historical Inbox into this space.",
+            );
+            provider.choices = pigeon_ingest::mail_backfill::PROVIDERS
+                .map(str::to_string)
+                .to_vec();
+            out.push(provider);
+            out.push(field(
+                "toggle",
+                "dry_run",
+                "Dry run",
+                "Checks byte matches and writes a run audit without storing email or attachment payloads.",
+            ));
+            out.push(field(
+                "text",
+                "export_prefix",
+                "Proton Mail export prefix",
+                "Stage the Inbox .eml files and manifest.jsonl in the private Data bucket under a prefix such as mail-exports/example/.",
+            ));
+            out.push(input(
+                "secret",
+                "value",
+                "App password",
+                "Use an app password from the selected provider. The worker tests the login when the approved import starts.",
+            ));
+            continue;
+        }
         match a.change {
             Change::Secret => out.push(input(
                 "secret",
@@ -730,6 +779,7 @@ pub fn inputs(writes: &[Write]) -> Vec<Input> {
 pub fn shown_change(a: Option<&Action>, change: &Value) -> Value {
     match a {
         _ if change.is_null() => Value::Null,
+        Some(a) if a.id == console_write::MAIL_BACKFILL_START && change == &json!({}) => json!({}),
         Some(a) if a.change == Change::Secret => json!({ "digest": change["digest"] }),
         Some(a) => a.bound(change),
         None => Value::Null,
@@ -845,10 +895,9 @@ pub fn approved_changes(p: &Payload, values: &Value) -> std::result::Result<Vec<
         _ => return Err("`values` is an object by write index.".into()),
     };
     let secret = |i: usize| {
-        p.writes
-            .get(i)
-            .and_then(|w| console_write::action(&w.action))
-            .is_some_and(|a| a.change == Change::Secret)
+        p.writes.get(i).is_some_and(|w| {
+            console_write::action(&w.action).is_some_and(|a| needs_secret(a, &w.target))
+        })
     };
     if let Some(k) = values
         .keys()
@@ -878,6 +927,12 @@ pub fn approved_changes(p: &Payload, values: &Value) -> std::result::Result<Vec<
             Ok(given.clone())
         })
         .collect()
+}
+
+/// The Proton Mail write consumes a staged .eml export, which needs no mailbox credential.
+pub fn needs_secret(a: &Action, target: &Value) -> bool {
+    a.change == Change::Secret
+        && !(a.id == console_write::MAIL_BACKFILL_START && target["provider"] == "proton")
 }
 
 /// The checks a `write_probe` answered (`{checks}`), each id made unique within the card

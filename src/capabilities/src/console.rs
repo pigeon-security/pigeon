@@ -456,6 +456,9 @@ impl Console {
             "land-approval" => crate::land::set_approval(env, target == "on", &person.name).await?,
             "approval-approve" => crate::approvals::decide(env, target, true, person).await?,
             crate::cards::APPROVE => crate::cards::approve(cx, w).await?,
+            write::MAIL_BACKFILL_START => {
+                return Err(bad("A historical inbox import needs an approved card."));
+            }
             "approval-deny" => crate::approvals::decide(env, target, false, person).await?,
             "grant-revoke" => crate::grants::revoke(env, target, person).await?,
             "visitor-invite" => {
@@ -547,6 +550,7 @@ impl Capability for Console {
                 crate::cards::APPROVE => {
                     crate::cards::approve_check(cx.env, w).await?;
                 }
+                write::MAIL_BACKFILL_START => return write::probe_mail_backfill(cx, w).await,
                 _ => {}
             }
             Ok(Value::Null)

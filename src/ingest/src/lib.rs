@@ -25,7 +25,9 @@ pub mod engine;
 pub mod estimate;
 pub mod immutable_multipart;
 pub mod index;
+pub mod mail_backfill;
 pub mod managed_destination;
+
 pub mod manifest;
 pub mod metrics;
 pub mod pickup;

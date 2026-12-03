@@ -86,6 +86,8 @@ pub const LOOP_HEADER: &str = "X-Pigeon-Data";
 pub const SOURCE_EMAIL_ROUTING: &str = "email_routing";
 /// The provenance type of each uploaded historical IMAP message.
 pub const SOURCE_IMAP: &str = "imap";
+/// The provenance type of an Inbox message from a Proton Mail export.
+pub const SOURCE_PROTON_EXPORT: &str = "proton_export";
 /// The largest message Email Routing delivers, in bytes (25 MiB).
 pub const MAX_MESSAGE: u64 = 25 * 1024 * 1024;
 /// The prefixes of the bucket the read ops may list or read.
@@ -1005,8 +1007,11 @@ pub enum DataCall {
     List(ListQuery),
     /// Imported messages, latest committed sighting first.
     ListImported(ListQuery),
+    ListProtonExport(ListQuery),
     /// One message: its row, sightings, attachments, and its text and HTML.
-    Get { id: String },
+    Get {
+        id: String,
+    },
     /// A page of object keys under a readable prefix.
     Objects {
         #[serde(default)]
@@ -1017,7 +1022,9 @@ pub enum DataCall {
         limit: Option<u32>,
     },
     /// One object, inline up to [`OBJECT_INLINE_MAX`].
-    Object { key: String },
+    Object {
+        key: String,
+    },
 }
 
 /// The signed body: the instance it is for (so one instance's key never answers for
@@ -1037,7 +1044,7 @@ pub fn call_problem(call: &DataCall) -> Option<String> {
             Some("choose a known Data schema table".into())
         }
         DataCall::Get { id } if !is_sha256(id) => Some("an email id is 64 hex digits".into()),
-        DataCall::List(q) | DataCall::ListImported(q)
+        DataCall::List(q) | DataCall::ListImported(q) | DataCall::ListProtonExport(q)
             if q.limit.is_some_and(|l| l == 0 || l > LIST_MAX) =>
         {
             Some(format!("limit is 1 to {LIST_MAX}"))
@@ -1049,13 +1056,8 @@ pub fn call_problem(call: &DataCall) -> Option<String> {
         {
             Some("the cursor is not one this store gave".into())
         }
-        DataCall::ListImported(q)
-            if q.cursor
-                .as_deref()
-                .is_some_and(|c| parse_import_cursor(c).is_none()) =>
-        {
-            Some("the cursor is not one this mail import gave".into())
-        }
+        DataCall::ListImported(q) => import_cursor_problem(q, SOURCE_IMAP),
+        DataCall::ListProtonExport(q) => import_cursor_problem(q, SOURCE_PROTON_EXPORT),
         DataCall::Objects { prefix, .. } if !prefix.is_empty() && !readable(prefix) => Some(
             format!("only {} may be listed", READABLE_PREFIXES.join(" and ")),
         ),
@@ -1092,11 +1094,23 @@ fn parse_cursor(c: &str) -> Option<(&str, &str)> {
     (!at.is_empty() && is_sha256(id)).then_some((at, id))
 }
 
-fn parse_import_cursor(c: &str) -> Option<u64> {
-    let sequence = c.strip_prefix("imap:")?.parse().ok()?;
+fn parse_import_cursor(c: &str, source: &str) -> Option<u64> {
+    let (kind, seq) = c.split_once(':')?;
+    if kind != source {
+        return None;
+    }
+    let sequence = seq.parse().ok()?;
     (1..=9_007_199_254_740_991)
         .contains(&sequence)
         .then_some(sequence)
+}
+
+fn import_cursor_problem(query: &ListQuery, source: &str) -> Option<String> {
+    query
+        .cursor
+        .as_deref()
+        .filter(|c| parse_import_cursor(c, source).is_none())
+        .map(|_| "the cursor is not one this mail import gave".into())
 }
 
 /// `status`'s queries, in order: messages, items and the newest sighting; each delivery outcome
@@ -1143,6 +1157,10 @@ pub fn imported_list_query(query: &ListQuery) -> Statement {
     list_query_by_source(query, SOURCE_IMAP)
 }
 
+pub fn proton_export_list_query(query: &ListQuery) -> Statement {
+    list_query_by_source(query, SOURCE_PROTON_EXPORT)
+}
+
 fn list_query_by_source(query: &ListQuery, source: &str) -> Statement {
     let mut sql = String::from(
         "SELECT s.item_id, s.locator, s.seen_at, s.extra, s.source, s.account, s.rowid AS seq, \
@@ -1171,8 +1189,12 @@ fn list_query_by_source(query: &ListQuery, source: &str) -> Statement {
         params.push(json!(from));
         params.push(json!(from));
     }
-    if source == SOURCE_IMAP {
-        if let Some(seq) = query.cursor.as_deref().and_then(parse_import_cursor) {
+    if matches!(source, SOURCE_IMAP | SOURCE_PROTON_EXPORT) {
+        if let Some(seq) = query
+            .cursor
+            .as_deref()
+            .and_then(|cursor| parse_import_cursor(cursor, source))
+        {
             sql.push_str(" AND s.rowid < ?");
             params.push(json!(seq));
         }
@@ -1187,6 +1209,10 @@ fn list_query_by_source(query: &ListQuery, source: &str) -> Statement {
     let limit = query.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX);
     params.push(json!(limit + 1));
     Statement { sql, params }
+}
+
+fn is_imported(source: &Value) -> bool {
+    matches!(source.as_str(), Some(SOURCE_IMAP | SOURCE_PROTON_EXPORT))
 }
 
 /// `list`'s answer from its rows (D1's JSON objects): each message with its sender check and
@@ -1212,8 +1238,8 @@ pub fn list_answer(rows: &[Value], limit: Option<u32>) -> Value {
                 "attachments": r["attachments"].as_u64().unwrap_or(0),
                 "sender_check": sender_check(extra.get("auth")),
             });
-            if r["source"] == SOURCE_IMAP {
-                message["source"] = json!(SOURCE_IMAP);
+            if is_imported(&r["source"]) {
+                message["source"] = r["source"].clone();
                 message["account"] = r["account"].clone();
                 message["to"] = Value::Null;
             }
@@ -1224,8 +1250,9 @@ pub fn list_answer(rows: &[Value], limit: Option<u32>) -> Value {
         .then(|| page.last())
         .flatten()
         .map(|r| {
-            if r["source"] == SOURCE_IMAP {
-                return format!("imap:{}", r["seq"].as_u64().unwrap_or(0));
+            if is_imported(&r["source"]) {
+                let source = r["source"].as_str().unwrap_or_default();
+                return format!("{source}:{}", r["seq"].as_u64().unwrap_or(0));
             }
             cursor_of(
                 r["seen_at"].as_str().unwrap_or(""),
@@ -1292,7 +1319,7 @@ pub fn get_answer(
                 "mailbox": extra["mailbox"], "auth": extra["auth"],
                 "sender_check": sender_check(extra.get("auth")),
             });
-            if s["source"] == SOURCE_IMAP {
+            if is_imported(&s["source"]) {
                 sighting["to"] = Value::Null;
                 sighting["provenance"] = extra;
             }
