@@ -337,6 +337,7 @@ fn placement_rule(record: &Instance) -> Vec<crate::console::options::Problem> {
     placement_problems(record)
         .into_iter()
         .chain(own_field_problems(record))
+        .chain(store_name_problems(record))
         .map(|(path, message)| crate::console::options::Problem {
             capability: NAME.into(),
             path: path.into(),
@@ -353,21 +354,138 @@ pub fn tier(record: &Instance) -> Option<&str> {
     settings(record).map(|s| s.tier.as_deref().unwrap_or(datastore::TIER_LITE))
 }
 
-/// The store's name: bucket, D1 database and data Worker (`{instance}-data`; `pigeon-data` on
-/// home).
+/// The store's name: bucket, D1 database and data Worker. The one place every caller learns
+/// it: the record's `data.store` when `data.store_override` sets it (a linked instance with its
+/// own Worker only, [`store_override`]), else the derived `{instance}-data` (`pigeon-data` on
+/// home, `datastore::store_name`).
 pub fn store_name(record: &Instance) -> String {
+    store_override(record)
+        .map(str::to_owned)
+        .unwrap_or_else(|| derived_store_name(record))
+}
+
+/// The name the store has without an override: `{instance}-data`, `pigeon-data` on home.
+pub fn derived_store_name(record: &Instance) -> String {
     datastore::store_name(&record.id, record.account == AccountRef::Home)
 }
 
-/// The Secrets Store secret holding the B2 key of the store's backup, `KEY_ID:APPLICATION_KEY`:
-/// `DATA_B2_{STORE}`, such as `DATA_B2_PIGEON_DATA`.
-pub fn b2_slot(record: &Instance) -> String {
-    b2_slot_for(&store_name(record))
+/// The record's own store name, when `data.store_override` sets one that the store may carry:
+/// never on home, never inline (docs/plans/linked-data.md, "The store's name"). A record that
+/// breaks those rules is refused ([`store_name_problems`]), so a plan never sees it.
+pub fn store_override(record: &Instance) -> Option<&str> {
+    let s = settings(record)?;
+    if !s.store_override || record.account == AccountRef::Home || inline(record) {
+        return None;
+    }
+    s.store.as_deref()
 }
 
-/// The backup key's slot for the store named `store` ([`b2_slot`]).
-pub fn b2_slot_for(store: &str) -> String {
-    format!("DATA_B2_{}", store.to_ascii_uppercase().replace('-', "_"))
+/// Whether the record's store carries a name of its own ([`store_override`]). Its key slots
+/// are then named after the store (`{STORE}_B2_KEY`, `{STORE}_PUBLISH_…`).
+pub fn overridden(record: &Instance) -> bool {
+    store_override(record).is_some()
+}
+
+/// The longest store name: room for `-backup-dlq`, the longest name made from it, within 63
+/// characters, and for its publisher slots (`{STORE}_PUBLISH_` and 24 more) in the Secrets
+/// Store.
+pub const STORE_NAME_MAX: usize = 52;
+
+/// Why `name` cannot be a store's own name, if it cannot: lowercase letters, digits and `-`,
+/// 3 to [`STORE_NAME_MAX`] characters, no `-` at either end, and nothing of the platform's
+/// (`pigeon-data`, or anything starting `pigeon-`).
+pub fn store_name_invalid(name: &str) -> Option<String> {
+    let chars_ok = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !(3..=STORE_NAME_MAX).contains(&name.len())
+        || !chars_ok
+        || name.starts_with('-')
+        || name.ends_with('-')
+    {
+        return Some(format!(
+            "The data store's name \"{name}\" must be 3 to {STORE_NAME_MAX} characters of lowercase letters, digits and dashes, not starting or ending with a dash."
+        ));
+    }
+    if name.starts_with("pigeon-") {
+        return Some(format!(
+            "The data store's name \"{name}\" is the platform's: a store's own name never starts with pigeon-."
+        ));
+    }
+    None
+}
+
+/// What is wrong with the record's `data.store` and `data.store_override`, each as
+/// `(path, message)`.
+fn store_name_problems(record: &Instance) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let Some(s) = settings(record) else {
+        return out;
+    };
+    let derived = derived_store_name(record);
+    if s.store_override {
+        if record.account == AccountRef::Home {
+            out.push((
+                "store_override",
+                "The home instance's data store is always pigeon-data: it takes no store_override."
+                    .into(),
+            ));
+        } else if inline(record) {
+            out.push((
+                "store_override",
+                "An inline data store runs in the instance's own Worker, so its name cannot be \
+                 overridden: place it in its own Worker (own_worker) to set store_override."
+                    .into(),
+            ));
+        }
+        match s.store.as_deref() {
+            None => out.push((
+                "store",
+                "store_override is set but data.store is missing: name the store, or remove store_override.".into(),
+            )),
+            Some(name) if name != derived => {
+                if let Some(why) = store_name_invalid(name) {
+                    out.push(("store", why));
+                }
+            }
+            Some(_) => {}
+        }
+    } else if let Some(name) = s.store.as_deref()
+        && name != derived
+    {
+        out.push((
+            "store",
+            format!(
+                "The data store \"{name}\" should be \"{derived}\", named after the instance; set store_override to keep another name."
+            ),
+        ));
+    }
+    out
+}
+
+/// The Secrets Store secret holding the B2 key of the store's backup, `KEY_ID:APPLICATION_KEY`:
+/// `DATA_B2_{STORE}`, such as `DATA_B2_PIGEON_DATA`; for a store with its own name
+/// ([`overridden`]) `{STORE}_B2_KEY`, such as `SPACE_TENANT_A_DATA_B2_KEY`.
+pub fn b2_slot(record: &Instance) -> String {
+    b2_slot_for(&store_name(record), overridden(record))
+}
+
+/// The backup key's slot for the store named `store` ([`b2_slot`]), `overridden` when the
+/// store carries a name of its own. The two forms never meet: a derived store name ends in
+/// `-data`, so `DATA_B2_…` ends in `_DATA`, and the other ends in `_KEY`.
+pub fn b2_slot_for(store: &str, overridden: bool) -> String {
+    let upper = slot_word(store);
+    if overridden {
+        format!("{upper}_B2_KEY")
+    } else {
+        format!("DATA_B2_{upper}")
+    }
+}
+
+/// `store` as a Secrets Store word: upper case, `-` as `_`. One to one, since a store name has
+/// no `_`.
+pub fn slot_word(store: &str) -> String {
+    store.to_ascii_uppercase().replace('-', "_")
 }
 
 /// The Directory keys of the store's signing key and Worker URL, as the ingest capability reads
@@ -571,11 +689,40 @@ async fn catalog_cleanup_call(
 
 /// The data store's own settings in its options: where it runs.
 const SETTINGS: &[crate::console::options::Setting] = &[crate::console::options::placement(
-    "Separate Worker runs the store as {instance}-data; Inline inside the instance's own Worker.",
+    "Separate Worker runs the store as {instance}-data, or the name set in store with store_override; Inline inside the instance's own Worker.",
 )];
 
-/// Where it runs, then large-file uploads.
-const ALL_SETTINGS: &[crate::console::options::Setting] = &[SETTINGS[0], MULTIPART_SETTINGS[0]];
+/// A store name's shape, as the console checks it. A name of its own also keeps to
+/// [`STORE_NAME_MAX`] and leaves `pigeon-` alone ([`store_name_invalid`]); a derived one,
+/// spelled out, need not.
+const STORE_PATTERN: crate::console::options::Pattern = crate::console::options::Pattern {
+    regex: "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+    check: crate::instances::record::label,
+};
+
+/// The store's own name and the override that lets it differ from `{instance}-data`
+/// (docs/plans/linked-data.md, "The store's name").
+const STORE_SETTINGS: &[crate::console::options::Setting] = {
+    use crate::console::options::{hint, mono_max, optional, toggle};
+    &[
+        hint(
+            optional(mono_max("store", "Store name", STORE_PATTERN, 63)),
+            "The Worker, bucket and D1 database: {instance}-data unless set; set store_override to keep another name.",
+        ),
+        hint(
+            toggle("store_override", "Keep another store name"),
+            "Only before the store is first created: an existing store is never renamed.",
+        ),
+    ]
+};
+
+/// Where it runs, its name, then large-file uploads.
+const ALL_SETTINGS: &[crate::console::options::Setting] = &[
+    SETTINGS[0],
+    STORE_SETTINGS[0],
+    STORE_SETTINGS[1],
+    MULTIPART_SETTINGS[0],
+];
 
 /// The data store's options (docs/plans/capability-options.md).
 pub const OPTIONS: crate::console::options::Options = crate::console::options::Options {

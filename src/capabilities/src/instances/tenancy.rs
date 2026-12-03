@@ -542,6 +542,12 @@ pub struct Proof {
     pub resources: Vec<Resource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tenant_zones: Vec<TenantZone>,
+    /// The Data store's own name, when the record overrides it (`data.store` with
+    /// `data.store_override`): [`permit_step`] then names the store, its slots and its queues
+    /// after it. Absent, as in every proof made before it existed, the store is the derived
+    /// `{instance}-data`; absent fields keep a stored proof's hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_store: Option<String>,
 }
 
 /// The reviewed inventory and the independent OAuth consent generation used to observe it.
@@ -1277,6 +1283,7 @@ impl Group {
                 revision: self.revision,
                 resources: resources.into_iter().collect(),
                 tenant_zones: Vec::new(),
+                data_store: crate::data_store::store_override(record).map(str::to_owned),
             });
         }
         if !record.shared_sites
@@ -1335,6 +1342,7 @@ impl Group {
                 .filter(|zone| zone.instance == record.id)
                 .cloned()
                 .collect(),
+            data_store: crate::data_store::store_override(record).map(str::to_owned),
         })
     }
 
@@ -1739,7 +1747,12 @@ fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
 /// the inventory too, by `Group::prepare`.
 pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String> {
     let has = |kind, id: &str| proof.resources.contains(&Resource::new(kind, id));
-    let data = pigeon_ingest::datastore::store_name(&proof.instance, false);
+    // The store's own name when the reviewed record overrides it, else `{instance}-data`.
+    let data_overridden = proof.data_store.is_some();
+    let data = proof
+        .data_store
+        .clone()
+        .unwrap_or_else(|| pigeon_ingest::datastore::store_name(&proof.instance, false));
     let catalog = pigeon_ingest::datastore::catalog_name(&data);
     let publisher_prefix = super::data_publisher::slot_prefix(&proof.instance);
     let publisher_slot = |slot: &str| {
@@ -1864,7 +1877,7 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                 && backup.as_ref().is_none_or(|_| {
                     *name == data
                         && backup_owned
-                        && has(Kind::Secret, &crate::data_store::b2_slot_for(&data))
+                        && has(Kind::Secret, &crate::data_store::b2_slot_for(&data, data_overridden))
                 })
                 && !*mail_import
                 && mail_import_audit.is_none()

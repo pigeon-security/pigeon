@@ -173,6 +173,16 @@ pub struct CapabilitySettings {
     /// The peer, OAuth app, person and read tools approved by this instance owner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub federation: Vec<crate::federation::Grant>,
+    /// `data` only: the name of the store's Worker, bucket and D1 database, from which its
+    /// catalog, backup queues, Container app, B2 key slot, publisher slots and default audit
+    /// bucket are named too. Absent: `{instance}-data` (`data_store::store_name`). Another
+    /// name needs `store_override` (docs/plans/linked-data.md, "The store's name").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// `data` only: whether `store` may differ from the derived `{instance}-data`. The person
+    /// sees this in the diff they approve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub store_override: bool,
     /// `data` only: the tier of the instance's unified data store, `lite` today
     /// (docs/plans/email.md, "Tiers").
     #[serde(default, skip_serializing_if = "Option::is_none")]
