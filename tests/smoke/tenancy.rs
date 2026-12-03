@@ -3632,3 +3632,95 @@ fn tenant_zone_action_passkey_binds_exact_review_evidence() {
         );
     }
 }
+
+#[test]
+fn instance_plan_fingerprint_distinguishes_changes_from_observation_order() {
+    let account = "a".repeat(32);
+    let record = tenant("a", &account, "worker-a", "bucket-a", "a.shared.example");
+    let unchanged = |name: &str| Step::Ok {
+        what: "DNS record".into(),
+        name: name.into(),
+    };
+    let change = |name: &str| Step::EnableWorkersDev { name: name.into() };
+    let approved = [
+        unchanged("mx.example.test"),
+        change("worker-a"),
+        unchanged("spf.example.test"),
+        change("worker-b"),
+    ];
+    let reordered = [
+        unchanged("spf.example.test"),
+        unchanged("mx.example.test"),
+        change("worker-a"),
+        change("worker-b"),
+    ];
+    let fingerprint = plan::stable_digest(&record, &account, &approved);
+    assert_ne!(
+        plan::digest(&record, &account, &approved),
+        plan::digest(&record, &account, &reordered)
+    );
+    assert_eq!(
+        plan::stable_digest(&record, &account, &reordered),
+        fingerprint
+    );
+    let mut changed = reordered;
+    changed.swap(2, 3);
+    assert_ne!(
+        plan::stable_digest(&record, &account, &changed),
+        fingerprint
+    );
+    changed.swap(2, 3);
+    changed[1] = unchanged("changed.example.test");
+    assert_ne!(
+        plan::stable_digest(&record, &account, &changed),
+        fingerprint
+    );
+}
+
+#[test]
+fn instance_plan_approval_survives_a_reservation_without_ownership_changes() {
+    use pigeon_capabilities::instances::tenancy::{self, Group, Reviewed};
+
+    let account = "a".repeat(32);
+    let record = shared(tenant(
+        "a",
+        &account,
+        "worker-a",
+        "bucket-a",
+        "a.shared.example",
+    ));
+    let mut inventory = Group::new(account.clone());
+    inventory.admit(&record.id, inventory.revision).unwrap();
+    let steps = initial_plan(&record, &account, "a.shared.example");
+    // The first reservation creates the known claims. A later no-op reservation keeps them.
+    let first = inventory.prepare(&record, &steps).unwrap();
+    inventory.reserve(&record, &first, "initial").unwrap();
+    assert!(inventory.finish("initial"));
+    let prior = inventory.prepare(&record, &steps).unwrap();
+    let base = plan::stable_digest(&record, &account, &steps);
+    let initial = Reviewed::new(&inventory, prior.clone(), 1);
+    inventory.reserve(&record, &prior, "concurrent").unwrap();
+    assert!(inventory.finish("concurrent"));
+    let latest = inventory.prepare(&record, &steps).unwrap();
+    let refreshed = Reviewed::new(&inventory, latest.clone(), 1);
+    assert_ne!(
+        tenancy::digest(&base, &initial),
+        tenancy::digest(&base, &refreshed)
+    );
+    assert_eq!(
+        tenancy::stable_digest(&base, &initial),
+        tenancy::stable_digest(&base, &refreshed)
+    );
+    assert!(inventory.reserve(&record, &prior, "stale").is_err());
+    let different_link = Reviewed::new(&inventory, latest.clone(), 2);
+    assert_ne!(
+        tenancy::stable_digest(&base, &initial),
+        tenancy::stable_digest(&base, &different_link)
+    );
+    inventory.admit("tenant-b", inventory.revision).unwrap();
+    let changed = Reviewed::new(&inventory, inventory.prepare(&record, &steps).unwrap(), 1);
+    assert_ne!(
+        tenancy::stable_digest(&base, &initial),
+        tenancy::stable_digest(&base, &changed)
+    );
+}

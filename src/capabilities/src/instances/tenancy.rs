@@ -549,6 +549,22 @@ pub struct Proof {
 pub struct Reviewed {
     pub proof: Proof,
     pub linked_ms: i64,
+    #[serde(skip)]
+    inventory: String,
+}
+
+impl Reviewed {
+    pub fn new(group: &Group, proof: Proof, linked_ms: i64) -> Self {
+        let mut inventory = group.clone();
+        inventory.revision = 0;
+        inventory.active = None;
+        let inventory = pigeon_core::oauth::hash(&json!(inventory).to_string());
+        Self {
+            proof,
+            linked_ms,
+            inventory,
+        }
+    }
 }
 
 pub fn resources(record: &Instance) -> Vec<Resource> {
@@ -2184,6 +2200,22 @@ pub fn bad(reason: impl Into<String>) -> Error {
 
 pub fn digest(base: &str, proof: &Reviewed) -> String {
     pigeon_core::oauth::hash(&json!({"plan": base, "shared_sites": proof}).to_string())
+}
+
+/// Keep the whole reviewed ownership inventory bound to approval. Its reservation
+/// counter is checked by the live Directory reservation, where it prevents races.
+pub fn stable_digest(base: &str, reviewed: &Reviewed) -> String {
+    let mut scope = reviewed.proof.clone();
+    scope.revision = 0;
+    pigeon_core::oauth::hash(
+        &json!({
+            "plan": base,
+            "scope": scope,
+            "inventory": reviewed.inventory,
+            "linked_ms": reviewed.linked_ms,
+        })
+        .to_string(),
+    )
 }
 
 /// A written publisher credential must only reach its bucket in the current account inventory.

@@ -1424,6 +1424,32 @@ pub fn digest(instance: &Instance, account_id: &str, steps: &[Step]) -> String {
     )
 }
 
+/// Binds the ordered operations and the reported observations. Provider enumeration
+/// order for unchanged resources is immaterial. Capacity measurements are advisory.
+pub fn stable_digest(instance: &Instance, account_id: &str, steps: &[Step]) -> String {
+    let mut unchanged = Vec::new();
+    let mut ordered = Vec::new();
+    for step in steps {
+        match step {
+            Step::Ok { what, name } => unchanged.push((what, name)),
+            Step::DataCapacity { .. } => {}
+            _ => ordered.push(step),
+        }
+    }
+    unchanged.sort_unstable();
+    pigeon_core::oauth::hash(
+        &json!({
+            "fingerprint_version": 2,
+            "instance": instance.id,
+            "version": instance.version,
+            "account_id": account_id,
+            "ordered_steps": ordered,
+            "unchanged": unchanged,
+        })
+        .to_string(),
+    )
+}
+
 /// The ledger after `step` was applied.
 pub fn record(ledger: &mut Ledger, step: &Step) {
     match step {

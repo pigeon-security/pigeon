@@ -910,6 +910,7 @@ impl Instances {
         id: &str,
         browse_backfill: bool,
         catalog_cleanup: bool,
+        stable: bool,
     ) -> Result<(
         Instance,
         pigeon_core::Account,
@@ -1125,14 +1126,22 @@ impl Instances {
             .map(|(group, linked_ms)| {
                 group
                     .prepare(&instance, &steps)
-                    .map(|proof| tenancy::Reviewed { proof, linked_ms })
+                    .map(|proof| tenancy::Reviewed::new(group, proof, linked_ms))
             })
             .transpose()
             .map_err(tenancy::bad)?;
-        let digest = plan::digest(&instance, &account.id, &steps);
-        let digest = proof
-            .as_ref()
-            .map_or(digest.clone(), |proof| tenancy::digest(&digest, proof));
+        let digest = if stable {
+            let base = plan::stable_digest(&instance, &account.id, &steps);
+            proof.as_ref().map_or_else(
+                || base.clone(),
+                |proof| tenancy::stable_digest(&base, proof),
+            )
+        } else {
+            let base = plan::digest(&instance, &account.id, &steps);
+            proof
+                .as_ref()
+                .map_or_else(|| base.clone(), |proof| tenancy::digest(&base, proof))
+        };
         Ok((instance, account, steps, digest, proof))
     }
 
@@ -1531,6 +1540,16 @@ impl Instances {
             .as_ref()
             .ok_or_else(|| bad("the caller acts for no person who could approve this"))?;
         let id = arg(args, "instance")?;
+        let preview = args["preview_only"] == true;
+        let expected = args
+            .get("expected_fingerprint")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| bad("Expected a plan fingerprint from a preview."))
+            })
+            .transpose()?;
         let browse_backfill = args
             .get("data_browse_backfill")
             .map(Value::as_bool)
@@ -1565,12 +1584,12 @@ impl Instances {
                 // own token; the digest binds both lists.
                 let (data, _) = self.data_planned(cx, h).await?;
                 steps.extend(data);
-                let digest = plan::digest(h, &account_id, &steps);
+                let digest = plan::stable_digest(h, &account_id, &steps);
                 (home, cx.account.id.clone(), steps, digest)
             }
             _ => {
                 let (instance, account, steps, digest, _) = self
-                    .planned(cx, id, browse_backfill, catalog_cleanup)
+                    .planned(cx, id, browse_backfill, catalog_cleanup, true)
                     .await?;
                 (instance, account.id, steps, digest)
             }
@@ -1615,6 +1634,17 @@ impl Instances {
                 .map_err(|_| bad("Could not measure the legacy tables. Verify the deployed Data Worker supports database stats, then request cleanup again."))?;
             lines.extend(data_plan::catalog_cleanup_measurements(tables, &stats));
         }
+        if preview {
+            return Ok(with_redirects(json!({
+                "instance": id, "plan": lines, "applies": true, "fingerprint": digest,
+                "note": "Preview only. No approval was created."
+            })));
+        }
+        if expected.is_some_and(|expected| expected != digest) {
+            return Err(bad(
+                "The live plan changed since the preview. No approval was created.",
+            ));
+        }
         let kind = pigeon_core::approval::Kind::LinkedPlan;
         let made = directory(
             cx.env,
@@ -1626,7 +1656,7 @@ impl Instances {
                 "summary": { "instance": id, "account_id": account_id,
                              "version": instance.version, "plan": lines,
                              "steps": kinds, "unchanged": unchanged },
-                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup },
+                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup, "fingerprint_version": 2 },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
             }),
@@ -1638,6 +1668,7 @@ impl Instances {
             "applies": true,
             "approval": made["record"]["id"],
             "waits_until_ms": made["record"]["expires_ms"],
+            "fingerprint": digest,
             "note": "Nothing changes until the person approves this plan on the console's \
                      Approvals tab; then the platform applies it once, as you (instance_apply), \
                      if the account still gives the same plan. approvals_status {id: <this \
@@ -1667,6 +1698,7 @@ impl Instances {
             .to_string();
         let browse_backfill = got["payload"]["data_browse_backfill"] == true;
         let catalog_cleanup = got["payload"]["data_catalog_cleanup"] == true;
+        let stable = got["payload"]["fingerprint_version"] == 2;
         if browse_backfill || catalog_cleanup {
             let person = crate::users::person_of(caller)
                 .ok_or_else(|| bad("Catalog replay and cleanup need an instance owner."))?;
@@ -1684,7 +1716,11 @@ impl Instances {
                     let (data, built) = self.data_planned(cx, h).await?;
                     let mut all = steps.clone();
                     all.extend(data.iter().cloned());
-                    let digest = plan::digest(h, &account.id, &all);
+                    let digest = if stable {
+                        plan::stable_digest(h, &account.id, &all)
+                    } else {
+                        plan::digest(h, &account.id, &all)
+                    };
                     if let Some(why) = plan::home_refusal(&steps, owned.as_ref()) {
                         return Err(bad(&format!(
                             "the home plan does not run: {why}. Nothing was changed."
@@ -1705,7 +1741,7 @@ impl Instances {
                 .await;
         }
         let (instance, account, steps, digest, proof) = self
-            .planned(cx, &id, browse_backfill, catalog_cleanup)
+            .planned(cx, &id, browse_backfill, catalog_cleanup, stable)
             .await?;
         if let Some(why) = data_plan::data_refusal(&instance, &steps, None) {
             return Err(bad(&format!(
@@ -1738,6 +1774,13 @@ impl Instances {
             )
             .await;
         };
+        // Rejected plans must not acquire a reservation and advance the inventory revision.
+        // The Directory still checks the approval again when it is consumed under the live lock.
+        if got["digest"].as_str() != Some(digest.as_str()) {
+            return Err(bad(
+                "The live instance plan differs from the approved fingerprint. Preview the current plan before requesting a new approval.",
+            ));
+        }
         let token = pigeon_core::webauthn::random()?;
         tenancy::success(
             directory(
@@ -2480,6 +2523,8 @@ impl Capability for Instances {
                 input_schema: json!({
                     "type": "object",
                     "properties": {
+                        "preview_only": {"type":"boolean","description":"Return the live plan and its fingerprint without creating an approval."},
+                        "expected_fingerprint": {"type":"string","description":"Create an approval only if the live plan matches this previously previewed fingerprint."},
                         "data_browse_backfill": {"type":"boolean","description":"With the instance owner's approval, replay retained ingest manifests into the catalog in bounded slices."},
                         "data_catalog_cleanup": {"type":"boolean","description":"After catalog cutover, separately review dropping the old derived tables from the main database."},
                         "instance": { "type": "string" }
