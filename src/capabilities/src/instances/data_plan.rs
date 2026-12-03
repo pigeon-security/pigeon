@@ -349,7 +349,7 @@ fn subdomain_mail_steps(
     steps: &mut Vec<Step>,
 ) {
     let domain = &config.domain;
-    if config.scope == pigeon_ingest::datastore::ForwardScope::All {
+    if config.recipient_mailboxes || config.scope == datastore::ForwardScope::All {
         steps.push(Step::Blocked {
             why: format!(
                 "Mail on {domain} supports only listed addresses, never a zone catch-all."

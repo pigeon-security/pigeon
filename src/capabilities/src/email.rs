@@ -1,7 +1,7 @@
 //! The `email` capability (docs/plans/email.md): mail received by Email Routing on the
 //! instance's zone, through one catch-all rule, into the instance's unified data store (the
-//! `data` capability). Listed addresses are mailboxes of their own; everything else lands in
-//! `catch-all`. Everything is kept; no tool deletes mail.
+//! `data` capability). Dedicated zones can derive mailboxes from envelope recipients.
+//! Legacy records keep their listed mailboxes. Everything is kept; no tool deletes mail.
 //!
 //! The tools read through the data Worker's signed ops (`data_store::call`); the two writes
 //! only propose a record change, which the person approves with their passkey, and the next
@@ -54,7 +54,7 @@ pub struct Address {
     pub forward: Option<String>,
 }
 
-/// The record's forwarding: its scope (`listed` unless set) and default destination.
+/// The record's default destination and mode-specific forwarding settings.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
@@ -62,6 +62,9 @@ pub struct Forward {
     pub scope: Option<ForwardScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// Local parts whose mail stays in the store in recipient mailbox mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<Vec<String>>,
 }
 
 /// The record's `email` settings, when it enables mail.
@@ -104,19 +107,14 @@ pub fn config(record: &Instance) -> Option<EmailConfig> {
             .collect(),
         scope: forward.scope.unwrap_or_default(),
         forward_to: forward.to.map(|t| t.to_ascii_lowercase()),
+        recipient_mailboxes: s.recipient_mailboxes,
+        forward_skip: forward.skip.unwrap_or_default(),
     })
 }
 
-/// Whether `local` is a local part this capability lists: 1 to 64 of `a-z 0-9 . _ -`, not
-/// starting or ending with a dot, never `catch-all`.
+/// Whether `local` can name a mailbox on the configured domain.
 pub fn valid_local(local: &str) -> bool {
-    (1..=64).contains(&local.len())
-        && local
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-        && !local.starts_with('.')
-        && !local.ends_with('.')
-        && local != CATCH_ALL
+    datastore::valid_mailbox_local(local)
 }
 
 /// Whether `address` looks like a mailbox Cloudflare can verify as a destination.
@@ -169,6 +167,48 @@ pub fn field_problems(record: &Instance) -> Vec<(String, String)> {
         }
         if s.forward.as_ref().and_then(|f| f.scope) == Some(ForwardScope::All) {
             out.push(("forward.scope".into(), "Tenant email can forward only listed addresses; a catch-all would affect the zone apex.".into()));
+        }
+    }
+    if s.recipient_mailboxes {
+        if record.shared_sites {
+            out.push((
+                "recipient_mailboxes".into(),
+                "Recipient mailboxes require a dedicated email zone.".into(),
+            ));
+        }
+        if !s.addresses.is_empty() {
+            out.push((
+                "addresses".into(),
+                "Remove addresses when enabling recipient mailboxes.".into(),
+            ));
+        }
+        if s.forward.as_ref().is_some_and(|f| f.scope.is_some()) {
+            out.push((
+                "forward.scope".into(),
+                "Remove forward.scope when enabling recipient mailboxes.".into(),
+            ));
+        }
+    }
+    if let Some(skip) = s.forward.as_ref().and_then(|f| f.skip.as_ref()) {
+        if !s.recipient_mailboxes {
+            out.push((
+                "forward.skip".into(),
+                "Forwarding exclusions require recipient mailboxes.".into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, local) in skip.iter().enumerate() {
+            if !valid_local(local) {
+                out.push((
+                    format!("forward.skip.{i}"),
+                    format!("Invalid recipient mailbox local part: {local}."),
+                ));
+            } else if !seen.insert(local) {
+                out.push((
+                    format!("forward.skip.{i}"),
+                    format!("{local} is already excluded from forwarding."),
+                ));
+            }
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -240,6 +280,9 @@ pub fn with_address(
         .capabilities
         .get_mut(NAME)
         .ok_or("email is not enabled on this instance")?;
+    if s.recipient_mailboxes {
+        return Err("mailboxes on this instance appear automatically when mail arrives".into());
+    }
     let at = s.addresses.iter().position(|a| a.local == local);
     match (at, remove) {
         (Some(_), false) => return Err(format!("{local} is already listed")),
@@ -263,19 +306,15 @@ pub fn with_forward(
     to: Option<&str>,
     scope: Option<ForwardScope>,
 ) -> std::result::Result<Instance, String> {
-    let to = to
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty());
-    if let Some(t) = &to
-        && !valid_destination(t)
-    {
-        return Err(format!("\"{t}\" is not a forward destination address"));
-    }
+    let to = normalized_destination(to)?;
     let mut next = record.clone();
     let s = next
         .capabilities
         .get_mut(NAME)
         .ok_or("email is not enabled on this instance")?;
+    if s.recipient_mailboxes && (local.is_some() || scope.is_some()) {
+        return Err("recipient mailboxes support only forward.to and forward.skip".into());
+    }
     match local.map(|l| l.trim().to_ascii_lowercase()) {
         Some(l) => {
             let a = s
@@ -301,6 +340,69 @@ pub fn with_forward(
     Ok(next)
 }
 
+fn normalized_destination(to: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let to = to
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty());
+    if let Some(t) = &to
+        && !valid_destination(t)
+    {
+        return Err(format!("\"{t}\" is not a forward destination address"));
+    }
+    Ok(to)
+}
+
+/// A recipient mailbox forwarding change preserves omitted fields.
+fn with_recipient_forward(
+    record: &Instance,
+    change: &serde_json::Map<String, Value>,
+) -> std::result::Result<Instance, String> {
+    if let Some(key) = change
+        .keys()
+        .find(|k| !["to", "skip"].contains(&k.as_str()))
+    {
+        return Err(format!(
+            "{key} is not a recipient mailbox forwarding setting"
+        ));
+    }
+    if change.is_empty() {
+        return Err("give to (null to stop forwarding) or skip".into());
+    }
+
+    let mut next = record.clone();
+    let settings = next
+        .capabilities
+        .get_mut(NAME)
+        .ok_or("email is not enabled on this instance")?;
+    let forward = settings.forward.get_or_insert_with(Forward::default);
+    if let Some(to) = change.get("to") {
+        forward.to = match to {
+            Value::Null => None,
+            Value::String(to) => normalized_destination(Some(to))?,
+            _ => return Err("to is an address or null".into()),
+        };
+    }
+    if let Some(skip) = change.get("skip") {
+        let mut locals = skip
+            .as_array()
+            .ok_or("skip is a list of mailbox local parts")?
+            .iter()
+            .map(|local| {
+                local
+                    .as_str()
+                    .map(|local| local.trim().to_ascii_lowercase())
+                    .ok_or("skip entries must be mailbox local parts")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        locals.sort_unstable();
+        forward.skip = (!locals.is_empty()).then_some(locals);
+    }
+    if settings.forward == Some(Forward::default()) {
+        settings.forward = None;
+    }
+    Ok(next)
+}
+
 /// The record with several forwarding changes applied in order, as the console's forwarding
 /// panel saves them under one passkey (`app_email_forward_plan`). Each change is one of:
 /// - `{local, add: true, to?}`: list address `local`, forwarding it to `to` when given;
@@ -308,6 +410,7 @@ pub fn with_forward(
 /// - `{local, to}`: forward `local` to `to` (null: to the default);
 /// - `{to?, scope?}` without `local`: the default destination (null: stop forwarding) and the
 ///   scope, `listed` or `all`; a change without `to` keeps the default.
+/// - `{to?, skip?}` in recipient mailbox mode; omitted fields keep their values.
 ///
 /// Refused, naming the change, when one cannot apply ([`with_address`], [`with_forward`]) or
 /// when the result has a problem the declarations find.
@@ -325,6 +428,10 @@ pub fn with_changes(record: &Instance, changes: &Value) -> std::result::Result<I
         let o = c
             .as_object()
             .ok_or_else(|| format!("change {n} is not an object"))?;
+        if settings(&next).is_some_and(|s| s.recipient_mailboxes) {
+            next = with_recipient_forward(&next, o).map_err(|e| format!("change {n}: {e}"))?;
+            continue;
+        }
         if let Some(k) = o
             .keys()
             .find(|k| !["local", "to", "scope", "remove", "add"].contains(&k.as_str()))
@@ -458,28 +565,31 @@ async fn listed_destinations(cx: &Context<'_>, record: &Instance, domain: &str) 
     }
 }
 
-/// The instance tools and the Email tab while the record enables mail.
-const TOOLS: &[Registration] = &[
-    Registration {
-        name: "data_email_status",
-        description: Some("This instance's mail: setup state, counts and forwarding failures."),
-        arguments: &[],
-    },
-    Registration {
-        name: "data_email_mailboxes",
-        description: Some("This instance's mailboxes with their counts."),
-        arguments: &[],
-    },
-    Registration {
-        name: "data_email_list",
-        description: Some("A page of this instance's mail, newest first."),
-        arguments: &["mailbox", "since", "from", "cursor", "limit", "source"],
-    },
-    Registration {
-        name: "data_email_get",
-        description: Some("One message of this instance's mail."),
-        arguments: &["id"],
-    },
+const STATUS: Registration = Registration {
+    name: "data_email_status",
+    description: Some("This instance's mail: setup state, counts and forwarding failures."),
+    arguments: &[],
+};
+const MAILBOXES: Registration = Registration {
+    name: "data_email_mailboxes",
+    description: Some("This instance's mailboxes with their counts."),
+    arguments: &[],
+};
+const LIST: Registration = Registration {
+    name: "data_email_list",
+    description: Some("A page of this instance's mail, newest first."),
+    arguments: &["mailbox", "since", "from", "cursor", "limit", "source"],
+};
+const GET: Registration = Registration {
+    name: "data_email_get",
+    description: Some("One message of this instance's mail."),
+    arguments: &["id"],
+};
+const LEGACY_TOOLS: &[Registration] = &[
+    STATUS,
+    MAILBOXES,
+    LIST,
+    GET,
     Registration {
         name: "data_email_address_set",
         description: Some("Propose adding or removing a listed address on this instance."),
@@ -489,6 +599,17 @@ const TOOLS: &[Registration] = &[
         name: "data_email_forward_set",
         description: Some("Propose a change to this instance's mail forwarding."),
         arguments: &["local", "to", "scope"],
+    },
+];
+const RECIPIENT_TOOLS: &[Registration] = &[
+    STATUS,
+    MAILBOXES,
+    LIST,
+    GET,
+    Registration {
+        name: "data_email_forward_set",
+        description: Some("Propose a forwarding destination or recipient mailbox exclusions."),
+        arguments: &["to", "skip"],
     },
 ];
 
@@ -502,7 +623,12 @@ const VIEWS: &[View] = &[View {
 
 /// The tools and the Email tab, on an instance whose record enables mail.
 pub fn instance_tools(record: &Instance) -> serde_json::Result<Enabled> {
-    Ok(Enabled::when(enabled(record), TOOLS, VIEWS))
+    let tools = if settings(record).is_some_and(|s| s.recipient_mailboxes) {
+        RECIPIENT_TOOLS
+    } else {
+        LEGACY_TOOLS
+    };
+    Ok(Enabled::when(enabled(record), tools, VIEWS))
 }
 
 /// The capability, hosted in core.
@@ -579,22 +705,41 @@ impl Email {
                 ),
             }
         };
-        Ok(json!({
+        let mut forward = json!({
+            "to": config.forward_to,
+            "destinations": destinations,
+            "destinations_note": destinations_note,
+        });
+        if config.recipient_mailboxes {
+            forward["skip"] = json!(config.forward_skip);
+        } else {
+            forward["scope"] = json!(config.scope.as_str());
+            forward["listed"] = json!(
+                config
+                    .addresses
+                    .iter()
+                    .map(|a| json!({
+                        "local": a.local,
+                        "forward": a.forward,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut status = json!({
             "instance": record.id,
             "enabled": true,
             "domain": config.domain,
             "store": crate::data_store::store_name(&record),
-            "mailboxes": mailbox_names(&config),
-            "forward": {
-                "scope": config.scope.as_str(),
-                "to": config.forward_to,
-                "listed": config.addresses.iter().map(|a| json!({ "local": a.local, "forward": a.forward })).collect::<Vec<_>>(),
-                "destinations": destinations,
-                "destinations_note": destinations_note,
-            },
+            "forward": forward,
             "live": store,
             "note": note,
-        }))
+        });
+        if config.recipient_mailboxes {
+            status["recipient_mailboxes"] = json!(true);
+        } else {
+            status["mailboxes"] = json!(mailbox_names(&config));
+        }
+        Ok(status)
     }
 
     async fn mailboxes(&self, cx: &Context<'_>, args: &Value) -> Result<Value> {
@@ -671,6 +816,19 @@ impl Email {
 
     async fn forward_set(&self, cx: &Context<'_>, args: &Value) -> Result<Value> {
         let record = self.on(cx, args).await?;
+        if settings(&record).is_some_and(|s| s.recipient_mailboxes) {
+            let mut change = args
+                .as_object()
+                .cloned()
+                .ok_or_else(|| bad("expected arguments"))?;
+            change.remove("instance");
+            let next = with_recipient_forward(&record, &change).map_err(bad)?;
+            refuse_problems(&next)?;
+            return self.propose(cx, next).await;
+        }
+        if args.get("skip").is_some() {
+            return Err(bad("forwarding exclusions require recipient mailboxes"));
+        }
         let scope = match args["scope"].as_str() {
             None => None,
             Some("listed") => Some(ForwardScope::Listed),
@@ -726,6 +884,21 @@ pub fn mailbox_names(config: &EmailConfig) -> Vec<String> {
 /// no longer lists is kept, marked `unlisted`.
 pub fn merge_mailboxes(config: &EmailConfig, rows: &Value) -> Vec<Value> {
     let rows = rows.as_array().cloned().unwrap_or_default();
+    if config.recipient_mailboxes {
+        return rows
+            .iter()
+            .filter_map(|r| {
+                let name = r["mailbox"].as_str().filter(|name| !name.is_empty())?;
+                Some(json!({
+                    "mailbox": name,
+                    "address": (name != CATCH_ALL).then(|| format!("{name}@{}", config.domain)),
+                    "count": r["count"],
+                    "newest": r["newest"],
+                    "forward": config.forward_for(name),
+                }))
+            })
+            .collect();
+    }
     let find = |name: &str| rows.iter().find(|r| r["mailbox"].as_str() == Some(name));
     let mut out: Vec<Value> = mailbox_names(config)
         .iter()
@@ -783,8 +956,8 @@ impl Capability for Email {
             ),
             tool(
                 "data_email_mailboxes",
-                "An instance's mailboxes: each listed address and catch-all, with its count and \
-                 newest message.",
+                "An instance's mailboxes, with their message counts and newest messages. Recipient \
+                 mailboxes appear as mail arrives.",
                 json!({ "instance": instance }),
                 &["instance"],
             ),
@@ -794,7 +967,7 @@ impl Capability for Email {
                  check and attachment count. Never bodies.",
                 json!({
                     "instance": instance,
-                    "mailbox": { "type": "string", "description": "A listed address, catch-all or IMAP folder name." },
+                    "mailbox": { "type": "string", "description": "A recipient or listed mailbox, catch-all or IMAP folder name." },
                     "source": { "type": "string", "enum": ["routed", "imap"], "description": "Email Routing by default. Use imap to read historical imports." },
                     "since": { "type": "string", "description": "RFC 3339: messages received at or after it." },
                     "from": { "type": "string", "description": "A sender address or domain." },
@@ -815,8 +988,8 @@ impl Capability for Email {
             ),
             tool(
                 "data_email_address_set",
-                "Propose adding (or with `remove`, removing) a listed address, its own mailbox. \
-                 A record change the person approves; never a DNS or routing change.",
+                "Propose adding or removing a listed address in legacy mailbox mode. The person \
+                 approves the record change before it can affect routing.",
                 json!({
                     "instance": instance,
                     "local": { "type": "string", "description": "The local part, such as `cloudflare`." },
@@ -826,14 +999,15 @@ impl Capability for Email {
             ),
             tool(
                 "data_email_forward_set",
-                "Propose a forwarding change: a listed address's destination (`local` and `to`), \
-                 the default destination (`to` alone; null clears it), or the scope (`listed`, the \
-                 default, or `all` to include catch-all). Each call needs the person's passkey.",
+                "Propose a forwarding change. For recipient mailboxes, set `to` and/or `skip` \
+                 (a list of mailbox local parts). For legacy mailboxes, set `to`, `scope`, or a \
+                 listed address's destination with `local` and `to`. Each call needs the person's passkey.",
                 json!({
                     "instance": instance,
                     "local": { "type": "string" },
                     "to": { "type": ["string", "null"], "description": "A destination address; Cloudflare emails it a link to verify." },
                     "scope": { "type": "string", "enum": ["listed", "all"] },
+                    "skip": { "type": "array", "items": { "type": "string" }, "description": "Recipient mailbox local parts to keep only in the store. An empty list clears the exclusions." },
                 }),
                 &["instance"],
             ),
@@ -858,13 +1032,14 @@ impl Capability for Email {
     }
 }
 
-fn listed_local(local: &str) -> bool {
-    valid_local(local)
-}
-
 fn destination(address: &str) -> bool {
     valid_destination(address)
 }
+
+const LOCAL_PART: crate::console::options::Pattern = crate::console::options::Pattern {
+    regex: "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?$",
+    check: valid_local,
+};
 
 const DESTINATION: crate::console::options::Pattern = crate::console::options::Pattern {
     regex: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
@@ -874,9 +1049,7 @@ const DESTINATION: crate::console::options::Pattern = crate::console::options::P
 /// Email's simple settings (docs/plans/capability-options.md): the listed addresses, and
 /// forwarding. Its cross-field rules are [`RULES`].
 const SETTINGS: &[crate::console::options::Setting] = {
-    use crate::console::options::{
-        Kind, Pattern, Setting, choice_default, hint, mono_max, optional,
-    };
+    use crate::console::options::{Kind, Setting, choice_default, hint, mono_max, optional};
     &[
         Setting {
             path: "addresses",
@@ -888,15 +1061,7 @@ const SETTINGS: &[crate::console::options::Setting] = {
                 max: 0,
                 columns: &[
                     hint(
-                        mono_max(
-                            "local",
-                            "Address",
-                            Pattern {
-                                regex: "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?$",
-                                check: listed_local,
-                            },
-                            64,
-                        ),
+                        mono_max("local", "Address", LOCAL_PART, 64),
                         "The part before @: 1 to 64 of a-z, 0-9, '.', '_' and '-'.",
                     ),
                     hint(
@@ -937,4 +1102,23 @@ pub const OPTIONS: crate::console::options::Options = crate::console::options::O
     checks: &[],
     rules: RULES,
     attention: None,
+};
+
+/// Options shown by the drawer for a dedicated zone using recipient mailboxes.
+pub const RECIPIENT_OPTIONS: crate::console::options::Options = {
+    use crate::console::options::{hint, list, mono_max, optional};
+    crate::console::options::Options {
+        summary: &[],
+        settings: &[
+            hint(
+                optional(mono_max("forward.to", "Forward to", DESTINATION, 254)),
+                "An address outside the zone; leave blank to keep mail only in the data store.",
+            ),
+            hint(
+                optional(list("forward.skip", "Skip forwarding for", LOCAL_PART, 0)),
+                "Mailbox local parts whose mail stays in the data store.",
+            ),
+        ],
+        ..OPTIONS
+    }
 };

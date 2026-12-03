@@ -420,6 +420,151 @@ fn forward_plan_applies_each_change_kind() {
     );
 }
 
+#[test]
+fn recipient_mailbox_forwarding_keeps_omitted_fields_and_uses_record_approval() {
+    let mut shaped = serde_json::to_value(home()).unwrap();
+    shaped["data"]["email"] = json!({
+        "recipient_mailboxes": true,
+        "forward": { "to": "user@example.test" },
+    });
+    let current = record(shaped);
+    let edited = with_changes(&current, &json!([{ "skip": [" Archive ", "alerts"] }])).unwrap();
+    let configured = pigeon_capabilities::email::config(&edited).unwrap();
+    assert!(configured.recipient_mailboxes);
+    assert_eq!(configured.forward_to.as_deref(), Some("user@example.test"));
+    assert_eq!(configured.forward_skip, ["alerts", "archive"]);
+
+    let answer = plan(&current, &edited, &[]).unwrap();
+    assert!(
+        answer["diff"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["op"] == "add"
+                && line["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("data.email.forward.skip")),
+        "{answer}"
+    );
+    let card_record: Instance = serde_json::from_str(answer["record"].as_str().unwrap()).unwrap();
+    assert_eq!(edited, card_record);
+
+    let stopped = with_changes(&edited, &json!([{ "to": null }])).unwrap();
+    let configured = pigeon_capabilities::email::config(&stopped).unwrap();
+    assert_eq!(configured.forward_to, None);
+    assert_eq!(configured.forward_skip, ["alerts", "archive"]);
+
+    let cleared = with_changes(&edited, &json!([{ "skip": [] }])).unwrap();
+    assert_eq!(
+        serde_json::to_value(cleared).unwrap()["data"]["email"]["forward"],
+        json!({ "to": "user@example.test" })
+    );
+    for bad in [
+        json!([{ "scope": "all" }]),
+        json!([{ "local": "alerts", "to": null }]),
+        json!([{ "to": false }]),
+        json!([{ "skip": null }]),
+        json!([{ "skip": ["catch-all"] }]),
+        json!([{ "skip": ["alerts", "Alerts"] }]),
+        json!([{ "skip": ["alerts+tag"] }]),
+    ] {
+        assert!(with_changes(&current, &bad).is_err(), "{bad}");
+    }
+    assert!(with_changes(&home(), &json!([{ "skip": [] }])).is_err());
+
+    let scope = Scope::new(&current).unwrap();
+    assert!(
+        scope
+            .bind("data_email_forward_set", &json!({ "skip": ["alerts"] }))
+            .is_ok()
+    );
+    assert!(
+        scope
+            .bind("data_email_forward_set", &json!({ "scope": "all" }))
+            .is_err()
+    );
+    assert!(
+        scope
+            .bind("data_email_address_set", &json!({ "local": "alerts" }))
+            .is_err()
+    );
+    assert!(pigeon_capabilities::approvals::gated(
+        "data_email_forward_set"
+    ));
+
+    use pigeon_capabilities::console::options_read::{Facts, drawer};
+    let drawer = drawer(&Facts::new(&current), "data-email").unwrap();
+    let fields: Vec<_> = drawer
+        .settings
+        .iter()
+        .map(|field| field.path.as_str())
+        .collect();
+    assert_eq!(fields, ["forward.to", "forward.skip"]);
+}
+
+#[test]
+fn recipient_mailbox_records_require_dedicated_zones_and_omit_legacy_fields() {
+    let mut shaped = serde_json::to_value(home()).unwrap();
+    for forbidden in [
+        json!({ "addresses": [] }),
+        json!({ "forward": { "scope": null } }),
+    ] {
+        shaped["data"]["email"] = forbidden;
+        shaped["data"]["email"]["recipient_mailboxes"] = json!(true);
+        let error = serde_json::from_value::<Instance>(shaped.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("Remove data.email."), "{error}");
+    }
+
+    let mut tenant = linked();
+    tenant.shared_sites = true;
+    let mut shaped = serde_json::to_value(tenant).unwrap();
+    shaped["data"] = json!({ "email": {
+        "domain": "mail.docs.example.org",
+        "recipient_mailboxes": true,
+    } });
+    let tenant = record(shaped);
+    assert!(
+        pigeon_capabilities::email::field_problems(&tenant)
+            .iter()
+            .any(|(path, message)| path == "recipient_mailboxes" && message.contains("dedicated"))
+    );
+
+    let mut legacy = serde_json::to_value(home()).unwrap();
+    legacy["data"]["email"]["forward"] = json!({ "skip": [] });
+    assert!(
+        pigeon_capabilities::email::field_problems(&record(legacy))
+            .iter()
+            .any(|(path, _)| path == "forward.skip")
+    );
+}
+
+#[test]
+fn recipient_mailbox_list_uses_sightings_without_synthetic_rows() {
+    let config = pigeon_ingest::datastore::EmailConfig {
+        instance: "home-a".into(),
+        domain: "example.test".into(),
+        addresses: vec![],
+        scope: Default::default(),
+        forward_to: Some("user@example.test".into()),
+        recipient_mailboxes: true,
+        forward_skip: vec!["alerts".into()],
+    };
+    let rows = json!([
+        { "mailbox": "alerts", "count": 2, "newest": "2026-11-01T00:00:00Z" },
+        { "mailbox": "billing", "count": 1, "newest": "2026-11-01T00:00:00Z" }
+    ]);
+    let out = pigeon_capabilities::email::merge_mailboxes(&config, &rows);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0]["address"], "alerts@example.test");
+    assert_eq!(out[0]["count"], 2);
+    assert!(out[0]["forward"].is_null());
+    assert!(out[0].get("unlisted").is_none());
+    assert_eq!(out[1]["forward"], "user@example.test");
+}
+
 /// `data_email_status`'s destinations: verified once Cloudflare set its time.
 #[test]
 fn email_destinations_say_whether_verified() {

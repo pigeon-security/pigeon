@@ -225,6 +225,19 @@ pub fn unshape(value: Value) -> Result<Value, String> {
         }
         caps.insert(name.into(), v);
     }
+    // Reject obsolete keys before serde can normalize an empty list or null to absence.
+    if let Some(mail) = caps.get(crate::email::NAME)
+        && mail["recipient_mailboxes"] == true
+    {
+        if mail.get("addresses").is_some() {
+            return Err("Remove data.email.addresses when enabling recipient mailboxes.".into());
+        }
+        if mail["forward"].get("scope").is_some() {
+            return Err(
+                "Remove data.email.forward.scope when enabling recipient mailboxes.".into(),
+            );
+        }
+    }
     // `site`: publishing and the sites' passkey sign-in.
     let mut passkeys = Map::new();
     if let Some(site) = m.remove("site") {

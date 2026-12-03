@@ -6643,6 +6643,36 @@ fn data_and_email_on_linked_instances() {
         ),
         None
     );
+    // The dedicated-zone cutover rewrites config without changing the active routing rule.
+    let mut recipient_record = serde_json::to_value(&home_a).unwrap();
+    recipient_record["data"]["email"] = json!({
+        "recipient_mailboxes": true,
+        "forward": { "to": "user@example.test", "skip": ["noise"] }
+    });
+    let recipient_record: Instance = serde_json::from_value(recipient_record).unwrap();
+    assert!(
+        problems(&recipient_record).is_empty(),
+        "{:?}",
+        problems(&recipient_record)
+    );
+    let active = SeenData {
+        config_digest: pigeon_capabilities::email::config(&home_a).map(|c| c.digest()),
+        routing_enabled: true,
+        catch_all: Some("home-a-data".into()),
+        ..seen_data.clone()
+    };
+    let cutoff = data_parts(&recipient_record, &active, &Ledger::default(), None);
+    assert!(
+        cutoff
+            .rest
+            .iter()
+            .any(|s| matches!(s, Step::WriteEmailConfig { .. }))
+    );
+    assert!(!cutoff.rest.iter().any(|s| matches!(
+        s,
+        Step::EnableEmailRouting { .. } | Step::SetCatchAll { .. } | Step::CreateEmailRule { .. }
+    )));
+
     // No placement means its own Worker on a linked instance.
     let mut unset = home_a.clone();
     unset.capabilities.get_mut("data").unwrap().placement = None;
@@ -7004,6 +7034,17 @@ fn core_tenant_mail_plans_literal_rules_without_touching_the_apex() {
         ]})),
         ..SeenData::default()
     };
+    let mut recipient_tenant = tenant_a.clone();
+    recipient_tenant
+        .capabilities
+        .get_mut(pigeon_capabilities::email::NAME)
+        .unwrap()
+        .recipient_mailboxes = true;
+    let invalid_steps = data_steps(&recipient_tenant, &missing, &Ledger::default(), None);
+    assert!(invalid_steps.iter().any(|s| matches!(
+        s,
+        Step::Blocked { why } if why.contains("supports only listed addresses")
+    )));
     let planned = |seen: &SeenData| {
         let steps = data_steps(&tenant_a, seen, &Ledger::default(), None);
         assert!(

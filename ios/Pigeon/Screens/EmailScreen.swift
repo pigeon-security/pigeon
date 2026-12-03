@@ -98,7 +98,7 @@ struct EmailScreen: View {
                 .pickerStyle(.menu)
                 .font(Theme.Fonts.body)
             } footer: {
-                Text("Read-only. Everything sent to this instance’s domain is kept here; listed addresses have mailboxes of their own.")
+                Text("Select a mailbox to filter stored mail.")
             }
             switch phase {
             case .loading:

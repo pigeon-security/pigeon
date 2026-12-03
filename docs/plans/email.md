@@ -90,8 +90,8 @@ index's `blobs` table. Decided 2026-11-28: prefixed `index_` tables in the lite 
    8  log: id, size, mailbox, outcome; never content or addresses
 ```
 
-- **Mailbox**: the envelope recipient, lowercased, with a `+tag` removed, matched against the
-  record's listed local parts on the record's email domain; anything else is `catch-all`.
+- **Mailbox**: the envelope recipient determines the mailbox using the mode in the record.
+  See [Mailboxes](#mailboxes) for both modes.
 - **Auth**: the first `Authentication-Results` header written by `mx.cloudflare.net` (any
   earlier one is the sender's and is not trusted), its `spf`, `dkim` and `dmarc` results into
   `sightings.extra.auth`. The console shows a sender-check badge from it: `pass` (DMARC pass),
@@ -102,39 +102,84 @@ index's `blobs` table. Decided 2026-11-28: prefixed `index_` tables in the lite 
 
 ## Mailboxes
 
-```toml
-[capabilities.email]
-domain = "pigeon.dev"            # optional: the record's first zone
-addresses = [
-  { local = "cloudflare" },
-  { local = "buildkite" },
-  { local = "apple" },
-]
+Dedicated zones can opt in to recipient-derived mailboxes in the instance record:
 
-[capabilities.email.forward]
-scope = "listed"                 # default; "all" also forwards catch-all
-# to = "person@example.com"      # optional default destination
+```toml
+[data.email]
+domain = "example.test"        # optional: defaults to the record's first zone
+recipient_mailboxes = true
+
+[data.email.forward]
+to = "user@example.net"        # optional: omit to keep mail without forwarding
+skip = ["billing"]            # optional: store mail for these mailboxes without forwarding it
 ```
 
-- Each listed address is its own mailbox; everything else lands in `catch-all`, where spam lands.
-- Adding an address is a **record change** (`data_email_address_set` proposes it; the person
-  approves the record with their passkey; the next plan writes the Worker's config row). It is
-  never a DNS or routing change: the catch-all already sends everything to the Worker.
-- Retention is forever. No tool deletes mail.
+- The Worker uses the envelope recipient on the configured domain. The local part is lowercased
+  and a `+tag` is removed. For example, `Billing+April@example.test` files under `billing`.
+- Mailbox names use 1–64 characters from `a-z`, `0-9`, `.`, `_` and `-`. A dot cannot
+  start or end a name, and `catch-all` is reserved. Invalid recipients and recipients on
+  other domains, including subdomains, file under `catch-all`.
+- A mailbox appears after the first sighting assigned to it. Previously stored mail keeps its
+  original mailbox. Retention remains indefinite and no tool deletes mail.
+
+Existing records without `recipient_mailboxes = true` use listed mailboxes. Shared-zone
+tenants keep this mode with literal recipient rules.
+
+```toml
+[data.email]
+domain = "example.test"          # optional on dedicated zones: the record's first zone
+addresses = [
+  { local = "billing" },
+  { local = "alerts" },
+]
+
+[data.email.forward]
+scope = "listed"                 # default; "all" also forwards catch-all
+# to = "user@example.net"        # optional default destination
+```
+
+Each listed address is its own mailbox. Other recipients file under `catch-all`.
+`data_email_address_set` proposes adding or removing a listed address. The person approves
+the record with their passkey and the next instance plan applies the change. Dedicated zones
+already route all recipients through the catch-all rule. A shared zone's plan manages rules
+for literal recipients.
 
 ## Forwarding
 
-- A listed address forwards to its own `forward`, else to `forward.to`, else not at all.
-  `catch-all` forwards only with `scope = "all"`, to `forward.to`.
+- In recipient-derived mode, `forward.to` applies to every mailbox, including `catch-all`.
+  `forward.skip` matches normalized mailbox names. Mail in a skipped mailbox is stored
+  without forwarding. An empty skip list forwards to the configured destination for every
+  mailbox. With no destination, all mail is kept in Pigeon.
+- In listed mode, a listed address uses its own `forward` if configured, then `forward.to`.
+  `catch-all` forwards to `forward.to` only with `scope = "all"`.
 - Cloudflare forwards only to **verified destination addresses** of the account: the plan adds
   each destination (`AddDestination`), Cloudflare emails it a link, and the plan shows it as
   **pending** until it is verified. The Worker forwards to a pending destination and records the
   failure; the mail is stored either way.
-- **Passkey**: any change to a destination or the scope goes through `data_email_forward_set`, which
-  the policy gates per call (below), and becomes a record change the person approves with their
-  passkey.
+- **Passkey**: `data_email_forward_set` is gated per call. The console's Settings › Data › Mail
+  uses a record-change card on Home. In both cases the person approves the proposed record and
+  then applies the instance plan that writes the new Worker config.
 - **Loops**: every forward carries `X-Pigeon-Data: <instance>`. A message that arrives with that
   header naming this instance is stored and never forwarded again (outcome `loop`).
+
+### Cutover and rollback
+
+1. Save the existing email record, including any per-address destinations and forwarding scope.
+   Review which recipients currently forward. Enabling recipient-derived mode with an empty
+   skip list sends every recipient to the configured destination, so review this change before
+   switching an instance that currently uses `listed`.
+2. Once core has the new record schema, verify the compatible Worker build is available.
+   For a dedicated data Worker, check that the separate CI artifact lane has published the
+   build and that the instance plan references its digest. Landing the source and publishing
+   the artifact do not deploy it to the instance. Apply the plan with the existing record
+   and confirm mail is still stored and forwards under the existing policy.
+3. Approve a record change that sets `data.email.recipient_mailboxes = true`, removes
+   `data.email.addresses` and `data.email.forward.scope`, and sets the intended destination and
+   any skips. Review and apply the plan to write the new config. Test an existing address,
+   a previously unlisted address, and a tagged address. Verify stored mail and forwarding.
+4. For rollback, restore the saved record and apply its config with the compatible Worker
+   still deployed. Confirm the old forwarding behavior before downgrading the Worker.
+   Messages filed during the cutover retain their assigned mailboxes.
 
 ## Plan steps (`instances/plan.rs`, through `instance_plan` / `instance_apply`)
 
@@ -220,11 +265,12 @@ This path never modifies the zone catch-all. Dedicated whole-zone routing is unc
 | Tool | Role | Does |
 | --- | --- | --- |
 | `data_email_status {instance}` | viewer | setup state, or the steps to turn it on; counts, the last message's time, forwarding failures |
-| `data_email_mailboxes {instance}` | viewer | each listed mailbox and `catch-all` with its count and newest time |
+| `data_email_mailboxes {instance}` | viewer | mailboxes grouped from stored sightings, with their count and newest time |
 | `data_email_list {instance, mailbox?, since?, from?, cursor?, limit?}` | viewer | from D1, newest first: id, from, subject, date, sender check, attachment count; 50 a page, at most 200 |
 | `data_email_get {instance, id}` | viewer | headers, the text, the HTML marked `sandboxed` (never inlined into the console's own DOM), the attachment list |
-| `data_email_address_set {instance, local, remove?}` | operator | proposes the record with that listed address added or removed |
-| `data_email_forward_set {instance, local?, to?, scope?}` | operator, **passkey per call** | proposes the record with a destination or the scope changed |
+| `data_email_address_set {instance, local, remove?}` | operator | adds or removes an address in listed mode |
+| `data_email_forward_set {instance, to?, skip?}` | operator, **passkey per call** | proposes destination and skip-list changes in recipient-derived mode |
+| `data_email_forward_set {instance, local?, to?, scope?}` | operator, **passkey per call** | proposes destination or scope changes in listed mode |
 
 - Core reaches the data Worker through **signed contract ops**: a POST to
   `https://{instance}-data.{subdomain}.workers.dev/data/call` signed with the instance's

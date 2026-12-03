@@ -4029,7 +4029,81 @@ mod email {
                 .collect(),
             scope: ForwardScope::Listed,
             forward_to: None,
+            recipient_mailboxes: false,
+            forward_skip: Vec::new(),
         }
+    }
+
+    #[test]
+    fn recipient_mailboxes_and_legacy_email_config() {
+        let legacy_json = concat!(
+            r#"{"instance":"home-a","domain":"example.test","addresses":["#,
+            r#"{"local":"alerts","forward":"alerts@example.com"}],"scope":"listed","#,
+            r#""forward_to":"user@example.com"}"#
+        );
+        let legacy: EmailConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), legacy_json);
+        assert_eq!(
+            legacy.digest(),
+            datastore::sha256_hex(legacy_json.as_bytes())
+        );
+        assert_eq!(legacy.mailbox_for("new@example.test"), "catch-all");
+        assert_eq!(legacy.forward_for("catch-all"), None);
+        assert_eq!(
+            legacy.forward_for("alerts").as_deref(),
+            Some("alerts@example.com")
+        );
+
+        let config = EmailConfig {
+            recipient_mailboxes: true,
+            forward_skip: vec!["noisy".into()],
+            addresses: Vec::new(),
+            ..legacy
+        };
+        let store = Store::new(Some(&config));
+        for (recipient, mailbox, forward) in [
+            (
+                "  <New+tag@EXAMPLE.TEST>  ",
+                "new",
+                Some("user@example.com"),
+            ),
+            ("NOISY+tag@example.test", "noisy", None),
+            (
+                "other@sub.example.test",
+                "catch-all",
+                Some("user@example.com"),
+            ),
+            ("other@example.org", "catch-all", Some("user@example.com")),
+            (".bad@example.test", "catch-all", Some("user@example.com")),
+            (
+                "other+tag@bad@example.test",
+                "catch-all",
+                Some("user@example.com"),
+            ),
+            ("no address", "catch-all", Some("user@example.com")),
+        ] {
+            let raw = message("recipient mailbox", "sender@example.com");
+            let result = stored(ready(mail::receive(
+                &store,
+                &incoming(&raw, recipient, "2026-11-26T09:00:00Z", &[]),
+            )));
+            assert_eq!(
+                (result.mailbox.as_str(), result.forward.as_deref()),
+                (mailbox, forward),
+                "{recipient}"
+            );
+        }
+        let raw = message("looped recipient mailbox", "sender@example.com");
+        let result = stored(ready(mail::receive(
+            &store,
+            &incoming(
+                &raw,
+                "new@example.test",
+                "2026-11-26T09:00:01Z",
+                &["home-a"],
+            ),
+        )));
+        assert!(result.looped && result.forward.is_none());
     }
 
     /// A message with a trusted Authentication-Results (Cloudflare's, first) and a forged one, an

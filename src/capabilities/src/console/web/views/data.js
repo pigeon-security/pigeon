@@ -348,10 +348,10 @@
       button("All mail", () => choose(null), { variant: "ghost", size: "sm", "data-mailbox": "", "aria-pressed": "true" }),
       ...(d.mailboxes || []).map((m) => button([el("span", { text: m.mailbox }), el("span", { class: "muted", text: count(m.count) })],
         () => choose(m.mailbox), { variant: "ghost", size: "sm", "data-mailbox": m.mailbox, "aria-pressed": "false",
-          title: m.address ? `${m.address}${m.forward ? `, forwarded to ${m.forward}` : ""}` : "Every address not listed" })),
+          title: m.address ? `${m.address}${m.forward ? `, forwarded to ${m.forward}` : ""}` : m.mailbox })),
     ], "the mailboxes");
     return el("div", { class: "view" },
-      readOnly("Read-only. Everything sent to this space’s domain is kept here; listed addresses have mailboxes of their own."),
+      readOnly("Read-only. Mail received by Pigeon is kept here."),
       el("div", { class: "mail" }, boxes, el("div", {}, table, el("div", { class: "toolbar" }, moreButton)), reading));
   }
 

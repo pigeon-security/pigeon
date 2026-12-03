@@ -386,8 +386,10 @@
     // ---- Data › Mail: forwarding, edited in place and saved together under one passkey.
     function mailSection(r) {
       const mail = getAt(r, "data.email") || {};
+      const recipientMailboxes = mail.recipient_mailboxes === true;
       const base = {
         to: mail.forward?.to || null,
+        skip: [...(mail.forward?.skip || [])].sort(),
         scope: mail.forward?.scope || "listed",
         per: Object.fromEntries((mail.addresses || []).map((x) => [x.local, x.forward || null])),
       };
@@ -398,6 +400,12 @@
       const counts = new Map();
       // The changes, in the order app_email_forward_plan applies them.
       function changes() {
+        if (recipientMailboxes) {
+          const change = {};
+          if (base.to !== draft.to) change.to = draft.to;
+          if (base.skip.join(",") !== draft.skip.join(",")) change.skip = draft.skip;
+          return Object.keys(change).length ? [change] : [];
+        }
         const out = [];
         for (const local of Object.keys(base.per)) if (!(local in draft.per)) out.push({ local, remove: true });
         for (const [local, to] of Object.entries(draft.per)) {
@@ -408,7 +416,10 @@
         if (base.scope !== draft.scope) out.push({ scope: draft.scope });
         return out;
       }
-      const words = (c) => (c.remove ? `remove ${c.local}`
+      const words = (c) => (recipientMailboxes ? [
+        "to" in c ? (c.to ? `Forward to ${c.to}` : "Forwarding off") : null,
+        "skip" in c ? (c.skip.length ? `Skip ${c.skip.join(", ")}` : "No mailboxes skipped") : null,
+      ].filter(Boolean).join(" · ") : c.remove ? `remove ${c.local}`
         : c.add ? `add ${c.local}${c.to ? ` → ${c.to}` : ""}`
           : c.local ? `${c.local}: ${c.to || "the default"}`
             : c.scope ? `scope: ${c.scope === "all" ? "all mail, with catch-all" : "listed addresses only"}`
@@ -429,8 +440,64 @@
         return el("div", { class: "toolbar" }, field({ label, control: box, hint: "A new address gets a verification link from Cloudflare first." }),
           button("Done", done, { size: "sm", variant: "primary" }), button("Cancel", () => { editing = null; draw(); }, { size: "sm" }));
       }
-      function draw() {
+      function saveBar() {
         const list = changes();
+        return list.length ? el("div", { class: "diffbar sheet-savebar", role: "status" },
+          el("div", { class: "grow" }, el("strong", { text: `${list.length} change${list.length === 1 ? "" : "s"} not saved` }),
+            el("small", { class: "muted", text: ` · ${list.map(words).join(" · ")}` })),
+          button("Discard", () => { Object.assign(draft, JSON.parse(JSON.stringify(base))); editing = null; draw(); }, { size: "sm" }),
+          button("Propose on Home", () => save(list), { size: "sm", variant: "primary" })) : null;
+      }
+      function destinationPanel(description, scope = null) {
+        const label = recipientMailboxes ? "Destination" : "Default destination";
+        return panel(null,
+          el("div", { class: "section-head" }, el("h3", { text: "Forwarding" }), draft.to ? pill("On", "ok") : pill("Off", "plain")),
+          el("p", { class: "ink2", text: description }),
+          el("div", { class: "toolbar" },
+            el("span", { class: "label", text: label }),
+            draft.to ? [code(draft.to), " ", state(draft.to)] : el("span", { class: "muted", text: "None" }),
+            el("span", { class: "grow" }),
+            button(draft.to ? "Change" : "Set", () => { editing = "*default"; draw(); }, { size: "sm" }),
+            draft.to ? button("Stop forwarding", () => { draft.to = null; editing = null; draw(); }, { size: "sm", variant: "danger" }) : null),
+          editing === "*default" ? editor("*default", label, draft.to, "you@example.com") : null,
+          scope);
+      }
+      function drawRecipientMailboxes() {
+        const box = input({ placeholder: "billing", "aria-label": "Mailbox to skip", autocomplete: "off", spellcheck: "false" });
+        const add = () => {
+          const local = box.value.trim().toLowerCase();
+          if (!/^[a-z0-9._-]{1,64}$/.test(local) || local.startsWith(".") || local.endsWith(".") || local === "catch-all") {
+            return toast("Use 1 to 64 letters, digits, dots, underscores or hyphens. Dots belong inside the name and catch-all is reserved.", "bad");
+          }
+          if (draft.skip.includes(local)) return toast(`${local} is already skipped.`, "bad");
+          draft.skip = [...draft.skip, local].sort();
+          editing = null;
+          draw();
+        };
+        box.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); add(); } });
+        if (editing === "*skip") setTimeout(() => box.focus(), 0);
+        const forwarded = draft.to
+          ? `Mail goes to ${draft.to}${draft.skip.length ? " except for the mailboxes below" : ""}.`
+          : "Mail is kept here and not forwarded";
+        node.replaceChildren(
+          destinationPanel(forwarded),
+          panel(null,
+            el("div", { class: "section-head" },
+              el("h3", { text: "Skip forwarding" }),
+              el("span", { class: "grow" }),
+              editing === "*skip" ? null : button("Add mailbox", () => { editing = "*skip"; draw(); }, { size: "sm" })),
+            el("p", { class: "ink2", text: "Enter the local part before @. Tagged addresses such as billing+receipts use the same mailbox as billing." }),
+            editing === "*skip" ? el("div", { class: "toolbar" }, field({ label: "Mailbox to skip", control: box }),
+              button("Add", add, { size: "sm", variant: "primary" }),
+              button("Cancel", () => { editing = null; draw(); }, { size: "sm" })) : null,
+            draft.skip.length ? el("ul", {}, draft.skip.map((local) => el("li", {},
+              el("div", { class: "toolbar" }, code(local), el("span", { class: "grow" }),
+                button(`Remove ${local}`, () => { draft.skip = draft.skip.filter((item) => item !== local); draw(); }, { size: "sm", variant: "ghost" })))))
+              : el("p", { class: "muted", text: "No mailboxes skipped." })),
+          saveBar());
+      }
+      function draw() {
+        if (recipientMailboxes) return drawRecipientMailboxes();
         const forwarded = draft.to ? `${draft.scope === "all" ? "All mail, including catch-all," : "Mail to listed addresses"} goes to ${draft.to}` : "Mail is kept here and not forwarded";
         const rows = [...new Set([...Object.keys(base.per), ...Object.keys(draft.per)])].filter((l) => l in draft.per);
         const dest = (local) => {
@@ -447,16 +514,7 @@
           draw();
         };
         node.replaceChildren(
-          panel(null,
-            el("div", { class: "section-head" }, el("h3", { text: "Forwarding" }), draft.to ? pill("On", "ok") : pill("Off", "plain")),
-            el("p", { class: "ink2", text: forwarded }),
-            el("div", { class: "toolbar" },
-              el("span", { class: "label", text: "Default destination" }),
-              draft.to ? [code(draft.to), " ", state(draft.to)] : el("span", { class: "muted", text: "None" }),
-              el("span", { class: "grow" }),
-              button(draft.to ? "Change" : "Set", () => { editing = "*default"; draw(); }, { size: "sm" }),
-              draft.to ? button("Stop forwarding", () => { draft.to = null; draw(); }, { size: "sm", variant: "danger" }) : null),
-            editing === "*default" ? editor("*default", "Default destination", draft.to, "you@example.com") : null,
+          destinationPanel(forwarded,
             el("div", { class: "toolbar" },
               el("span", { class: "label", text: "What is forwarded" }),
               segmented({ label: "What is forwarded", value: draft.scope,
@@ -478,11 +536,7 @@
                   button("Remove", () => { delete draft.per[x.local]; draw(); }, { size: "sm", variant: "ghost" })]) },
               ] }),
             editing && editing !== "*default" ? editor(editing, `Forward ${editing}@… to`, draft.per[editing], "Leave empty to use the default") : null),
-          list.length ? el("div", { class: "diffbar sheet-savebar", role: "status" },
-            el("div", { class: "grow" }, el("strong", { text: `${list.length} change${list.length === 1 ? "" : "s"} not saved` }),
-              el("small", { class: "muted", text: ` · ${list.map(words).join(" · ")}` })),
-            button("Discard", () => { Object.assign(draft, JSON.parse(JSON.stringify(base))); editing = null; draw(); }, { size: "sm" }),
-            button("Propose on Home", () => save(list), { size: "sm", variant: "primary" })) : null);
+          saveBar());
       }
       async function save(list) {
         let plan;
@@ -501,11 +555,11 @@
       // without them first.
       op("data_email_status", { instance: id }).then((s) => {
         verified = new Map((s?.forward?.destinations || []).map((d) => [d.email, d.verified === true]));
-        draw();
+        if (!editing) draw();
       }, () => {});
-      op("data_email_mailboxes", { instance: id }).then((m) => {
+      if (!recipientMailboxes) op("data_email_mailboxes", { instance: id }).then((m) => {
         for (const b of m?.mailboxes || []) counts.set(b.mailbox, b);
-        draw();
+        if (!editing) draw();
       }, () => {});
       draw();
       return node;

@@ -194,6 +194,9 @@ pub struct CapabilitySettings {
     /// `data-email` only: the domain mail is received on; absent, the record's first zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// `data-email` only: derive mailboxes from envelope recipients on a dedicated zone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipient_mailboxes: bool,
     /// `data-email` only: the listed addresses, each its own mailbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<crate::email::Address>,

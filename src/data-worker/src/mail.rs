@@ -7,7 +7,7 @@
 //! It names no crate of its own (`crate::`): the smoke suite includes it by path.
 
 use pigeon_email::{ContentRef, Message, Source};
-use pigeon_ingest::datastore::{self, Auth, CATCH_ALL, EmailConfig, SOURCE_EMAIL_ROUTING};
+use pigeon_ingest::datastore::{self, Auth, EmailConfig, SOURCE_EMAIL_ROUTING};
 use pigeon_ingest::index::Statement;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -496,7 +496,6 @@ pub async fn receive<B: Bindings>(b: &B, m: &Incoming<'_>) -> Verdict {
     } else {
         config.forward_for(&mailbox)
     };
-    debug_assert!(mailbox == CATCH_ALL || config.addresses.iter().any(|a| a.local == mailbox));
     Verdict::Stored(Stored {
         instance: config.instance.clone(),
         item_id: id,

@@ -693,6 +693,11 @@ impl<'a> Facts<'a> {
 
     /// Capability `name`'s declaration: its `DECLARED` line, else a remote Worker's.
     pub fn decl(&self, name: &str) -> Option<Decl> {
+        if name == crate::email::NAME
+            && crate::email::settings(self.record).is_some_and(|s| s.recipient_mailboxes)
+        {
+            return Some(Decl::of(&crate::email::RECIPIENT_OPTIONS));
+        }
         options::declared(name)
             .map(Decl::of)
             .or_else(|| self.remote.get(name).cloned())

@@ -42,7 +42,7 @@ pub struct D1Meta {
     pub size_after: Option<u64>,
 }
 
-/// The mailbox of every address the record does not list.
+/// The fallback mailbox for an envelope recipient without a configured or derived mailbox.
 pub const CATCH_ALL: &str = "catch-all";
 /// The header every forward carries, naming the instance, so a message that comes back is never
 /// forwarded again.
@@ -628,15 +628,31 @@ pub struct EmailConfig {
     pub addresses: Vec<Listed>,
     #[serde(default)]
     pub scope: ForwardScope,
-    /// The default destination: for a listed address without its own, and for catch-all when
-    /// the scope is `all`.
+    /// The default destination, subject to the selected forwarding policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_to: Option<String>,
+    /// File mail by recipient and forward according to `forward_skip` on dedicated domains.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipient_mailboxes: bool,
+    /// Normalized local parts whose mail stays in the store. Used with recipient mailboxes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_skip: Vec<String>,
+}
+
+/// Whether a normalized local part can name a mailbox on the configured domain.
+pub fn valid_mailbox_local(local: &str) -> bool {
+    (1..=64).contains(&local.len())
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && local != CATCH_ALL
 }
 
 impl EmailConfig {
-    /// The mailbox of envelope recipient `to`: the listed local part it names on [`Self::domain`]
-    /// (lowercased, a `+tag` removed), else [`CATCH_ALL`].
+    /// The mailbox of the envelope recipient on [`Self::domain`], lowercased with the
+    /// `+tag` removed. Legacy configurations recognize only listed local parts.
     pub fn mailbox_for(&self, to: &str) -> String {
         let to = to.trim().trim_matches(['<', '>']).to_ascii_lowercase();
         let Some((local, domain)) = to.rsplit_once('@') else {
@@ -645,16 +661,28 @@ impl EmailConfig {
         if domain != self.domain.to_ascii_lowercase() {
             return CATCH_ALL.into();
         }
-        let local = local.split('+').next().unwrap_or(local);
-        match self.addresses.iter().find(|a| a.local == local) {
+        let base = local.split_once('+').map_or(local, |(base, _)| base);
+        if self.recipient_mailboxes {
+            return if !local.contains('@') && valid_mailbox_local(base) {
+                base.into()
+            } else {
+                CATCH_ALL.into()
+            };
+        }
+        match self.addresses.iter().find(|a| a.local == base) {
             Some(a) => a.local.clone(),
             None => CATCH_ALL.into(),
         }
     }
 
-    /// Where a message in `mailbox` is forwarded, if anywhere: a listed address's own
-    /// destination, else the default; catch-all only when the scope is `all`.
+    /// Where a stored message in `mailbox` is forwarded, if anywhere.
     pub fn forward_for(&self, mailbox: &str) -> Option<String> {
+        if self.recipient_mailboxes {
+            if mailbox != CATCH_ALL && self.forward_skip.iter().any(|local| local == mailbox) {
+                return None;
+            }
+            return self.forward_to.clone();
+        }
         if let Some(a) = self.addresses.iter().find(|a| a.local == mailbox) {
             return a.forward.clone().or_else(|| self.forward_to.clone());
         }
@@ -666,6 +694,13 @@ impl EmailConfig {
 
     /// Every destination the configuration forwards to, sorted, once each.
     pub fn destinations(&self) -> Vec<String> {
+        if self.recipient_mailboxes {
+            return self
+                .forward_to
+                .iter()
+                .map(|destination| destination.to_ascii_lowercase())
+                .collect();
+        }
         let mut out: Vec<String> = self
             .addresses
             .iter()
