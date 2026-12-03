@@ -212,21 +212,26 @@ pub const REPORT_ROWS: usize = 200;
 /// The share of bytes a plan assumes unique (decision 13.7).
 const UNIQUE_SHARE: f64 = 0.3;
 
-/// An instance that takes ingest, declared in code.
+/// An instance that takes ingest, declared in code. The bucket ingest writes to is not
+/// declared here: it is the instance's Data store, `data_store::store_name` of its approved
+/// record, read from the record each time (`Ingest::destination`).
 #[derive(Debug, Clone)]
 pub struct Target {
     /// The instance id, such as `home-a`.
     pub instance: String,
-    /// Its R2 bucket for the data: `{instance}-data` unless given.
+    /// The store's derived name, `{instance}-data`: only what the slot's purpose shows before
+    /// a record is read. A record that names its own store (`data.store` with
+    /// `data.store_override`) writes to that store instead.
     pub bucket: String,
 }
 
 impl Target {
-    /// A target with the default bucket `{instance}-data`.
+    /// A target whose store has the derived name `{instance}-data` unless its record names
+    /// another.
     pub fn new(instance: &str) -> Self {
         Self {
             instance: instance.into(),
-            bucket: format!("{instance}-data"),
+            bucket: pigeon_ingest::datastore::store_name(instance, false),
         }
     }
 }
@@ -542,22 +547,28 @@ impl Ingest {
             })
     }
 
+    /// The run's bindings from `args`, writing to `destination_bucket`, the record's
+    /// [`Self::destination`].
     fn bindings<'a>(
         &'a self,
         record: &'a instances::record::Instance,
         args: &'a Value,
+        destination_bucket: &'a str,
     ) -> std::result::Result<Bindings<'a>, String> {
-        let target = self.target(&record.id).map_err(|error| error.to_string())?;
+        self.target(&record.id).map_err(|error| error.to_string())?;
         Ok(Bindings {
             source: arg(args, "source").map_err(|error| error.to_string())?,
             bucket: arg(args, "bucket").map_err(|error| error.to_string())?,
             prefix: args["prefix"].as_str().unwrap_or(""),
-            destination_bucket: &target.bucket,
+            destination_bucket,
         })
     }
 
-    fn destination<'a>(&'a self, record: &'a instances::record::Instance) -> Result<&'a str> {
-        Ok(&self.target(&record.id)?.bucket)
+    /// The bucket ingest writes to for a declared instance: its Data store's
+    /// (`data_store::store_name`).
+    fn destination(&self, record: &instances::record::Instance) -> Result<String> {
+        self.target(&record.id)?;
+        Ok(crate::data_store::store_name(record))
     }
 
     async fn checked_link(
@@ -774,7 +785,7 @@ impl Ingest {
                 Err(error) => return Ok(unready(vec![error], Value::Null, Value::Null)),
             }
         } else {
-            match self.bindings(&record, args) {
+            match self.bindings(&record, args, &store_bucket) {
                 Ok(bindings) => bindings,
                 Err(error) => return Ok(unready(vec![error], Value::Null, Value::Null)),
             }
@@ -1271,7 +1282,7 @@ impl Ingest {
             config.prefix(&source_args).map_err(bad)?;
             store_bucket.as_str()
         } else {
-            self.bindings(&record, &source_args)
+            self.bindings(&record, &source_args, &store_bucket)
                 .map_err(bad)?
                 .destination_bucket
         };
@@ -1689,7 +1700,7 @@ impl Ingest {
                 bound.bucket.clone()
             }
             _ => {
-                let bucket = self.destination(&record)?.to_string();
+                let bucket = self.destination(&record)?;
                 if run.destination.as_ref().is_some_and(|bound| {
                     bound.bucket != bucket || bound.endpoint != hosts::r2_endpoint(&account.id)
                 }) {
@@ -1918,7 +1929,7 @@ impl Ingest {
             base: hosts::r2_endpoint(&id),
             region: "auto".into(),
         };
-        s3::send(Method::Head, &endpoint, &s3::object_path(bucket, ""), &[], &[], &keys)
+        s3::send(Method::Head, &endpoint, &s3::object_path(&bucket, ""), &[], &[], &keys)
             .await
             .map_err(|e| bad(format!("R2 refused this key on bucket `{}`: {e}. Make sure the bucket exists and the key covers it.", bucket)))?;
         Ok(Value::String(format!(
@@ -2268,7 +2279,8 @@ impl Capability for Ingest {
                 name: hosts::r2_slot(&t.instance),
                 purpose: format!(
                     "The R2 API token ingest writes with, as `ACCESS_KEY_ID:SECRET`. Make it in {}'s \
-                     Cloudflare dashboard (R2, Manage API tokens): Object Read & Write, on bucket `{}` only.",
+                     Cloudflare dashboard (R2, Manage API tokens): Object Read & Write, on its Data \
+                     store's bucket only (`{}` unless the record names its own store).",
                     t.instance, t.bucket
                 ),
                 scopes: &[secrets_store::WORKERS],

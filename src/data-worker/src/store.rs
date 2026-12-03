@@ -20,9 +20,9 @@ use worker::{
 
 use crate::mail::{self, Bindings, Published, Verdict};
 
-/// The data bucket, `{instance}-data`.
+/// The data bucket, `{store}`: `{instance}-data` unless the record names its own store.
 const DATA: &str = "DATA";
-/// The data D1 database, `{instance}-data`.
+/// The data D1 database, `{store}`, named as the bucket.
 const DB: &str = "DB";
 const CATALOG: &str = "CATALOG";
 

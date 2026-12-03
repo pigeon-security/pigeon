@@ -641,6 +641,23 @@ fn destination_steps(config: &EmailConfig, seen: &SeenData, steps: &mut Vec<Step
     }
 }
 
+/// The Data stores pigeon created for an instance, by name, as its ledger has them: the D1
+/// databases a data plan made, except their catalogs (`{store}-catalog`). A plan never
+/// deletes them, so a store once created stays here under the name it was created with.
+pub fn created_stores(ledger: &Ledger) -> Vec<&str> {
+    ledger
+        .databases
+        .iter()
+        .filter(|db| {
+            !ledger
+                .databases
+                .iter()
+                .any(|store| datastore::catalog_name(store) == **db)
+        })
+        .map(String::as_str)
+        .collect()
+}
+
 /// The data store's and email's steps for `instance`. Empty when its record does not enable
 /// the store. `owned` is what is platform-owned on home: the store's Worker may never be one.
 pub fn data_steps(
@@ -690,6 +707,11 @@ pub fn data_parts(
     }
     if owned.is_some_and(|o| o.worker(&name)) {
         return blocked(format!("{name} is {}", super::plan::PLATFORM_OWNED));
+    }
+    // Never a second store beside the one pigeon created under another name: the record check
+    // refuses the rename, and this holds if the store was created after the record was checked.
+    if let Some(why) = super::record::store_rename(instance, ledger) {
+        return blocked(why);
     }
     let inline = crate::data_store::inline(instance);
     let expected = super::data_mint::expected(instance, ledger);

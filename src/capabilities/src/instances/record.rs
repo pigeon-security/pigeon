@@ -514,6 +514,32 @@ pub fn jobs_audit_change(current: Option<&Instance>, next: &Instance) -> bool {
     prior != Some(settings) || current.is_some_and(|record| record.account != next.account)
 }
 
+/// Why `next` may not name its Data store as it does: the store already exists under another
+/// name. A store is never renamed in place, as `data.store` with `data.store_override` could
+/// otherwise do: its bucket, D1 database, B2 key and data would stay behind under the old name.
+/// "Exists" is pigeon's ledger of the instance (`ledger`): the D1 database of a store an
+/// instance plan created ([`super::data_plan::created_stores`]), kept for good and never
+/// deleted by a plan. Before the first store is created any name may be set; a record that
+/// keeps the effective name ([`crate::data_store::store_name`]) changes nothing. `None` when it
+/// may.
+pub fn store_rename(next: &Instance, ledger: &super::plan::Ledger) -> Option<String> {
+    crate::data_store::settings(next)?;
+    let name = crate::data_store::store_name(next);
+    let created = super::data_plan::created_stores(ledger);
+    if created.is_empty() || created.contains(&name.as_str()) {
+        return None;
+    }
+    Some(format!(
+        "The data store of instance {} already exists as {}, so it cannot be named {name}: \
+         renaming an existing store is not supported, and would leave its bucket, D1 database, \
+         B2 key and data behind under the old name. Keep data.store as {} (or remove \
+         data.store and store_override if that is the derived name).",
+        next.id,
+        created.join(", "),
+        created[0],
+    ))
+}
+
 /// What approving `next` would break in the stored set `stored` (every instance, `next`'s own
 /// stored version among them): a second home instance, or a changed account kind. Checked again
 /// when a draft is approved, against what is stored then.

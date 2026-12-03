@@ -59,7 +59,13 @@
     const hasS3 = s.state === "enabled" || Boolean(s.bucket);
     const hasData = Boolean(ctx.record?.data);
     let source = hasS3 ? "s3" : "data";
-    const dataName = ctx.record?.account?.kind === "home" ? "pigeon-data" : `${String(id).replace(/[/.]/g, "-")}-data`;
+    // The store's name as data_store::store_name gives it: the record's data.store when
+    // store_override sets it (a linked store in its own Worker), else {instance}-data, pigeon-data
+    // on home.
+    const home = ctx.record?.account?.kind === "home";
+    const d = ctx.record?.data || {};
+    const dataName = !home && d.store_override && d.store && d.placement !== "inline" ? d.store
+      : home ? "pigeon-data" : `${String(id).replace(/[/.]/g, "-")}-data`;
     const locationOf = () => (source === "data" ? dataName : [s.bucket, s.prefix].filter(Boolean).join("/").replace(/\/+$/, ""));
     let location = locationOf();
     let prefix = "";

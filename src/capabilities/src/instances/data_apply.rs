@@ -1497,7 +1497,7 @@ pub async fn run(
                 let minted = super::data_mint::mint(
                     t,
                     acc,
-                    &instance.id,
+                    instance,
                     bucket,
                     store,
                     worker::js_sys::Date::now() as i64,

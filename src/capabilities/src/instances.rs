@@ -226,6 +226,13 @@ impl Instances {
         };
         let mut problems = record::validate_in(&record, &others, &rules, group.as_ref());
         problems.extend(record::account_change(current.as_ref(), &record));
+        // A Data store is never renamed in place (`record::store_rename`).
+        if crate::data_store::settings(&record).is_some() {
+            problems.extend(record::store_rename(
+                &record,
+                &ledger(cx.env, &record.id).await?,
+            ));
+        }
         let carried: Vec<pigeon_core::versions::Component> = cx
             .hosted
             .capabilities
@@ -549,7 +556,7 @@ fn audit_setup_change<'a>(
             "Link the target Cloudflare account first, then review Jobs audit setup.",
         ));
     }
-    let suggested = crate::jobs_audit::default_bucket(&prior.id);
+    let suggested = crate::jobs_audit::record_default_bucket(prior);
     let expected = crate::jobs_audit::configured_bucket(prior).unwrap_or(&suggested);
     if crate::jobs_audit::configured_bucket(next) != Some(expected)
         || next.sites.iter().any(|site| site.bucket == expected)

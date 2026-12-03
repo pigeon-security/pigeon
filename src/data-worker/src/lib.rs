@@ -5,11 +5,13 @@
 //!
 //! Not a platform Worker: no landing deploys it; an instance plan uploads it.
 //!
-//! Bindings: `DATA_KEY` (secret), `DB` (D1 `{instance}-data`), `DATA` (the instance bucket),
-//! `INSTANCE` (text, the instance id), `BACKUP` (text, the B2 bucket), `B2_KEYS` (Secrets Store),
-//! `JOBS_AUDIT` (the approved private Jobs bucket for a linked backup),
-//! `INGEST_JOB` (the Durable Object, ingest only). It consumes `{instance}-ingest-manifests` and
-//! `{instance}-data-backup`.
+//! Its names come from its bindings alone: the instance plan names them after the store,
+//! `{store}` (`data_store::store_name`: `{instance}-data`, `pigeon-data` on home, unless the
+//! record names its own store). Bindings: `DATA_KEY` (secret), `DB` (D1 `{store}`), `DATA` (R2
+//! `{store}`), `CATALOG` (D1 `{store}-catalog`), `INSTANCE` (text, the instance id), `BACKUP`
+//! (text, the B2 bucket), `B2_KEYS` (Secrets Store, the store's B2 key slot,
+//! `data_store::b2_slot`), `JOBS_AUDIT` (the approved private Jobs bucket for a linked backup),
+//! `INGEST_JOB` (the Durable Object, ingest only). It consumes the backup queue, `{store}-backup`.
 
 mod archive_delete;
 mod browse;

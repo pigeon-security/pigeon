@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use worker::{Error, Method, Result};
 
-use super::data_publisher::{credential, slot_for, write_slot};
+use super::data_publisher::{credential, slot, write_slot};
 use super::plan::Ledger;
 use super::record::Instance;
 
@@ -206,13 +206,13 @@ pub fn token_keys(id: &str, value: &str) -> pigeon_core::s3::Keys {
     }
 }
 
-/// Mints the publisher token for `instance`'s `bucket` with the link's `token`, writes its
+/// Mints the publisher token for `record`'s `bucket` with the link's `token`, writes its
 /// credential to the publisher slot in `store`, and answers what the ledger keeps. The token's
 /// value and secret never leave this call; a token whose slot could not be written is revoked.
 pub async fn mint(
     token: &str,
     account: &str,
-    instance: &str,
+    record: &Instance,
     bucket: &str,
     store: &str,
     now_ms: i64,
@@ -226,14 +226,14 @@ pub async fn mint(
     .await
     .map_err(|e| {
         bad(crate::linked::explain(
-            instance,
+            &record.id,
             SCOPE,
             &format!("reading the account's permission groups: {e}"),
         ))
     })?;
     let ids = groups(&listed)
         .ok_or_else(|| bad("the account lists no bucket-scoped R2 object permission groups"))?;
-    let body = body(account, bucket, instance, &ids, now_ms);
+    let body = body(account, bucket, &record.id, &ids, now_ms);
     if !allowed_policy(&body, account, bucket, &ids) {
         return Err(bad(
             "refused: pigeon mints only a token for one Data bucket's objects",
@@ -253,7 +253,7 @@ pub async fn mint(
     let id = id.to_string();
     let keys = token_keys(&id, value);
     let (text, fingerprint) = credential(account, bucket, &keys);
-    let slot = slot_for(instance, &fingerprint);
+    let slot = slot(record, &fingerprint);
     let linked = Account {
         id: account.into(),
         parent: String::new(),
