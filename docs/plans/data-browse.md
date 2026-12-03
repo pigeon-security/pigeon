@@ -61,9 +61,11 @@ stage, which limits incumbent Data Worker changes.
 ## Capacity recovery
 
 The repository landing deploys the platform tools and publishes the Data
-Worker artifact. The instance owner reviews the current instance plan,
-approves it with their passkey, and applies it to install the artifact.
-Verify the standalone catalog binding before requesting a cleanup.
+Worker artifact. Finish any active archive deletion before installing the
+artifact. The instance owner requests the current instance plan and
+approves it with their passkey. Pigeon runs the approved apply. Check
+`approvals_status` and verify the standalone catalog binding before
+requesting cleanup.
 
 1. Call `data_database_stats {"instance":"home-a"}` for both D1 bindings.
    Use the table counts and byte estimates to locate the largest tables.
@@ -80,11 +82,13 @@ Verify the standalone catalog binding before requesting a cleanup.
    are retained, and let any active archive deletion finish or resume to
    completion. Request the separate
    `instance_plan {"instance":"home-a","data_catalog_cleanup":true}`.
-   Review the table counts and estimated bytes, approve the plan with
-   the instance owner's passkey, and call `instance_apply` with its ID.
-   Cleanup refuses while an archive deletion is in progress. If apply
-   reaches its batch budget, request and approve a fresh cleanup plan
-   to continue.
+   Review the table counts and estimated bytes and approve with the
+   instance owner's passkey. Pigeon starts `instance_apply`; follow it
+   with `approvals_status {"id":"<approval-id>"}`. Cleanup refuses while
+   an archive deletion is in progress. If apply is interrupted or
+   reaches its budget, request and approve a fresh cleanup plan to
+   continue. If only an interrupted maintenance trigger remains, the
+   new plan can release it.
 3. Call `data_database_stats` again. Check both databases and the headroom
    required by the next run. Verify a bounded ingest before resuming a
    large one. If used bytes are unavailable and allocated size still
