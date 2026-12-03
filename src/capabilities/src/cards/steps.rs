@@ -373,6 +373,13 @@ pub async fn approve(cx: &Context<'_>, w: &console_write::Write<'_>) -> Result<V
             Ok(()) if a.id == console_write::MAIL_BACKFILL_START => {
                 console_write::start_mail_backfill(cx, &live, id).await
             }
+            Ok(()) if a.id == console_write::MAIL_REPARSE => {
+                let instance = live.target["instance"].as_str().unwrap_or_default();
+                let after = live.target["after"].as_str();
+                crate::mail_backfill::reparse(cx, instance, after, id)
+                    .await
+                    .map(|data| json!({"message":"Retained email reparse queued.", "data":data}))
+            }
             Ok(()) => console_write::make(cx, &live).await,
             Err(e) => Err(e),
         };
@@ -446,7 +453,7 @@ pub fn propose_tool() -> pigeon_core::mcp::Tool {
         name: PROPOSE_TOOL,
         description: "Ask the person for a change to a space as an approval card on the console's \
                       Home: one console write (`action`, its `target` and, when you know it, its \
-                      `change`; the person types any secret). To import a historical inbox, use \
+                      `change`; the person types any secret). To import a historical mailbox, use \
                       `data-mail-backfill-start` with target `{instance, account}` and omit change. \
                       The card is \
                       checked on the server and the person approves it with their passkey; \

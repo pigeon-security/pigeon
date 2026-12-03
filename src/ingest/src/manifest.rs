@@ -56,6 +56,14 @@ pub fn bound_line(line: &mut ManifestLine) -> String {
     text
 }
 
+/// The common job header used by manifest readers. Bucket runners still require a full JobSpec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobIdentity {
+    pub run: String,
+    pub instance: String,
+    pub dry_run: bool,
+}
+
 /// Where a run reads from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -301,6 +309,33 @@ pub struct Origin {
     /// The listing's size of the top-level object.
     pub listed_size: u64,
     pub modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailOrigin {
+    pub provider: String,
+    pub mailbox: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub special_use: Vec<String>,
+    #[serde(flatten)]
+    pub location: MailLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MailLocation {
+    Imap {
+        uid_validity: u32,
+        uid: u32,
+    },
+    ProtonExport {
+        export_id: String,
+        /// Export filenames can contain a message subject. The digest identifies the entry.
+        entry_sha256: String,
+    },
+    Folder,
 }
 
 /// Where a member sits in its archives, outermost first.

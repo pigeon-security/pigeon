@@ -3851,6 +3851,7 @@ fn data_email_tools_renamed_and_forwarding_fails_closed() {
             "data_email_mailboxes",
             "data_email_list",
             "data_email_get",
+            "data_email_reparse_status",
             "data_email_address_set",
             "data_email_forward_set"
         ]

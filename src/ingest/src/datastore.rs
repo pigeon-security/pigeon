@@ -86,10 +86,10 @@ pub const LOOP_HEADER: &str = "X-Pigeon-Data";
 pub const SOURCE_EMAIL_ROUTING: &str = "email_routing";
 /// The provenance type of each uploaded historical IMAP message.
 pub const SOURCE_IMAP: &str = "imap";
-/// The provenance type of an Inbox message from a Proton Mail export.
+/// The provenance type of a message from a Proton Mail export.
 pub const SOURCE_PROTON_EXPORT: &str = "proton_export";
 /// The largest message Email Routing delivers, in bytes (25 MiB).
-pub const MAX_MESSAGE: u64 = 25 * 1024 * 1024;
+pub const ROUTING_MAX_MESSAGE: u64 = 25 * 1024 * 1024;
 /// The prefixes of the bucket the read ops may list or read.
 pub const READABLE_PREFIXES: &[&str] = &["blobs/", "derived/"];
 /// A page of `list` by default, and at most.
@@ -335,6 +335,12 @@ CREATE INDEX IF NOT EXISTS deliveries_outcome ON email_deliveries (outcome, at)"
     Migration {
         id: crate::browse_run::MIGRATION,
         sql: crate::browse_run::SCHEMA,
+    },
+    Migration {
+        id: "0014_mail_parse_warnings",
+        sql: "ALTER TABLE items ADD COLUMN parse_warnings TEXT;
+              CREATE INDEX IF NOT EXISTS mail_failed_parse ON items(item_id) \
+              WHERE status = 'failed' AND media_type = 'message/rfc822'",
     },
 ];
 
@@ -1272,7 +1278,7 @@ pub fn proton_export_list_query(query: &ListQuery) -> Statement {
 fn list_query_by_source(query: &ListQuery, source: &str) -> Statement {
     let mut sql = String::from(
         "SELECT s.item_id, s.locator, s.seen_at, s.extra, s.source, s.account, s.rowid AS seq, \
-         e.subject, e.date, e.\"from\", i.size, COALESCE(NULLIF( \
+         e.subject, e.date, e.\"from\", i.size, i.status, i.parse_warnings, COALESCE(NULLIF( \
          (SELECT COUNT(*) FROM sightings a WHERE a.source = 'email_attachment' \
           AND a.locator >= s.item_id || ':' AND a.locator < s.item_id || ';'), 0), \
          (SELECT COUNT(*) FROM items a WHERE a.parent_id = s.item_id)) AS attachments \
@@ -1343,6 +1349,8 @@ pub fn list_answer(rows: &[Value], limit: Option<u32>) -> Value {
                 "subject": r["subject"],
                 "from": first.map(|f| json!({ "name": f["name"], "address": f["address"] })),
                 "size": r["size"],
+                "parse_status": parse_status(&r["status"], &r["parse_warnings"]),
+                "parse_warnings": parse_warnings(&r["parse_warnings"]),
                 "attachments": r["attachments"].as_u64().unwrap_or(0),
                 "sender_check": sender_check(extra.get("auth")),
             });
@@ -1403,6 +1411,24 @@ pub fn json_text(v: &Value) -> Value {
     }
 }
 
+fn parse_warnings(value: &Value) -> Value {
+    let value = json_text(value);
+    if value.is_array() { value } else { json!([]) }
+}
+
+fn parse_status(status: &Value, warnings: &Value) -> &'static str {
+    if status == "failed" {
+        "failed"
+    } else if parse_warnings(warnings)
+        .as_array()
+        .is_some_and(|list| !list.is_empty())
+    {
+        "warnings"
+    } else {
+        "parsed"
+    }
+}
+
 /// `get`'s answer from its four row sets and the bodies the Worker read: headers, text, the
 /// HTML marked for sandboxed rendering (never to be inlined into a page's own DOM), and the
 /// attachment list with each one's key in the store. `None` when there is no such item.
@@ -1449,6 +1475,8 @@ pub fn get_answer(
         "key": crate::blob_key(id),
         "size": item["size"],
         "status": item["status"],
+        "parse_status": parse_status(&item["status"], &item["parse_warnings"]),
+        "parse_warnings": parse_warnings(&item["parse_warnings"]),
         "error": item["error"],
         "first_seen": item["first_seen"],
         "message_id": e["message_id"],

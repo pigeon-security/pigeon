@@ -3,7 +3,7 @@ use pigeon_ingest::{
     browse,
     browse_run::{self as history, Cursor},
     managed_destination::MAX_CONTROL,
-    manifest::{self, JobSpec, ManifestLine},
+    manifest::{self, JobIdentity, ManifestLine},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -204,7 +204,7 @@ async fn discover(env: &Env, bucket: &Bucket, replay: &mut Replay) -> Result<()>
             replay.after = Some(key);
             continue;
         };
-        let job = browse_run::object_json::<JobSpec>(bucket, manifest::job_key(run)).await?;
+        let job = browse_run::object_json::<JobIdentity>(bucket, manifest::job_key(run)).await?;
         let instance = env.var("INSTANCE")?.to_string();
         let Some(job) = job
             .filter(|job| job.run == run && job.instance == instance && item.size() <= MAX_CONTROL)

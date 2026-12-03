@@ -1235,6 +1235,7 @@ dependencies = [
 name = "pigeon-ingest"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "blake3",
  "hmac",
  "serde",

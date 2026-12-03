@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod imap;
+
 pub const PATH: &str = "/data/mail-backfill";
 pub const PROVIDERS: [&str; 4] = ["gmail", "icloud", "fastmail", "proton"];
 
@@ -17,8 +19,22 @@ pub enum Command {
         export_prefix: Option<String>,
         dry_run: bool,
     },
+    IngestRuns {
+        instance: String,
+        run: Option<String>,
+        report: bool,
+    },
     Probe {
         instance: String,
+    },
+    Reparse {
+        instance: String,
+        run: String,
+        after: Option<String>,
+    },
+    ReparseStatus {
+        instance: String,
+        run: String,
     },
     Accounts {
         instance: String,
@@ -29,10 +45,19 @@ impl Command {
     pub fn instance(&self) -> &str {
         match self {
             Self::Start { instance, .. }
+            | Self::IngestRuns { instance, .. }
             | Self::Probe { instance }
+            | Self::Reparse { instance, .. }
+            | Self::ReparseStatus { instance, .. }
             | Self::Accounts { instance } => instance,
         }
     }
+}
+
+pub fn ingest_run_id(run: &str) -> bool {
+    run.strip_prefix("email-dry-")
+        .or_else(|| run.strip_prefix("email-"))
+        .is_some_and(|suffix| suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub fn valid_account(account: &str) -> bool {
@@ -70,4 +95,18 @@ pub fn valid_input(
                     && !password.trim().is_empty()
             })
     }
+}
+
+/// A continuation cursor from a completed reparse batch.
+pub fn valid_reparse_cursor(cursor: &str) -> bool {
+    cursor.len() == 64
+        && cursor
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// The run id derived from the passkey-approved card.
+pub fn valid_reparse_run(run: &str) -> bool {
+    run.strip_prefix("mail-reparse-")
+        .is_some_and(valid_reparse_cursor)
 }

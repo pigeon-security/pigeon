@@ -141,9 +141,12 @@ pub const READS: &[(&str, &[&str])] = &[
     ("data_email_mailboxes", &["instance"]),
     (
         "data_email_list",
-        &["instance", "mailbox", "since", "from", "cursor", "limit"],
+        &[
+            "instance", "mailbox", "since", "from", "cursor", "limit", "source",
+        ],
     ),
     ("data_email_get", &["instance", "id"]),
+    ("data_email_reparse_status", &["instance", "run"]),
     // Sessions › Compare; runs and cost, which the timeline reads.
     (
         "ai_agents_status",
@@ -192,6 +195,7 @@ pub const INSTANCE_OPS: &[&str] = &[
     "data_email_mailboxes",
     "data_email_list",
     "data_email_get",
+    "data_email_reparse_status",
     "source_resolve_revision",
     "source_read_file",
     "ci_jobs",

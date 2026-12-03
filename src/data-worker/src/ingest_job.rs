@@ -89,6 +89,10 @@ impl DurableObject for IngestJob {
             crate::browse_backfill::INTERNAL_PATH => {
                 crate::browse_backfill::command(&self.env, self.state.storage(), &mut req).await
             }
+            crate::mail_import::STAGED_INTERNAL => {
+                let _guard = self.cleanup.lock().await;
+                crate::mail_import::staged_command(&self.env, self.state.storage(), &mut req).await
+            }
             crate::mail_backfill::INTERNAL_PATH => {
                 crate::mail_backfill::command(&self.env, self.state.storage(), &mut req).await
             }
@@ -130,10 +134,19 @@ impl DurableObject for IngestJob {
             catalog_cleanup::alarm(&self.env, self.state.storage()).await?;
             return Response::empty();
         }
+        {
+            let _guard = self.cleanup.lock().await;
+            if crate::mail_import::staged_alarm(&self.env, self.state.storage()).await? {
+                return Response::empty();
+            }
+        }
         if crate::browse_backfill::alarm(&self.env, self.state.storage()).await? {
             return Response::empty();
         }
         let Some(mut run) = self.run().await? else {
+            if crate::mail_reparse::alarm(&self.env, self.state.storage()).await? {
+                return Response::empty();
+            }
             crate::mail_backfill::alarm(&self.env, self.state.storage()).await?;
             return Response::empty();
         };

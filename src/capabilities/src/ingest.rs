@@ -1729,8 +1729,22 @@ impl Ingest {
         let env = cx.env;
         let instance = arg(args, "instance")?;
         let Some(run) = args["run"].as_str() else {
-            return Ok(json!({ "instance": instance, "runs": runs(env, instance).await? }));
+            let mut records = serde_json::to_value(runs(env, instance).await?)?
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut output = json!({"instance": instance});
+            match crate::mail_backfill::ingest_runs(cx, instance, None, false).await {
+                Ok(mail) => records.extend(mail["runs"].as_array().into_iter().flatten().cloned()),
+                Err(_) => output["mail_runs_unavailable"] = json!(true),
+            }
+            records.sort_by_key(|record| record["started_ms"].as_i64());
+            output["runs"] = json!(records);
+            return Ok(output);
         };
+        if pigeon_ingest::mail_backfill::ingest_run_id(run) {
+            return crate::mail_backfill::ingest_runs(cx, instance, Some(run), false).await;
+        }
         if let Some(result) =
             digitalocean::read(env, self.host_name(), instance, run, false).await?
         {
@@ -1803,6 +1817,12 @@ impl Ingest {
     async fn report(&self, cx: &Context<'_>, args: &Value) -> Result<Value> {
         let instance = arg(args, "instance")?;
         let run = arg(args, "run")?;
+        if pigeon_ingest::mail_backfill::ingest_run_id(run) {
+            let mut report =
+                crate::mail_backfill::ingest_runs(cx, instance, Some(run), true).await?;
+            cap_report(&mut report);
+            return Ok(report);
+        }
         if let Some(result) =
             digitalocean::read(cx.env, self.host_name(), instance, run, true).await?
         {

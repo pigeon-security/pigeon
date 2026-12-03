@@ -457,7 +457,10 @@ impl Console {
             "approval-approve" => crate::approvals::decide(env, target, true, person).await?,
             crate::cards::APPROVE => crate::cards::approve(cx, w).await?,
             write::MAIL_BACKFILL_START => {
-                return Err(bad("A historical inbox import needs an approved card."));
+                return Err(bad("A historical mailbox import needs an approved card."));
+            }
+            write::MAIL_REPARSE => {
+                return Err(bad("Reparsing retained email needs an approved card."));
             }
             "approval-deny" => crate::approvals::decide(env, target, false, person).await?,
             "grant-revoke" => crate::grants::revoke(env, target, person).await?,
@@ -551,6 +554,10 @@ impl Capability for Console {
                     crate::cards::approve_check(cx.env, w).await?;
                 }
                 write::MAIL_BACKFILL_START => return write::probe_mail_backfill(cx, w).await,
+                write::MAIL_REPARSE => {
+                    let instance = w.target["instance"].as_str().unwrap_or_default();
+                    return crate::mail_backfill::probe(cx, instance).await;
+                }
                 _ => {}
             }
             Ok(Value::Null)

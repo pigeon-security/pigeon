@@ -4171,6 +4171,171 @@ mod email {
     }
 
     #[test]
+    fn historical_imap_ranges_validate_origins_and_resume_exact_message_hashes() {
+        use pigeon_ingest::backup_digest::BackupDigest;
+        use pigeon_ingest::mail_backfill::imap::partial_literal_length;
+
+        const CHUNK: usize = 1024 * 1024;
+        for (chunks, expected) in [
+            (
+                26,
+                "1e0ba53018630f739c0da47d3b1e5fb4893ddaa564a55ce7320c2b2ea416b057",
+            ),
+            (
+                76,
+                "cd2cb132858467e69b0cf78dd238932fee5b98c99bfd17d9453871790d137634",
+            ),
+        ] {
+            let mut saved = BackupDigest::default();
+            let mut literal = vec![0; CHUNK];
+            for index in 0..chunks {
+                let offset = (index * CHUNK) as u64;
+                let frame = format!("* 7 FETCH (UID 29 BODY[]<{offset}> {{{CHUNK}}}");
+                assert_eq!(
+                    partial_literal_length(frame.as_bytes(), offset, CHUNK),
+                    Some(CHUNK)
+                );
+                assert_eq!(
+                    partial_literal_length(frame.as_bytes(), offset + 1, CHUNK),
+                    None
+                );
+                assert_eq!(
+                    partial_literal_length(frame.as_bytes(), offset, CHUNK - 1),
+                    None
+                );
+                literal.fill(index as u8);
+                saved.update(&literal).unwrap();
+                if index == chunks / 2 {
+                    let checkpoint = serde_json::to_vec(&saved).unwrap();
+                    saved = serde_json::from_slice(&checkpoint).unwrap();
+                }
+            }
+            let tail = [chunks as u8; 29];
+            assert_eq!(saved.finish(&tail).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn historical_imap_list_reads_selectable_and_skipped_mailboxes() {
+        use pigeon_ingest::mail_backfill::imap::parse_list;
+
+        let transcript = [
+            (br#"* LIST (\HasNoChildren) "/" "INBOX""#.as_slice(), None),
+            (
+                br#"* LIST (\HasNoChildren \Sent) "/" "Sent""#.as_slice(),
+                None,
+            ),
+            (br#"* LIST (\Archive) "/" Archive"#.as_slice(), None),
+            (br#"* LIST (\Junk) "/" "Spam""#.as_slice(), None),
+            (br#"* LIST (\Trash) "/" "Trash""#.as_slice(), None),
+            (br#"* LIST (\All) "/" "[Gmail]/All Mail""#.as_slice(), None),
+            (
+                br#"* LIST (\Noselect \HasChildren) "/" "Work""#.as_slice(),
+                None,
+            ),
+            (br#"* LIST (\NonExistent) NIL "Absent""#.as_slice(), None),
+            (
+                br#"* LIST () "/" {13}"#.as_slice(),
+                Some(b"Work/&ZeVnLA-".as_slice()),
+            ),
+        ];
+        let folders: Vec<_> = transcript
+            .into_iter()
+            .map(|(line, literal)| parse_list(line, literal).unwrap())
+            .collect();
+        assert_eq!(
+            folders
+                .iter()
+                .filter(|folder| folder.skip_reason.is_none())
+                .map(|folder| folder.mailbox.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "INBOX",
+                "Sent",
+                "Archive",
+                "Spam",
+                "Trash",
+                "[Gmail]/All Mail",
+                "Work/日本"
+            ]
+        );
+        assert_eq!(folders[1].special_use, ["\\Sent"]);
+        assert_eq!(folders[5].special_use, ["\\All"]);
+        assert_eq!(folders[6].skip_reason.as_deref(), Some("noselect"));
+        assert_eq!(folders[7].skip_reason.as_deref(), Some("nonexistent"));
+        assert_eq!(folders[8].raw, "Work/&ZeVnLA-");
+        let escaped = parse_list(br#"* LIST () "/" "Quotes \"and\" &-""#, None).unwrap();
+        assert_eq!(escaped.mailbox, r#"Quotes "and" &"#);
+        assert!(parse_list(br#"* LIST () "/" {200}"#, Some(b"short")).is_none());
+    }
+
+    #[test]
+    fn historical_imap_folders_resume_independently_and_discover_changes() {
+        use pigeon_ingest::mail_backfill::imap::{Snapshot, parse_list, refresh_folders};
+
+        let inbox = parse_list(br#"* LIST () "/" "INBOX""#, None).unwrap();
+        let archive = parse_list(br#"* LIST (\Archive) "/" "Archive""#, None).unwrap();
+        let added = parse_list(br#"* LIST (\Junk) "/" "Spam""#, None).unwrap();
+        let skipped = parse_list(br#"* LIST (\Noselect) "/" "Work""#, None).unwrap();
+        let mut folders = std::collections::BTreeMap::new();
+        assert!(!refresh_folders(
+            &mut folders,
+            vec![inbox.clone(), archive.clone(), skipped.clone()]
+        ));
+        assert_eq!(
+            folders.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["Archive", "INBOX", "Work"]
+        );
+        assert!(folders["Work"].done);
+        let first = Snapshot {
+            uid_validity: 7,
+            high_uid: 44,
+            messages: 2,
+        };
+        let folder = folders.get_mut("Archive").unwrap();
+        assert!(folder.observe(first));
+        folder.last_uid = 43;
+        folder.epoch_examined = 1;
+        let bytes = serde_json::to_vec(&folders).unwrap();
+        let mut resumed: std::collections::BTreeMap<
+            String,
+            pigeon_ingest::mail_backfill::imap::FolderCursor,
+        > = serde_json::from_slice(&bytes).unwrap();
+        let folder = resumed.get_mut("Archive").unwrap();
+        assert!(!folder.observe(Snapshot {
+            high_uid: 45,
+            messages: 3,
+            ..first
+        }));
+        assert_eq!(folder.last_uid, 43);
+        assert_eq!(folder.high_uid, 44);
+        let inbox_cursor = resumed.get_mut("INBOX").unwrap();
+        inbox_cursor.observe(first);
+        inbox_cursor.last_uid = 44;
+        inbox_cursor.done = true;
+        let archive_cursor = resumed.get_mut("Archive").unwrap();
+        assert!(archive_cursor.observe(Snapshot {
+            uid_validity: 8,
+            ..first
+        }));
+        assert_eq!(archive_cursor.last_uid, 0);
+        assert_eq!(archive_cursor.epoch_examined, 0);
+        archive_cursor.last_uid = 44;
+        archive_cursor.done = true;
+        assert_eq!(resumed["INBOX"].last_uid, 44);
+        assert!(!refresh_folders(&mut resumed, vec![inbox, skipped, added]));
+        assert_eq!(
+            resumed["Archive"].skip_reason.as_deref(),
+            Some("disappeared")
+        );
+        assert_eq!(
+            resumed.iter().find(|(_, folder)| !folder.done).unwrap().0,
+            "Spam"
+        );
+        assert!(resumed["INBOX"].done);
+    }
+
+    #[test]
     fn historical_mail_import_keeps_sources_and_recovers_an_uncommitted_message() {
         let store = Store::new(None);
         let raw = message("archive", "mail@example.com");
@@ -4178,6 +4343,8 @@ mod email {
             server: "imap.gmail.com".into(),
             account: "mail@example.com".into(),
             mailbox: mailbox.into(),
+            mailbox_raw: None,
+            special_use: Vec::new(),
             uid_validity: 27,
             uid: 44,
         };
@@ -4191,7 +4358,18 @@ mod email {
         assert!(imported.duplicate);
         assert!(imported.parsed);
         assert_eq!(store.blobs.borrow()[&pigeon_ingest::blob_key(&id)], raw);
-        ready(mail::import(&store, &raw, source("Archive"), at)).unwrap();
+        let archive = source("Archive");
+        let indexed = ready(mail::import_prepared(
+            &store,
+            pigeon_email::ContentRef::of(&raw),
+            archive.clone(),
+            mail::Published::Present,
+            mail::ParsedMail::buffered(pigeon_email::parse(&raw, archive)),
+            pigeon_ingest::managed_destination::blake3_hex(&raw),
+            at,
+        ))
+        .unwrap();
+        assert!(indexed.duplicate);
         ready(mail::import(&store, &raw, source("INBOX"), at)).unwrap();
         assert_eq!(store.count("SELECT COUNT(*) FROM emails"), 1);
         assert_eq!(store.count("SELECT COUNT(*) FROM items"), 2);
@@ -4209,6 +4387,8 @@ mod email {
             server: "imap.gmail.com".into(),
             account: "mail@example.com".into(),
             mailbox: "Archive".into(),
+            mailbox_raw: None,
+            special_use: Vec::new(),
             uid_validity: 27,
             uid: 45,
         };
@@ -4243,6 +4423,259 @@ mod email {
     }
 
     #[test]
+    fn mail_retains_unparseable_raw_and_reparses_failed_items_idempotently() {
+        let store = Store::new(None);
+        let source = |uid| pigeon_email::Source::Imap {
+            server: "imap.example.test".into(),
+            account: "user@example.test".into(),
+            mailbox: "INBOX".into(),
+            mailbox_raw: None,
+            special_use: Vec::new(),
+            uid_validity: 1,
+            uid,
+        };
+        let at = "2026-11-26T09:00:01Z";
+        let invalid = b"\r\nBody with no headers.\r\n";
+        let retained = ready(mail::import(&store, invalid, source(1), at)).unwrap();
+        assert!(!retained.parsed);
+        assert_eq!(
+            retained.parse_failure,
+            Some(pigeon_ingest::audit::MailParseFailure::MissingHeaders)
+        );
+        assert_eq!(
+            store.blobs.borrow()[&pigeon_ingest::blob_key(&retained.id)],
+            invalid
+        );
+        assert_eq!(
+            store.count("SELECT COUNT(*) FROM sightings WHERE source = 'imap'"),
+            1
+        );
+        assert!(!ready(mail::reparse(&store, &retained.id, invalid, source(1), at)).unwrap());
+
+        let valid = message("restored", "user@example.test");
+        let fixed = ready(mail::import(&store, &valid, source(2), at)).unwrap();
+        // Simulate a receipt from an older parser that kept the same raw bytes without parts.
+        store
+            .db
+            .borrow()
+            .execute(
+                "UPDATE items SET status = 'failed', error = 'no MIME' WHERE item_id = ?",
+                [&fixed.id],
+            )
+            .unwrap();
+        store
+            .db
+            .borrow()
+            .execute("DELETE FROM emails WHERE item_id = ?", [&fixed.id])
+            .unwrap();
+        store
+            .db
+            .borrow()
+            .execute(
+                "DELETE FROM sightings WHERE source = 'email_attachment'",
+                [],
+            )
+            .unwrap();
+        assert!(ready(mail::reparse(&store, &fixed.id, &valid, source(2), at)).unwrap());
+        assert!(ready(mail::reparse(&store, &fixed.id, &valid, source(2), at)).unwrap());
+        assert_eq!(store.count("SELECT COUNT(*) FROM emails"), 1);
+        assert_eq!(
+            store.count("SELECT COUNT(*) FROM sightings WHERE source = 'email_attachment'"),
+            1
+        );
+
+        let list = datastore::list_answer(
+            &store.rows(&datastore::imported_list_query(&Default::default())),
+            None,
+        );
+        assert_eq!(list["messages"][0]["parse_status"], "parsed");
+        assert_eq!(list["messages"][1]["parse_status"], "failed");
+        assert_eq!(list["messages"][1]["parse_warnings"], json!([]));
+    }
+
+    #[test]
+    fn large_mime_walk_recovers_exact_attachments_across_checkpoints() {
+        use pigeon_email::stream::{Decode, MimeWalk, Role};
+        use pigeon_ingest::{mail_digest::MailBlake3, managed_destination::blake3_hex};
+
+        const WINDOW: usize = 1024 * 1024;
+        const HEAD: &[u8] = b"Subject: synthetic message\r\n\
+            Content-Type: multipart/mixed; boundary=outer\r\n\r\n\
+            --outer\r\nContent-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=first.bin\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n";
+        const TAIL: &[u8] = b"\r\n--outer\r\nContent-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=last.bin\r\n\
+            Content-Transfer-Encoding: quoted-printable\r\n\r\n=00=FFplain=3D";
+
+        for windows in [26, 76] {
+            let encoded_len = WINDOW * windows + 4;
+            let total = HEAD.len() + encoded_len + TAIL.len();
+            let range = |start: usize, length: usize| {
+                (start..start + length)
+                    .map(|offset| {
+                        if offset < HEAD.len() {
+                            HEAD[offset]
+                        } else if offset < HEAD.len() + encoded_len {
+                            b"QUJD"[(offset - HEAD.len()) % 4]
+                        } else {
+                            TAIL[offset - HEAD.len() - encoded_len]
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut walk = MimeWalk::default();
+            let mut address = MailBlake3::default();
+            for offset in (0..total).step_by(WINDOW) {
+                let length = WINDOW.min(total - offset);
+                let input = range(offset, length);
+                walk.update(&input, offset + length == total);
+                address.update(&input);
+                if offset == WINDOW * (windows / 2) {
+                    walk = serde_json::from_slice(&serde_json::to_vec(&walk).unwrap()).unwrap();
+                    address =
+                        serde_json::from_slice(&serde_json::to_vec(&address).unwrap()).unwrap();
+                }
+            }
+            assert_eq!(walk.offset, total as u64);
+            assert_eq!(walk.warnings, ["missing_closing_boundary"]);
+            assert_eq!(walk.bodies.len(), 2);
+            assert_eq!(walk.bodies[0].start, HEAD.len() as u64);
+            assert_eq!(walk.bodies[0].end, (HEAD.len() + encoded_len) as u64);
+            assert_eq!(address.finish(), blake3_hex(&range(0, total)));
+            let part = &walk.bodies[0];
+            assert!(part.role == Role::Attachment);
+            let mut decoder = Decode::default();
+            let mut hash = mail::Hasher::default();
+            for start in (part.start as usize..part.end as usize).step_by(WINDOW - 3) {
+                let length = (WINDOW - 3).min(part.end as usize - start);
+                let decoded = decoder.update(
+                    part.encoding,
+                    &range(start, length),
+                    start + length == part.end as usize,
+                );
+                assert!(decoded.len() <= WINDOW);
+                assert!(
+                    decoded
+                        .iter()
+                        .enumerate()
+                        .all(|(i, byte)| { *byte == b"ABC"[(hash.size() as usize + i) % 3] })
+                );
+                hash.update(&decoded);
+                if start == part.start as usize {
+                    decoder =
+                        serde_json::from_slice(&serde_json::to_vec(&decoder).unwrap()).unwrap();
+                }
+            }
+            assert!(!decoder.malformed);
+            assert_eq!(hash.finish().size, (encoded_len / 4 * 3) as u64);
+            let last = &walk.bodies[1];
+            let mut decoder = Decode::default();
+            let mut bytes = Vec::new();
+            for offset in last.start..last.end {
+                bytes.extend(decoder.update(
+                    last.encoding,
+                    &range(offset as usize, 1),
+                    offset + 1 == last.end,
+                ));
+            }
+            assert_eq!(bytes, b"\x00\xffplain=");
+            assert!(!decoder.malformed);
+        }
+    }
+
+    #[test]
+    fn mail_keeps_later_attachments_after_recoverable_mime_damage() {
+        let raw = b"Subject: \xFF =?utf-8?Q?unterminated\r\n\
+            Content-Type: multipart/mixed; boundary=x\r\n\r\n\
+            --x\r\nContent-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=unknown.bin\r\n\
+            Content-Transfer-Encoding: example-unknown\r\n\r\nraw part\r\n\
+            --x\r\nContent-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=malformed.bin\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\nZHJvcA===!\r\n\
+            --x\r\nContent-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=last.bin\r\n\r\nlast part";
+        let store = Store::new(None);
+        let source = pigeon_email::Source::Imap {
+            server: "imap.example.test".into(),
+            account: "user@example.test".into(),
+            mailbox: "INBOX".into(),
+            mailbox_raw: None,
+            special_use: Vec::new(),
+            uid_validity: 1,
+            uid: 1,
+        };
+        let at = "2026-11-26T09:00:01Z";
+        let imported = ready(mail::import(&store, raw, source, at)).unwrap();
+        assert!(imported.parsed);
+        let rows: Vec<_> = datastore::get_queries(&imported.id)
+            .iter()
+            .map(|query| store.rows(query))
+            .collect();
+        let answer =
+            datastore::get_answer(&rows[0], &rows[1], &rows[2], &rows[3], None, None).unwrap();
+        assert_eq!(answer["parse_status"], "warnings");
+        let warnings = answer["parse_warnings"].as_array().unwrap();
+        for class in [
+            "non_ascii_header",
+            "unresolved_encoded_word",
+            "unknown_transfer_encoding",
+            "malformed_transfer_encoding",
+            "unterminated",
+        ] {
+            assert!(
+                warnings.contains(&json!(class)),
+                "missing {class}: {warnings:?}"
+            );
+        }
+        let attachments = answer["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 3);
+        for (name, want) in [
+            ("unknown.bin", &b"raw part"[..]),
+            ("last.bin", &b"last part"[..]),
+        ] {
+            let file = attachments
+                .iter()
+                .find(|file| file["filename"] == name)
+                .unwrap();
+            let key = file["key"].as_str().unwrap();
+            assert_eq!(store.blobs.borrow()[key], want);
+        }
+    }
+
+    #[test]
+    fn proton_mailbox_filter_keeps_same_message_in_each_export_folder() {
+        let store = Store::new(None);
+        let raw = message("archive", "user@example.test");
+        let at = "2026-11-26T09:00:01Z";
+        for mailbox in ["Sent", "Archive/日本", "Trash"] {
+            let source = pigeon_email::Source::ProtonExport {
+                account: "user@example.test".into(),
+                export_id: "batch-one".into(),
+                entry: format!("{mailbox}/message.eml"),
+                mailbox: Some(mailbox.into()),
+            };
+            ready(mail::import(&store, &raw, source, at)).unwrap();
+            let query = datastore::ListQuery {
+                mailbox: Some(mailbox.into()),
+                ..Default::default()
+            };
+            let rows = store.rows(&datastore::proton_export_list_query(&query));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                datastore::list_answer(&rows, None)["messages"][0]["mailbox"],
+                mailbox
+            );
+        }
+        assert_eq!(store.count("SELECT COUNT(*) FROM emails"), 1);
+        assert_eq!(
+            store.count("SELECT COUNT(*) FROM sightings WHERE source='proton_export'"),
+            3
+        );
+    }
+
+    #[test]
     fn proton_and_imap_reuse_blobs_already_in_the_bucket() {
         let store = Store::new(None);
         let raw = message("archive", "user@example.test");
@@ -4261,6 +4694,7 @@ mod email {
             account: "user@example.test".into(),
             export_id: "batch-one".into(),
             entry: "message.eml".into(),
+            mailbox: None,
         };
         let at = "2026-11-26T09:00:01Z";
         store.dry_run.set(true);
@@ -4289,6 +4723,8 @@ mod email {
             server: "imap.example.test".into(),
             account: "other@example.test".into(),
             mailbox: "INBOX".into(),
+            mailbox_raw: None,
+            special_use: Vec::new(),
             uid_validity: 1,
             uid: 2,
         };
@@ -4784,7 +5220,8 @@ mod email {
                 "first_seen",
                 "status",
                 "error",
-                "version"
+                "version",
+                "parse_warnings"
             ]
         );
         assert_eq!(
@@ -4834,7 +5271,8 @@ mod email {
                 "0007_ingest_index",
                 "0008_data_browse",
                 "0010_archive_delete",
-                "0013_compact_browse_history"
+                "0013_compact_browse_history",
+                "0014_mail_parse_warnings"
             ]
         );
     }

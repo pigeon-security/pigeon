@@ -3,7 +3,7 @@ use pigeon_ingest::{
     browse_run::{self as history, Cursor, MAX_PART, Query, SCAN_LINES},
     index::Statement,
     managed_destination::MAX_CONTROL,
-    manifest::{self, Checkpoint, JobSpec, ManifestLine, RunState, Status},
+    manifest::{self, Checkpoint, JobIdentity, ManifestLine, RunState, Status},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -136,7 +136,7 @@ pub(crate) async fn entries(env: &Env, body: Value) -> Result<Response> {
     let bucket = env.bucket("DATA")?;
     let run = &query.run;
     let instance = env.var("INSTANCE")?.to_string();
-    let Some(job) = object_json::<JobSpec>(&bucket, manifest::job_key(run))
+    let Some(job) = object_json::<JobIdentity>(&bucket, manifest::job_key(run))
         .await?
         .filter(|job| job.run == *run && job.instance == instance)
     else {

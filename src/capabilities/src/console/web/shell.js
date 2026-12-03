@@ -721,7 +721,7 @@
       const writeText = (w) => {
         if (w.action !== "data-mail-backfill-start") return `${w.action} on ${targetText(w.target)}`;
         const { account, provider, dry_run, export_prefix } = w.target;
-        return [dry_run ? "Dry run" : "Import", account, provider, "Inbox", export_prefix].filter(Boolean).join(" · ");
+        return [dry_run ? "Dry run" : "Import", account, provider, "All folders", export_prefix].filter(Boolean).join(" · ");
       };
       return confirm({
         title: `Approve: ${card.title}`,

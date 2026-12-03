@@ -94,6 +94,10 @@ pub enum Flag {
     /// together are more than the spool holds. Kept whole and not opened, no member failing;
     /// a later run with more scratch can open it (`reopen_kept_archives`).
     OverScratch,
+    /// The historical message was stored whole, but no MIME details could be extracted.
+    ParseFailed,
+    /// The historical message exceeded the live routing limit and used bounded I/O.
+    OversizeStreamed,
 }
 
 impl Flag {

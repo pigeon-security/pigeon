@@ -222,7 +222,7 @@ pub fn write_need(action: &Action, target: &Value) -> Need {
     }
     if matches!(
         action.target,
-        Target::MailBackfill | Target::SharedSitesZoneOwnership
+        Target::MailBackfill | Target::MailReparse | Target::SharedSitesZoneOwnership
     ) {
         return Need::On(target["instance"].as_str().map(str::to_owned), Role::Owner);
     }

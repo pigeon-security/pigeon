@@ -397,7 +397,7 @@ impl Bindings for Runtime<'_> {
     }
 }
 
-async fn publish(
+pub(crate) async fn publish(
     env: &Env,
     key: &str,
     bytes: &[u8],
@@ -486,7 +486,7 @@ pub async fn email(message: ForwardableEmailMessage, env: &Env) -> Result<()> {
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         hasher.update(&chunk);
-        if hasher.size() > datastore::MAX_MESSAGE {
+        if hasher.size() > datastore::ROUTING_MAX_MESSAGE {
             message.set_reject(mail::TOO_LARGE);
             console_log!("{}", mail::log_line("-", hasher.size(), "-", "rejected"));
             return Ok(());

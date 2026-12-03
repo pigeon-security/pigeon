@@ -7190,6 +7190,7 @@ fn archive_case_line(
         etag: Some("e".into()),
         listed_size: 1000,
         modified: None,
+        mail: None,
     };
     ManifestLine {
         id: pigeon_ingest::manifest::line_id(&origin, chain),
@@ -9377,4 +9378,125 @@ fn background_catalog_cleanup_admission_replays_only_the_bound_approval() {
             Admission::Start
         );
     }
+}
+
+#[test]
+fn mail_manifest_parts_use_the_ingest_index_and_browse_projection() {
+    use pigeon_ingest::{browse, browse_run, index, manifest, metrics::Kind, protocol};
+    use serde_json::json;
+
+    let run = format!("email-{}", "a".repeat(64));
+    let account = "user@example.test";
+    let mailbox = "Projects/2026";
+    let source = "mail:gmail:Projects/2026";
+    let mut raw = archive_case_line(
+        "12/47",
+        &[],
+        None,
+        &hash_of(1),
+        Verdict::Upload,
+        Reason::New,
+        false,
+        None,
+    );
+    raw.origin.account = account.into();
+    raw.origin.bucket = source.into();
+    raw.origin.etag = None;
+    raw.origin.mail = Some(manifest::MailOrigin {
+        provider: "gmail".into(),
+        mailbox: mailbox.into(),
+        special_use: Vec::new(),
+        location: manifest::MailLocation::Imap {
+            uid_validity: 12,
+            uid: 47,
+        },
+    });
+    raw.id = manifest::line_id(&raw.origin, &[]);
+    raw.mime = "message/rfc822".into();
+    raw.kind = Kind::Email;
+    let mut attachment = raw.clone();
+    attachment.id = manifest::line_id(&attachment.origin, &[0]);
+    attachment.sha256 = hash_of(2);
+    attachment.r2_key = Some(blob_key(&attachment.sha256));
+    attachment.kind = Kind::Text;
+    attachment.mime = "text/plain".into();
+    attachment.member = Some(manifest::Member {
+        parent_sha256: raw.sha256.clone(),
+        path: "fixture.txt".into(),
+        raw_name: String::new(),
+        index: 0,
+        depth: 1,
+        chain: vec![0],
+    });
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(index::SCHEMA).unwrap();
+    db.execute_batch(browse::SCHEMA).unwrap();
+
+    let mut failed = raw.clone();
+    failed.verdict = Verdict::Failed;
+    failed.sha256.clear();
+    let failed_part = manifest::part_key(&format!("email-{}", "b".repeat(64)), 0);
+    for statement in index::apply_part(&failed_part, &[failed], false, 4) {
+        sql_run(&db, &statement);
+    }
+    assert_eq!(sql_count(&db, "SELECT COUNT(*) FROM index_sightings"), 0);
+
+    for (seq, mut line) in [raw, attachment].into_iter().enumerate() {
+        let part = manifest::part_key(&run, seq as u64);
+        assert!(
+            protocol::parse_event(&json!({
+                "action":"PutObject", "object":{"key":part}
+            }))
+            .unwrap()
+            .is_manifest_part
+        );
+        assert_eq!(browse_run::part_of(&part), Some((run.as_str(), seq as u32)));
+        let text = manifest::bound_line(&mut line);
+        let decoded: ManifestLine = serde_json::from_str(&text).unwrap();
+        assert_eq!(decoded, line);
+        assert_eq!(
+            browse_run::entry(browse_run::Cursor::default(), &decoded, false)["origin"]["mail"]["mailbox"],
+            mailbox,
+        );
+        for _ in 0..2 {
+            for statement in index::apply_part(&part, std::slice::from_ref(&decoded), false, 5)
+                .into_iter()
+                .chain(browse::apply_part(
+                    &part,
+                    std::slice::from_ref(&decoded),
+                    false,
+                ))
+            {
+                sql_run(&db, &statement);
+            }
+        }
+    }
+
+    let account_id = browse::account_id(account);
+    let folders = sql_rows(&db, &browse::tree_query(&account_id, None, 5));
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0]["kind"], "mailbox");
+    assert_eq!(folders[0]["name"], mailbox);
+    assert_eq!(folders[0]["logical_files"], 2);
+    let folder_id = folders[0]["id"].as_str().unwrap();
+    assert_eq!(
+        sql_rows(&db, &browse::global_top_query("bucket", 5))[0]["id"],
+        folder_id
+    );
+    let messages = sql_rows(&db, &browse::tree_query(folder_id, None, 5));
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["kind"], "message");
+    assert_eq!(messages[0]["sha256"], hash_of(1));
+    let attachments = sql_rows(
+        &db,
+        &browse::tree_query(messages[0]["id"].as_str().unwrap(), None, 5),
+    );
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["sha256"], hash_of(2));
+    assert_eq!(attachments[0]["name"], "fixture.txt");
+    let indexed = sql_rows(&db, &browse::indexed_file_paths(&hash_of(2), true, 0, 5));
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0]["bucket"], source);
+    assert_eq!(indexed[0]["parent_sha256"], hash_of(1));
+    assert_eq!(indexed[0]["run"], run);
 }

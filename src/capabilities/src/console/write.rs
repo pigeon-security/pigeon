@@ -65,8 +65,10 @@ pub enum Target {
     /// A compute key to store and register at once: `{instance, name, version, generation}`,
     /// the generation being the compute key's active one (or null), with no fingerprint yet.
     IngestComputeStore,
-    /// An account's historical inbox, scoped to a space and a supported provider.
+    /// An account's historical mailbox, scoped to a space and a supported provider.
     MailBackfill,
+    /// A page of retained raw mail with failed parsing, scoped to its space.
+    MailReparse,
     SharedSitesAdmission,
     SharedSitesConversion,
     SharedSitesIncumbentReview,
@@ -140,6 +142,7 @@ pub enum Change {
 pub const MAX_CARD_WRITES: usize = 8;
 
 pub const MAIL_BACKFILL_START: &str = "data-mail-backfill-start";
+pub const MAIL_REPARSE: &str = "data-mail-reparse";
 
 /// The most grants one app's disconnect names.
 pub const MAX_MEMBERS: usize = 100;
@@ -329,11 +332,22 @@ pub const ACTIONS: &[Action] = &[
         CardKind::Credential,
         act(
             MAIL_BACKFILL_START,
-            "Start a historical inbox import",
+            "Start a historical mailbox import",
             Cap("console"),
             false,
             Target::MailBackfill,
             Change::Secret,
+        ),
+    ),
+    card(
+        CardKind::Ingest,
+        act(
+            MAIL_REPARSE,
+            "Reparse retained email",
+            Cap("console"),
+            false,
+            Target::MailReparse,
+            Change::Nothing,
         ),
     ),
     card(
@@ -962,10 +976,23 @@ impl Action {
                     .ok_or("the target needs the approved record version")?;
                 json!({"instance": instance, "team_id": team, "version": version})
             }
+            Target::MailReparse => {
+                let o = raw.as_object().ok_or("expected a mail reparse target")?;
+                only(o, &["instance", "after"], true)?;
+                let instance = raw["instance"]
+                    .as_str()
+                    .filter(|id| instance_like(id))
+                    .ok_or("expected an instance ID")?;
+                let after = optional_mail_field(raw, "after", 64)?;
+                if after.is_some_and(|id| !pigeon_ingest::mail_backfill::valid_reparse_cursor(id)) {
+                    return Err("expected a cursor from a mail reparse result".into());
+                }
+                json!({"instance": instance, "after": after})
+            }
             Target::MailBackfill => {
                 let o = raw
                     .as_object()
-                    .ok_or("expected a historical inbox target")?;
+                    .ok_or("expected a historical mailbox target")?;
                 only(
                     o,
                     &[
@@ -1674,9 +1701,9 @@ pub async fn start_mail_backfill(cx: &Context<'_>, w: &Write<'_>, approval: &str
     )
     .await?;
     let mode = if dry_run {
-        "Historical inbox dry run"
+        "Historical mailbox dry run"
     } else {
-        "Historical inbox import"
+        "Historical mailbox import"
     };
     let message = data["run"].as_str().map_or_else(
         || format!("{mode} queued."),

@@ -337,10 +337,15 @@
             ].filter(Boolean),
             columns: [{ label: "Bucket", cls: "mono", cell: (b) => b.name }, { label: "Used for", cell: (b) => b.use }] }),
           later(() => op("app_mail_backfill_accounts", { instance: id }), (d) => dataTable({
-            label: "Connected email accounts", noun: "accounts", empty: "No historical inbox imports yet.", signal,
-            load: d?.accounts || [],
+            label: "Connected email accounts", noun: "mailboxes", empty: "No historical mailbox imports yet.", signal,
+            filter: "Filter by mailbox or account",
+            load: (d?.accounts || []).flatMap((a) => a.folders?.length
+              ? a.folders.map((f) => ({ ...a, folder: f }))
+              : [a]),
             columns: [
               { label: "Account", cls: "mono", cell: (a) => a.account },
+              { label: "Mailbox", cell: (a) => a.folder?.mailbox || "—" },
+              { label: "Examined", cell: (a) => a.folder?.counts?.examined ?? "—" },
               { label: "Provider", cell: (a) => ({ gmail: "Gmail", icloud: "iCloud Mail", fastmail: "Fastmail", proton: "Proton Mail" })[a.provider] || a.provider || "—" },
               { label: "Last import", cell: (a) => [a.dry_run && "Dry run", String(a.state || a.status || "—").replaceAll("_", " ")].filter(Boolean).join(" · ") },
               { label: "Credential", cell: (a) => a.provider === "proton" ? "Staged export" : ({ available: "Set for run", released: "Released" })[a.credential_state] || "—" },

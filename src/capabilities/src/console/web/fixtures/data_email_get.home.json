@@ -66,6 +66,8 @@
   "id": "67f7b9c10d70318f69315b6b888de68ee18ad35c780cff042963638a6d64bc8e",
   "key": "blobs/sha256/67/f7/67f7b9c10d70318f69315b6b888de68ee18ad35c780cff042963638a6d64bc8e",
   "message_id": "Fixture 0@example.com",
+  "parse_status": "parsed",
+  "parse_warnings": [],
   "reply_to": [],
   "sightings": [
     {

@@ -196,10 +196,14 @@ ON CONFLICT DO NOTHING"
     for l in lines {
         // An unchanged line was decided from the sighting it would make (same id): it adds
         // nothing (docs/plans/ingest-retry.md).
-        if l.verdict == Verdict::Unchanged {
+        // Mail history includes unsupported folders and messages whose bytes could not be
+        // read. They have no payload location. Indexing one of them would occupy the stable
+        // sighting ID and hide a later successful attempt at the same source location.
+        let stored = proves_stored(l);
+        if l.verdict == Verdict::Unchanged || l.origin.mail.is_some() && !stored {
             continue;
         }
-        if proves_stored(l) {
+        if stored {
             let key = l.r2_key.clone().unwrap_or_else(|| blob_key(&l.sha256));
             blobs.push(vec![
                 json!(l.sha256),

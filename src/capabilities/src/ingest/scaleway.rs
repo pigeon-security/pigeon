@@ -97,6 +97,7 @@ fn terminal(run: &RunRecord, outcome: PipelineOutcome, report: Option<Report>) -
         failed: report.counters.failed,
         bytes_read: report.counters.bytes_read,
         bytes_written: report.counters.uploaded_bytes,
+        ..PipelineCounts::default()
     });
     PipelineTerminal {
         run_id: run.run.clone(),

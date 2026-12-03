@@ -1009,6 +1009,15 @@ impl Capability for Email {
                 &["instance", "id"],
             ),
             tool(
+                "data_email_reparse_status",
+                "Progress of an approved reparse batch, including its next cursor when done.",
+                json!({
+                    "instance": instance,
+                    "run": { "type": "string", "description": "The run id returned by the reparse card." },
+                }),
+                &["instance", "run"],
+            ),
+            tool(
                 "data_email_address_set",
                 "Propose adding or removing a listed address in legacy mailbox mode. The person \
                  approves the record change before it can affect routing.",
@@ -1046,6 +1055,14 @@ impl Capability for Email {
                 "data_email_mailboxes" => self.mailboxes(cx, args).await,
                 "data_email_list" => self.list(cx, args).await,
                 "data_email_get" => self.get(cx, args).await,
+                "data_email_reparse_status" => {
+                    crate::mail_backfill::reparse_status(
+                        cx,
+                        arg(args, "instance")?,
+                        arg(args, "run")?,
+                    )
+                    .await
+                }
                 "data_email_address_set" => self.address_set(cx, args).await,
                 "data_email_forward_set" => self.forward_set(cx, args).await,
                 other => Err(unknown(other)),

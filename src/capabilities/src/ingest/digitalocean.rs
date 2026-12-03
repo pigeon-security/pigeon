@@ -2111,6 +2111,7 @@ fn counts(c: &manifest::Counters) -> PipelineCounts {
         failed: c.failed,
         bytes_read: c.bytes_read,
         bytes_written: c.uploaded_bytes,
+        ..PipelineCounts::default()
     }
 }
 

@@ -12,8 +12,8 @@ use pigeon_ingest::backup_digest::BackupDigest;
 use pigeon_ingest::datastore;
 use pigeon_ingest::immutable_multipart::{
     self as multipart, CANARY_BYTES, CANARY_RESULT, Completion, PARALLEL, PART_BYTES,
-    PREFIX_HEADER, PartAction, Reconciliation, Saved, Started, Write, canary_part, canary_sha256,
-    completion_headers, is_canary_key, reconcile,
+    PREFIX_HEADER, PartAction, Reconciliation, Saved, Slot, Started, Write, canary_part,
+    canary_sha256, completion_headers, is_canary_key, reconcile,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -843,6 +843,97 @@ async fn canary_read_back(
         size == CANARY_BYTES && read == CANARY_BYTES && got == sha,
         "size and SHA-256 match",
     )
+}
+
+/// Internal adapter for a historical message whose complete identity was verified during staging.
+/// Route callers enter through the signed ingest grant instead.
+pub(crate) struct MailUpload<'a> {
+    db: D1Database,
+    bucket: Bucket,
+    slot: String,
+    write: Write,
+    env: &'a Env,
+}
+
+impl<'a> MailUpload<'a> {
+    pub(crate) fn new(env: &'a Env, key: &str, size: u64, staging_id: &str) -> Result<Self> {
+        let write_id = datastore::sha256_hex(format!("mail-stage:{staging_id}:{key}").as_bytes());
+        let write = Write::new(key, size, write_id)
+            .ok_or_else(|| fail("invalid historical mail multipart identity"))?;
+        Ok(Self {
+            db: env.d1("DB")?,
+            bucket: env.bucket("DATA")?,
+            slot: datastore::sha256_hex(format!("mail-multipart:{staging_id}:{key}").as_bytes()),
+            write,
+            env,
+        })
+    }
+
+    pub(crate) async fn start(&self) -> Result<Started> {
+        // Reuse the same publisher prerequisite as the signed ingest route so a transfer
+        // never opens a multipart upload it cannot complete.
+        Publisher::open(self.env).await?;
+        multipart::start(
+            &D1Slot {
+                db: &self.db,
+                bucket: &self.bucket,
+                slot: &self.slot,
+            },
+            Write::new(
+                &self.write.key(),
+                self.write.size,
+                self.write.write_id.clone(),
+            )
+            .ok_or_else(|| fail("invalid historical mail multipart identity"))?,
+            worker::js_sys::Date::now() as u64,
+            |_| async { Ok(true) },
+        )
+        .await
+    }
+
+    pub(crate) async fn part(&self, number: u32, bytes: Vec<u8>) -> Result<()> {
+        let response = put_part(&self.db, &self.bucket, &self.slot, number, bytes, None).await?;
+        if response.status_code() != 200 {
+            return Err(fail("historical mail multipart part was refused"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn complete(&self) -> Result<bool> {
+        let publisher = Publisher::open(self.env).await?;
+        match complete(&self.db, &self.bucket, &publisher, &self.slot)
+            .await?
+            .status_code()
+        {
+            200 => Ok(true),
+            412 => Ok(false),
+            _ => Err(fail("historical mail multipart publication is unresolved")),
+        }
+    }
+
+    pub(crate) async fn release(&self) -> Result<()> {
+        if let Some((_, Saved::Open { .. })) = load(&self.db, &self.slot).await? {
+            let response = abort(&self.db, &self.bucket, &self.slot).await?;
+            if response.status_code() != 200 {
+                return Err(fail("historical mail multipart release is unresolved"));
+            }
+        }
+        if let Some((raw, saved)) = load(&self.db, &self.slot).await?
+            && matches!(
+                saved,
+                Saved::Closed { .. } | Saved::Published { .. } | Saved::Starting { .. }
+            )
+        {
+            D1Slot {
+                db: &self.db,
+                bucket: &self.bucket,
+                slot: &self.slot,
+            }
+            .remove(&raw)
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 /// Called only by the managed destination after validating its signed, per-run grant.

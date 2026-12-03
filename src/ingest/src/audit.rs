@@ -44,6 +44,18 @@ pub enum Cleanup {
     Unconfirmed,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailParseFailure {
+    Empty,
+    MissingHeaders,
+    ResourceLimit,
+}
+
+fn zero(count: &u64) -> bool {
+    *count == 0
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineCounts {
@@ -53,6 +65,17 @@ pub struct PipelineCounts {
     pub failed: u64,
     pub bytes_read: u64,
     pub bytes_written: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub parse_failed: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parse_failures: std::collections::BTreeMap<MailParseFailure, u64>,
+}
+
+impl PipelineCounts {
+    pub fn record_parse_failure(&mut self, reason: MailParseFailure) {
+        self.parse_failed += 1;
+        *self.parse_failures.entry(reason).or_default() += 1;
+    }
 }
 
 /// Contains no provider credentials, object keys, mailbox names, or arbitrary error text.

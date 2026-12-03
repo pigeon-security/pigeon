@@ -135,7 +135,7 @@ pub fn entry(cursor: Cursor, line: &ManifestLine, dry_run: bool) -> Value {
     };
     json!({
         "cursor": cursor, "sighting": line.id, "verdict": verdict, "reason": line.reason, "dry_run": dry_run,
-        "origin": {"account": path(&line.origin.account), "bucket": path(&line.origin.bucket), "key": path(&line.origin.key)},
+        "origin": {"account": path(&line.origin.account), "bucket": path(&line.origin.bucket), "key": path(&line.origin.key), "mail": line.origin.mail},
         "member": line.member.as_ref().map(|member| json!({"path":path(&member.path),"index":member.index,"depth":member.depth})),
         "path_truncated": line.origin.key.len() > 2048 || line.member.as_ref().is_some_and(|m| m.path.len() > 2048),
         "sha256": (line.sha256.len() == 64).then_some(&line.sha256), "size": line.size, "kind": line.kind, "flags": line.flags,
@@ -157,7 +157,7 @@ pub fn indexed_entry(
     row["_index"] = json!({
         "offset": offset,
         "length": length,
-        "full_paths": exact(&line.origin.account) && exact(&line.origin.bucket)
+        "full_paths": line.origin.mail.is_none() && exact(&line.origin.account) && exact(&line.origin.bucket)
             && exact(&line.origin.key) && line.member.as_ref().is_none_or(|m| exact(&m.path)),
     });
     row

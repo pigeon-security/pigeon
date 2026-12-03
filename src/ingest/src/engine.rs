@@ -2922,6 +2922,7 @@ impl<'r, 'a> Engine<'r, 'a> {
             etag: obj.etag.clone(),
             listed_size: obj.size,
             modified: obj.modified.clone(),
+            mail: None,
         }
     }
 

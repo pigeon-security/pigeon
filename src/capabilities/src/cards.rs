@@ -403,7 +403,7 @@ pub fn parse_writes(raw: &Value) -> std::result::Result<Vec<Write>, String> {
             .iter()
             .any(|w| w["action"] == console_write::MAIL_BACKFILL_START)
     {
-        return Err("A historical inbox import needs its own approval card.".into());
+        return Err("A historical mailbox import needs its own approval card.".into());
     }
     list.iter()
         .enumerate()

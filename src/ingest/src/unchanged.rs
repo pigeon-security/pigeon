@@ -116,6 +116,7 @@ pub fn sighting_id(account: &str, bucket: &str, key: &str) -> String {
             etag: None,
             listed_size: 0,
             modified: None,
+            mail: None,
         },
         &[],
     )

@@ -24,8 +24,12 @@ mod ingest_job;
 pub mod mail;
 mod mail_backfill;
 mod mail_backfill_imap;
+mod mail_backfill_manifest;
 mod mail_backfill_store;
 mod mail_import;
+mod mail_large;
+mod mail_large_mime;
+mod mail_reparse;
 mod managed_dest;
 mod scaleway_compute;
 mod source_credentials;
@@ -116,6 +120,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         (Method::Post, pigeon_ingest::mail_backfill::PATH) => {
             mail_backfill::control(&env, &mut req).await
+        }
+        (Method::Post, mail_import::STAGED_PATH) => {
+            mail_import::staged_receive(&mut req, &env).await
         }
         (Method::Post, mail_import::PATH) => mail_import::receive(&mut req, &env).await,
         (Method::Post, mail_import::TERMINAL_PATH) => mail_import::terminal(&mut req, &env).await,
@@ -247,13 +254,15 @@ async fn apply(env: &Env, key: &str) -> Result<()> {
     {
         Some(object) => match object.body() {
             Some(body) => {
-                serde_json::from_str::<pigeon_ingest::manifest::JobSpec>(&body.text().await?).ok()
+                serde_json::from_str::<pigeon_ingest::manifest::JobIdentity>(&body.text().await?)
+                    .ok()
             }
             None => None,
         },
         None => None,
     };
-    let Some(job) = job.filter(|job| job.run == run) else {
+    let instance = env.var("INSTANCE")?.to_string();
+    let Some(job) = job.filter(|job| job.run == run && job.instance == instance) else {
         console_log!("manifest part skipped: unreadable job");
         return Ok(());
     };

@@ -1,7 +1,7 @@
 # Mail connectors: Gmail, Fastmail, iCloud and Proton Mail into the data pipeline
 
 Original design: 2026-11-22, branch `claude/ai-agent-AFc1coPrsJTT`.
-See [Historical Inbox import through Approvals](#historical-inbox-import-through-approvals)
+See [Historical mailbox import through Approvals](#historical-mailbox-import-through-approvals)
 for the Cloudflare backfill and [Local IMAP backfill and forwarding](#local-imap-backfill-and-forwarding)
 for the separate uploader.
 
@@ -193,11 +193,27 @@ with the person's passkey:
 
 ### 8. Size and failure handling
 
-- Messages up to 25 MiB (most providers' limits) are fetched into memory, hashed and stored;
-  larger ones are streamed to R2 with `crypto.DigestStream` and parsed later by a Container job
-  (ingest.md decision 8).
+- Live Email Routing preserves Cloudflare's 25 MiB limit. Historical transfers use
+  resumable windows and the immutable publisher's storage limit.
 - A message that fails to fetch three times goes to the DLQ with its id; the sync moves on and
   `data_status` lists it. A credential failure stops that connector and marks it `auth_failed`.
+
+Historical imports use 1 MiB source windows and preserve the raw bytes under their SHA-256.
+They checkpoint the hash and byte offset independently of the folder UID. Publication uses
+the existing 16 MiB immutable multipart writer when a payload crosses its part size. The
+multipart service requires an enabled publisher and currently supports up to 10,000 parts.
+Temporary staging objects are private and excluded from backup.
+
+The Worker uses the full MIME parser through 8 MiB, or 1 MiB for a dry run. For larger mail,
+the Worker walks MIME boundaries by range and decodes base64 and quoted-printable in
+bounded windows. Raw and decoded payloads use the same immutable store. The Worker reads
+one 16 MiB publication part at a time, with up to 1 MiB of staging input while assembling
+it. MIME decoding holds an input range, the previous partial window, and decoded output.
+Additional copies can exist while transferring a part to the R2 binding. The parser limits
+each header block to 16 KiB, multipart nesting to 16 levels and the number of parts per
+message to 64, and records parse limits while preserving the original. The large-message
+text preview is limited to 16 KiB. Dry runs reread the source's pinned ranges and publish
+no raw or decoded blobs.
 
 ## Phases
 
@@ -210,7 +226,7 @@ with the person's passkey:
 | 5 | Fastmail | person sets the token | agent, person |
 | 6 | Counts and gaps in `data_status`; optional Gmail push; optional Proton through Tunnel and Workers VPC | | agent |
 
-## Historical Inbox import through Approvals
+## Historical mailbox import through Approvals
 
 Apply the latest standalone Data plan with **Data Ingest Email**, its ingest runtime binding,
 and a private Jobs audit bucket. Ask an agent to propose one import per account with `card_propose`:
@@ -226,25 +242,52 @@ and a private Jobs audit bucket. Ask an agent to propose one import per account 
 Open the card on Home, confirm the username, and choose Gmail, iCloud Mail, Fastmail, or
 Proton Mail. Enable **Dry run** to check byte matches and write a Jobs audit without storing
 email or attachment payloads. For an IMAP account, enter the provider's app password on the card and approve
-with your passkey. The Cloudflare Worker reads only the account's Inbox. For Proton Mail,
-prepare an Inbox-only export and generate its manifest locally:
+with your passkey. The Worker imports every selectable IMAP folder, including Junk,
+Trash, nested folders and Gmail All Mail. Byte-identical messages share a stored blob
+and keep a sighting in each folder. For Proton Mail, export all folders and preserve the
+folder layout. The manifest uses each EML file's relative parent path as its mailbox, or
+`INBOX` for a file at the root. Generate the manifest locally:
 
 ```sh
-python3 src/data-worker/tools/mail-export-manifest.py /path/to/inbox-export
+python3 src/data-worker/tools/mail-export-manifest.py /path/to/mail-export
 ```
 
-Using your private Data bucket admin access, upload the Inbox `.eml` files and
+Using your private Data bucket admin access, upload the `.eml` files and
 `manifest.jsonl` together under `mail-exports/<id>/`. Enter that prefix on the card and
 approve it. Keep the export and manifest unchanged while the import runs. The Worker
 reports the last import for each account in **Settings → Data → Connected email accounts**.
 Use `data_email_list` with `source: "imap"` or `source: "proton_export"` to read committed
-sightings from the corresponding import path.
+sightings from the corresponding import path and pass `mailbox` to filter by the display name.
 
-The Worker resumes from its saved UID and UIDVALIDITY or Proton manifest offset after each
-batch. A provider-wide cooldown follows throttling. A write run waits at the Data database
-watermark. The private Jobs bucket receives redacted progress and a terminal receipt.
-A message above the 25 MiB import limit or with unparseable MIME is reported as unresolved.
+The Worker processes IMAP folders in mailbox wire-name order and resumes each from its
+saved UID and UIDVALIDITY. It restarts an individual folder if UIDVALIDITY changes,
+records non-selectable and disappeared folders, and lists once more before completing
+to pick up new folders. Proton exports resume at the manifest offset. A throttling
+cooldown applies to the whole account. After a 14-day approval window the Worker releases
+the password and waits for another approval with the same account, provider, mode and
+export prefix. The new approval renews the existing run's checkpoint. A write run waits
+at the Data database watermark. The private Jobs bucket receives progress with per-folder
+counts and a redacted terminal receipt. Folder discovery reports a run error if the
+IMAP LIST response exceeds 4 MiB or 16,384 response lines, or the saved folder state
+exceeds 512 KiB.
+A message beyond the immutable publisher’s size bound is reported as unresolved.
+Apply the instance Data plan with its existing multipart publisher configured before
+importing messages that need multipart writes. Live Email Routing keeps its 25 MiB limit.
 Gmail accounts ineligible for app passwords require a different connection method.
+
+### Ingest history
+
+Historical Worker runs write the standard job, status, checkpoint, report, and immutable
+JSONL manifest parts under `ingest/runs/<run>/`. The message lines carry the provider,
+account, mailbox, IMAP UIDVALIDITY and UID or Proton export ID and entry-path digest, plus the digest,
+size, and storage outcome. An attachment line identifies its parent message and part
+index and includes a normalized filename. The manifest omits message headers and body
+text. Folder discovery records skipped and disappeared folders with a reason.
+
+Use `data_ingest_status` and `data_ingest_report` for message, attachment, parse-failure,
+and byte totals and the per-folder results. The browse catalog groups holdings by
+account, mailbox, and message. Confirmed blobs use the same index and B2 backup inventory
+as bucket imports. Trial runs record their decisions without publishing blobs or sightings.
 
 ## Local IMAP backfill and forwarding
 
@@ -254,9 +297,11 @@ reviewed record and Data plan with your passkey. The plan binds `MAIL_IMPORT_INS
 to this instance. In that Worker's Cloudflare secrets, set `MAIL_IMPORT_KEY` to a
 random key of at least 32 characters and provide the same key to the client.
 Later managed uploads inherit this named binding while the capability is enabled.
-The secret authorizes the mail import and terminal receipt routes only. The Data Worker accepts one raw
-message per signed request and stores the exact RFC 822 bytes and independently addressable attachments, and records
-the server, account, folder, UIDVALIDITY and UID on each message's sighting. Historical
+The secret authorizes the signed mail import and terminal receipt routes. The client fetches
+1 MiB IMAP ranges to a temporary file, then signs and uploads the ranges. The Data Worker
+verifies the complete message digest before publishing the exact RFC 822 bytes and independently
+addressable attachments. It records the server, account, folder, UIDVALIDITY and UID
+on each message's sighting. Historical
 imports never forward mail. Use `data_email_list` with `source: "imap"` to page
 through committed historical sightings. `data_email_get` follows each attachment's
 lineage, including when two different messages share its bytes.
@@ -268,7 +313,7 @@ use its generated IMAP login and explicitly trust the Bridge certificate with
 `--bridge-certificate`. The Bridge connection uses STARTTLS on loopback.
 
 ```sh
-python3 src/data-worker/tools/mail-import.py gmail https://data-worker.example.net person@gmail.com
+python3 src/data-worker/tools/mail-import.py gmail https://data-worker.example.net user@example.test
 ```
 
 The client prompts for the mailbox and import secrets. It checks all selectable folders
@@ -280,8 +325,9 @@ with Jobs audit storage configured, the Data plan verifies the approved bucket i
 private and binds it by name. A Data Worker without that binding retains the receipt
 in its private Data outbox.
 After the binding is available, use `--replay-audit <run-id>` to publish the same
-receipt without rereading IMAP. Messages over 25 MiB stop the batch
-without advancing the cursor so a future larger-message path can pick them up.
+receipt without rereading IMAP. The client advances the UID only after the Worker returns
+a committed receipt. The original single-request upload remains available for older clients
+within its 25 MiB transport envelope.
 
 To transition from historical backfill to forwarding, first configure a listed capture
 address such as `inbox@home-a.example.test` in the instance's Email capability. Choose an
@@ -290,6 +336,21 @@ test message. Set that address as the source provider's automatic forwarding tar
 complete the source provider's confirmation. Repeat the IMAP command after forwarding
 starts to cover messages received during cutover. The store keeps distinct byte streams
 when a provider rewrites headers; exact identical bytes share a payload.
+
+## Parse outcomes and recovery
+
+Once the original bytes and source sighting are committed, the historical run counts the message
+as stored or duplicate. An unreadable MIME structure contributes separately to `parse_failed`
+and its reason class. Recovered parts stay attached to the message. Both `data_email_list` and
+`data_email_get` expose `parse_status` and `parse_warnings`. Warnings include unclosed MIME
+boundaries, unrecognized transfer encodings, and damaged header encodings.
+
+After a parser fix, an owner can approve one bounded reparse batch with the
+`data-mail-reparse` card and target `{"instance":"home-a"}`. It reads up to four failed mail items
+per approval, checkpointing large messages between alarms. Pass the card's run ID to
+`data_email_reparse_status`. Once the batch finishes, supply its `next` cursor as the target's
+`after` field to approve another batch. Recovery reads the retained raw bytes, updates the parsed
+item and attachments, and preserves the original sightings.
 
 ## Follow-ups for the person
 

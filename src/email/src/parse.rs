@@ -1,6 +1,6 @@
 //! The parser from raw MIME to a [`Message`], on top of mail-parser.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use mail_parser::{
     AddressList, HeaderForm, MessageParser, MessageRef, PartKind, PartRole, TextList,
@@ -24,6 +24,7 @@ pub fn parse(raw: &[u8], source: Source) -> Result<Parsed, Error> {
         return Err(Error::NotMime("no headers".to_string()));
     }
 
+    let mut warnings = BTreeSet::new();
     let headers: Vec<Header> = root
         .headers()
         .iter()
@@ -35,6 +36,12 @@ pub fn parse(raw: &[u8], source: Source) -> Result<Parsed, Error> {
                 .as_text()
                 .map(str::to_string)
                 .filter(|d| *d != value);
+            if !h.raw_value().is_ascii() {
+                warnings.insert("non_ascii_header");
+            }
+            if value.contains("=?") && decoded.as_deref().unwrap_or(&value).contains("=?") {
+                warnings.insert("unresolved_encoded_word");
+            }
             Header {
                 name: h.raw_name().to_string(),
                 value,
@@ -56,10 +63,20 @@ pub fn parse(raw: &[u8], source: Source) -> Result<Parsed, Error> {
     let html = root
         .html_body()
         .find(|p| matches!(p.kind(), PartKind::Html))
-        .map(|p| keep(&p.decoded()));
+        .map(|p| {
+            let (bytes, problems) = p.decoded_checked();
+            warnings.extend(problems.names());
+            keep(&bytes)
+        });
 
     let mut attachments = Vec::new();
     let mut has_attachments = false;
+    for part in parsed.parts() {
+        warnings.extend(part.flags().names());
+        if !part.has_known_transfer_encoding() {
+            warnings.insert("unknown_transfer_encoding");
+        }
+    }
     for part in root.parts() {
         let carried = match part.role() {
             PartRole::Attachment | PartRole::MediaBody => true,
@@ -86,8 +103,10 @@ pub fn parse(raw: &[u8], source: Source) -> Result<Parsed, Error> {
             None if part.is_message() => "message/rfc822".to_string(),
             None => "application/octet-stream".to_string(),
         };
+        let (bytes, problems) = part.decoded_checked();
+        warnings.extend(problems.names());
         attachments.push(Attachment {
-            content: keep(&part.decoded()),
+            content: keep(&bytes),
             content_type,
             filename: part.attachment_name().map(str::to_string),
             disposition,
@@ -142,6 +161,15 @@ pub fn parse(raw: &[u8], source: Source) -> Result<Parsed, Error> {
         mailer: header_value(&headers, "x-mailer").or_else(|| header_value(&headers, "user-agent")),
     };
 
+    let text = match root.text_body().next() {
+        Some(part) if matches!(part.kind(), PartKind::Text) => {
+            part.text_checked().map(|(text, problems)| {
+                warnings.extend(problems.names());
+                text.into_owned()
+            })
+        }
+        _ => root.body_text(0).map(|text| text.into_owned()),
+    };
     let message = Message {
         schema: SCHEMA_VERSION,
         raw: ContentRef::of(raw),
@@ -159,7 +187,7 @@ pub fn parse(raw: &[u8], source: Source) -> Result<Parsed, Error> {
         bcc: root.all_bcc().flat_map(|l| addresses(Some(l))).collect(),
         delivered_to,
         headers,
-        text: root.body_text(0).map(|t| t.into_owned()),
+        text,
         html,
         attachments,
         taxonomy: Taxonomy {
@@ -167,7 +195,11 @@ pub fn parse(raw: &[u8], source: Source) -> Result<Parsed, Error> {
             ..Taxonomy::default()
         },
     };
-    Ok(Parsed { message, blobs })
+    Ok(Parsed {
+        message,
+        blobs,
+        warnings: warnings.into_iter().collect(),
+    })
 }
 
 /// A raw header value as text: lossy UTF-8, the space after the colon and the final line

@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import ssl
 import struct
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -22,7 +23,11 @@ from pathlib import Path
 
 PATH = "/data/mail-import"
 TERMINAL_PATH = f"{PATH}/terminal"
-MAX_BYTES = 25 * 1024 * 1024
+STAGED_PATH = f"{PATH}/staged"
+CHUNK_BYTES = 1024 * 1024
+# Matches the immutable publisher's maximum of 10,000 parts of 16 MiB.
+STORAGE_LIMIT = 10_000 * 16 * CHUNK_BYTES
+PARTIAL_ORIGIN = re.compile(rb"\bBODY\[\]<([0-9]+)>", re.IGNORECASE)
 UID_WINDOW = 1024
 PROVIDERS = {
     "gmail": ("imap.gmail.com", 993),
@@ -43,6 +48,23 @@ class ImportErrorSafe(Exception):
 
 class Retryable(ImportErrorSafe):
     """An interrupted connection can resume from its last committed UID."""
+
+
+class BoundedLiteral:
+    """Reject an oversized server literal before imaplib allocates its buffer."""
+
+    def read(self, size):
+        if size > CHUNK_BYTES:
+            raise Retryable("IMAP returned a literal larger than its requested range")
+        return super().read(size)
+
+
+class BoundedImap(BoundedLiteral, imaplib.IMAP4):
+    pass
+
+
+class BoundedImapSSL(BoundedLiteral, imaplib.IMAP4_SSL):
+    pass
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -83,7 +105,7 @@ def mailboxes(client):
         if not match:
             raise ImportErrorSafe("could not parse IMAP mailbox listing")
         flags, name = match.groups()
-        if b"\\noselect" in flags.lower().split():
+        if {b"\\noselect", b"\\nonexistent"}.intersection(flags.lower().split()):
             continue
         if literal is not None:
             name = literal
@@ -102,7 +124,7 @@ def connect(args, password):
         # The supplied Bridge certificate is the trust anchor. Bridge often uses localhost in
         # the certificate even though this socket is pinned to 127.0.0.1.
         context.check_hostname = False
-        client = imaplib.IMAP4(host, args.bridge_port, timeout=45)
+        client = BoundedImap(host, args.bridge_port, timeout=45)
         try:
             client.starttls(context)
         except BaseException:
@@ -110,7 +132,7 @@ def connect(args, password):
             raise
     else:
         context = ssl.create_default_context()
-        client = imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=45)
+        client = BoundedImapSSL(host, port, ssl_context=context, timeout=45)
     try:
         client.login(quote(args.account), password)
     except imaplib.IMAP4.abort:
@@ -152,18 +174,28 @@ def fetch(client, uid, fields):
     raise Retryable("IMAP message disappeared after listing")
 
 
-def message_bytes(client, uid):
+def spool_message(client, uid, spool):
     header, _ = fetch(client, uid, "(UID RFC822.SIZE)")
-    size = SIZE.search(header)
-    if size is None:
-        raise Retryable("IMAP did not report the message size")
-    if int(size[1]) > MAX_BYTES:
-        raise ImportErrorSafe("message exceeds the Data Worker import limit")
-    # Request a bounded literal even if a server reports an incorrect message length.
-    _, raw = fetch(client, uid, f"(UID BODY.PEEK[]<0.{MAX_BYTES + 1}>)")
-    if not isinstance(raw, bytes) or len(raw) != int(size[1]) or not raw:
-        raise Retryable("IMAP returned an incomplete message")
-    return raw
+    reported = SIZE.search(header)
+    if reported is None or int(reported[1]) == 0:
+        raise Retryable("IMAP did not report a positive message size")
+    size = int(reported[1])
+    if size > STORAGE_LIMIT:
+        raise ImportErrorSafe("message exceeds the immutable storage limit")
+    digest = hashlib.sha256()
+    for offset in range(0, size, CHUNK_BYTES):
+        length = min(CHUNK_BYTES, size - offset)
+        header, raw = fetch(client, uid, f"(UID BODY.PEEK[]<{offset}.{length}>)")
+        origin = PARTIAL_ORIGIN.search(header)
+        if (
+            origin is None or int(origin[1]) != offset
+            or not isinstance(raw, bytes) or len(raw) != length
+        ):
+            raise Retryable("IMAP returned an incomplete message")
+        spool.write(raw)
+        digest.update(raw)
+    spool.seek(0)
+    return size, digest.hexdigest()
 
 
 def post(opener, endpoint, key, path, body):
@@ -197,18 +229,30 @@ def post(opener, endpoint, key, path, body):
     return result
 
 
-def upload(opener, endpoint, key, source, raw):
-    metadata = json.dumps(source, ensure_ascii=True, separators=(",", ":")).encode()
-    if len(metadata) > 8192:
-        raise ImportErrorSafe("IMAP message metadata exceeds the import limit")
-    body = struct.pack(">I", len(metadata)) + metadata + raw
-    result = post(opener, endpoint, key, PATH, body)
-    if (
-        result.get("id") != hashlib.sha256(raw).hexdigest()
-        or not isinstance(result.get("duplicate"), bool)
-    ):
-        raise Retryable("Data Worker returned an invalid import receipt")
-    return result["duplicate"]
+def staged_upload(opener, endpoint, key, source, spool, size, digest):
+    offset = 0
+    while True:
+        spool.seek(offset)
+        raw = spool.read(min(CHUNK_BYTES, size - offset))
+        metadata = json.dumps(
+            {"source": source, "size": size, "sha256": digest, "offset": offset},
+            ensure_ascii=True, separators=(",", ":"),
+        ).encode()
+        if len(metadata) > 8192:
+            raise ImportErrorSafe("IMAP message metadata exceeds the import limit")
+        body = struct.pack(">I", len(metadata)) + metadata + raw
+        result = post(opener, endpoint, key, STAGED_PATH, body)
+        if result.get("id") == digest and isinstance(result.get("duplicate"), bool):
+            if offset != size:
+                raise Retryable("Data Worker completed before receiving the message")
+            return result["duplicate"]
+        next_offset = result.get("offset")
+        if type(next_offset) is not int or not (
+            offset + len(raw) <= next_offset <= size
+            and (next_offset == size or next_offset % CHUNK_BYTES == 0)
+        ):
+            raise Retryable("Data Worker returned an invalid upload checkpoint")
+        offset = next_offset
 
 
 def export_audit(opener, endpoint, key, terminal):
@@ -262,15 +306,16 @@ def sync_mailbox(client, mailbox, args, state, opener, key, endpoint, counts):
                 "uid": uid,
             }
             counts["message_pending"] = True
-            raw = message_bytes(client, uid)
-            duplicate = upload(opener, endpoint, key, source, raw)
+            with tempfile.TemporaryFile() as spool:
+                size, digest = spool_message(client, uid, spool)
+                duplicate = staged_upload(opener, endpoint, key, source, spool, size, digest)
             checkpoint(uid)
             counts["message_pending"] = False
             counts["messages"] += 1
             counts["duplicates"] += int(duplicate)
-            counts["bytes"] += len(raw)
+            counts["bytes"] += size
             if not duplicate:
-                counts["bytes_stored"] += len(raw)
+                counts["bytes_stored"] += size
             time.sleep(args.interval)
         checkpoint(upper)
         cursor = upper

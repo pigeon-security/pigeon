@@ -437,7 +437,9 @@ pub async fn copy(
         ));
     }
     // The multipart canary and its result are disposable checks, never Data.
-    if key.starts_with(pigeon_ingest::immutable_multipart::CANARY_PREFIX) {
+    if key.starts_with(pigeon_ingest::immutable_multipart::CANARY_PREFIX)
+        || key.starts_with(crate::mail_large::STAGING_PREFIX)
+    {
         return Ok(None);
     }
     if env.var("BACKUP_AUDIT_REQUIRED").is_ok() {

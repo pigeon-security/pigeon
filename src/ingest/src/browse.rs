@@ -92,8 +92,12 @@ fn project(line: &ManifestLine) -> Option<Entry> {
         node(
             &bucket_scope,
             &account_scope,
-            bucket,
-            "bucket",
+            origin.mail.as_ref().map_or(bucket, |mail| &mail.mailbox),
+            if origin.mail.is_some() {
+                "mailbox"
+            } else {
+                "bucket"
+            },
             account,
             bucket,
         ),
@@ -101,7 +105,12 @@ fn project(line: &ManifestLine) -> Option<Entry> {
     let mut parent = bucket_scope;
     let mut name = key.as_str();
     let mut prefix_len = 0;
-    while let Some((segment, rest)) = name.split_once('/') {
+    while let Some((segment, rest)) = origin
+        .mail
+        .is_none()
+        .then(|| name.split_once('/'))
+        .flatten()
+    {
         if nodes.len() >= MAX_FOLDER_DEPTH + 2 {
             return None;
         }
@@ -121,7 +130,11 @@ fn project(line: &ManifestLine) -> Option<Entry> {
             &archive,
             &parent,
             if prefix == 0 { name } else { "" },
-            "archive",
+            if origin.mail.is_some() && prefix == 0 {
+                "message"
+            } else {
+                "archive"
+            },
             account,
             bucket,
         );
@@ -136,7 +149,9 @@ fn project(line: &ManifestLine) -> Option<Entry> {
     }
 
     let id = occurrence(&line.id);
-    let kind = if line.kind == Kind::Archive {
+    let kind = if origin.mail.is_some() && member.is_none() {
+        "message"
+    } else if line.kind == Kind::Archive {
         "archive"
     } else {
         "file"
@@ -362,7 +377,7 @@ pub fn top_query(scope: &str, kind: &str, limit: u32) -> Statement {
     Statement {
         sql: format!(
             "SELECT {NODE_COLUMNS} FROM browse_nodes n {NODE_JOINS} \
-             WHERE n.parent=? AND n.kind=? ORDER BY n.logical_bytes DESC,n.id LIMIT ?"
+             WHERE n.parent=?1 AND (n.kind=?2 OR (?2='bucket' AND n.kind='mailbox')) ORDER BY n.logical_bytes DESC,n.id LIMIT ?3"
         ),
         params: vec![json!(scope), json!(kind), json!(limit)],
     }
@@ -372,7 +387,7 @@ pub fn global_top_query(kind: &str, limit: u32) -> Statement {
     Statement {
         sql: format!(
             "SELECT {NODE_COLUMNS} FROM browse_nodes n {NODE_JOINS} \
-             WHERE n.kind=? ORDER BY n.logical_bytes DESC,n.id LIMIT ?"
+             WHERE n.kind=?1 OR (?1='bucket' AND n.kind='mailbox') ORDER BY n.logical_bytes DESC,n.id LIMIT ?2"
         ),
         params: vec![json!(kind), json!(limit)],
     }

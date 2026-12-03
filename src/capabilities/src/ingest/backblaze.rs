@@ -1432,6 +1432,7 @@ fn pipeline_terminal(terminal: &Terminal, capped: bool) -> PipelineTerminal {
             failed: counts.failed,
             bytes_read: counts.bytes_read,
             bytes_written: counts.uploaded_bytes,
+            ..PipelineCounts::default()
         },
         estimated_usd_micros: Some(cost),
     }

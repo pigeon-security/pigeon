@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod parse;
+pub mod stream;
 
 pub use parse::parse;
 
@@ -75,18 +76,27 @@ pub enum Source {
         server: String,
         /// The account name on the server.
         account: String,
-        /// The mailbox the message was read from.
+        /// The display name of the mailbox the message was read from.
         mailbox: String,
+        /// The original mailbox name sent to EXAMINE, when different from the display name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox_raw: Option<String>,
+        /// IMAP SPECIAL-USE attributes returned by LIST.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        special_use: Vec<String>,
         /// The UIDVALIDITY of the mailbox.
         uid_validity: u32,
         /// The message UID in the mailbox.
         uid: u32,
     },
-    /// An Inbox message from a Proton Mail export.
+    /// A message from a Proton Mail export.
     ProtonExport {
         account: String,
         export_id: String,
         entry: String,
+        /// Legacy exports omit this field and represent only the Inbox.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox: Option<String>,
     },
     /// The Gmail API.
     Gmail {
@@ -400,6 +410,8 @@ pub struct Parsed {
     pub message: Message,
     /// The blobs, in order of first appearance.
     pub blobs: Vec<(ContentRef, Vec<u8>)>,
+    /// Stable classes of recoverable MIME damage, without header values or body text.
+    pub warnings: Vec<&'static str>,
 }
 
 /// Why a message could not be parsed.
@@ -409,12 +421,15 @@ pub enum Error {
     Empty,
     /// The input has no header section, so it is not MIME. The text says why.
     NotMime(String),
+    /// Bounded parsing could not read enough of the message headers.
+    ResourceLimit,
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Empty => f.write_str("the message is empty"),
+            Error::ResourceLimit => f.write_str("MIME parsing resource limit"),
             Error::NotMime(why) => write!(f, "not a MIME message: {why}"),
         }
     }

@@ -27,6 +27,7 @@ pub mod estimate;
 pub mod immutable_multipart;
 pub mod index;
 pub mod mail_backfill;
+pub mod mail_digest;
 pub mod managed_destination;
 
 pub mod manifest;
