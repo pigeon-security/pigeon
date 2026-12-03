@@ -144,8 +144,13 @@ fn hero(h: &Hero, family: Family, rng: &mut Rng) -> (String, String) {
         }
     }
     head.push_str(&slot.html);
+    // `fly@1` 1.1.0: the wordmark's ending in the accent (`branding@1` refuses the field).
+    let accent = match (family, h.accent()) {
+        (Family::Fly, Some(a)) => format!("<span class=\"wm-accent\">{}</span>", esc(a)),
+        _ => String::new(),
+    };
     let mut out = format!(
-        "<div class=\"mast\"><div class=\"field\">{}</div><div class=\"pitch\">\n<div class=\"brandrow\"><span class=\"pmark\"><img src=\"/mark/head.webp\" alt=\"\" width=\"64\" height=\"64\"></span><span class=\"wm\">{}</span></div>\n<h1 class=\"head\">{head}</h1>\n",
+        "<div class=\"mast\"><div class=\"field\">{}</div><div class=\"pitch\">\n<div class=\"brandrow\"><span class=\"pmark\"><img src=\"/mark/head.webp\" alt=\"\" width=\"64\" height=\"64\"></span><span class=\"wm\">{}{accent}</span></div>\n<h1 class=\"head\">{head}</h1>\n",
         dots::svg(rng, family),
         esc(&h.wordmark),
     );

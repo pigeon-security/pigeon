@@ -3183,9 +3183,9 @@ fn branding_template_output_unchanged_by_fly() {
             .all(|c| c.version != "1.2.0")
     );
     assert!(
-        pigeon_branding::FLY_CHANGELOG[0]
-            .summary
-            .contains("branding@1 is deprecated")
+        pigeon_branding::FLY_CHANGELOG
+            .iter()
+            .any(|c| c.summary.contains("branding@1 is deprecated"))
     );
 }
 
@@ -3238,7 +3238,7 @@ fn fly_template_renders_only_wandering_walks_in_the_accent() {
     ] {
         let b = pigeon_branding::render(&branding_in).unwrap();
         let f = pigeon_branding::render(&fly_in).expect("fly@1 renders branding@1's content");
-        assert_eq!((f.template, f.version), ("fly@1", "1.0.0"));
+        assert_eq!((f.template, f.version), ("fly@1", "1.1.0"));
         assert_eq!(f.digest, pigeon_branding::fly_digest());
         assert_ne!(f.digest, b.digest);
         assert_eq!(
@@ -3306,6 +3306,112 @@ fn fly_template_renders_only_wandering_walks_in_the_accent() {
     }
 }
 
+/// `fly@1` 1.1.0's `[hero] wordmark_accent`: text drawn right after the wordmark, inside the same
+/// `.wm` element, in the accent, escaped. Absent or empty, the wordmark is drawn as before (and
+/// with the field absent the page is `branding@1`'s outside the dots, as
+/// `fly_template_renders_only_wandering_walks_in_the_accent` checks). Any change to
+/// `content/index.toml` reseeds the page, so only the wordmark's element is compared across
+/// texts. `branding@1` refuses the field, so its page never changes.
+#[test]
+fn fly_template_wordmark_accent() {
+    let fly = |index: &dyn Fn(&str) -> String| {
+        let mut i = branding_example();
+        i.site_toml = i.site_toml.replace("branding@1", "fly@1");
+        i.index = i.index.map(|t| index(&t));
+        i
+    };
+    let with = |accent: &'static str| {
+        move |t: &str| {
+            t.replace(
+                "wordmark = ",
+                &format!("wordmark_accent = {accent}\nwordmark = "),
+            )
+        }
+    };
+    let brandrow = |html: &str| -> String {
+        let (_, rest) = html.split_once("<div class=\"brandrow\">").unwrap();
+        rest.split_once("</div>").unwrap().0.to_string()
+    };
+    let html = |i: &pigeon_branding::Input| -> String {
+        let out = pigeon_branding::render(i).expect("renders");
+        assert_eq!((out.template, out.version), ("fly@1", "1.1.0"));
+        String::from_utf8(out.files["index.html"].0.clone()).unwrap()
+    };
+    // Absent or empty: no accent span; the wordmark element as it was, and the same page.
+    let plain = html(&fly(&|t| t.to_string()));
+    assert!(plain.contains("<span class=\"wm\">example</span></div>"));
+    assert!(!plain.contains("wm-accent"));
+    for empty in ["\"\"", "\"  \""] {
+        let e = html(&fly(&with(empty)));
+        assert_eq!(brandrow(&e), brandrow(&plain));
+        assert!(!e.contains("wm-accent"));
+    }
+
+    // Set: the ending in its own span inside `.wm`, escaped; nothing else on the page moves.
+    let set = html(&fly(&with("\".test\"")));
+    assert!(
+        set.contains(
+            "<span class=\"wm\">example<span class=\"wm-accent\">.test</span></span></div>"
+        ),
+        "{set}"
+    );
+    assert_eq!(
+        brandrow(&set).replace("<span class=\"wm-accent\">.test</span>", ""),
+        brandrow(&plain)
+    );
+    assert_eq!(set.matches("wm-accent").count(), 1);
+    let hostile = html(&fly(&with(r#"'<b onclick="x">&'"#)));
+    assert!(
+        hostile.contains("<span class=\"wm-accent\">&lt;b onclick=&quot;x&quot;&gt;&amp;</span>")
+    );
+    assert!(!hostile.contains("<b onclick"));
+    assert!(pigeon_core::site_publish::scriptless(
+        "text/html; charset=utf-8",
+        hostile.as_bytes()
+    ));
+    // The accent's colour is in fly@1's stylesheet only.
+    assert!(
+        pigeon_branding::FLY_CSS.contains(".brandrow .wm .wm-accent { color: var(--accent); }")
+    );
+    assert!(!pigeon_branding::CSS.contains("wm-accent"));
+
+    // branding@1 refuses it, with its line, and renders as before without it.
+    let mut b = branding_example();
+    b.index = b.index.map(|t| with("\".test\"")(&t));
+    let line = b
+        .index
+        .as_deref()
+        .unwrap()
+        .lines()
+        .position(|l| l.starts_with("wordmark_accent"))
+        .unwrap()
+        + 1;
+    let refused: Vec<String> = pigeon_branding::render(&b)
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        refused,
+        [format!(
+            "content/index.toml:{line}: [hero] `wordmark_accent` is drawn only by fly@1: name fly@1 in `template`, or remove it"
+        )]
+    );
+    let mut empty = branding_example();
+    empty.index = empty.index.map(|t| with("\"\"")(&t));
+    let a = pigeon_branding::render(&empty).expect("an empty accent is no accent");
+    let base = pigeon_branding::render(&branding_example()).unwrap();
+    let text =
+        |o: &pigeon_branding::Output| String::from_utf8(o.files["index.html"].0.clone()).unwrap();
+    assert_eq!(brandrow(&text(&a)), brandrow(&text(&base)));
+    assert!(!text(&a).contains("wm-accent"));
+    assert_eq!(
+        a.files["assets/branding.css"],
+        base.files["assets/branding.css"]
+    );
+    assert_eq!(a.digest, base.digest);
+}
+
 /// `fly@1`'s own problems, digest, version and changelog; pigeon-sites dispatches `fly@…` to it
 /// with its own pin (`fly`), and the home instance's apex still publishes only `landing@1` or
 /// `branding@1`.
@@ -3331,8 +3437,8 @@ fn fly_template_dispatched_versioned_and_pinned() {
         [".pigeon/site.toml: this pigeon carries no fly@2; name fly@1 in `template`"]
     );
     assert!(
-        problems(&ex, &|v| v == "1.1.0")[0]
-            .contains("carries fly@1 versions 1.0.0; the instance's pin allows none")
+        problems(&ex, &|v| v == "1.0.0")[0]
+            .contains("carries fly@1 versions 1.1.0; the instance's pin allows none")
     );
     let mut bad = ex.clone();
     bad.site_toml = bad.site_toml.replace("fly@1", "flying@1");
@@ -3346,8 +3452,8 @@ fn fly_template_dispatched_versioned_and_pinned() {
 
     // Its digest, tied to its version; its own component, which keeps the rules.
     let pinned = [(
-        "1.0.0",
-        "4bdb5290b2bc18d213f6442a0497d6ae6effaf7d14774c0f0e9b68dc99d3fbce",
+        "1.1.0",
+        "b12b220d61e7c82e3030a9ef82e94169fcfe361de5b737ae5dec474cee8a9a1b",
     )];
     assert_eq!(pigeon_branding::FLY_TEMPLATES.len(), pinned.len());
     for (t, (version, digest)) in pigeon_branding::FLY_TEMPLATES.iter().zip(pinned) {
@@ -3411,10 +3517,10 @@ fn fly_template_dispatched_versioned_and_pinned() {
         commit: "abc1234".into(),
         ..s.parts
     };
-    let got = dispatch(&parts, &|t, v| t == Template::Fly && v == "1.0.0").unwrap();
+    let got = dispatch(&parts, &|t, v| t == Template::Fly && v == "1.1.0").unwrap();
     assert_eq!(
         (got.kind, got.template, got.version),
-        (Template::Fly, "fly@1", "1.0.0")
+        (Template::Fly, "fly@1", "1.1.0")
     );
     assert_eq!(got.digest, pigeon_branding::fly_digest());
     assert_eq!(got.statics, ["robots.txt"]);

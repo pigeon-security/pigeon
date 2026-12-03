@@ -1,5 +1,6 @@
 //! The content: `content/index.toml`, the page as structured blocks: the hero (wordmark,
-//! headline, typed words, intro, status and contact); since 1.1.0, quotes a reader may recognise
+//! headline, typed words, intro, status and contact; for `fly@1` since its 1.1.0, an optional
+//! accented ending to the wordmark); since 1.1.0, quotes a reader may recognise
 //! (`familiar`), outcomes beside an example timeline (`outcomes`), a list to read before
 //! starting (`before`), a story with a photo from `static/` (`story`) and a closing invitation
 //! (`closing`); and the feature tiles and numbered steps, each with a small picture of a `kind`
@@ -200,6 +201,10 @@ pub struct Closing {
 pub struct Hero {
     /// Beside the mark, such as `pigeon`.
     pub wordmark: String,
+    /// `fly@1` since 1.1.0: text drawn right after the wordmark, in the same `.wm` element, in
+    /// the accent (such as `.test`). Absent or empty draws nothing. `branding@1` refuses it.
+    #[serde(default)]
+    pub wordmark_accent: Option<String>,
     /// The headline's lines; the typed word follows the last one.
     pub lines: Vec<String>,
     /// The words typed after the last line, in an order shuffled per build.
@@ -219,6 +224,11 @@ pub struct Hero {
 }
 
 impl Hero {
+    /// The wordmark's accented ending, if it has one that is not blank.
+    pub fn accent(&self) -> Option<&str> {
+        self.wordmark_accent.as_deref().filter(|a| !blank(a))
+    }
+
     /// Every typed word in the order written: the shuffled ones, then the last.
     pub fn all_words(&self) -> Vec<&str> {
         self.words

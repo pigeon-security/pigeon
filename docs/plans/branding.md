@@ -69,6 +69,10 @@ a second apart, and no calm walks. `branding@1` is deprecated in its favour, wit
 behaviour: still 1.1.0, the same template digest, and its pages pinned byte for byte in the smoke
 suite (`branding_template_output_unchanged_by_fly`).
 
+`fly@1` 1.1.0's `[hero] wordmark_accent` (the wordmark's ending in the accent) is `fly@1`'s
+only: `branding@1` refuses a non-empty one with a content problem, as it refused the unknown key
+before, so its pages do not change.
+
 ## No script
 
 The apex is served by core under `home::CSP` (no `script-src`, `default-src 'none'`) and a

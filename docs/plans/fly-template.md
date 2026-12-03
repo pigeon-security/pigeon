@@ -12,7 +12,8 @@ so `branding@1` must keep rendering the same bytes.
 
 ## What `fly@1` is
 
-`fly@1` (exact version **1.0.0**) is `branding@1` 1.1.0 with one visual difference:
+`fly@1` (first released as **1.0.0**; now **1.1.0**, below) is `branding@1` 1.1.0 with one
+visual difference (and, since 1.1.0, an optional accented ending to the wordmark):
 
 - **Same content.** The same `.pigeon/site.toml` (only `template` differs) and
   `content/index.toml` (hero, familiar, outcomes, before, steps, features, story, closing,
@@ -26,6 +27,38 @@ so `branding@1` must keep rendering the same bytes.
 - **Pink.** Its stylesheet (`FLY_CSS`) is `branding@1`'s `v1/branding.css` followed by
   `fly1/fly.css`, which fills the doubtful walk's dots, its side strands and its head with
   `var(--accent)` (light and dark). It is served at the same `/assets/branding.css`.
+
+## 1.1.0: the wordmark's accented ending
+
+`fly@1` **1.1.0** (2026-12-03) adds one optional `[hero]` field to `content/index.toml`:
+
+```toml
+[hero]
+wordmark = "example"
+wordmark_accent = ".test"
+```
+
+- **Drawn** right after the wordmark, inside the same element, in the accent:
+  `<span class="wm">example<span class="wm-accent">.test</span></span>`, with
+  `.brandrow .wm .wm-accent { color: var(--accent); }` in `fly1/fly.css` (light and dark, since
+  `--accent` is). The text is HTML-escaped like every other field.
+- **Absent, empty or blank** draws nothing new: the wordmark element is exactly as in 1.0.0.
+  The stylesheet gains the one rule either way (so its `?v=` cache-buster and the template
+  digest move with the version).
+- **Not reused as text.** The wordmark appears only in the hero: the page title is
+  `.pigeon/site.toml`'s `title`, and the mark's `alt` is empty (decorative), so there is no
+  plain-text copy to extend.
+- **`branding@1` refuses it** with a content problem
+  (``content/index.toml:<line>: [hero] `wordmark_accent` is drawn only by fly@1: …``) rather
+  than ignore it. Before 1.1.0 every template refused it as an unknown key, so `branding@1`'s
+  behaviour is unchanged: it renders the same bytes for the content it accepted, still 1.1.0
+  with the same digest. An empty value is accepted and ignored.
+- **Versioned** as `docs/plans/versioning.md` says: a minor (an addition that keeps every
+  1.0.0 page working), `FLY_VERSION = "1.1.0"`, a `FLY_CHANGELOG` entry, and the new digest
+  pinned in `fly_template_dispatched_versioned_and_pinned`. Like `landing@1`'s 1.1.0, the build
+  carries only the newest `fly@1`, so `^1` pins (or none) take 1.1.0; an exact `=1.0.0` pin
+  would be held. Smoke: `fly_template_wordmark_accent` (absent, empty, set, escaped, and
+  `branding@1`'s refusal).
 
 ## How it is built
 

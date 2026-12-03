@@ -53,10 +53,10 @@ pub const CSS: &str = include_str!("v1/branding.css");
 pub const FLY_TEMPLATE: &str = "fly@1";
 
 /// The newest exact `fly` version this build carries.
-pub const FLY_VERSION: &str = "1.0.0";
+pub const FLY_VERSION: &str = "1.1.0";
 
 /// `fly@1`'s stylesheet: `branding@1`'s, then the few rules that colour the wandering walks
-/// in the accent.
+/// and the wordmark's ending (`[hero] wordmark_accent`) in the accent.
 pub const FLY_CSS: &str = concat!(
     include_str!("v1/branding.css"),
     include_str!("fly1/fly.css")
@@ -207,12 +207,20 @@ pub const CHANGELOG: &[Change] = &[
 ];
 
 /// The `fly` template's changelog, newest first.
-pub const FLY_CHANGELOG: &[Change] = &[Change {
-    version: "1.0.0",
-    breaking: false,
-    summary: "The first version: branding@1 1.1.0's content and page (which it replaces; branding@1 is deprecated), with a hero that draws only the wandering walks, in the accent, back to back about a second apart, from about a second after load; no calm walks.",
-    migration: None,
-}];
+pub const FLY_CHANGELOG: &[Change] = &[
+    Change {
+        version: "1.1.0",
+        breaking: false,
+        summary: "An optional `[hero] wordmark_accent`: text drawn right after the wordmark, in the same element, in the accent (`.wm-accent`); absent or empty draws nothing new.",
+        migration: None,
+    },
+    Change {
+        version: "1.0.0",
+        breaking: false,
+        summary: "The first version: branding@1 1.1.0's content and page (which it replaces; branding@1 is deprecated), with a hero that draws only the wandering walks, in the accent, back to back about a second apart, from about a second after load; no calm walks.",
+        migration: None,
+    },
+];
 
 /// What a deploy hands the renderer.
 #[derive(Clone, Debug, Default)]
@@ -302,6 +310,23 @@ pub fn render_pinned(input: &Input, allows: &dyn Fn(&str) -> bool) -> Result<Out
         problems.sort();
         return Err(problems);
     };
+    // The wordmark's accented ending is `fly@1`'s (1.1.0); `branding@1` keeps its page as it
+    // was, so it refuses the field rather than ignore it (before, it was an unknown key).
+    if family == Family::Branding
+        && let Some(text) = &input.index
+        && index.as_ref().is_some_and(|i| i.hero.accent().is_some())
+    {
+        problems.push(Problem {
+            file: content::INDEX.into(),
+            line: text
+                .lines()
+                .position(|l| l.trim_start().starts_with("wordmark_accent"))
+                .map(|i| i + 1),
+            message: format!(
+                "[hero] `wordmark_accent` is drawn only by {FLY_TEMPLATE}: name {FLY_TEMPLATE} in `template`, or remove it"
+            ),
+        });
+    }
     let templates = family.templates();
     let chosen = templates
         .iter()

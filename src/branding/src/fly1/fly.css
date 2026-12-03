@@ -2,3 +2,5 @@
 /* fly@1 (docs/plans/fly-template.md): branding@1's stylesheet above, then this. The hero draws
    only the wandering walks; their dots, side strands and heads take the accent. */
 .pin .doubt, .pin .side { fill: var(--accent); }
+/* 1.1.0: the wordmark's ending (`[hero] wordmark_accent`), in the accent. */
+.brandrow .wm .wm-accent { color: var(--accent); }
