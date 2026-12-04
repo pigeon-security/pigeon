@@ -2130,6 +2130,7 @@ fn terminal(job: &Run, time: u64) -> PipelineTerminal {
         cleanup: Some(Cleanup::Confirmed),
         counts: job.counts.clone().unwrap_or_default(),
         estimated_usd_micros: Some((cost * 1_000_000.0).ceil() as u64),
+        reason: None,
     }
 }
 

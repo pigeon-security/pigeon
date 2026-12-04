@@ -1435,6 +1435,7 @@ fn pipeline_terminal(terminal: &Terminal, capped: bool) -> PipelineTerminal {
             ..PipelineCounts::default()
         },
         estimated_usd_micros: Some(cost),
+        reason: None,
     }
 }
 

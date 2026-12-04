@@ -17,6 +17,28 @@ existing copy. Concurrent retries can add a version containing identical bytes. 
 the content hash across the R2 snapshot before publishing and uses bounded 16 MiB multipart pieces
 for larger objects. The backup currently caps each multipart copy at 10,000 pieces.
 
+### Integrity header
+
+Every upload with a body, the single `PUT` of an object of 16 MiB or less and each multipart
+`UploadPart`, carries `content-md5`: the base64 of the MD5 digest of exactly the bytes sent. It is
+signed with the other headers (SigV4 signs every header the Worker sends). The bucket's default
+Object Lock retention is why: an S3-compatible store refuses a PutObject or UploadPart into a
+bucket with Object Lock that carries no integrity header (`Content-MD5`, or an
+`x-amz-checksum-*` header where supported), and B2 answers 400. Before this header, single `PUT`s
+were refused while multipart uploads went through, so a backup held its large objects and almost
+none of its small ones. The SHA-256 checks are unchanged: the MD5 only lets B2 check the bytes in
+transit. A single `PUT` now sends `x-amz-meta-sha256`, `x-amz-meta-pigeon-r2-key`, `x-amz-acl:
+private`, `x-amz-server-side-encryption: AES256` and `content-md5`, plus the signature's `host`,
+`x-amz-date`, `x-amz-content-sha256` and `authorization`.
+
+### One check per batch
+
+The destination check (`b2_authorize_account` for the key's scope, `GET ?acl` and
+`GET ?object-lock`) runs once per queue batch, by the first message that reaches B2, and every
+later message of the batch reuses it: three fewer B2 calls per object. A refused check fails
+every message of the batch that needs B2, with the `config` reason. The inventory listing keeps
+its behaviour.
+
 To restore, enumerate `backup/v1/` in B2. The `x-amz-meta-pigeon-r2-key` header is the base64url
 encoding of the original R2 key. Verify downloaded bytes against the final path component and verify
 the decoded R2 key against the preceding component before writing a fresh Data bucket. For mutable
@@ -47,6 +69,21 @@ object deleted or replaced in Data before it could be read is logged as missing:
 receipt with nothing stored, no duplicate and no failure. (Builds before the rescan logged it as
 a failure.) A multipart copy that ends without one is still a failure. Existing home backups
 have no linked Jobs binding.
+
+A failed receipt says why, in `job.reason`:
+
+```json
+{ "category": "b2_refused", "status": 400, "code": "InvalidRequest" }
+```
+
+`category` is one of `b2_refused` (a 4xx, or an answer the copy cannot use), `b2_unavailable`
+(B2 unreachable, or 408, 429 or 5xx), `source_changed`, `checksum_mismatch` (a blob that does not
+hash to its key), `existing_differs`, `no_retention`, `config` (the destination, its key or its
+checks), `unsupported` (a key too long, or too many parts) and `internal` (a Data, D1 or Queue
+call). `status` is the HTTP status and `code` B2's `<Code>` from the error body, letters, digits,
+`.`, `_` and `-` only, cut to 64 characters; either is left out when there is none. The
+`<Message>` is never kept: it can echo names. A reason holds no object key, R2 key, bucket name,
+URL or credential. Receipts written before reasons have none and still read.
 
 The B2 key can also be checked and stored by the `data-backup-key-set` console write. A tenant
 of a shared account backs up only through its own queues, key slot and Jobs audit bucket: see
@@ -107,6 +144,9 @@ rescan 1 of the B2 backup: re-list every Data object in bounded pages and enqueu
 To finish a stalled backup: `instance_plan {instance, data_backup_rescan: true}`, approve,
 apply; follow `data_backup_status`.
 
+Runbook: after a fix to the Data Worker's backup, plan a rescan
+(`instance_plan {instance, data_backup_rescan: true}`) to install it and copy what failed.
+
 ## A conflicting consumer
 
 The plan reads the backup queue's consumers with their type (a Worker, an HTTP pull consumer)
@@ -141,7 +181,10 @@ own link. It answers:
                  "conflict": null },
   "receipts": { "scanned": 100, "copied": 80, "duplicate": 15, "failed": 1, "missing": 4,
                 "unreadable": 0, "bytes": { "copied": 0, "duplicate": 0, "failed": 0 },
-                "last_receipt_ms": 0, "partial": true, "next_cursor": "…" },
+                "last_receipt_ms": 0,
+                "failures_by_reason": [{ "category": "b2_refused", "status": 400,
+                                         "code": "InvalidRequest", "count": 1 }],
+                "partial": true, "next_cursor": "…" },
   "notes": ["…"] }
 ```
 
@@ -158,7 +201,11 @@ own link. It answers:
   analytics (`queueBacklogAdaptiveGroups`), when the instance's link may read them (Account
   Analytics Read); otherwise a note says so.
 - **Receipts.** One bounded page of the Jobs audit receipts (100 by default, 200 at most):
-  copied, duplicate, failed and missing, their bytes, and the newest receipt's time. `partial` is
+  copied, duplicate, failed and missing, their bytes, and the newest receipt's time.
+  `failures_by_reason` groups the failed ones by reason (category, status and code, as in the
+  receipt), most frequent first; a failed receipt from before reasons counts under `unknown`,
+  a category this build does not know under `other`, and past 32 groups the rest count under
+  `other`. `partial` is
   true when more pages follow or this page followed a cursor; pass `next_cursor` back as `cursor`
   and add the pages up. A receipt is one terminal attempt, so a retried copy can count twice.
 - **Consumers**, as in the stop above.

@@ -164,6 +164,7 @@ impl Run {
             cleanup: Some(Cleanup::Confirmed),
             counts: self.counts.clone(),
             estimated_usd_micros: None,
+            reason: None,
         });
     }
 

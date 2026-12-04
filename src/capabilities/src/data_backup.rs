@@ -16,7 +16,7 @@ use crate::instances::plan::Ledger;
 use crate::instances::record::{AccountRef, Instance};
 
 pub(crate) const STATUS: &str = "data_backup_status";
-const DESCRIPTION: &str = "Read a Data store's B2 backup: its destination bucket and region (never its key), the current and last-queued inventory generations and whether that inventory is in progress or finished, the backup queue's and DLQ's backlog where the provider reports it, the queue's consumers, and totals of the Jobs audit receipts (copied, duplicate, failed, missing, their bytes and the last receipt's time). Receipts are read in bounded pages: pass `next_cursor` back as `cursor`; `partial` says when more remain. Names no object.";
+const DESCRIPTION: &str = "Read a Data store's B2 backup: its destination bucket and region (never its key), the current and last-queued inventory generations and whether that inventory is in progress or finished, the backup queue's and DLQ's backlog where the provider reports it, the queue's consumers, and totals of the Jobs audit receipts (copied, duplicate, failed, missing, their bytes, the failures grouped by reason (category, HTTP status and B2 error code) and the last receipt's time). Receipts are read in bounded pages: pass `next_cursor` back as `cursor`; `partial` says when more remain. Names no object.";
 
 /// Receipts read in one call, by default and at most.
 pub const RECEIPTS_DEFAULT: u32 = 100;
@@ -68,7 +68,23 @@ pub struct Totals {
     pub bytes: Bytes,
     /// The newest receipt's finish time in this page, ms since the epoch.
     pub last_receipt_ms: Option<u64>,
+    /// The failed receipts by their reason: a fixed category, the HTTP status and B2's error
+    /// code, most frequent first. A receipt written before reasons were recorded counts
+    /// under `unknown`.
+    pub failures_by_reason: Vec<FailureGroup>,
 }
+
+/// One reason failed receipts share, and how many did.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct FailureGroup {
+    pub category: String,
+    pub status: Option<u16>,
+    pub code: Option<String>,
+    pub count: u64,
+}
+
+/// The most distinct reasons a page keeps; the rest count under `other`.
+pub const FAILURE_GROUPS_MAX: usize = 32;
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bytes {
@@ -105,6 +121,7 @@ impl Totals {
             Some(_) => {
                 self.failed += 1;
                 self.bytes.failed += count("bytes_read");
+                self.add_failure(&job["reason"]);
             }
             None => {
                 self.unreadable += 1;
@@ -114,6 +131,60 @@ impl Totals {
         if let Some(finished) = job["finished_ms"].as_u64() {
             self.last_receipt_ms = self.last_receipt_ms.max(Some(finished));
         }
+    }
+
+    /// Counts one failed receipt under its reason, read again as the receipt's own fixed
+    /// shape so that nothing else reaches the answer.
+    fn add_failure(&mut self, reason: &Value) {
+        use pigeon_ingest::audit::{FailureCategory, FailureReason};
+        let (category, status, code) = if reason.is_null() {
+            ("unknown".to_string(), None, None)
+        } else {
+            let category = serde_json::from_value::<FailureCategory>(reason["category"].clone())
+                .ok()
+                .and_then(|c| serde_json::to_value(c).ok())
+                .and_then(|c| c.as_str().map(str::to_string))
+                .unwrap_or_else(|| "other".into());
+            let status = reason["status"]
+                .as_u64()
+                .and_then(|s| u16::try_from(s).ok())
+                .filter(|s| (100..=599).contains(s));
+            let code = reason["code"].as_str().and_then(FailureReason::clean_code);
+            (category, status, code)
+        };
+        // The last slot is kept for `other`, so a page holds at most FAILURE_GROUPS_MAX.
+        let (category, status, code) = if self.failures_by_reason.len() + 1 < FAILURE_GROUPS_MAX
+            || self
+                .failures_by_reason
+                .iter()
+                .any(|g| g.category == category && g.status == status && g.code == code)
+        {
+            (category, status, code)
+        } else {
+            ("other".to_string(), None, None)
+        };
+        let index = match self
+            .failures_by_reason
+            .iter()
+            .position(|g| g.category == category && g.status == status && g.code == code)
+        {
+            Some(index) => index,
+            None => {
+                self.failures_by_reason.push(FailureGroup {
+                    category,
+                    status,
+                    code,
+                    count: 0,
+                });
+                self.failures_by_reason.len() - 1
+            }
+        };
+        self.failures_by_reason[index].count += 1;
+        self.failures_by_reason.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.category.cmp(&b.category))
+        });
     }
 }
 

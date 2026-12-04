@@ -89,6 +89,84 @@ pub struct PipelineTerminal {
     pub cleanup: Option<Cleanup>,
     pub counts: PipelineCounts,
     pub estimated_usd_micros: Option<u64>,
+    /// Why the run failed, where the pipeline records one (the B2 backup does). Older
+    /// receipts have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FailureReason>,
+}
+
+/// The category of a failed B2 backup copy (docs/plans/backblaze-backup.md, "Failures").
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    /// B2 answered a backup request with a 4xx, or with an answer the copy cannot use.
+    B2Refused,
+    /// B2 could not be reached, or answered 408, 429 or 5xx.
+    B2Unavailable,
+    /// The Data object changed, or disappeared, while it was copied.
+    SourceChanged,
+    /// A content-addressed Data blob does not hash to the checksum in its key.
+    ChecksumMismatch,
+    /// B2 already holds a different object at the backup key.
+    ExistingDiffers,
+    /// The B2 copy has no active retention lock.
+    NoRetention,
+    /// The destination's configuration, key or bucket checks failed.
+    Config,
+    /// The object cannot be backed up as it is (its key is too long, or it has too many parts).
+    Unsupported,
+    /// A Data, D1 or Queue call of the Worker itself failed.
+    Internal,
+    /// A category this reader does not know, from a newer writer.
+    #[serde(other)]
+    Other,
+}
+
+/// A short, redacted reason for a failed copy: a fixed category, the HTTP status and the
+/// provider's error `<Code>`. Never an object key, a bucket name, a URL, a message or a
+/// credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailureReason {
+    pub category: FailureCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// The longest provider error code a receipt keeps.
+pub const FAILURE_CODE_MAX: usize = 64;
+
+impl FailureReason {
+    pub fn new(category: FailureCategory) -> Self {
+        Self {
+            category,
+            status: None,
+            code: None,
+        }
+    }
+
+    /// A provider code fit for a receipt: ASCII letters, digits, `.`, `_` and `-`, cut to
+    /// [`FAILURE_CODE_MAX`]. Anything else is dropped.
+    pub fn clean_code(code: &str) -> Option<String> {
+        let code = code.trim();
+        let kept: String = code.chars().take(FAILURE_CODE_MAX).collect();
+        (!kept.is_empty()
+            && kept
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')))
+        .then_some(kept)
+    }
+
+    fn valid(&self) -> bool {
+        self.code
+            .as_deref()
+            .is_none_or(|code| Self::clean_code(code).as_deref() == Some(code))
+            && self
+                .status
+                .is_none_or(|status| (100..=599).contains(&status))
+    }
 }
 
 pub struct AuditObject {
@@ -127,6 +205,10 @@ pub fn terminal_object(
         || terminal.run_id.len() > 96
         || !path_component(&terminal.run_id)
         || terminal.finished_ms < terminal.started_ms
+        || terminal
+            .reason
+            .as_ref()
+            .is_some_and(|reason| !reason.valid())
     {
         return None;
     }

@@ -107,6 +107,7 @@ fn terminal(run: &RunRecord, outcome: PipelineOutcome, report: Option<Report>) -
         cleanup: Some(Cleanup::Unconfirmed),
         counts,
         estimated_usd_micros: None,
+        reason: None,
     }
 }
 

@@ -182,6 +182,7 @@ fn pipeline_terminal_audit_is_stable_and_scoped() {
             ..PipelineCounts::default()
         },
         estimated_usd_micros: Some(5),
+        reason: None,
     };
     let object = terminal_object("owner/demo", PipelineKind::ScalewayIngest, &terminal).unwrap();
     assert!(
@@ -602,6 +603,7 @@ fn jobs_runner_self_stop_is_its_own_audit_outcome() {
         cleanup: None,
         counts: PipelineCounts::default(),
         estimated_usd_micros: None,
+        reason: None,
     };
     let object = terminal_object("demo", PipelineKind::BackblazeIngest, &terminal).unwrap();
     let doc: Value = serde_json::from_slice(&object.json).unwrap();

@@ -1,12 +1,14 @@
 //! Copies immutable versions of Data objects into an independent B2 repository.
 use futures_util::StreamExt;
-use pigeon_core::{s3, webauthn};
+use pigeon_core::s3;
+use pigeon_ingest::audit::{FailureCategory, FailureReason};
+use pigeon_ingest::backup_upload::{self, Verified};
 use pigeon_ingest::datastore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use worker::{
     Conditional, Env, Fetch, Headers, Method, Range, Request, RequestInit, RequestRedirect,
-    Response, Result,
+    Response,
 };
 
 mod multipart;
@@ -29,20 +31,89 @@ pub struct Copy {
     pub scheduled: bool,
 }
 
-fn fail(reason: impl Into<String>) -> worker::Error {
-    worker::Error::RustError(reason.into())
+/// Why a backup step failed: the redacted reason its receipt keeps, and a detail for the
+/// Worker's log only.
+#[derive(Debug)]
+pub struct Failure {
+    pub reason: FailureReason,
+    detail: String,
 }
 
-struct Target {
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let category = serde_json::to_value(self.reason.category).unwrap_or_default();
+        write!(
+            f,
+            "{} ({})",
+            self.detail,
+            category.as_str().unwrap_or("other")
+        )
+    }
+}
+
+/// A Data, D1 or Queue call of the Worker itself.
+impl From<worker::Error> for Failure {
+    fn from(err: worker::Error) -> Self {
+        Self {
+            reason: FailureReason::new(FailureCategory::Internal),
+            detail: err.to_string(),
+        }
+    }
+}
+
+pub type Outcome<T> = std::result::Result<T, Failure>;
+
+fn fail(category: FailureCategory, detail: impl Into<String>) -> Failure {
+    Failure {
+        reason: FailureReason::new(category),
+        detail: detail.into(),
+    }
+}
+
+fn misconfigured(err: worker::Error) -> Failure {
+    Failure {
+        reason: FailureReason::new(FailureCategory::Config),
+        detail: err.to_string(),
+    }
+}
+
+fn unavailable(err: worker::Error) -> Failure {
+    Failure {
+        reason: FailureReason::new(FailureCategory::B2Unavailable),
+        detail: err.to_string(),
+    }
+}
+
+/// The destination of one queue batch, verified at most once (`Verified`).
+pub type Batch = Verified<Target>;
+
+/// The verified destination of `batch`, checking it only for the batch's first copy.
+async fn target<'a>(env: &Env, batch: &'a mut Batch) -> Outcome<&'a Target> {
+    batch
+        .get(|| async {
+            Target::verified(env).await.map_err(|failure| {
+                worker::console_log!("the backup destination failed its checks: {failure}");
+                failure.reason
+            })
+        })
+        .await
+        .map_err(|reason| Failure {
+            reason,
+            detail: "the backup destination failed its checks in this batch".into(),
+        })
+}
+
+pub struct Target {
     endpoint: s3::Endpoint,
     bucket: String,
     keys: s3::Keys,
 }
 
 impl Target {
-    async fn open(env: &Env) -> Result<Self> {
-        let config: Backup = serde_json::from_str(&env.var("BACKUP")?.to_string())
-            .map_err(|_| fail("BACKUP is not set"))?;
+    async fn open(env: &Env) -> Outcome<Self> {
+        let config: Backup =
+            serde_json::from_str(&env.var("BACKUP").map_err(misconfigured)?.to_string())
+                .map_err(|_| fail(FailureCategory::Config, "BACKUP is not set"))?;
         if config.endpoint.trim_end_matches('/')
             != format!("https://s3.{}.backblazeb2.com", config.region)
             || config.region.is_empty()
@@ -56,20 +127,25 @@ impl Target {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
         {
-            return Err(fail("the backup destination is invalid"));
+            return Err(fail(
+                FailureCategory::Config,
+                "the backup destination is invalid",
+            ));
         }
         let secret = env
-            .secret_store("B2_KEYS")?
+            .secret_store("B2_KEYS")
+            .map_err(misconfigured)?
             .get()
-            .await?
-            .ok_or_else(|| fail("the backup key is not set"))?;
+            .await
+            .map_err(misconfigured)?
+            .ok_or_else(|| fail(FailureCategory::Config, "the backup key is not set"))?;
         Ok(Self {
             endpoint: s3::Endpoint {
                 base: config.endpoint.trim_end_matches('/').into(),
                 region: config.region,
             },
             bucket: config.bucket,
-            keys: s3::parse_keys(&secret)?,
+            keys: s3::parse_keys(&secret).map_err(misconfigured)?,
         })
     }
 
@@ -80,7 +156,7 @@ impl Target {
         query: &[(String, String)],
         extra: &[(String, String)],
         body: Option<&[u8]>,
-    ) -> Result<Response> {
+    ) -> Outcome<Response> {
         let path = s3::object_path(&self.bucket, key);
         let date = s3::amz_date(worker::js_sys::Date::now());
         let signed = s3::sign(
@@ -123,9 +199,10 @@ impl Target {
         Fetch::Request(Request::new_with_init(&url, &req)?)
             .send()
             .await
+            .map_err(unavailable)
     }
 
-    async fn require_restricted_key(&self) -> Result<()> {
+    async fn require_restricted_key(&self) -> Outcome<()> {
         let credentials = format!(
             "{}:{}",
             self.keys.access_key_id, self.keys.secret_access_key
@@ -144,32 +221,37 @@ impl Target {
             &init,
         )?)
         .send()
-        .await?;
-        require_ok(&res)?;
-        let result: serde_json::Value = res.json().await?;
+        .await
+        .map_err(unavailable)?;
+        require_ok(&mut res).await?;
+        let result: serde_json::Value = res.json().await.map_err(unavailable)?;
         let access = &result["apiInfo"]["storageApi"];
         if access["s3ApiUrl"].as_str() != Some(self.endpoint.base.as_str())
             || !datastore::backup_key_scope(&access["allowed"], &self.bucket)
         {
             return Err(fail(
+                FailureCategory::Config,
                 "the B2 backup credential must have only the approved bucket and backup permissions",
             ));
         }
         Ok(())
     }
 
-    async fn require_private(&self) -> Result<()> {
+    async fn require_private(&self) -> Outcome<()> {
         let mut res = self
             .request(Method::Get, "", &[("acl".into(), String::new())], &[], None)
             .await?;
-        require_ok(&res)?;
-        if !datastore::backup_is_private(&res.text().await?) {
-            return Err(fail("the B2 backup bucket is not private"));
+        require_ok(&mut res).await?;
+        if !datastore::backup_is_private(&res.text().await.map_err(unavailable)?) {
+            return Err(fail(
+                FailureCategory::Config,
+                "the B2 backup bucket is not private",
+            ));
         }
         Ok(())
     }
 
-    async fn require_governance(&self) -> Result<()> {
+    async fn require_governance(&self) -> Outcome<()> {
         let mut res = self
             .request(
                 Method::Get,
@@ -179,21 +261,22 @@ impl Target {
                 None,
             )
             .await?;
-        require_ok(&res)?;
-        if !datastore::backup_governance(&res.text().await?) {
+        require_ok(&mut res).await?;
+        if !datastore::backup_governance(&res.text().await.map_err(unavailable)?) {
             return Err(fail(
+                FailureCategory::Config,
                 "the backup bucket must have default Governance Object Lock retention",
             ));
         }
         Ok(())
     }
 
-    async fn exists(&self, key: &str, sha: &str, size: u64) -> Result<bool> {
-        let res = self.request(Method::Head, key, &[], &[], None).await?;
+    async fn exists(&self, key: &str, sha: &str, size: u64) -> Outcome<bool> {
+        let mut res = self.request(Method::Head, key, &[], &[], None).await?;
         if res.status_code() == 404 {
             return Ok(false);
         }
-        require_ok(&res)?;
+        require_ok(&mut res).await?;
         let headers = res.headers();
         let checksum = headers.get("x-amz-meta-sha256")?;
         let length = headers
@@ -201,6 +284,7 @@ impl Target {
             .and_then(|n| n.parse::<u64>().ok());
         if checksum.as_deref() != Some(sha) || length != Some(size) {
             return Err(fail(
+                FailureCategory::ExistingDiffers,
                 "an existing backup at this object key has a different checksum or size",
             ));
         }
@@ -213,17 +297,20 @@ impl Target {
                 None,
             )
             .await?;
-        require_ok(&retention)?;
-        let retention = retention.text().await?;
+        require_ok(&mut retention).await?;
+        let retention = retention.text().await.map_err(unavailable)?;
         if !datastore::backup_retention(&retention)
             .is_some_and(|date| worker::js_sys::Date::parse(date) > worker::js_sys::Date::now())
         {
-            return Err(fail("the backup object has no active retention lock"));
+            return Err(fail(
+                FailureCategory::NoRetention,
+                "the backup object has no active retention lock",
+            ));
         }
         Ok(true)
     }
 
-    async fn verified(env: &Env) -> Result<Self> {
+    async fn verified(env: &Env) -> Outcome<Self> {
         let target = Self::open(env).await?;
         target.require_restricted_key().await?;
         target.require_private().await?;
@@ -231,23 +318,26 @@ impl Target {
         Ok(target)
     }
 
-    async fn write(&self, source: &Source<'_>, key: &str, sha: &str) -> Result<()> {
+    async fn write(&self, source: &Source<'_>, key: &str, sha: &str) -> Outcome<()> {
         if source.size <= PART_BYTES {
             let bytes = source.read(0, source.size).await?;
             if datastore::sha256_hex(&bytes) != sha {
-                return Err(fail("the Data object changed while copying"));
+                return Err(fail(
+                    FailureCategory::SourceChanged,
+                    "the Data object changed while copying",
+                ));
             }
-            return require_ok(
-                &self
-                    .request(
-                        Method::Put,
-                        key,
-                        &[],
-                        &metadata(source.key, sha),
-                        Some(&bytes),
-                    )
-                    .await?,
-            );
+            // The bucket's Object Lock needs an integrity header: `content-md5`, signed.
+            let mut res = self
+                .request(
+                    Method::Put,
+                    key,
+                    &[],
+                    &backup_upload::put_headers(source.key, sha, &bytes),
+                    Some(&bytes),
+                )
+                .await?;
+            return require_ok(&mut res).await;
         }
         let id = self.begin_multipart(source.key, key, sha).await?;
         let copied = self.write_parts(source, key, sha, &id).await;
@@ -257,46 +347,63 @@ impl Target {
         copied
     }
 
-    async fn begin_multipart(&self, source: &str, key: &str, sha: &str) -> Result<String> {
+    async fn begin_multipart(&self, source: &str, key: &str, sha: &str) -> Outcome<String> {
         let mut res = self
             .request(
                 Method::Post,
                 key,
                 &[("uploads".into(), String::new())],
-                &metadata(source, sha),
+                &backup_upload::metadata(source, sha),
                 None,
             )
             .await?;
-        require_ok(&res)?;
-        let xml = res.text().await?;
-        object_id(&xml)
-            .map(str::to_string)
-            .ok_or_else(|| fail("B2 did not return a multipart upload ID"))
+        require_ok(&mut res).await?;
+        let xml = res.text().await.map_err(unavailable)?;
+        object_id(&xml).map(str::to_string).ok_or_else(|| {
+            fail(
+                FailureCategory::B2Refused,
+                "B2 did not return a multipart upload ID",
+            )
+        })
     }
 
-    async fn put_part(&self, key: &str, id: &str, number: usize, bytes: &[u8]) -> Result<String> {
+    async fn put_part(&self, key: &str, id: &str, number: usize, bytes: &[u8]) -> Outcome<String> {
         let query = [
             ("partNumber".into(), number.to_string()),
             ("uploadId".into(), id.into()),
         ];
-        let res = self
-            .request(Method::Put, key, &query, &[], Some(bytes))
+        let mut res = self
+            .request(
+                Method::Put,
+                key,
+                &query,
+                &backup_upload::part_headers(bytes),
+                Some(bytes),
+            )
             .await?;
-        require_ok(&res)?;
+        require_ok(&mut res).await?;
         res.headers()
             .get("etag")?
             .map(|v| v.trim_matches('"').to_string())
             .filter(|etag| valid_part_etag(etag))
-            .ok_or_else(|| fail("B2 did not return a multipart ETag"))
+            .ok_or_else(|| {
+                fail(
+                    FailureCategory::B2Refused,
+                    "B2 did not return a multipart ETag",
+                )
+            })
     }
 
-    async fn complete_multipart(&self, key: &str, id: &str, parts: &[String]) -> Result<()> {
+    async fn complete_multipart(&self, key: &str, id: &str, parts: &[String]) -> Outcome<()> {
         let mut manifest = String::from(
             "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
         );
         for (i, etag) in parts.iter().enumerate() {
             if !valid_part_etag(etag) {
-                return Err(fail("invalid saved backup multipart ETag"));
+                return Err(fail(
+                    FailureCategory::Internal,
+                    "invalid saved backup multipart ETag",
+                ));
             }
             let number = i + 1;
             manifest.push_str(&format!(
@@ -313,16 +420,24 @@ impl Target {
                 Some(manifest.as_bytes()),
             )
             .await?;
-        require_ok(&res)?;
-        if !res.text().await?.contains("<CompleteMultipartUploadResult") {
-            return Err(fail("B2 did not confirm multipart completion"));
+        require_ok(&mut res).await?;
+        if !res
+            .text()
+            .await
+            .map_err(unavailable)?
+            .contains("<CompleteMultipartUploadResult")
+        {
+            return Err(fail(
+                FailureCategory::B2Refused,
+                "B2 did not confirm multipart completion",
+            ));
         }
         Ok(())
     }
 
-    async fn abort_multipart(&self, key: &str, id: &str) -> Result<()> {
+    async fn abort_multipart(&self, key: &str, id: &str) -> Outcome<()> {
         // This only cancels an incomplete upload. A completed backup key is never deleted.
-        let res = self
+        let mut res = self
             .request(
                 Method::Delete,
                 key,
@@ -334,11 +449,17 @@ impl Target {
         if res.status_code() == 404 {
             Ok(())
         } else {
-            require_ok(&res)
+            require_ok(&mut res).await
         }
     }
 
-    async fn write_parts(&self, source: &Source<'_>, key: &str, sha: &str, id: &str) -> Result<()> {
+    async fn write_parts(
+        &self,
+        source: &Source<'_>,
+        key: &str,
+        sha: &str,
+        id: &str,
+    ) -> Outcome<()> {
         let mut parts = Vec::new();
         let mut digest = Sha256::new();
         for (i, start) in (0..source.size).step_by(PART_BYTES as usize).enumerate() {
@@ -349,37 +470,31 @@ impl Target {
             parts.push(self.put_part(key, id, i + 1, &bytes).await?);
         }
         if format!("{:x}", digest.finalize()) != sha {
-            return Err(fail("the Data object changed while copying"));
+            return Err(fail(
+                FailureCategory::SourceChanged,
+                "the Data object changed while copying",
+            ));
         }
         self.complete_multipart(key, id, &parts).await
     }
-}
-
-fn metadata(source: &str, sha: &str) -> [(String, String); 4] {
-    [
-        ("x-amz-meta-sha256".into(), sha.to_string()),
-        (
-            "x-amz-meta-pigeon-r2-key".into(),
-            webauthn::b64url(source.as_bytes()),
-        ),
-        ("x-amz-acl".into(), "private".into()),
-        ("x-amz-server-side-encryption".into(), "AES256".into()),
-    ]
 }
 
 fn valid_part_etag(etag: &str) -> bool {
     etag.len() == 32 && etag.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-fn require_ok(response: &Response) -> Result<()> {
-    if (200..300).contains(&response.status_code()) {
-        Ok(())
-    } else {
-        Err(fail(format!(
-            "B2 refused the backup request ({})",
-            response.status_code()
-        )))
+/// A 2xx, or the redacted reason: the status and the error body's `<Code>`, never its
+/// `<Message>`.
+async fn require_ok(response: &mut Response) -> Outcome<()> {
+    let status = response.status_code();
+    if (200..300).contains(&status) {
+        return Ok(());
     }
+    let body = response.text().await.unwrap_or_default();
+    Err(Failure {
+        reason: backup_upload::b2_failure(status, &body),
+        detail: format!("B2 refused the backup request ({status})"),
+    })
 }
 
 fn object_id(xml: &str) -> Option<&str> {
@@ -400,7 +515,7 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    async fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+    async fn read(&self, offset: u64, length: u64) -> Outcome<Vec<u8>> {
         let mut get = self.bucket.get(self.key).only_if(Conditional {
             etag_matches: Some(self.etag.clone()),
             ..Default::default()
@@ -408,31 +523,44 @@ impl Source<'_> {
         if length > 0 {
             get = get.range(Range::OffsetWithLength { offset, length });
         }
-        let object = get
-            .execute()
-            .await?
-            .ok_or_else(|| fail("the Data object disappeared while copying"))?;
+        let object = get.execute().await?.ok_or_else(|| {
+            fail(
+                FailureCategory::SourceChanged,
+                "the Data object disappeared while copying",
+            )
+        })?;
         let bytes = object
             .body()
-            .ok_or_else(|| fail("the Data object changed while copying"))?
+            .ok_or_else(|| {
+                fail(
+                    FailureCategory::SourceChanged,
+                    "the Data object changed while copying",
+                )
+            })?
             .bytes()
             .await?;
         if bytes.len() as u64 != length {
-            return Err(fail("the Data object returned an unexpected part size"));
+            return Err(fail(
+                FailureCategory::SourceChanged,
+                "the Data object returned an unexpected part size",
+            ));
         }
         Ok(bytes)
     }
 }
 
 /// Returns None for an object already removed from Data. There is no delete on the B2 side.
+/// The destination is verified once for `batch`, by its first copy that reaches B2.
 pub async fn copy(
     env: &Env,
+    batch: &mut Batch,
     key: &str,
     etag: Option<&str>,
     started_ms: u64,
-) -> Result<Option<Copy>> {
+) -> Outcome<Option<Copy>> {
     if key.is_empty() || key.len() > 1024 {
         return Err(fail(
+            FailureCategory::Unsupported,
             "the Data object key cannot be preserved in backup metadata",
         ));
     }
@@ -443,9 +571,9 @@ pub async fn copy(
         return Ok(None);
     }
     if env.var("BACKUP_AUDIT_REQUIRED").is_ok() {
-        env.bucket("JOBS_AUDIT")?;
+        env.bucket("JOBS_AUDIT").map_err(misconfigured)?;
     }
-    let bucket = env.bucket("DATA")?;
+    let bucket = env.bucket("DATA").map_err(misconfigured)?;
     let Some(object) = bucket.head(key).await? else {
         return Ok(None);
     };
@@ -461,7 +589,10 @@ pub async fn copy(
         etag: object.etag(),
     };
     if source.size.div_ceil(PART_BYTES) > MAX_PARTS {
-        return Err(fail("the Data object exceeds the backup multipart limit"));
+        return Err(fail(
+            FailureCategory::Unsupported,
+            "the Data object exceeds the backup multipart limit",
+        ));
     }
 
     if source.size > PART_BYTES
@@ -484,13 +615,23 @@ pub async fn copy(
         })
         .execute()
         .await?
-        .ok_or_else(|| fail("the Data object disappeared before hashing"))?;
-    let target = Target::verified(env).await?;
+        .ok_or_else(|| {
+            fail(
+                FailureCategory::SourceChanged,
+                "the Data object disappeared before hashing",
+            )
+        })?;
+    let target = target(env, batch).await?;
     let mut digest = Sha256::new();
     let mut read = 0;
     let mut body = object
         .body()
-        .ok_or_else(|| fail("the Data object has no body"))?
+        .ok_or_else(|| {
+            fail(
+                FailureCategory::SourceChanged,
+                "the Data object has no body",
+            )
+        })?
         .stream()?;
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;
@@ -498,11 +639,17 @@ pub async fn copy(
         digest.update(&chunk);
     }
     if read != source.size {
-        return Err(fail("the Data object size changed while hashing"));
+        return Err(fail(
+            FailureCategory::SourceChanged,
+            "the Data object size changed while hashing",
+        ));
     }
     let sha = format!("{:x}", digest.finalize());
     if key.starts_with("blobs/sha256/") && key != pigeon_ingest::blob_key(&sha) {
-        return Err(fail("the Data blob does not match the checksum in its key"));
+        return Err(fail(
+            FailureCategory::ChecksumMismatch,
+            "the Data blob does not match the checksum in its key",
+        ));
     }
 
     let destination = datastore::backup_object_key(source.key, &sha);
@@ -515,7 +662,10 @@ pub async fn copy(
     }
     target.write(&source, &destination, &sha).await?;
     if !target.exists(&destination, &sha, source.size).await? {
-        return Err(fail("B2 did not confirm the protected backup object"));
+        return Err(fail(
+            FailureCategory::B2Refused,
+            "B2 did not confirm the protected backup object",
+        ));
     }
     Ok(Some(Copy {
         size: source.size,
@@ -529,8 +679,8 @@ pub async fn audit(
     env: &Env,
     event: &str,
     started_ms: u64,
-    result: &Result<Option<Copy>>,
-) -> Result<()> {
+    result: &Outcome<Option<Copy>>,
+) -> worker::Result<()> {
     audit_at(
         env,
         event,
@@ -548,8 +698,8 @@ async fn audit_at(
     started_ms: u64,
     finished_ms: u64,
     cleanup: Option<pigeon_ingest::audit::Cleanup>,
-    result: &Result<Option<Copy>>,
-) -> Result<()> {
+    result: &Outcome<Option<Copy>>,
+) -> worker::Result<()> {
     use pigeon_ingest::audit::{PipelineCounts, PipelineKind, PipelineOutcome, PipelineTerminal};
 
     let Ok(bucket) = env.bucket("JOBS_AUDIT") else {
@@ -580,6 +730,8 @@ async fn audit_at(
             PipelineOutcome::Failed
         }
     };
+    // The redacted reason only: a category, a status and B2's error code.
+    let reason = result.as_ref().err().map(|failure| failure.reason.clone());
     let terminal = PipelineTerminal {
         run_id: datastore::sha256_hex(event.as_bytes()),
         started_ms,
@@ -588,10 +740,13 @@ async fn audit_at(
         cleanup,
         counts,
         estimated_usd_micros: None,
+        reason,
     };
     let record =
         pigeon_ingest::audit::terminal_object(&instance, PipelineKind::BackblazeBackup, &terminal)
-            .ok_or_else(|| fail("the backup audit receipt is invalid"))?;
+            .ok_or_else(|| {
+                worker::Error::RustError("the backup audit receipt is invalid".into())
+            })?;
     bucket
         .put(&record.key, record.json)
         .http_metadata(worker::HttpMetadata {
@@ -604,7 +759,7 @@ async fn audit_at(
 }
 
 /// Fan out one inventory page and its continuation only after R2 lists it successfully.
-pub async fn scan(env: &Env, generation: &str, cursor: Option<String>) -> Result<()> {
+pub async fn scan(env: &Env, generation: &str, cursor: Option<String>) -> worker::Result<()> {
     use pigeon_ingest::backup_inventory;
     let bucket = env.bucket("DATA")?;
     let mut list = bucket.list().limit(backup_inventory::PAGE_SIZE);
@@ -613,11 +768,9 @@ pub async fn scan(env: &Env, generation: &str, cursor: Option<String>) -> Result
     }
     let listed = list.execute().await?;
     let next = if listed.truncated() {
-        Some(
-            listed
-                .cursor()
-                .ok_or_else(|| fail("R2 omitted the backup inventory continuation"))?,
-        )
+        Some(listed.cursor().ok_or_else(|| {
+            worker::Error::RustError("R2 omitted the backup inventory continuation".into())
+        })?)
     } else {
         None
     };
@@ -628,7 +781,9 @@ pub async fn scan(env: &Env, generation: &str, cursor: Option<String>) -> Result
         .collect();
     let has_next = next.is_some();
     let messages = backup_inventory::next(generation, cursor.as_deref(), entries, next)
-        .ok_or_else(|| fail("R2 returned an invalid backup inventory page"))?;
+        .ok_or_else(|| {
+            worker::Error::RustError("R2 returned an invalid backup inventory page".into())
+        })?;
     if !messages.is_empty() {
         env.queue("BACKUP_QUEUE")?.send_batch(messages).await?;
     }
@@ -640,7 +795,7 @@ pub async fn scan(env: &Env, generation: &str, cursor: Option<String>) -> Result
     Ok(())
 }
 
-async fn progress(env: &Env, generation: &str, has_next: bool) -> Result<()> {
+async fn progress(env: &Env, generation: &str, has_next: bool) -> worker::Result<()> {
     use pigeon_ingest::backup_inventory::{Progress, progress_key};
     let Ok(bucket) = env.bucket("JOBS_AUDIT") else {
         return Ok(());
@@ -650,7 +805,7 @@ async fn progress(env: &Env, generation: &str, has_next: bool) -> Result<()> {
     bucket
         .put(
             progress_key(&instance, generation),
-            serde_json::to_string(&body).map_err(|e| fail(e.to_string()))?,
+            serde_json::to_string(&body).map_err(|e| worker::Error::RustError(e.to_string()))?,
         )
         .http_metadata(worker::HttpMetadata {
             content_type: Some("application/json".into()),

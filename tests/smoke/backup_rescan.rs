@@ -468,6 +468,7 @@ fn receipt(
             ..Default::default()
         },
         estimated_usd_micros: None,
+        reason: None,
     };
     let object =
         pigeon_ingest::audit::terminal_object(instance, PipelineKind::BackblazeBackup, &terminal)
@@ -614,4 +615,302 @@ fn data_backup_status_reads_inventory_backlog_and_consumers() {
             .unwrap()
             .contains("an HTTP pull consumer")
     );
+}
+
+/// Every B2 backup upload with a body carries a signed `content-md5` of exactly that body: the
+/// bucket's default Object Lock retention refuses a PutObject or UploadPart without an
+/// integrity header. The metadata names and values are those the backup always sent.
+#[test]
+fn data_backup_uploads_carry_a_signed_content_md5() {
+    use pigeon_core::s3;
+    use pigeon_ingest::backup_upload::{content_md5, metadata, part_headers, put_headers};
+    use pigeon_ingest::datastore::sha256_hex;
+
+    assert_eq!(content_md5(b""), "1B2M2Y8AsgTpgAmY7PhCfg==");
+    assert_eq!(
+        content_md5(b"portable manifest"),
+        "osbdHzR6NMkXHJQYVXbv/g=="
+    );
+
+    // The single PUT: the four metadata headers, unchanged, and the body's MD5.
+    let body = b"portable manifest";
+    let source = "runs/東京/checkpoint.json";
+    let sha = sha256_hex(body);
+    let headers = put_headers(source, &sha, body);
+    assert_eq!(&headers[..4], metadata(source, &sha).as_slice());
+    let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "x-amz-meta-sha256",
+            "x-amz-meta-pigeon-r2-key",
+            "x-amz-acl",
+            "x-amz-server-side-encryption",
+            "content-md5"
+        ]
+    );
+    assert_eq!(
+        headers[1].1,
+        pigeon_core::webauthn::b64url(source.as_bytes())
+    );
+    assert_eq!(headers[4].1, "osbdHzR6NMkXHJQYVXbv/g==");
+
+    let endpoint = s3::Endpoint {
+        base: "https://s3.ca-east-006.backblazeb2.com".into(),
+        region: "ca-east-006".into(),
+    };
+    let keys = s3::Keys {
+        access_key_id: "0000000000000000000000001".into(),
+        secret_access_key: "not-a-secret".into(),
+    };
+    let signed = s3::sign(
+        "PUT",
+        &endpoint,
+        &s3::object_path("example-backup-bucket", "backup/v1/object"),
+        &[],
+        &headers,
+        &sha,
+        &keys,
+        "20261204T000000Z",
+    );
+    let header = |name: &str| {
+        signed
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    assert_eq!(header("content-md5"), "osbdHzR6NMkXHJQYVXbv/g==");
+    let signed_headers = header("authorization")
+        .split("SignedHeaders=")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(
+        signed_headers.split(';').any(|h| h == "content-md5"),
+        "{signed_headers}"
+    );
+    // The MD5 is part of the signature: another body's MD5 signs differently.
+    let mut other = headers.clone();
+    other[4].1 = content_md5(b"another body");
+    let resigned = s3::sign(
+        "PUT",
+        &endpoint,
+        &s3::object_path("example-backup-bucket", "backup/v1/object"),
+        &[],
+        &other,
+        &sha,
+        &keys,
+        "20261204T000000Z",
+    );
+    assert_ne!(
+        resigned.iter().find(|(k, _)| k == "authorization"),
+        signed.iter().find(|(k, _)| k == "authorization")
+    );
+
+    // Each UploadPart carries the MD5 of its own part.
+    let object: Vec<u8> = (0..40_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    for part in object.chunks(16_384) {
+        let headers = part_headers(part);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "content-md5");
+        assert_eq!(headers[0].1, content_md5(part));
+        assert_ne!(headers[0].1, content_md5(&object));
+    }
+}
+
+/// A refused copy leaves a short reason in its receipt: a fixed category, the HTTP status and
+/// B2's error `<Code>`, never its `<Message>`, an object key or a bucket name. A receipt
+/// written before reasons still parses.
+#[test]
+fn data_backup_receipt_says_why_a_copy_failed() {
+    use pigeon_ingest::audit::{
+        FailureCategory, FailureReason, PipelineCounts, PipelineKind, PipelineOutcome,
+        PipelineTerminal, terminal_object,
+    };
+    use pigeon_ingest::backup_upload::{b2_failure, error_code};
+
+    let refused = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidRequest</Code><Message>Missing required header for this request: Content-MD5 on example-backup-bucket/backup/v1/blobs/sha256/abc</Message></Error>";
+    let reason = b2_failure(400, refused);
+    assert_eq!(
+        reason,
+        FailureReason {
+            category: FailureCategory::B2Refused,
+            status: Some(400),
+            code: Some("InvalidRequest".into()),
+        }
+    );
+    let terminal = PipelineTerminal {
+        run_id: "a1".into(),
+        started_ms: 1,
+        finished_ms: 2,
+        outcome: PipelineOutcome::Failed,
+        cleanup: None,
+        counts: PipelineCounts {
+            examined: 1,
+            failed: 1,
+            ..Default::default()
+        },
+        estimated_usd_micros: None,
+        reason: Some(reason),
+    };
+    let object = terminal_object("tenant-a", PipelineKind::BackblazeBackup, &terminal).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&object.json).unwrap();
+    assert_eq!(
+        record["job"]["reason"],
+        json!({"category": "b2_refused", "status": 400, "code": "InvalidRequest"})
+    );
+    let text = String::from_utf8(object.json.clone()).unwrap();
+    for named in [
+        "example-backup-bucket",
+        "backup/v1",
+        "blobs/",
+        "Missing",
+        "Content-MD5",
+    ] {
+        assert!(!text.contains(named), "{text}");
+    }
+
+    // Unavailable for 5xx and 429; a code that is not a plain token, or a missing one, is
+    // dropped; a long one is cut to 64 characters.
+    assert_eq!(
+        b2_failure(503, "<Error><Code>ServiceUnavailable</Code></Error>").category,
+        FailureCategory::B2Unavailable
+    );
+    assert_eq!(b2_failure(429, "").category, FailureCategory::B2Unavailable);
+    assert_eq!(b2_failure(403, "").code, None);
+    assert_eq!(error_code("<Code>a/b key</Code>"), None);
+    assert_eq!(
+        error_code(&format!("<Code>{}</Code>", "A".repeat(100))).map(|c| c.len()),
+        Some(64)
+    );
+    // A receipt with an unfit code is refused rather than written.
+    let mut unfit = terminal.clone();
+    unfit.reason = Some(FailureReason {
+        category: FailureCategory::B2Refused,
+        status: Some(400),
+        code: Some("example-backup-bucket/object key".into()),
+    });
+    assert!(terminal_object("tenant-a", PipelineKind::BackblazeBackup, &unfit).is_none());
+
+    // Old receipts have no reason, and still read.
+    let old = json!({"run_id": "a0", "started_ms": 1, "finished_ms": 2, "outcome": "failed",
+        "cleanup": null, "counts": {"examined": 1, "stored": 0, "duplicates": 0, "failed": 1,
+        "bytes_read": 0, "bytes_written": 0}, "estimated_usd_micros": null});
+    let old: PipelineTerminal = serde_json::from_value(old).unwrap();
+    assert!(old.reason.is_none());
+}
+
+/// A failed receipt with a reason as the Data Worker writes it.
+fn failed_receipt(instance: &str, run: &str, reason: serde_json::Value) -> Vec<u8> {
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&receipt(instance, run, 0, 0, 1, 0, 40)).unwrap();
+    record["job"]["reason"] = reason;
+    serde_json::to_vec(&record).unwrap()
+}
+
+/// `data_backup_status` groups the failed receipts by reason, keeps the totals, and counts a
+/// failed receipt from before reasons as failed under `unknown`.
+#[test]
+fn data_backup_status_groups_failures_by_reason() {
+    let refused = json!({"category": "b2_refused", "status": 400, "code": "InvalidRequest"});
+    let mut totals = Totals::default();
+    for body in [
+        receipt("tenant-a", "a1", 1, 0, 0, 100, 10),
+        failed_receipt("tenant-a", "a2", refused.clone()),
+        failed_receipt("tenant-a", "a3", refused.clone()),
+        failed_receipt("tenant-a", "a4", refused),
+        failed_receipt(
+            "tenant-a",
+            "a5",
+            json!({"category": "config", "status": 401}),
+        ),
+        failed_receipt("tenant-a", "a6", json!({"category": "source_changed"})),
+        receipt("tenant-a", "a7", 0, 0, 1, 0, 25),
+        failed_receipt("tenant-a", "a8", json!({"category": "from_a_newer_writer"})),
+    ] {
+        totals.add("tenant-a", &body);
+    }
+    assert_eq!((totals.scanned, totals.copied, totals.failed), (8, 1, 7));
+    let answer = data_backup::receipts(&totals, None, false);
+    assert_eq!(answer["failed"], 7);
+    assert_eq!(
+        answer["failures_by_reason"],
+        json!([
+            {"category": "b2_refused", "status": 400, "code": "InvalidRequest", "count": 3},
+            {"category": "config", "status": 401, "code": null, "count": 1},
+            {"category": "other", "status": null, "code": null, "count": 1},
+            {"category": "source_changed", "status": null, "code": null, "count": 1},
+            {"category": "unknown", "status": null, "code": null, "count": 1},
+        ])
+    );
+    println!("data_backup_status failures_by_reason: {answer}");
+
+    // The groups are bounded: beyond the limit, failures count under `other`.
+    let mut many = Totals::default();
+    for i in 0..100 {
+        many.add(
+            "tenant-a",
+            &failed_receipt(
+                "tenant-a",
+                &format!("m{i}"),
+                json!({"category": "b2_refused", "status": 400, "code": format!("Code{i}")}),
+            ),
+        );
+    }
+    assert_eq!(many.failed, 100);
+    assert_eq!(
+        many.failures_by_reason.len(),
+        data_backup::FAILURE_GROUPS_MAX
+    );
+    assert_eq!(
+        many.failures_by_reason.iter().map(|g| g.count).sum::<u64>(),
+        100
+    );
+}
+
+/// One verification of the B2 destination per queue batch: a batch of N copies authorizes
+/// once, and a refused check fails every message of the batch with a `config` reason.
+#[test]
+fn data_backup_verifies_the_destination_once_per_batch() {
+    use pigeon_ingest::audit::{FailureCategory, FailureReason};
+    use pigeon_ingest::backup_upload::Verified;
+    use std::cell::Cell;
+
+    let authorized = Cell::new(0);
+    let mut batch = Verified::<&str>::default();
+    for _ in 0..25 {
+        let target = super::core::token_block_on(batch.get(|| async {
+            authorized.set(authorized.get() + 1);
+            Ok("example-backup-bucket")
+        }));
+        assert_eq!(target, Ok(&"example-backup-bucket"));
+    }
+    assert_eq!(authorized.get(), 1);
+
+    let checked = Cell::new(0);
+    let mut refused = Verified::<&str>::default();
+    for _ in 0..25 {
+        let failure = super::core::token_block_on(refused.get(|| async {
+            checked.set(checked.get() + 1);
+            Err(FailureReason {
+                category: FailureCategory::B2Refused,
+                status: Some(401),
+                code: Some("unauthorized".into()),
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            FailureReason {
+                category: FailureCategory::Config,
+                status: Some(401),
+                code: Some("unauthorized".into()),
+            }
+        );
+    }
+    assert_eq!(checked.get(), 1);
 }

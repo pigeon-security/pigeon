@@ -321,10 +321,12 @@ mod backup;
 /// The queue consumer: each message is an R2 event notification. On the backup queue
 /// (`…-backup`) each new object is copied to B2, deletes never mirrored; otherwise a manifest
 /// part is applied to the index and any other key is acknowledged and ignored. A D1, R2 or B2
-/// error retries the message.
+/// error retries the message. The B2 destination is verified once per batch, by the first
+/// message that copies, and reused by the rest.
 #[event(queue)]
 async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()> {
     if batch.queue().ends_with("-backup") {
+        let mut target = backup::Batch::default();
         for message in batch.messages()? {
             use pigeon_ingest::backup_inventory::Message;
             let final_attempt = message.attempts() > pigeon_ingest::datastore::BACKUP_MAX_RETRIES;
@@ -350,7 +352,7 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                                 console_log!("listing a backup inventory page failed: {err}");
                                 if message.attempts() > pigeon_ingest::datastore::BACKUP_MAX_RETRIES
                                 {
-                                    let result = Err(err);
+                                    let result = Err(backup::Failure::from(err));
                                     let _ = backup::audit(
                                         &env,
                                         &message.id(),
@@ -366,8 +368,15 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                     }
                     Message::Copy { key, etag, .. } => (key, Some(etag)),
                     Message::Multipart { generation, id } => {
-                        match backup::resume(&env, &generation, &id, &message.id(), final_attempt)
-                            .await
+                        match backup::resume(
+                            &env,
+                            &mut target,
+                            &generation,
+                            &id,
+                            &message.id(),
+                            final_attempt,
+                        )
+                        .await
                         {
                             Ok(()) => message.ack(),
                             Err(err) => {
@@ -386,7 +395,7 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                 };
                 (event.key, None)
             };
-            let result = backup::copy(&env, &key, etag.as_deref(), started_ms).await;
+            let result = backup::copy(&env, &mut target, &key, etag.as_deref(), started_ms).await;
             if result
                 .as_ref()
                 .is_ok_and(|result| result.as_ref().is_some_and(|copy| copy.scheduled))

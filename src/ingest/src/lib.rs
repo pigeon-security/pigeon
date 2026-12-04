@@ -13,6 +13,7 @@ pub mod audit;
 pub mod backblaze;
 pub mod backup_digest;
 pub mod backup_inventory;
+pub mod backup_upload;
 pub mod batch;
 pub mod browse;
 pub mod browse_call;
