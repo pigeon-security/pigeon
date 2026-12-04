@@ -3730,3 +3730,612 @@ fn instance_plan_approval_survives_a_reservation_without_ownership_changes() {
         tenancy::stable_digest(&base, &changed)
     );
 }
+
+// ---- retiring a Shared Sites tenant (docs/plans/shared-sites-accounts.md, "Retiring a tenant") ----
+
+/// The account for the retire scenarios: incumbent-a converted in place, tenant-b admitted and
+/// built (its Worker, bucket and custom domain reserved), tenant-a admitted. Answers the group
+/// and the records of incumbent-a and tenant-b.
+fn retire_account(
+    account: &str,
+) -> (
+    pigeon_capabilities::instances::tenancy::Group,
+    Instance,
+    Instance,
+) {
+    use pigeon_capabilities::instances::tenancy::Group;
+    let incumbent = tenant(
+        "incumbent-a",
+        account,
+        "incumbent-a",
+        "incumbent-a-site",
+        "incumbent-a.example.test",
+    );
+    let ledger = Ledger {
+        workers: vec![("incumbent-a".into(), "current".into())],
+        buckets: vec!["incumbent-a-site".into()],
+        domains: vec!["incumbent-a.example.test".into()],
+        ..Ledger::default()
+    };
+    let mut group = Group::with_incumbent(&incumbent, &ledger, None).unwrap();
+    let b = shared(tenant(
+        "tenant-b",
+        account,
+        "tenant-b",
+        "tenant-b-site",
+        "b.example.test",
+    ));
+    group.admit("tenant-b", group.revision).unwrap();
+    group.admit("tenant-a", group.revision).unwrap();
+    let proof = group
+        .prepare(&b, &initial_plan(&b, account, "b.example.test"))
+        .unwrap();
+    group.reserve(&b, &proof, "b-apply").unwrap();
+    assert!(group.record_domain("tenant-b", "b-apply", "b.example.test", "att-b"));
+    assert!(group.finish("b-apply"));
+    (group, incumbent, b)
+}
+
+/// tenant-a admitted, linked and never built: record version 1, no Worker, site, zone, Data,
+/// mail or Jobs.
+fn empty_tenant(account: &str) -> Instance {
+    shared(
+        serde_json::from_value(json!({
+            "id": "tenant-a", "title": "tenant-a",
+            "account": {"kind": "linked", "account_id": account},
+            "version": 1
+        }))
+        .unwrap(),
+    )
+}
+
+fn retire_tag(step: &pigeon_capabilities::instances::tenancy::retiring::Step) -> String {
+    serde_json::to_value(step).unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn retire_removing(
+    steps: &[pigeon_capabilities::instances::tenancy::retiring::Step],
+) -> Vec<String> {
+    steps
+        .iter()
+        .filter(|s| s.removes())
+        .map(retire_tag)
+        .collect()
+}
+
+/// tenant-a linked by person-a beside tenant-b's link by person-b.
+fn linked_seen() -> pigeon_capabilities::instances::tenancy::retiring::Seen {
+    use pigeon_capabilities::instances::tenancy::retiring::{Seen, SiblingLink};
+    Seen {
+        linked: true,
+        linked_by_id: Some("person-a".into()),
+        sibling_links: vec![SiblingLink {
+            instance: "tenant-b".into(),
+            linked_by_id: Some("person-b".into()),
+        }],
+        ..Seen::default()
+    }
+}
+
+/// The group after tenant-a's entries are dropped, as `retire_tenant` must leave it: every
+/// other byte the same, the revision one on.
+fn without_tenant_a(before: &pigeon_capabilities::instances::tenancy::Group) -> serde_json::Value {
+    let mut expected = before.clone();
+    expected.revision += 1;
+    expected.members.remove("tenant-a");
+    expected.claims.retain(|c| c.owner != "tenant-a");
+    expected.tenant_zones.retain(|z| z.instance != "tenant-a");
+    serde_json::to_value(&expected).unwrap()
+}
+
+/// An empty tenant (admitted, linked, never built) retires with state steps only, in order:
+/// its reservations and admission, its per-instance keys, its link, its record. No provider is
+/// read or written, so an expired access token never matters. tenant-b and incumbent-a are
+/// byte-identical afterwards.
+#[test]
+fn shared_tenant_retire_empty_tenant_plans_state_steps_only() {
+    use pigeon_capabilities::instances::tenancy::retiring::{
+        Journal, Step, describe, digest, needs_provider, plan,
+    };
+
+    let account = "a".repeat(32);
+    let (group, incumbent, b) = retire_account(&account);
+    let a = empty_tenant(&account);
+    let others = [b.clone(), incumbent.clone()];
+    let ledger = Ledger::default();
+    assert!(!needs_provider("tenant-a", Some(&group), &ledger));
+
+    let seen = linked_seen();
+    let steps = plan(&a, Some(&group), &ledger, &seen, &others, false);
+    println!("empty tenant retire plan:");
+    for line in describe(&steps) {
+        println!("  {}", line.as_str().unwrap());
+    }
+    assert!(!steps.iter().any(Step::stops));
+    assert!(!steps.iter().any(Step::in_linked_account));
+    assert_eq!(
+        retire_removing(&steps),
+        [
+            "release_tenancy",
+            "forget_keys",
+            "revoke_link",
+            "remove_record"
+        ]
+    );
+    assert!(steps.iter().any(|s| matches!(s,
+        Step::ReleaseTenancy { admitted: true, claims, revision, .. }
+            if claims.is_empty() && *revision == group.revision)));
+    assert!(steps.iter().any(|s| matches!(s,
+        Step::ForgetKeys { keys } if keys.contains(&"ledger:tenant-a".to_string())
+            && keys.contains(&"ingest:runs:tenant-a".to_string())
+            && keys.contains(&"data_url:tenant-a".to_string())
+            && keys.contains(&"data_key:tenant-a".to_string()))));
+    // The account itself is kept and listed.
+    assert!(steps.iter().any(|s| matches!(s,
+        Step::Keep { what, name, .. } if what == "account" && *name == account)));
+
+    // The journal holds the four steps and never needs the account: no access token is
+    // refreshed or used, so one that expired does not matter.
+    let mut j = Journal::new("tenant-a", Some(&account), "caller", &steps);
+    assert_eq!(j.steps.len(), 4);
+    assert!(!j.needs_account());
+
+    // The apply: the release drops tenant-a's entries only.
+    let mut after = group.clone();
+    while let Some(i) = j.next() {
+        if let Step::ReleaseTenancy { revision, .. } = &j.steps[i] {
+            assert_eq!(after.retire_tenant("tenant-a", *revision), Ok(true));
+        }
+        j.finish(i);
+    }
+    assert!(j.complete());
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        without_tenant_a(&group)
+    );
+    assert!(!after.members.contains("tenant-a"));
+    assert_eq!(after.incumbent, group.incumbent);
+    let b_claims = |g: &pigeon_capabilities::instances::tenancy::Group| {
+        serde_json::to_string(
+            &g.claims
+                .iter()
+                .filter(|c| c.owner == "tenant-b")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    assert_eq!(b_claims(&after), b_claims(&group));
+    assert!(after.members.contains("tenant-b"));
+    // tenant-b can still plan and reserve as before.
+    assert!(
+        after
+            .prepare(&b, &initial_plan(&b, &account, "b.example.test"))
+            .is_ok()
+    );
+    // A resumed release finds nothing left: it is done, and nothing moves.
+    let again = after.clone();
+    assert_eq!(after.retire_tenant("tenant-a", group.revision), Ok(false));
+    assert_eq!(after, again);
+
+    // An expired access token changes nothing in the plan: the same steps, the same digest.
+    let expired = plan(&a, Some(&group), &ledger, &linked_seen(), &others, false);
+    assert_eq!(
+        digest(&a, Some(&account), Some(group.revision), &expired),
+        digest(&a, Some(&account), Some(group.revision), &steps)
+    );
+    // Without a link, an empty tenant still retires: nothing to revoke.
+    let unlinked = plan(
+        &a,
+        Some(&group),
+        &ledger,
+        &Default::default(),
+        &others,
+        false,
+    );
+    assert_eq!(
+        retire_removing(&unlinked),
+        ["release_tenancy", "forget_keys", "remove_record"]
+    );
+    // keep_link keeps it.
+    assert!(
+        !plan(&a, Some(&group), &ledger, &seen, &others, true)
+            .iter()
+            .any(|s| matches!(s, Step::RevokeLink | Step::ForgetLink { .. }))
+    );
+    // A sibling linked by the same person may share the grant: forget the link, keep it.
+    let mut same = linked_seen();
+    same.sibling_links[0].linked_by_id = Some("person-a".into());
+    assert!(
+        plan(&a, Some(&group), &ledger, &same, &others, false)
+            .iter()
+            .any(|s| matches!(s, Step::ForgetLink { shared_with } if shared_with == &["tenant-b"]))
+    );
+}
+
+/// tenant-a with a Worker, a site bucket and a Data store, each reserved to it and made by
+/// pigeon (its ledger's receipts): deleted in order, the bucket emptied first, each step naming
+/// its proof; tenant-b and incumbent-a untouched. A run that fails part way resumes at the
+/// failed step.
+#[test]
+fn shared_tenant_retire_removes_owned_resources_by_receipt() {
+    use pigeon_capabilities::instances::retire::{SeenBucket, SeenWorker};
+    use pigeon_capabilities::instances::tenancy::retiring::{
+        Journal, SeenAttachment, SeenNamed, Step, describe, needs_provider, plan,
+    };
+    use pigeon_capabilities::instances::tenancy::{Claim, Kind, Resource};
+
+    let account = "a".repeat(32);
+    let (mut group, incumbent, b) = retire_account(&account);
+    let a = shared(tenant(
+        "tenant-a",
+        &account,
+        "tenant-a",
+        "tenant-a-site",
+        "a.example.test",
+    ));
+    let proof = group
+        .prepare(&a, &initial_plan(&a, &account, "a.example.test"))
+        .unwrap();
+    group.reserve(&a, &proof, "a-apply").unwrap();
+    assert!(group.record_domain("tenant-a", "a-apply", "a.example.test", "att-a"));
+    assert!(group.finish("a-apply"));
+    for (kind, id) in [
+        (Kind::Worker, "tenant-a-data"),
+        (Kind::Bucket, "tenant-a-data"),
+        (Kind::Database, "tenant-a-data"),
+        (Kind::Database, "tenant-a-data-catalog"),
+    ] {
+        group.claims.push(Claim {
+            resource: Resource {
+                kind,
+                id: id.into(),
+            },
+            owner: "tenant-a".into(),
+            provider_id: None,
+        });
+    }
+    let ledger = Ledger {
+        workers: vec![
+            ("tenant-a".into(), "m".into()),
+            ("tenant-a-data".into(), "d".into()),
+        ],
+        buckets: vec!["tenant-a-site".into(), "tenant-a-data".into()],
+        databases: vec!["tenant-a-data".into(), "tenant-a-data-catalog".into()],
+        domains: vec!["a.example.test".into()],
+        ..Ledger::default()
+    };
+    assert!(needs_provider("tenant-a", Some(&group), &ledger));
+    let worker = |name: &str, dev| SeenWorker {
+        name: name.into(),
+        exists: true,
+        workers_dev: Some(dev),
+    };
+    let bucket = |name: &str, objects| SeenBucket {
+        name: name.into(),
+        jurisdiction: None,
+        exists: true,
+        objects,
+    };
+    let mut seen = linked_seen();
+    seen.provider_read = true;
+    seen.workers = vec![worker("tenant-a", true), worker("tenant-a-data", false)];
+    seen.buckets = vec![bucket("tenant-a-site", 3), bucket("tenant-a-data", 0)];
+    seen.databases = vec![
+        SeenNamed {
+            name: "tenant-a-data".into(),
+            id: Some("d1-main".into()),
+        },
+        SeenNamed {
+            name: "tenant-a-data-catalog".into(),
+            id: Some("d1-catalog".into()),
+        },
+    ];
+    seen.domains = vec![SeenAttachment {
+        hostname: "a.example.test".into(),
+        service: Some("tenant-a".into()),
+        provider_id: Some("att-a".into()),
+    }];
+    let others = [b.clone(), incumbent.clone()];
+    let steps = plan(&a, Some(&group), &ledger, &seen, &others, false);
+    println!("owned resources retire plan:");
+    for line in describe(&steps) {
+        println!("  {}", line.as_str().unwrap());
+    }
+    assert!(!steps.iter().any(Step::stops), "{:?}", describe(&steps));
+    assert_eq!(
+        retire_removing(&steps),
+        [
+            "detach_domain",
+            "disable_workers_dev",
+            "delete_worker",
+            "delete_worker",
+            "empty_bucket",
+            "delete_bucket",
+            "delete_bucket",
+            "delete_database",
+            "delete_database",
+            "release_tenancy",
+            "forget_keys",
+            "revoke_link",
+            "remove_record",
+        ]
+    );
+    // Every provider step names its claim and its receipt.
+    for s in steps.iter().filter(|s| s.in_linked_account()) {
+        let line = describe(std::slice::from_ref(s))[0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            line.contains("claim:") && line.contains("receipt:"),
+            "{line}"
+        );
+    }
+    assert!(steps.iter().any(|s| matches!(s,
+        Step::DetachDomain { proof, .. } if proof.contains("attachment id att-a"))));
+
+    // The run fails at a bucket once, then resumes at that step.
+    let mut j = Journal::new("tenant-a", Some(&account), "caller", &steps);
+    assert!(j.needs_account());
+    let mut after = group.clone();
+    let mut ran = Vec::new();
+    let mut fail_once = true;
+    let mut run = |j: &mut Journal, after: &mut pigeon_capabilities::instances::tenancy::Group| {
+        while let Some(i) = j.next() {
+            let step = j.steps[i].clone();
+            if matches!(step, Step::DeleteBucket { .. }) && fail_once {
+                fail_once = false;
+                j.fail(i, "bucket not empty");
+                return false;
+            }
+            if let Step::ReleaseTenancy { revision, .. } = &step {
+                assert_eq!(after.retire_tenant("tenant-a", *revision), Ok(true));
+            }
+            ran.push(retire_tag(&step));
+            j.finish(i);
+        }
+        true
+    };
+    assert!(!run(&mut j, &mut after));
+    assert!(j.failed.as_deref().unwrap().contains("bucket not empty"));
+    let mut j: Journal = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+    assert!(Journal::is_tenant(&serde_json::to_string(&j).unwrap()));
+    assert!(run(&mut j, &mut after));
+    assert!(j.complete() && j.failed.is_none() && !j.needs_account());
+    assert_eq!(ran, retire_removing(&steps));
+    // Siblings are untouched: every byte but tenant-a's entries and the revision.
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        without_tenant_a(&group)
+    );
+    assert_eq!(after.incumbent, group.incumbent);
+}
+
+/// What stops a tenant retire, and what refuses it outright.
+#[test]
+fn shared_tenant_retire_refusals() {
+    use pigeon_capabilities::instances::retire::SeenWorker;
+    use pigeon_capabilities::instances::tenancy::retiring::{
+        Step, describe, digest, plan, refusal,
+    };
+    use pigeon_capabilities::instances::tenancy::{Active, Claim, Kind, Resource};
+
+    let account = "a".repeat(32);
+    let (group, incumbent, b) = retire_account(&account);
+    let a = empty_tenant(&account);
+    let others = [b.clone(), incumbent.clone()];
+    let stops = |steps: &[Step]| -> Vec<String> {
+        steps
+            .iter()
+            .filter(|s| s.stops())
+            .flat_map(|s| describe(std::slice::from_ref(s)))
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut refusals = Vec::new();
+
+    // A resource tenant-a reserved that tenant-b binds.
+    let mut g = group.clone();
+    g.claims.push(Claim {
+        resource: Resource {
+            kind: Kind::Bucket,
+            id: "tenant-a-site".into(),
+        },
+        owner: "tenant-a".into(),
+        provider_id: None,
+    });
+    let mut binding_b = b.clone();
+    binding_b.sites[0].bucket = "tenant-a-site".into();
+    let s = stops(&plan(
+        &a,
+        Some(&g),
+        &Ledger::default(),
+        &linked_seen(),
+        &[binding_b, incumbent.clone()],
+        false,
+    ));
+    assert!(
+        s.iter()
+            .any(|l| l.contains("bound to or served for instance tenant-b")),
+        "{s:?}"
+    );
+    refusals.extend(s);
+
+    // A reserved name with a provider resource but no receipt.
+    let mut g = group.clone();
+    g.claims.push(Claim {
+        resource: Resource {
+            kind: Kind::Worker,
+            id: "tenant-a".into(),
+        },
+        owner: "tenant-a".into(),
+        provider_id: None,
+    });
+    let mut seen = linked_seen();
+    seen.provider_read = true;
+    seen.workers = vec![SeenWorker {
+        name: "tenant-a".into(),
+        exists: true,
+        workers_dev: Some(false),
+    }];
+    let s = stops(&plan(
+        &a,
+        Some(&g),
+        &Ledger::default(),
+        &seen,
+        &others,
+        false,
+    ));
+    assert!(s.iter().any(|l| l.contains("no receipt")), "{s:?}");
+    refusals.extend(s);
+    // Reserved, no receipt, nothing at the provider: the reservation is simply dropped.
+    seen.workers[0].exists = false;
+    assert!(
+        stops(&plan(
+            &a,
+            Some(&g),
+            &Ledger::default(),
+            &seen,
+            &others,
+            false
+        ))
+        .is_empty()
+    );
+
+    // Receipts for provider resources, but no link to remove them with.
+    let receipted = Ledger {
+        workers: vec![("tenant-a".into(), "m".into())],
+        ..Ledger::default()
+    };
+    let s = stops(&plan(
+        &a,
+        Some(&g),
+        &receipted,
+        &Default::default(),
+        &others,
+        false,
+    ));
+    assert!(s.iter().any(|l| l.contains("link it again")), "{s:?}");
+    refusals.extend(s);
+
+    // A running ingest or publishing job.
+    let mut busy = linked_seen();
+    busy.unfinished = vec![
+        "ingest run run-1 for tenant-a is not finished".into(),
+        "a publishing job for tenant-a is not finished".into(),
+    ];
+    let s = stops(&plan(
+        &a,
+        Some(&group),
+        &Ledger::default(),
+        &busy,
+        &others,
+        false,
+    ));
+    assert_eq!(s.len(), 2, "{s:?}");
+    refusals.extend(s);
+    // A shared account apply in progress.
+    let mut active = group.clone();
+    active.active = Some(Active {
+        instance: "tenant-b".into(),
+        token: "b-apply".into(),
+    });
+    let s = stops(&plan(
+        &a,
+        Some(&active),
+        &Ledger::default(),
+        &linked_seen(),
+        &others,
+        false,
+    ));
+    assert!(s.iter().any(|l| l.contains("is active")), "{s:?}");
+    refusals.extend(s);
+
+    // The group revision changed between approval and apply: the digest differs, so the
+    // approval is not taken, and a release at the old revision is refused.
+    let steps = plan(
+        &a,
+        Some(&group),
+        &Ledger::default(),
+        &linked_seen(),
+        &others,
+        false,
+    );
+    let approved = digest(&a, Some(&account), Some(group.revision), &steps);
+    let mut moved = group.clone();
+    moved.admit("tenant-c", moved.revision).unwrap();
+    let replanned = plan(
+        &a,
+        Some(&moved),
+        &Ledger::default(),
+        &linked_seen(),
+        &others,
+        false,
+    );
+    assert_ne!(
+        approved,
+        digest(&a, Some(&account), Some(moved.revision), &replanned)
+    );
+    let mut newer = a.clone();
+    newer.version += 1;
+    assert_ne!(
+        approved,
+        digest(&newer, Some(&account), Some(group.revision), &steps)
+    );
+    assert_ne!(
+        approved,
+        digest(&a, Some(&"b".repeat(32)), Some(group.revision), &steps)
+    );
+    let refused = moved
+        .clone()
+        .retire_tenant("tenant-a", group.revision)
+        .unwrap_err();
+    assert!(refused.contains("changed since the retire plan was approved"));
+    refusals.push(refused);
+    let mut busy_group = group.clone();
+    busy_group.active = active.active.clone();
+    refusals.push(
+        busy_group
+            .retire_tenant("tenant-a", group.revision)
+            .unwrap_err(),
+    );
+
+    // The converted incumbent: still refused, pointing to its own (future) flow.
+    let why = refusal(&incumbent, Some(&group)).unwrap();
+    assert!(why.contains("converted incumbent"), "{why}");
+    assert!(
+        plan(
+            &incumbent,
+            Some(&group),
+            &Ledger::default(),
+            &linked_seen(),
+            &[],
+            false
+        )
+        .iter()
+        .all(Step::stops)
+    );
+    refusals.push(why);
+    assert!(
+        group
+            .clone()
+            .retire_tenant("incumbent-a", group.revision)
+            .is_err()
+    );
+
+    // Home: still refused.
+    let mut home = incumbent.clone();
+    home.account = serde_json::from_value(json!({ "kind": "home" })).unwrap();
+    let why = refusal(&home, None).unwrap();
+    assert!(why.contains("home instance"), "{why}");
+    refusals.push(why);
+    assert!(refusal(&a, Some(&group)).is_none());
+
+    println!("tenant retire refusals:");
+    for r in &refusals {
+        println!("  {r}");
+    }
+}

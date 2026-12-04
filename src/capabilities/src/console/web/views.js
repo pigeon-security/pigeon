@@ -79,7 +79,10 @@
           id: p.id, kind: "Linked plan", instance: p.instance, title: [el("span", { text: "Plan for " }), el("strong", { text: p.instance })],
           plain: `plan for ${p.instance}`, by: by(p.caller, p.acting_for), since: p.created_ms, expires: p.expires_ms,
           action: "approval-approve", deny: true, diff: [...follows(p), ...lines],
-          effect: "Approving runs exactly these steps once, now. If the account no longer gives the same plan, nothing runs. Nothing is deleted.",
+          // A retire plan deletes what its steps name: each tenant step says the claim and receipt that prove it is the tenant's.
+          effect: p.summary?.retire
+            ? "Approving runs exactly these retire steps once, now, and deletes what they name. If the account, the record or its inventory no longer gives the same plan, nothing runs."
+            : "Approving runs exactly these steps once, now. If the account no longer gives the same plan, nothing runs. Nothing is deleted.",
           detail: () => el("div", { class: "section" }, facts([["Account", code(p.summary?.account_id)], ["Plan digest", code(p.digest)]]),
             diffBlock(lines)),
         };

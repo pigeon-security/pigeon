@@ -201,7 +201,7 @@ async fn optional(token: &str, path: &str) -> Result<Option<Value>> {
     }
 }
 
-async fn listed(token: &str, path: &str) -> Result<Vec<Value>> {
+pub(crate) async fn listed(token: &str, path: &str) -> Result<Vec<Value>> {
     let join = if path.contains('?') { '&' } else { '?' };
     let mut rows = Vec::new();
     // Request through the first short/empty page, rather than claiming a truncated list.

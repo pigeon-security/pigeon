@@ -619,6 +619,18 @@ platform's account with a token minted for the same permissions `custom_domain::
 The deploy proxy's allowlist (`cf_proxy::ALLOWED`, checked by `ci/deploy/allowlist.sh`)
 governs only `wrangler deploy` of platform Workers and is unchanged.
 
+**Shared Sites tenants.** A record with `"shared_sites": true` takes a separate plan
+([Retiring a tenant](shared-sites-accounts.md#retiring-a-tenant)): it removes only what the
+account inventory reserves to the tenant and pigeon's receipts say pigeon made, each step
+naming that proof, and stops when a sibling or the incumbent claims, binds or serves any of it.
+Then the tenant's reservations and admission leave the inventory through its revision check,
+then its keys, its link (its own grant revoked; siblings' links untouched), and its record. The
+approval also binds the inventory revision. An instance in a shared account that is not a
+tenant (the converted incumbent) is still refused.
+
+Runbook, retire an empty tenant: `instance_retire_plan {instance}`, approve,
+`instance_retire_apply {plan}` until `complete`.
+
 Runbook, reset the sandbox: `instance_retire_plan {instance: "sandbox", keep_link: true}`,
 approve it, `instance_retire_apply {plan}` until `complete`; then `instance_propose` the record
 again (from version 0), approve it, `instance_plan`, approve, `instance_apply`.

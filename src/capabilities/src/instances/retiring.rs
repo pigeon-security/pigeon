@@ -7,6 +7,7 @@ use pigeon_core::{Account, custom_domain, r2, workers};
 use serde_json::{Value, json};
 
 use super::retire::{self, Journal, SeenBucket, SeenWorker, SiteUser, Step};
+use super::tenancy::retiring as tenant;
 use super::{Instances, bad, keep_ledger, ledger, one, record};
 use crate::users::{User, directory};
 use crate::{Context, arg};
@@ -203,15 +204,14 @@ impl Instances {
             .ok_or_else(|| bad(&format!("there is no instance {id}")))?;
         if instance.shared_sites {
             return Err(bad(
-                "Shared Sites retirement requires a separate exact resource retirement flow. Unlink preserves all ownership claims.",
+                "A Shared Sites tenant is retired by its own plan; plan it again.",
             ));
         }
         if let Some(account) = super::tenancy::linked_id(&instance)
-            && super::tenancy::account_is_shared(cx.env, account).await?
+            && let Some(group) = super::tenancy::group(cx.env, account).await?
+            && let Some(why) = tenant::refusal(&instance, Some(&group))
         {
-            return Err(bad(
-                "This account is reserved for Shared Sites. No resources will be retired.",
-            ));
+            return Err(bad(&why));
         }
         if let Some(why) = retire::refusal(&instance) {
             return Err(bad(&why));
@@ -246,6 +246,11 @@ impl Instances {
             .ok_or_else(|| bad("the caller acts for no person who could approve this"))?;
         let id = arg(args, "instance")?;
         let keep_link = args["keep_link"].as_bool().unwrap_or(false);
+        if one(cx.env, id).await?.is_some_and(|i| i.shared_sites) {
+            return self
+                .tenant_retire_plan(cx, &caller.user.id, &person.id, id, keep_link)
+                .await;
+        }
         let (instance, account_id, steps, digest) = self.retire_planned(cx, id, keep_link).await?;
         let lines = retire::describe(&steps);
         if steps.iter().any(Step::stops) {
@@ -292,10 +297,22 @@ impl Instances {
             .ok_or_else(|| bad("applying needs a known caller"))?;
         let approval_id = arg(args, "plan")?;
         let jkey = retire::journal_key(approval_id);
-        let mut journal: Journal = match setting(cx.env, &jkey).await? {
+        let saved = setting(cx.env, &jkey).await?;
+        if let Some(text) = saved.as_deref()
+            && tenant::Journal::is_tenant(text)
+        {
+            let journal: tenant::Journal = serde_json::from_str(text)?;
+            return self.tenant_run(cx, &caller.user.id, &jkey, journal).await;
+        }
+        let mut journal: Journal = match saved {
             Some(text) => serde_json::from_str(&text)?,
             None => {
                 let got = directory(cx.env, "approval.get", json!({ "id": approval_id })).await?;
+                if is_retire(&got) && got["payload"]["tenant"] == true {
+                    return self
+                        .tenant_start(cx, &caller.user.id, approval_id, &jkey, &got)
+                        .await;
+                }
                 let id = got["subject"]
                     .as_str()
                     .filter(|_| is_retire(&got))
@@ -484,6 +501,586 @@ impl Instances {
 }
 
 async fn keep_journal(env: &worker::Env, key: &str, j: &Journal) -> worker::Result<()> {
+    directory(
+        env,
+        "setting.put",
+        json!({ "key": key, "value": serde_json::to_string(j)?, "ttl_ms": JOURNAL_KEPT_MS }),
+    )
+    .await?;
+    Ok(())
+}
+
+// ---- a Shared Sites tenant (docs/plans/shared-sites-accounts.md, "Retiring a tenant") ----
+
+/// A Cloudflare DELETE that counts a thing already gone as done.
+async fn delete_gone(token: &str, path: &str) -> worker::Result<bool> {
+    match pigeon_core::cloudflare::call(token, worker::Method::Delete, path, None).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.to_string().contains(": 404:") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl Instances {
+    /// What is there for tenant `instance` now. Reads only; reads the provider (through the
+    /// tenant's own link, refreshed) only when its inventory names a provider resource.
+    async fn tenant_seen(
+        &self,
+        cx: &Context<'_>,
+        instance: &record::Instance,
+        group: Option<&super::tenancy::Group>,
+        ledger: &super::plan::Ledger,
+        others: &[record::Instance],
+    ) -> worker::Result<tenant::Seen> {
+        use super::tenancy::Kind;
+        let env = cx.env;
+        let id = instance.id.as_str();
+        let mut seen = tenant::Seen::default();
+        let link = crate::linked::link(env, id).await?;
+        seen.linked = link.is_some();
+        seen.linked_by_id = link.and_then(|l| l.linked_by_id);
+        let account_id = super::tenancy::linked_id(instance);
+        if let Some(account) = account_id {
+            for o in others
+                .iter()
+                .filter(|o| super::tenancy::linked_id(o) == Some(account))
+            {
+                if let Some(l) = crate::linked::link(env, &o.id).await?
+                    && l.account_id == account
+                {
+                    seen.sibling_links.push(tenant::SiblingLink {
+                        instance: o.id.clone(),
+                        linked_by_id: l.linked_by_id,
+                    });
+                }
+            }
+        }
+        let inventory = tenant::inventory(id, group, ledger);
+        if seen.linked
+            && !inventory.is_empty()
+            && let Some(account) = account_id
+        {
+            let acc =
+                crate::linked::account_for_bound(env, &self.passkeys.host, id, account).await?;
+            seen.provider_read = true;
+            let token = acc.bearer.clone().unwrap_or_default();
+            let mut queues: Option<Vec<Value>> = None;
+            let mut apps: Option<Value> = None;
+            let mut secrets: Option<Vec<Value>> = None;
+            for r in &inventory {
+                let name = r.id.as_str();
+                match r.kind {
+                    Kind::Worker => {
+                        let exists = workers::exists(&acc, name).await?;
+                        let workers_dev = if exists {
+                            let path =
+                                format!("/accounts/{account}/workers/scripts/{name}/subdomain");
+                            let sub = pigeon_core::cloudflare::call(
+                                &token,
+                                worker::Method::Get,
+                                &path,
+                                None,
+                            )
+                            .await?;
+                            Some(sub["enabled"].as_bool() == Some(true))
+                        } else {
+                            None
+                        };
+                        seen.workers.push(SeenWorker {
+                            name: name.into(),
+                            exists,
+                            workers_dev,
+                        });
+                    }
+                    Kind::Bucket => {
+                        let jurisdiction = instance
+                            .sites
+                            .iter()
+                            .find(|s| s.bucket == name)
+                            .and_then(|s| s.jurisdiction.clone());
+                        let b = r2::Bucket {
+                            name: name.into(),
+                            jurisdiction: jurisdiction.clone(),
+                        };
+                        let exists = r2::bucket_exists(&acc, &b).await?;
+                        // Only a bucket pigeon holds a receipt for is listed.
+                        let receipted = ledger.buckets.iter().any(|x| x == name)
+                            || ledger.jobs_audit_buckets.iter().any(|x| x == name);
+                        let objects = if exists && receipted {
+                            r2::list(&acc, &b, "").await?.len() as u64
+                        } else {
+                            0
+                        };
+                        seen.buckets.push(SeenBucket {
+                            name: name.into(),
+                            jurisdiction,
+                            exists,
+                            objects,
+                        });
+                    }
+                    Kind::Database => {
+                        let rows = super::tenancy::evidence::listed(
+                            &token,
+                            &format!("/accounts/{account}/d1/database?name={name}"),
+                        )
+                        .await?;
+                        if let Some(row) = rows.iter().find(|row| row["name"] == name) {
+                            seen.databases.push(tenant::SeenNamed {
+                                name: name.into(),
+                                id: row["uuid"].as_str().map(str::to_string),
+                            });
+                        }
+                    }
+                    Kind::Queue => {
+                        if queues.is_none() {
+                            queues = Some(
+                                super::tenancy::evidence::listed(
+                                    &token,
+                                    &format!("/accounts/{account}/queues"),
+                                )
+                                .await?,
+                            );
+                        }
+                        if let Some(row) = queues
+                            .iter()
+                            .flatten()
+                            .find(|row| row["queue_name"] == name)
+                        {
+                            seen.queues.push(tenant::SeenNamed {
+                                name: name.into(),
+                                id: row["queue_id"].as_str().map(str::to_string),
+                            });
+                        }
+                    }
+                    Kind::ContainerApp => {
+                        if apps.is_none() {
+                            apps = Some(
+                                pigeon_core::cloudflare::call(
+                                    &token,
+                                    worker::Method::Get,
+                                    &format!("/accounts/{account}/containers/applications"),
+                                    None,
+                                )
+                                .await?,
+                            );
+                        }
+                        if let Some(row) = apps
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .find(|row| row["name"] == name)
+                        {
+                            seen.apps.push(tenant::SeenNamed {
+                                name: name.into(),
+                                id: row["id"].as_str().map(str::to_string),
+                            });
+                        }
+                    }
+                    Kind::Domain => {
+                        let found = workers::custom_domains(&acc, name).await?;
+                        if let Some(d) = found.iter().find(|d| d["hostname"].as_str() == Some(name))
+                        {
+                            seen.domains.push(tenant::SeenAttachment {
+                                hostname: name.into(),
+                                service: d["service"].as_str().map(str::to_string),
+                                provider_id: d["id"].as_str().map(str::to_string),
+                            });
+                        }
+                    }
+                    Kind::Secret | Kind::SecretPrefix => {
+                        let Some(store) = group.and_then(|g| g.store_id()) else {
+                            continue;
+                        };
+                        if secrets.is_none() {
+                            secrets = Some(
+                                super::tenancy::evidence::listed(
+                                    &token,
+                                    &format!(
+                                        "/accounts/{account}/secrets_store/stores/{store}/secrets"
+                                    ),
+                                )
+                                .await?,
+                            );
+                        }
+                        for row in secrets.iter().flatten() {
+                            let Some(slot) = row["name"].as_str() else {
+                                continue;
+                            };
+                            let named = match r.kind {
+                                Kind::Secret => slot == name,
+                                _ => super::tenancy::covers(r, slot),
+                            };
+                            if named && !seen.secrets.iter().any(|s| s.name == slot) {
+                                seen.secrets.push(tenant::SeenNamed {
+                                    name: slot.into(),
+                                    id: row["id"].as_str().map(str::to_string),
+                                });
+                            }
+                        }
+                    }
+                    Kind::Token | Kind::SecretsStore => {}
+                }
+            }
+        }
+        // Its site users, as the dedicated path finds them.
+        let hosts = retire::hosts(instance, &self.zone);
+        if !hosts.is_empty() {
+            let listed = directory(env, "users.list", json!({})).await?;
+            let users: Vec<User> = serde_json::from_value(listed["users"].clone())?;
+            for u in users {
+                if let Some(host) = u
+                    .kind
+                    .strip_prefix("site:")
+                    .filter(|h| hosts.iter().any(|x| x == h))
+                {
+                    seen.site_users.push(SiteUser {
+                        id: u.id.clone(),
+                        host: host.to_string(),
+                    });
+                }
+            }
+        }
+        // Work that has not finished.
+        for run in crate::ingest::runs(env, id).await? {
+            if !run.vm_deleted {
+                seen.unfinished
+                    .push(format!("ingest run {} for {id} is not finished", run.run));
+            }
+        }
+        if let Some(text) = setting(env, &crate::github::deploy_key(id)).await?
+            && let Ok(row) = serde_json::from_str::<Value>(&text)
+            && matches!(row["state"].as_str(), Some("pending" | "running"))
+        {
+            seen.unfinished
+                .push(format!("a publishing job for {id} is not finished"));
+        }
+        Ok(seen)
+    }
+
+    /// The tenant retire plan for `id` as things are now: the record, the account read, the
+    /// inventory revision, the steps and their digest.
+    #[allow(clippy::type_complexity)]
+    async fn tenant_planned(
+        &self,
+        cx: &Context<'_>,
+        id: &str,
+        keep_link: bool,
+    ) -> worker::Result<(
+        record::Instance,
+        Option<String>,
+        Option<u64>,
+        Vec<tenant::Step>,
+        String,
+    )> {
+        let instance = one(cx.env, id)
+            .await?
+            .ok_or_else(|| bad(&format!("there is no instance {id}")))?;
+        let account_id = super::tenancy::linked_id(&instance).map(str::to_string);
+        let group = match account_id.as_deref() {
+            Some(account) => super::tenancy::group(cx.env, account).await?,
+            None => None,
+        };
+        if let Some(why) = tenant::refusal(&instance, group.as_ref()) {
+            return Err(bad(&why));
+        }
+        let l = ledger(cx.env, id).await?;
+        let others: Vec<record::Instance> = super::all(cx.env)
+            .await?
+            .into_iter()
+            .filter(|o| o.id != id)
+            .collect();
+        let seen = self
+            .tenant_seen(cx, &instance, group.as_ref(), &l, &others)
+            .await?;
+        let steps = tenant::plan(&instance, group.as_ref(), &l, &seen, &others, keep_link);
+        let revision = group.as_ref().map(|g| g.revision);
+        let digest = tenant::digest(&instance, account_id.as_deref(), revision, &steps);
+        Ok((instance, account_id, revision, steps, digest))
+    }
+
+    /// `instance_retire_plan` for a Shared Sites tenant.
+    async fn tenant_retire_plan(
+        &self,
+        cx: &Context<'_>,
+        caller_id: &str,
+        approver_id: &str,
+        id: &str,
+        keep_link: bool,
+    ) -> worker::Result<Value> {
+        let (instance, account_id, revision, steps, digest) =
+            self.tenant_planned(cx, id, keep_link).await?;
+        let lines = tenant::describe(&steps);
+        if steps.iter().any(tenant::Step::stops) {
+            return Ok(json!({ "instance": id, "shared_sites": true, "plan": lines,
+                "applies": false,
+                "note": "Something is in the way; nothing was asked or removed." }));
+        }
+        let made = directory(
+            cx.env,
+            "approval.create",
+            json!({
+                "kind": KIND.name(),
+                "subject": id,
+                "digest": digest,
+                "summary": { "retire": true, "shared_sites": true, "instance": id,
+                             "account_id": account_id, "version": instance.version,
+                             "revision": revision, "plan": lines,
+                             "steps": tenant::summary_steps(&steps) },
+                "payload": { "retire": true, "tenant": true, "keep_link": keep_link,
+                             "steps": steps },
+                "caller_id": caller_id,
+                "approver_id": approver_id,
+            }),
+        )
+        .await?;
+        Ok(json!({
+            "instance": id,
+            "shared_sites": true,
+            "plan": lines,
+            "applies": true,
+            "approval": made["record"]["id"],
+            "waits_until_ms": made["record"]["expires_ms"],
+            "note": "Nothing is removed until the person approves this plan with their passkey \
+                     on the console's Approvals tab; then the platform runs it once, as you \
+                     (instance_retire_apply). If it stops part way, instance_retire_apply \
+                     {plan: <this approval>} resumes it.",
+        }))
+    }
+
+    /// The first `instance_retire_apply` of an approved tenant plan: plans again, refuses
+    /// unless the digest (steps, account, record version, inventory revision) is the approved
+    /// one, then runs it.
+    async fn tenant_start(
+        &self,
+        cx: &Context<'_>,
+        caller_id: &str,
+        approval_id: &str,
+        jkey: &str,
+        got: &Value,
+    ) -> worker::Result<Value> {
+        let id = got["subject"]
+            .as_str()
+            .ok_or_else(|| bad(&format!("there is no retire plan approval {approval_id}")))?;
+        let keep_link = got["payload"]["keep_link"].as_bool().unwrap_or(false);
+        let (_, account_id, _, steps, digest) = self.tenant_planned(cx, id, keep_link).await?;
+        let taken = directory(
+            cx.env,
+            "approval.take",
+            json!({ "id": approval_id, "digest": digest, "caller_id": caller_id }),
+        )
+        .await?;
+        if let Some(why) = taken["refused"].as_str() {
+            return Err(bad(&format!(
+                "the retire plan does not run: {why}. If anything changed since it was approved \
+                 (its steps, the account, the record version or the account inventory's \
+                 revision), plan again."
+            )));
+        }
+        let j = tenant::Journal::new(id, account_id.as_deref(), caller_id, &steps);
+        keep_tenant_journal(cx.env, jkey, &j).await?;
+        self.tenant_run(cx, caller_id, jkey, j).await
+    }
+
+    /// Runs a tenant journal's remaining steps in order, keeping it after each.
+    async fn tenant_run(
+        &self,
+        cx: &Context<'_>,
+        caller_id: &str,
+        jkey: &str,
+        mut journal: tenant::Journal,
+    ) -> worker::Result<Value> {
+        if journal.caller_id != caller_id {
+            return Err(bad("only the caller the plan was approved for may run it"));
+        }
+        // The tenant's own link, refreshed, only when a provider step is still to run.
+        let account = match journal.account_id.as_deref() {
+            Some(wanted) if journal.needs_account() => Some(
+                crate::linked::account_for_bound(
+                    cx.env,
+                    &self.passkeys.host,
+                    &journal.instance,
+                    wanted,
+                )
+                .await?,
+            ),
+            None if journal.needs_account() => {
+                return Err(bad("the plan names no linked account to act on"));
+            }
+            _ => None,
+        };
+        let mut done = Vec::new();
+        while let Some(i) = journal.next() {
+            let step = journal.steps[i].clone();
+            match self
+                .tenant_step(cx, &journal.instance, account.as_ref(), &step)
+                .await
+            {
+                Ok(outcome) => {
+                    journal.finish(i);
+                    keep_tenant_journal(cx.env, jkey, &journal).await?;
+                    done.push(outcome);
+                }
+                Err(e) => {
+                    journal.fail(i, &e.to_string());
+                    keep_tenant_journal(cx.env, jkey, &journal).await?;
+                    return Ok(json!({
+                        "instance": journal.instance, "done": done, "complete": false,
+                        "failed": journal.failed,
+                        "note": "Nothing after the failed step was tried. Call \
+                                 instance_retire_apply again with the same plan to resume.",
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "instance": journal.instance, "done": done, "complete": true,
+            "note": if done.is_empty() { "This retire plan had already run." } else { "Retired." },
+        }))
+    }
+
+    /// Runs one tenant step; each is safe to run again.
+    async fn tenant_step(
+        &self,
+        cx: &Context<'_>,
+        id: &str,
+        account: Option<&Account>,
+        step: &tenant::Step,
+    ) -> worker::Result<String> {
+        use tenant::Step as T;
+        let env = cx.env;
+        let linked = || account.ok_or_else(|| bad("the linked account is not at hand"));
+        let bearer = || -> worker::Result<(String, String)> {
+            let a = linked()?;
+            Ok((a.bearer.clone().unwrap_or_default(), a.id.clone()))
+        };
+        // The steps the dedicated path runs the same way.
+        let same = match step {
+            T::DetachDomain {
+                hostname, worker, ..
+            } => Some(Step::DetachDomain {
+                hostname: hostname.clone(),
+                worker: worker.clone(),
+            }),
+            T::DisableWorkersDev { name, .. } => {
+                Some(Step::DisableWorkersDev { name: name.clone() })
+            }
+            T::DeleteWorker { name, .. } => Some(Step::DeleteWorker { name: name.clone() }),
+            T::EmptyBucket {
+                name,
+                jurisdiction,
+                objects,
+                ..
+            } => Some(Step::EmptyBucket {
+                name: name.clone(),
+                jurisdiction: jurisdiction.clone(),
+                objects: *objects,
+            }),
+            T::DeleteBucket {
+                name, jurisdiction, ..
+            } => Some(Step::DeleteBucket {
+                name: name.clone(),
+                jurisdiction: jurisdiction.clone(),
+            }),
+            T::RemoveSiteUser { id, host } => Some(Step::RemoveSiteUser {
+                id: id.clone(),
+                host: host.clone(),
+            }),
+            T::RemoveRecord { id } => Some(Step::RemoveRecord { id: id.clone() }),
+            _ => None,
+        };
+        if let Some(same) = same {
+            return self.retire_step(cx, id, account, &same).await;
+        }
+        Ok(match step {
+            T::DeleteQueue { name, id: qid, .. } => {
+                let (token, acc) = bearer()?;
+                delete_gone(&token, &format!("/accounts/{acc}/queues/{qid}")).await?;
+                self.tenant_unrecord(env, id, |l| l.queues.retain(|q| q != name))
+                    .await?;
+                format!("deleted queue {name}")
+            }
+            T::DeleteContainerApp { name, id: aid, .. } => {
+                let (token, acc) = bearer()?;
+                delete_gone(
+                    &token,
+                    &format!("/accounts/{acc}/containers/applications/{aid}"),
+                )
+                .await?;
+                format!("deleted Container application {name}")
+            }
+            T::DeleteDatabase { name, id: did, .. } => {
+                let (token, acc) = bearer()?;
+                delete_gone(&token, &format!("/accounts/{acc}/d1/database/{did}")).await?;
+                self.tenant_unrecord(env, id, |l| l.databases.retain(|d| d != name))
+                    .await?;
+                format!("deleted D1 database {name}")
+            }
+            T::DeleteSecret {
+                store,
+                name,
+                id: sid,
+                ..
+            } => {
+                let (token, acc) = bearer()?;
+                delete_gone(
+                    &token,
+                    &format!("/accounts/{acc}/secrets_store/stores/{store}/secrets/{sid}"),
+                )
+                .await?;
+                format!("deleted Secrets Store secret {name}")
+            }
+            T::RevokeToken { id: tid, .. } => {
+                let (token, acc) = bearer()?;
+                super::data_mint::revoke(&token, &acc, tid).await?;
+                format!("revoked API token {tid}")
+            }
+            T::ReleaseTenancy {
+                account, revision, ..
+            } => {
+                super::tenancy::success(
+                    directory(
+                        env,
+                        tenant::OP,
+                        json!({ "account": account, "instance": id, "revision": revision }),
+                    )
+                    .await?,
+                )?;
+                format!("dropped {id}'s admission and reservations from account {account}")
+            }
+            T::ForgetKeys { keys } => {
+                for key in keys {
+                    forget(env, key).await?;
+                }
+                format!("removed {id}'s per-instance keys")
+            }
+            T::RevokeLink => crate::linked::forget_tenant(env, &self.passkeys.host, id).await?,
+            T::ForgetLink { .. } => crate::linked::forget_link_only(env, id).await?,
+            _ => String::new(),
+        })
+    }
+
+    /// Keeps the tenant's ledger true after a step removed what it records.
+    async fn tenant_unrecord(
+        &self,
+        env: &worker::Env,
+        id: &str,
+        change: impl FnOnce(&mut super::plan::Ledger),
+    ) -> worker::Result<()> {
+        if setting(env, &super::plan::ledger_key(id)).await?.is_some() {
+            let mut l = ledger(env, id).await?;
+            change(&mut l);
+            keep_ledger(env, id, &l).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn keep_tenant_journal(
+    env: &worker::Env,
+    key: &str,
+    j: &tenant::Journal,
+) -> worker::Result<()> {
     directory(
         env,
         "setting.put",

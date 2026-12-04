@@ -522,6 +522,39 @@ pub(crate) async fn forget_link_only(env: &Env, instance: &str) -> Result<String
     Ok(kept_grant(instance, AccountUse::Shared))
 }
 
+/// A retired Shared Sites tenant's link: forgets exactly this link, then revokes its own
+/// refresh token, the grant its own OAuth consent made. Sibling links and their grants are
+/// never read or touched. A token Cloudflare no longer honours (already revoked, or expired)
+/// is not an error: the link is gone either way, and no access token is refreshed for it.
+pub(crate) async fn forget_tenant(env: &Env, host: &str, instance: &str) -> Result<String> {
+    let Some(prior) = saved_link(env, instance).await? else {
+        return Ok(format!("{instance} was not linked."));
+    };
+    let link: Link = serde_json::from_str(&prior)?;
+    forget_current(env, instance, &prior).await?;
+    let revoked = async {
+        let k = sealing_key(env).await?;
+        let tokens: Tokens =
+            serde_json::from_slice(&crypto::open(&k, &link.sealed, instance.as_bytes()).await?)?;
+        let Some(refresh) = tokens.refresh else {
+            return Ok(false);
+        };
+        let (client, secret) = client(env, host).await?;
+        oauth::revoke(&client.client_id, &secret, &refresh).await?;
+        Ok::<bool, Error>(true)
+    }
+    .await;
+    Ok(match revoked {
+        Ok(true) => format!(
+            "{instance}'s link is forgotten and its own grant was revoked. Sibling links are unchanged."
+        ),
+        _ => format!(
+            "{instance}'s link is forgotten. Cloudflare did not confirm revoking its own grant \
+             (it may already have ended). Sibling links are unchanged."
+        ),
+    })
+}
+
 fn kept_grant(instance: &str, usage: AccountUse) -> String {
     let why = match usage {
         AccountUse::Shared => "other instances use the same account",

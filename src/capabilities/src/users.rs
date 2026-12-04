@@ -2210,6 +2210,29 @@ impl Directory {
                 )?;
                 json!(true)
             }
+            // A tenant retire's release (docs/plans/shared-sites-accounts.md, "Retiring a
+            // tenant"): only its own entries, at the approved revision.
+            crate::instances::tenancy::retiring::OP => {
+                use crate::instances::tenancy;
+                let key = tenancy::key(s("account"));
+                let Some(raw) = self.setting_value(&key, t)? else {
+                    return Ok(json!(true));
+                };
+                let mut group: tenancy::Group = serde_json::from_str(&raw)?;
+                let Some(revision) = a["revision"].as_u64() else {
+                    return Ok(json!(false));
+                };
+                match group.retire_tenant(s("instance"), revision) {
+                    Ok(false) => {}
+                    Ok(true) => self.setting_keep(
+                        &key,
+                        &tenancy::value(&group)?,
+                        t.saturating_add(crate::instances::KEPT_MS),
+                    )?,
+                    Err(reason) => return Ok(json!(reason)),
+                }
+                json!(true)
+            }
             "cf.tenancy.reserve" | "cf.tenancy.finish" | "cf.tenancy.domain"
             | "cf.tenancy.store" | "cf.tenancy.token" => {
                 use crate::instances::{self, tenancy};

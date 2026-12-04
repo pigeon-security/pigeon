@@ -2630,7 +2630,12 @@ impl Capability for Instances {
                               its Worker or buckets. Otherwise the plan waits on the console's \
                               Approvals tab for the person's passkey; `instance_retire_apply` \
                               then runs exactly that plan. `keep_link` keeps the account link, \
-                              to propose and apply the instance again.",
+                              to propose and apply the instance again. A Shared Sites tenant \
+                              gets its own plan: only what the account inventory reserves to \
+                              it and pigeon's receipts say pigeon made, each step with that \
+                              proof, then its reservations and admission, its keys, its own \
+                              link grant and its record; it stops when a sibling or the \
+                              incumbent holds any of it. A converted incumbent is refused.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {

@@ -16,6 +16,7 @@ use crate::users::directory;
 pub(crate) mod conversion;
 pub mod evidence;
 mod moving;
+pub mod retiring;
 pub(crate) mod secret_write;
 pub(crate) mod zone;
 pub use zone::TenantZone;
