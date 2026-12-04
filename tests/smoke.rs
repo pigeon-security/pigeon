@@ -104,6 +104,9 @@ mod ai_agents;
 /// The Apple platform: App Store Connect, signing, releases, APNs and design tokens.
 #[path = "smoke/apple.rs"]
 mod apple;
+/// A Data backup's rescan, its named consumer stop and `data_backup_status`.
+#[path = "smoke/backup_rescan.rs"]
+mod backup_rescan;
 /// Approval cards: proposed, checked, approved once with a passkey (console-approvals-home.md).
 #[path = "smoke/cards.rs"]
 mod cards;
@@ -3917,7 +3920,8 @@ fn data_read_replaces_storage() {
             "data_browse_stats",
             "data_browse_file",
             "data_browse_run_entries",
-            "data_database_stats"
+            "data_database_stats",
+            "data_backup_status"
         ]
     );
     // Read-only: no tool writes, deletes or puts.

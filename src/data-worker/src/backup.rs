@@ -572,7 +572,10 @@ async fn audit_at(
             }
             PipelineOutcome::Succeeded
         }
-        _ => {
+        // Gone, replaced or excluded before its copy: nothing to copy, and not a failure.
+        // `data_backup_status` counts it as missing.
+        Ok(None) => PipelineOutcome::Succeeded,
+        Err(_) => {
             counts.failed = 1;
             PipelineOutcome::Failed
         }
@@ -623,10 +626,37 @@ pub async fn scan(env: &Env, generation: &str, cursor: Option<String>) -> Result
         .into_iter()
         .map(|o| (o.key(), o.etag()))
         .collect();
+    let has_next = next.is_some();
     let messages = backup_inventory::next(generation, cursor.as_deref(), entries, next)
         .ok_or_else(|| fail("R2 returned an invalid backup inventory page"))?;
     if !messages.is_empty() {
         env.queue("BACKUP_QUEUE")?.send_batch(messages).await?;
     }
+    // Progress for `data_backup_status`, where a Jobs audit bucket is bound. The page is
+    // already enqueued, so a failed write is logged, not retried.
+    if let Err(err) = progress(env, generation, has_next).await {
+        worker::console_log!("could not store backup inventory progress: {err}");
+    }
+    Ok(())
+}
+
+async fn progress(env: &Env, generation: &str, has_next: bool) -> Result<()> {
+    use pigeon_ingest::backup_inventory::{Progress, progress_key};
+    let Ok(bucket) = env.bucket("JOBS_AUDIT") else {
+        return Ok(());
+    };
+    let instance = env.var("INSTANCE")?.to_string();
+    let body = Progress::after_page(generation, has_next, worker::js_sys::Date::now() as u64);
+    bucket
+        .put(
+            progress_key(&instance, generation),
+            serde_json::to_string(&body).map_err(|e| fail(e.to_string()))?,
+        )
+        .http_metadata(worker::HttpMetadata {
+            content_type: Some("application/json".into()),
+            ..Default::default()
+        })
+        .execute()
+        .await?;
     Ok(())
 }

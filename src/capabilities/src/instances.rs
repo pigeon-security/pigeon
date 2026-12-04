@@ -899,6 +899,27 @@ pub(crate) async fn ledger(env: &Env, id: &str) -> Result<plan::Ledger> {
     }
 }
 
+/// A rescan plan must carry its kickoff, or stop with why: a plan that asked for a rescan and
+/// silently left it out (a capability awaiting a re-link, say) is refused instead.
+fn rescan_planned(steps: &[plan::Step]) -> Result<()> {
+    if steps.iter().any(plan::Step::stops)
+        || steps.iter().any(|step| {
+            matches!(
+                step,
+                plan::Step::QueueBackupInventory {
+                    rescan: Some(_),
+                    ..
+                }
+            )
+        })
+    {
+        return Ok(());
+    }
+    Err(bad(
+        "The backup rescan could not be planned: the Data store's backup steps are not in this plan (see a plan without the rescan for why).",
+    ))
+}
+
 async fn keep_ledger(env: &Env, id: &str, l: &plan::Ledger) -> Result<()> {
     directory(
         env,
@@ -917,6 +938,7 @@ impl Instances {
         id: &str,
         browse_backfill: bool,
         catalog_cleanup: bool,
+        backup_rescan: bool,
         stable: bool,
     ) -> Result<(
         Instance,
@@ -1029,6 +1051,7 @@ impl Instances {
                 &instance,
                 &kept,
                 catalog_cleanup,
+                backup_rescan,
                 reviewed_incumbent,
             )
             .await?
@@ -1097,6 +1120,9 @@ impl Instances {
             }
             steps.push(plan::Step::StartBrowseBackfill);
         }
+        if backup_rescan {
+            rescan_planned(&steps)?;
+        }
         if let Some(step) = jobs_audit {
             steps.insert(0, step);
         }
@@ -1155,6 +1181,7 @@ impl Instances {
     /// A linked instance's data store and email steps (docs/plans/linked-data.md), read with
     /// its link's token. A link that lacks a scope `data` or `email` needs leaves both alone
     /// with why (re-link to enable), and the site's steps still apply.
+    #[allow(clippy::too_many_arguments)]
     async fn linked_data(
         &self,
         cx: &Context<'_>,
@@ -1162,8 +1189,14 @@ impl Instances {
         instance: &Instance,
         kept: &plan::Ledger,
         catalog_cleanup: bool,
+        backup_rescan: bool,
         reviewed_incumbent: bool,
     ) -> Result<data_plan::DataParts> {
+        if backup_rescan && !crate::data_store::enabled(instance) {
+            return Err(bad(
+                "A backup rescan needs the Data store and its B2 backup; the record enables neither.",
+            ));
+        }
         if catalog_cleanup
             && (!crate::data_store::enabled(instance) || crate::data_store::inline(instance))
         {
@@ -1344,7 +1377,13 @@ impl Instances {
             crate::ingest::digitalocean_compute::verify_registry(account, &instance.id, registry)
                 .await?;
         }
-        Ok(data_plan::data_parts(instance, &seen, kept, None))
+        Ok(data_plan::data_parts_with(
+            instance,
+            &seen,
+            kept,
+            None,
+            backup_rescan,
+        ))
     }
 
     /// What is platform-owned for `instance`: `None` for a linked one.
@@ -1391,7 +1430,13 @@ impl Instances {
         &self,
         cx: &Context<'_>,
         instance: &Instance,
+        backup_rescan: bool,
     ) -> Result<(Vec<plan::Step>, Option<data_plan::Artifact>)> {
+        if backup_rescan && !crate::data_store::enabled(instance) {
+            return Err(bad(
+                "A backup rescan needs the Data store and its B2 backup; the record enables neither.",
+            ));
+        }
         if !crate::data_store::enabled(instance) {
             return Ok((Vec::new(), None));
         }
@@ -1425,11 +1470,12 @@ impl Instances {
             )
             .await?;
             data_apply::observe_reach(cx.env, &token, &cx.account.id, instance, &mut seen).await;
-            Ok(data_plan::data_steps(
+            Ok(data_plan::data_steps_with(
                 instance,
                 &seen,
                 &kept,
                 owned.as_ref(),
+                backup_rescan,
             ))
         })
         .await?;
@@ -1577,6 +1623,16 @@ impl Instances {
         if browse_backfill && catalog_cleanup {
             return Err(bad("Request catalog cleanup and replay in separate plans."));
         }
+        let backup_rescan = args
+            .get("data_backup_rescan")
+            .map(Value::as_bool)
+            .unwrap_or(Some(false))
+            .ok_or_else(|| bad("Data backup rescan must be true or false."))?;
+        if backup_rescan && (browse_backfill || catalog_cleanup) {
+            return Err(bad(
+                "Request a backup rescan in its own plan, apart from catalog replay or cleanup.",
+            ));
+        }
         if browse_backfill || catalog_cleanup {
             crate::data_browse::require_backfill_owner(cx.env, person, id).await?;
         }
@@ -1596,14 +1652,24 @@ impl Instances {
                     .await?;
                 // The data store's and email's steps (docs/plans/email.md), read with their
                 // own token; the digest binds both lists.
-                let (data, _) = self.data_planned(cx, h).await?;
+                let (data, _) = self.data_planned(cx, h, backup_rescan).await?;
+                if backup_rescan {
+                    rescan_planned(&data)?;
+                }
                 steps.extend(data);
                 let digest = plan::stable_digest(h, &account_id, &steps);
                 (home, cx.account.id.clone(), steps, digest)
             }
             _ => {
                 let (instance, account, steps, digest, _) = self
-                    .planned(cx, id, browse_backfill, catalog_cleanup, true)
+                    .planned(
+                        cx,
+                        id,
+                        browse_backfill,
+                        catalog_cleanup,
+                        backup_rescan,
+                        true,
+                    )
                     .await?;
                 (instance, account.id, steps, digest)
             }
@@ -1682,7 +1748,7 @@ impl Instances {
                 "summary": { "instance": id, "account_id": account_id,
                              "version": instance.version, "plan": lines,
                              "steps": kinds, "unchanged": unchanged },
-                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup, "data_catalog_cleanup_background": catalog_cleanup, "fingerprint_version": 2 },
+                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup, "data_catalog_cleanup_background": catalog_cleanup, "data_backup_rescan": backup_rescan, "fingerprint_version": 2 },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
             }),
@@ -1724,6 +1790,7 @@ impl Instances {
             .to_string();
         let browse_backfill = got["payload"]["data_browse_backfill"] == true;
         let catalog_cleanup = got["payload"]["data_catalog_cleanup"] == true;
+        let backup_rescan = got["payload"]["data_backup_rescan"] == true;
         let stable = got["payload"]["fingerprint_version"] == 2;
         if browse_backfill || catalog_cleanup {
             let person = crate::users::person_of(caller)
@@ -1752,7 +1819,7 @@ impl Instances {
             return self
                 .with_home(cx, |account| async move {
                     let (steps, _, owned) = self.home_planned(cx, h, &account).await?;
-                    let (data, built) = self.data_planned(cx, h).await?;
+                    let (data, built) = self.data_planned(cx, h, backup_rescan).await?;
                     let mut all = steps.clone();
                     all.extend(data.iter().cloned());
                     let digest = if stable {
@@ -1780,7 +1847,14 @@ impl Instances {
                 .await;
         }
         let (instance, account, steps, digest, proof) = self
-            .planned(cx, &id, browse_backfill, catalog_cleanup, stable)
+            .planned(
+                cx,
+                &id,
+                browse_backfill,
+                catalog_cleanup,
+                backup_rescan,
+                stable,
+            )
             .await?;
         if let Some(why) = data_plan::data_refusal(&instance, &steps, None) {
             return Err(bad(&format!(
@@ -2575,6 +2649,7 @@ impl Capability for Instances {
                         "expected_fingerprint": {"type":"string","description":"Create an approval only if the live plan matches this previously previewed fingerprint."},
                         "data_browse_backfill": {"type":"boolean","description":"With the instance owner's approval, replay retained ingest manifests into the catalog in bounded slices."},
                         "data_catalog_cleanup": {"type":"boolean","description":"After catalog cutover, separately review starting background cleanup of the old derived tables in the main database."},
+                        "data_backup_rescan": {"type":"boolean","description":"With the owner's passkey, run the Data backup's inventory again under a new generation: the plan re-uploads the Data Worker binding it, then queues the kickoff. It re-lists every object and copies only what B2 does not already hold. Refused without a backup, its B2 key, or with another consumer on the backup queue. Follow it with data_backup_status."},
                         "instance": { "type": "string" }
                     },
                     "required": ["instance"]

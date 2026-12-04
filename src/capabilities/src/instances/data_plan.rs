@@ -97,8 +97,9 @@ pub struct SeenData {
     pub config_digest: Option<String>,
     /// The account's queue names.
     pub queues: Vec<String>,
-    /// Scripts consuming the backup queue, with unrelated consumers represented as a conflict.
-    pub backup_consumers: Vec<String>,
+    /// The backup queue's consumers, each with its type and script (`queue_consumers`); any
+    /// but the store's own Worker is a conflict the plan names.
+    pub backup_consumers: Vec<QueueConsumer>,
     /// Whether the bucket already sends its events to the backup queue.
     pub notification: bool,
     /// Whether the backup's B2 key is set (`data_store::b2_slot`).
@@ -158,6 +159,105 @@ pub struct SeenData {
     /// The address core reaches the store at (`data_url:{instance}`), if one is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_url: Option<String>,
+}
+
+/// One consumer of a queue, as the provider lists it: a Worker (with its script) or an HTTP
+/// pull consumer, or another type the API names.
+#[derive(Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct QueueConsumer {
+    /// `worker`, `http_pull`, or another type as the API answers it.
+    pub kind: String,
+    /// The Worker's script name, when the consumer is a Worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+}
+
+impl QueueConsumer {
+    pub fn worker(script: &str) -> Self {
+        Self {
+            kind: "worker".into(),
+            script: Some(script.into()),
+        }
+    }
+
+    pub fn http_pull() -> Self {
+        Self {
+            kind: "http_pull".into(),
+            script: None,
+        }
+    }
+
+    /// Whether it is the Worker `script`.
+    pub fn is_worker(&self, script: &str) -> bool {
+        self.kind == "worker" && self.script.as_deref() == Some(script)
+    }
+
+    /// How the stop names it: `Worker tenant-a-old`, `an HTTP pull consumer`.
+    pub fn describe(&self) -> String {
+        match (self.kind.as_str(), self.script.as_deref()) {
+            ("worker", Some(script)) => format!("Worker {script}"),
+            ("worker", None) => "a Worker consumer with no script name".into(),
+            ("http_pull", _) => "an HTTP pull consumer".into(),
+            (kind, Some(script)) => format!("a {kind} consumer {script}"),
+            (kind, None) => format!("a {kind} consumer"),
+        }
+    }
+}
+
+impl From<&str> for QueueConsumer {
+    fn from(script: &str) -> Self {
+        Self::worker(script)
+    }
+}
+
+/// A queue's consumers from the provider's answer (`GET …/queues/{id}/consumers`): each
+/// one's type and, for a Worker, its script (`script_name`, or the older `script`).
+pub fn queue_consumers(answer: &serde_json::Value) -> Vec<QueueConsumer> {
+    answer
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let script = c["script_name"]
+                .as_str()
+                .or_else(|| c["script"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let kind = c["type"]
+                .as_str()
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if script.is_some() {
+                        "worker"
+                    } else {
+                        "unknown"
+                    }
+                    .into()
+                });
+            QueueConsumer { kind, script }
+        })
+        .collect()
+}
+
+/// The stop for a backup queue read by anything but the store's Worker `worker`: it names
+/// each consumer and where the person removes them. pigeon never removes one itself.
+pub fn consumer_conflict(queue: &str, worker: &str, consumers: &[QueueConsumer]) -> String {
+    let others: Vec<String> = consumers
+        .iter()
+        .filter(|c| !c.is_worker(worker))
+        .map(QueueConsumer::describe)
+        .collect();
+    let names = match others.as_slice() {
+        [] => "no other consumer".to_string(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let them = if others.len() == 1 { "it" } else { "them" };
+    format!(
+        "read by {names}, not {worker}: remove {them} in the provider dashboard (Queues → \
+         {queue} → Consumers), then plan again"
+    )
 }
 
 /// Why the store's Worker `worker` must be uploaded again for core to reach it: the saved
@@ -666,9 +766,52 @@ pub fn data_steps(
     ledger: &Ledger,
     owned: Option<&PlatformOwned>,
 ) -> Vec<Step> {
-    let mut parts = data_parts(instance, seen, ledger, owned);
+    data_steps_with(instance, seen, ledger, owned, false)
+}
+
+/// [`data_steps`], with `backup_rescan` as `instance_plan`'s `data_backup_rescan` asks.
+pub fn data_steps_with(
+    instance: &Instance,
+    seen: &SeenData,
+    ledger: &Ledger,
+    owned: Option<&PlatformOwned>,
+    backup_rescan: bool,
+) -> Vec<Step> {
+    let mut parts = data_parts_with(instance, seen, ledger, owned, backup_rescan);
     parts.store.append(&mut parts.rest);
     parts.store
+}
+
+/// Why `instance_plan {data_backup_rescan: true}` cannot rescan the backup: no backup in the
+/// record, no B2 key, or a backup queue read by something other than the store's Worker.
+/// `None` when it can.
+pub fn rescan_refusal(instance: &Instance, seen: &SeenData) -> Option<String> {
+    let Some(backup) = crate::data_store::backup(instance) else {
+        return Some(
+            "a backup rescan needs a B2 backup, and the record names none (data.backup)".into(),
+        );
+    };
+    if !seen.backup_key {
+        return Some(format!(
+            "a backup rescan needs the B2 key for {}: set {} first, then plan the rescan",
+            backup.bucket,
+            crate::data_store::b2_slot(instance)
+        ));
+    }
+    let name = crate::data_store::store_name(instance);
+    let worker = crate::data_store::worker(instance).unwrap_or_else(|| name.clone());
+    let queue = datastore::backup_queue(&name);
+    match seen.backup_consumers.as_slice() {
+        [consumer] if consumer.is_worker(&worker) => None,
+        [] => Some(format!(
+            "a backup rescan needs {worker} consuming backup queue {queue}: plan once \
+             without the rescan to configure it"
+        )),
+        consumers => Some(format!(
+            "a backup rescan needs {worker} alone on backup queue {queue}, which is {}",
+            consumer_conflict(&queue, &worker, consumers)
+        )),
+    }
 }
 
 /// The data plan in the order a linked instance's plan places it (docs/plans/linked-data.md,
@@ -689,7 +832,25 @@ pub fn data_parts(
     ledger: &Ledger,
     owned: Option<&PlatformOwned>,
 ) -> DataParts {
+    data_parts_with(instance, seen, ledger, owned, false)
+}
+
+/// [`data_parts`], and with `backup_rescan` a new inventory generation
+/// ([`backup_generation_at`] the ledger's rescans plus one): the store's Worker is uploaded
+/// again binding it, and its kickoff is queued after that upload, among the backup steps. A
+/// refusal ([`rescan_refusal`]) stops the plan with its reason.
+pub fn data_parts_with(
+    instance: &Instance,
+    seen: &SeenData,
+    ledger: &Ledger,
+    owned: Option<&PlatformOwned>,
+    backup_rescan: bool,
+) -> DataParts {
     let mut parts = DataParts::default();
+    if backup_rescan && let Some(why) = rescan_refusal(instance, seen) {
+        parts.rest.push(Step::Blocked { why });
+        return parts;
+    }
     let Some(settings) = crate::data_store::settings(instance) else {
         return parts;
     };
@@ -809,7 +970,10 @@ pub fn data_parts(
     }
     steps.extend(capacity(&name, catalog.as_deref(), seen));
     let backup = settings.backup.as_ref().map(|b| b.bucket.clone());
-    let backup_config = backup_generation(instance);
+    // The rescan the Worker binds: the ledger's, or the next one when a rescan is asked for.
+    let rescan = ledger.backup_rescans + u32::from(backup_rescan);
+    let backup_config = backup_generation_at(instance, rescan);
+    let backup_rescan_bound = (backup.is_some() && rescan > 0).then_some(rescan);
     if backup.is_some() {
         for q in [datastore::backup_dlq(&name), datastore::backup_queue(&name)] {
             steps.push(
@@ -962,6 +1126,7 @@ pub fn data_parts(
                 publisher: publisher.cloned(),
                 scaleway_compute: seen.scaleway_compute.clone(),
                 digitalocean_compute: seen.digitalocean_compute.clone().map(Box::new),
+                backup_rescan: backup_rescan_bound,
                 module: module.clone(),
                 replaces,
                 reason,
@@ -1057,14 +1222,14 @@ pub fn data_parts(
                     worker: worker.clone(),
                     dead_letter: dlq,
                 },
-                [consumer] if consumer == &worker => Step::Ok {
+                [consumer] if consumer.is_worker(&worker) => Step::Ok {
                     what: "backup consumer".into(),
                     name: worker.clone(),
                 },
-                _ => Step::Conflict {
+                consumers => Step::Conflict {
                     what: "backup queue".into(),
                     name: queue.clone(),
-                    why: "a different consumer already reads the backup queue".into(),
+                    why: consumer_conflict(&queue, &worker, consumers),
                 },
             });
             steps.push(if seen.notification {
@@ -1082,7 +1247,11 @@ pub fn data_parts(
                 && seen.backup_key
                 && ledger.backup_inventory.as_deref() != Some(&generation)
             {
-                steps.push(Step::QueueBackupInventory { queue, generation });
+                steps.push(Step::QueueBackupInventory {
+                    queue,
+                    generation,
+                    rescan: backup_rescan_bound,
+                });
             }
             if !seen.backup_key {
                 let slot = crate::data_store::b2_slot(instance);
@@ -1479,20 +1648,36 @@ pub fn bind_owned_ingest_sources(
     }
 }
 
+/// The backup's first inventory generation: [`backup_generation_at`] rescan 0.
 pub fn backup_generation(instance: &Instance) -> Option<String> {
-    Some(pigeon_core::oauth::hash(
-        &json!({
-            "layout": "inventory-v1",
-            "destination": crate::data_store::backup(instance)?,
-            "audit": crate::data_store::backup_audit_bucket(instance)
-        })
-        .to_string(),
-    ))
+    backup_generation_at(instance, 0)
 }
 
-/// Bind an approved backup's producer queue and its inventory generation.
-pub fn bind_backup_inventory(metadata: &mut serde_json::Value, instance: &Instance) {
-    if let Some(generation) = backup_generation(instance)
+/// The inventory generation of the backup's configuration after `rescan` owner-approved
+/// rescans. Rescan 0 hashes exactly what it always has (`inventory-v1`, the destination and
+/// the audit bucket), so a backup that was never rescanned keeps its generation and is not
+/// inventoried again by itself; each rescan adds its number, and so is a new generation.
+pub fn backup_generation_at(instance: &Instance, rescan: u32) -> Option<String> {
+    let mut config = json!({
+        "layout": "inventory-v1",
+        "destination": crate::data_store::backup(instance)?,
+        "audit": crate::data_store::backup_audit_bucket(instance)
+    });
+    if rescan > 0 {
+        config["rescan"] = json!(rescan);
+    }
+    Some(pigeon_core::oauth::hash(&config.to_string()))
+}
+
+/// Bind an approved backup's producer queue and its inventory `generation`, the one the plan
+/// approved (a rescan's, or [`backup_generation`]).
+pub fn bind_backup_inventory(
+    metadata: &mut serde_json::Value,
+    instance: &Instance,
+    generation: Option<&str>,
+) {
+    if crate::data_store::backup(instance).is_some()
+        && let Some(generation) = generation
         && let Some(bindings) = metadata["bindings"].as_array_mut()
     {
         let queue = datastore::backup_queue(&crate::data_store::store_name(instance));

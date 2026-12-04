@@ -422,12 +422,7 @@ async fn observe_backup(
             None,
         )
         .await?;
-        seen.backup_consumers = consumers
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|c| c["script_name"].as_str().unwrap_or_default().to_string())
-            .collect();
+        seen.backup_consumers = data_plan::queue_consumers(&consumers);
     }
     if seen.bucket_exists {
         let config = get(
@@ -455,6 +450,60 @@ async fn observe_backup(
         .flatten()
         .any(|s| s["name"].as_str() == Some(slot.as_str()));
     Ok(())
+}
+
+/// What `data_backup_status` reads of the backup's queues, read only: each queue's id when it
+/// exists, the backup queue's consumers, and whether the B2 key's slot is set (never its value).
+pub(crate) struct BackupQueues {
+    pub backup_id: Option<String>,
+    pub dlq_id: Option<String>,
+    pub consumers: Vec<data_plan::QueueConsumer>,
+    pub key_set: bool,
+}
+
+/// Reads [`BackupQueues`] with the instance's own account token.
+pub(crate) async fn observe_backup_queues(
+    token: &str,
+    a: &str,
+    secrets_store: &str,
+    instance: &Instance,
+) -> Result<BackupQueues> {
+    let name = crate::data_store::store_name(instance);
+    let queues = call(token, Method::Get, &format!("/accounts/{a}/queues"), None).await?;
+    let backup_id = queue_id(&queues, &datastore::backup_queue(&name)).map(str::to_string);
+    let consumers = match &backup_id {
+        Some(id) => data_plan::queue_consumers(
+            &call(
+                token,
+                Method::Get,
+                &format!("/accounts/{a}/queues/{id}/consumers"),
+                None,
+            )
+            .await?,
+        ),
+        None => Vec::new(),
+    };
+    let key_set = if secrets_store.is_empty() {
+        false
+    } else {
+        let slot = crate::data_store::b2_slot(instance);
+        get(
+            token,
+            &format!("/accounts/{a}/secrets_store/stores/{secrets_store}/secrets?search={slot}"),
+        )
+        .await?
+        .unwrap_or(Value::Null)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|s| s["name"].as_str() == Some(slot.as_str()))
+    };
+    Ok(BackupQueues {
+        backup_id,
+        dlq_id: queue_id(&queues, &datastore::backup_dlq(&name)).map(str::to_string),
+        consumers,
+        key_set,
+    })
 }
 
 /// Reads all pages of a Cloudflare list, refusing incomplete or inconsistent inventories.
@@ -1274,9 +1323,19 @@ pub async fn run(
                 publisher,
                 scaleway_compute,
                 digitalocean_compute,
+                backup_rescan,
                 replaces,
                 ..
             } => {
+                // The generation it binds is the ledger's rescan, or the next one a rescan plan
+                // asked for, never another.
+                if backup_rescan.is_some_and(|n| {
+                    n != ledger.backup_rescans && Some(n) != ledger.backup_rescans.checked_add(1)
+                }) {
+                    return Err(bad(
+                        "the approved backup rescan no longer follows the ledger: plan again",
+                    ));
+                }
                 if *mail_import != crate::data_store::mail_import_enabled(instance)
                     || mail_import_audit.as_deref()
                         != crate::data_store::mail_import_audit_bucket(instance)
@@ -1360,6 +1419,7 @@ pub async fn run(
                     UploadOptions {
                         catalog_id: catalog_id.as_deref(),
                         backup: backup.is_some(),
+                        backup_rescan: backup_rescan.unwrap_or(0),
                         ingest_runtime: ingest_runtime.as_ref(),
                         publisher: publisher.as_ref(),
                         expected: super::data_mint::expected(instance, ledger).map(str::to_string),
@@ -1446,7 +1506,11 @@ pub async fn run(
                 .await?;
                 "started or resumed the bounded Data catalog replay".to_string()
             }
-            Step::QueueBackupInventory { queue, generation } => {
+            Step::QueueBackupInventory {
+                queue,
+                generation,
+                rescan,
+            } => {
                 let id = backup_queue_id(t, acc, queue).await?;
                 let body = pigeon_ingest::backup_inventory::Message::Inventory {
                     generation: generation.clone(),
@@ -1459,7 +1523,10 @@ pub async fn run(
                     Some(&json!({ "body": body, "content_type": "json" })),
                 )
                 .await?;
-                format!("queued the initial Data backup inventory on {queue}")
+                match rescan {
+                    Some(n) => format!("queued Data backup rescan {n}'s inventory on {queue}"),
+                    None => format!("queued the initial Data backup inventory on {queue}"),
+                }
             }
             Step::AddBucketNotification { bucket, queue } => {
                 let id = backup_queue_id(t, acc, queue).await?;
@@ -2097,7 +2164,7 @@ pub async fn upload_inline(i: &Inline<'_>) -> Result<()> {
         },
     );
     data_plan::bind_backup_audit(&mut data, i.instance);
-    data_plan::bind_backup_inventory(&mut data, i.instance);
+    data_plan::bind_backup_inventory(&mut data, i.instance, i.data.backup_config.as_deref());
     if let Some(bucket) = audit_bucket {
         data_plan::bind_jobs_audit(&mut data, bucket);
     }
@@ -2145,6 +2212,8 @@ const INLINE_SITE: &str = "site.js";
 struct UploadOptions<'a> {
     catalog_id: Option<&'a str>,
     backup: bool,
+    /// The backup rescan whose inventory generation the upload binds (0: the first).
+    backup_rescan: u32,
     ingest_runtime: Option<&'a pigeon_ingest::container_job::Runtime>,
     publisher: Option<&'a super::data_publisher::Publisher>,
     /// The fingerprint the publisher must have now (`data_mint::expected`).
@@ -2166,6 +2235,7 @@ async fn upload(
     let UploadOptions {
         catalog_id,
         backup,
+        backup_rescan,
         ingest_runtime,
         publisher,
         expected,
@@ -2236,7 +2306,11 @@ async fn upload(
     }
     data_plan::bind_owned_ingest_sources(&mut metadata, &owned_sources, a.secrets_store);
     data_plan::bind_backup_audit(&mut metadata, instance);
-    data_plan::bind_backup_inventory(&mut metadata, instance);
+    data_plan::bind_backup_inventory(
+        &mut metadata,
+        instance,
+        data_plan::backup_generation_at(instance, backup_rescan).as_deref(),
+    );
     if let Some(bucket) = audit_bucket {
         data_plan::bind_jobs_audit(&mut metadata, bucket);
     }

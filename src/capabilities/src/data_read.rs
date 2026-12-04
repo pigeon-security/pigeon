@@ -692,6 +692,7 @@ impl Capability for DataRead {
             ),
         ];
         tools.extend(crate::data_browse::tools());
+        tools.push(crate::data_backup::tool());
         tools
     }
 
@@ -699,6 +700,9 @@ impl Capability for DataRead {
         Box::pin(async move {
             if tool == crate::data_browse::DATABASE_STATS {
                 return crate::data_browse::database_stats(cx, args).await;
+            }
+            if tool == crate::data_backup::STATUS {
+                return crate::data_backup::status(cx, args).await;
             }
             if let Some(op) = pigeon_ingest::browse_call::Op::ALL
                 .into_iter()

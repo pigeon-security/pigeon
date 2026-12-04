@@ -88,11 +88,32 @@ No D1 migration, no Data Worker change and no policy or CI change.
 7. `instance_plan`, review (the two queue claims and the key slot, the queues, the Data Worker
    upload with `backup`, the consumer, the bucket notification and the inventory), approve and
    apply.
-8. Watch the Jobs audit bucket for the first receipts and test a restore before relying on it.
+8. Follow `data_backup_status {"instance": "tenant-a"}` for the inventory, the queues' backlog
+   and the receipts, and test a restore before relying on it.
+
+## Rescan, a named consumer and progress
+
+A tenant's backup takes the rescan, the named-consumer stop and `data_backup_status` of
+[backblaze-backup.md](backblaze-backup.md#rescan) as any linked backup does:
+
+- `instance_plan {"instance": "tenant-a", "data_backup_rescan": true}` uploads the tenant's own
+  Data Worker binding a new inventory generation, then queues its kickoff on its own backup
+  queue. `permit_tenant_step` accepts the kickoff only when its generation is exactly the
+  approved record's for its rescan (`data_plan::backup_generation_at`), so a crafted generation,
+  or one with another rescan number, is refused.
+- A backup queue read by another Worker or an HTTP pull consumer stops the plan naming them;
+  the owner removes them in the provider dashboard. pigeon removes none.
+- `data_backup_status` reads the tenant's queues, consumers, key slot and its own Jobs audit
+  bucket with the tenant's own link, never another instance's or a home credential.
+
+To finish a stalled backup: `instance_plan {instance, data_backup_rescan: true}`, approve,
+apply; follow `data_backup_status`.
 
 ## Not yet
 
 - A tenant that drops its backup keeps its queues, claims and slot (claims are never
-  released); removing them is not planned.
+  released); removing them is not planned. Switching the backup off and on again with the same
+  bucket keeps the same inventory generation, so objects written while it was off are not
+  copied until a rescan (`data_backup_rescan`) catches it up.
 - A tenant whose account has no Secrets Store yet must let a plan create it (for example with
   the minted publisher) before the backup plan; the backup plan alone does not create one.

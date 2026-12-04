@@ -313,11 +313,16 @@ pub async fn resume(
     } = &mut progress.stage
     {
         if !*audited {
-            let result = Ok(copied.map(|stored| Copy {
-                size: progress.size,
-                stored,
-                scheduled: false,
-            }));
+            // A multipart copy that ended without one is a failure, never a missing object.
+            let result = copied
+                .map(|stored| {
+                    Some(Copy {
+                        size: progress.size,
+                        stored,
+                        scheduled: false,
+                    })
+                })
+                .ok_or_else(|| fail("the multipart backup copy did not complete"));
             audit_at(
                 env,
                 id,

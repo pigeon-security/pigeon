@@ -19,7 +19,7 @@ use worker::{Error, Fetch, Headers, Method, Request, RequestInit, Result};
 use crate::{Call, Capability, Context};
 
 /// The metrics permission: GraphQL `workersInvocationsAdaptive`.
-const ANALYTICS_PERMISSION: &str = "Account Analytics Read";
+pub(crate) const ANALYTICS_PERMISSION: &str = "Account Analytics Read";
 /// The only permission the logs query endpoint accepts.
 const OBSERVABILITY_PERMISSION: &str = "Workers Observability Write";
 /// The billable usage permission.
@@ -580,7 +580,7 @@ fn missing(source: &str, why: &str) -> Value {
 }
 
 /// A GraphQL call: its answer is `{data, errors}`, not the v4 envelope.
-async fn graphql(token: &str, body: &Value) -> Result<Value> {
+pub(crate) async fn graphql(token: &str, body: &Value) -> Result<Value> {
     let headers = Headers::new();
     headers.set("Authorization", &format!("Bearer {token}"))?;
     headers.set("Content-Type", "application/json")?;
@@ -615,7 +615,7 @@ async fn graphql(token: &str, body: &Value) -> Result<Value> {
 }
 
 /// `ms` since the epoch as an ISO time.
-fn iso(ms: f64) -> String {
+pub(crate) fn iso(ms: f64) -> String {
     String::from(Date::new(&ms.into()).to_iso_string())
 }
 

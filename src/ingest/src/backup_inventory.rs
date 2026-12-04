@@ -75,3 +75,48 @@ pub fn next(
     }
     Some(out)
 }
+
+/// Where the Data Worker keeps one inventory generation's progress in the instance's Jobs audit
+/// bucket: beside its receipts, never naming an object. `instance` is escaped as the receipts'
+/// keys escape it.
+pub fn progress_key(instance: &str, generation: &str) -> String {
+    format!(
+        "audit/v1/instances/{}/backup-inventory/{generation}.json",
+        instance.replace('/', "%2F")
+    )
+}
+
+/// One inventory generation's progress, as the Data Worker writes it after each page it has
+/// enqueued: whether a continuation cursor remains (`in_progress`) or the listing ended
+/// (`finished`). It holds no cursor and no object name.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Progress {
+    pub schema_version: u8,
+    pub generation: String,
+    pub state: ProgressState,
+    pub updated_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressState {
+    InProgress,
+    Finished,
+}
+
+impl Progress {
+    /// The progress after a page whose continuation is `has_next`.
+    pub fn after_page(generation: &str, has_next: bool, updated_ms: u64) -> Self {
+        Self {
+            schema_version: 1,
+            generation: generation.into(),
+            state: if has_next {
+                ProgressState::InProgress
+            } else {
+                ProgressState::Finished
+            },
+            updated_ms,
+        }
+    }
+}

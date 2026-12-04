@@ -43,7 +43,9 @@ apply the instance plan with your passkey.
 The Data Worker writes a terminal Jobs record per create event, including copied bytes,
 duplicates and failures that exhaust retries. It binds only the approved private Jobs bucket in
 the same linked account. The audit contains no provider credentials or object names. A backup
-object deleted from Data before it could be read is logged as missing. Existing home backups
+object deleted or replaced in Data before it could be read is logged as missing: a succeeded
+receipt with nothing stored, no duplicate and no failure. (Builds before the rescan logged it as
+a failure.) A multipart copy that ends without one is still a failure. Existing home backups
 have no linked Jobs binding.
 
 The B2 key can also be checked and stored by the `data-backup-key-set` console write. A tenant
@@ -57,6 +59,112 @@ Worker lists at most 48 existing keys at a time. Each successful page queues its
 opaque continuation cursor. Replays are safe because the destination name identifies the exact
 bytes. A queued copy includes the listed ETag and skips a replaced object so the normal R2
 notification handles the new version.
+
+The kickoff carries an inventory generation (`data_plan::backup_generation_at`): a hash of
+`inventory-v1`, the destination and the audit bucket. The Data Worker binds it as
+`BACKUP_GENERATION` and drops any backup message of another generation. The ledger keeps the
+generation last queued (`backup_inventory`), so a plan queues the kickoff once per
+configuration. Without a rescan that is all: the first generation hashes exactly what it always
+has, and an existing backup is not inventoried again by itself.
+
+## Rescan
+
+A backup that stalled part way, or that was switched off and on again with the same bucket, needs
+its inventory run again: the first kickoff for that configuration was already queued, and
+objects written while the backup was off sent no notification it consumed. The owner asks for a
+rescan with the plan:
+
+```json
+instance_plan {"instance": "tenant-a", "data_backup_rescan": true}
+```
+
+- The plan derives a new generation from the configuration and the ledger's rescan count plus
+  one (`backup_rescans`, absent while it is 0). It uploads the Data Worker again binding that
+  generation (`upload_data_worker` with `backup_rescan`), then, among the backup steps after it,
+  queues the kickoff (`queue_backup_inventory` with `rescan`). The Worker's check in
+  `src/data-worker/src/lib.rs` accepts the kickoff only once the upload has bound its
+  generation, and the apply runs the steps in that order.
+- The ledger takes the new generation and the rescan count only once the kickoff is queued. An
+  apply that fails after the upload leaves both as they were: a plan without the flag binds the
+  ledger's generation again, and a plan with it retries the same rescan.
+- A rescan re-lists every object and copies only what B2 does not already hold: each copy finds
+  its destination name and skips an object whose bytes are already there (a duplicate receipt).
+  Messages of the earlier generation still in the queue, an unfinished multipart copy among
+  them, are dropped; the rescan lists their objects again.
+- It is refused, with the reason, when the record names no backup, when the B2 key is not set,
+  or when the backup queue has no consumer yet or another one (see below). It goes in a plan of
+  its own, apart from catalog replay and cleanup, and the person approves it with their passkey
+  like any plan.
+- Without the flag nothing changes.
+
+The plan says:
+
+```
+update data Worker tenant-a-data from build …, copying new objects to B2 bucket example-backup-bucket and binding backup rescan 1's inventory generation before its kickoff is queued, …
+rescan 1 of the B2 backup: re-list every Data object in bounded pages and enqueue each on tenant-a-data-backup; only what B2 does not already hold is copied, since a backup object's name identifies its bytes (replays are safe)
+```
+
+To finish a stalled backup: `instance_plan {instance, data_backup_rescan: true}`, approve,
+apply; follow `data_backup_status`.
+
+## A conflicting consumer
+
+The plan reads the backup queue's consumers with their type (a Worker, an HTTP pull consumer)
+and a Worker's script. Any consumer but the store's own Worker stops the plan, and the stop names
+each one and where to remove it:
+
+```
+stop: backup queue tenant-a-data-backup: read by Worker tenant-a-old and an HTTP pull consumer, not tenant-a-data: remove them in the provider dashboard (Queues → tenant-a-data-backup → Consumers), then plan again; pigeon leaves it alone
+```
+
+pigeon never removes a consumer.
+
+## Progress
+
+`data_backup_status {instance, cursor?, limit?}` reads a Data store's backup and changes
+nothing. An instance owner or operator may call it; a linked or tenant instance is read with its
+own link. It answers:
+
+```json
+{ "instance": "tenant-a", "configured": true,
+  "destination": { "bucket": "example-backup-bucket", "region": "ca-east-006",
+                   "endpoint": "https://s3.ca-east-006.backblazeb2.com" },
+  "key_set": true,
+  "inventory": { "current_generation": "…", "last_queued_generation": "…", "rescans": 1,
+                 "state": "in_progress", "updated_ms": 0 },
+  "queues": { "backup": { "name": "tenant-a-data-backup", "exists": true,
+                          "backlog": { "messages": 12, "bytes": 2048 } },
+              "dlq": { "name": "tenant-a-data-backup-dlq", "exists": true,
+                       "backlog": { "messages": 0, "bytes": 0 } } },
+  "consumers": { "expected": "tenant-a-data",
+                 "consumers": [{ "kind": "worker", "script": "tenant-a-data" }],
+                 "conflict": null },
+  "receipts": { "scanned": 100, "copied": 80, "duplicate": 15, "failed": 1, "missing": 4,
+                "unreadable": 0, "bytes": { "copied": 0, "duplicate": 0, "failed": 0 },
+                "last_receipt_ms": 0, "partial": true, "next_cursor": "…" },
+  "notes": ["…"] }
+```
+
+- **Never a key.** The destination is the record's bucket, region and endpoint; `key_set` says
+  only whether the slot holds one.
+- **The inventory.** `current_generation` is what the Data Worker binds, `last_queued_generation`
+  what the ledger last queued. `state` is `not_queued` until those match, then `in_progress`
+  while the Data Worker's progress for that generation says a continuation cursor remains,
+  `finished` when the listing ended, and `unknown` with no progress for it. The Data Worker writes
+  that progress after each page it has enqueued, beside the receipts at
+  `audit/v1/instances/<instance>/backup-inventory/<generation>.json`; it holds the state and a
+  time, never the cursor or an object name. A build before the rescan writes none.
+- **Backlog.** Each queue's average backlog over the last ten minutes, from the provider's
+  analytics (`queueBacklogAdaptiveGroups`), when the instance's link may read them (Account
+  Analytics Read); otherwise a note says so.
+- **Receipts.** One bounded page of the Jobs audit receipts (100 by default, 200 at most):
+  copied, duplicate, failed and missing, their bytes, and the newest receipt's time. `partial` is
+  true when more pages follow or this page followed a cursor; pass `next_cursor` back as `cursor`
+  and add the pages up. A receipt is one terminal attempt, so a retried copy can count twice.
+- **Consumers**, as in the stop above.
+
+The home instance keeps no Jobs receipts and its queues are read with the home token in its
+plan, so its answer holds its configuration and ledger only.
 
 ## Large objects
 

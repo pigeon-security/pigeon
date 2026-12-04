@@ -1231,9 +1231,11 @@ impl Group {
             {
                 return refused("The Data Worker's backup is not this tenant's approved one.");
             }
-            Step::QueueBackupInventory { generation, .. }
-                if super::data_plan::backup_generation(record).as_deref()
-                    != Some(generation.as_str()) =>
+            Step::QueueBackupInventory {
+                generation, rescan, ..
+            } if super::data_plan::backup_generation_at(record, rescan.unwrap_or(0))
+                .as_deref()
+                != Some(generation.as_str()) =>
             {
                 return refused("The backup inventory is not this tenant's approved one.");
             }

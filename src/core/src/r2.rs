@@ -741,6 +741,33 @@ pub async fn list_one_page_with(
     Ok(page.keys)
 }
 
+/// Lists one page of at most `per_page` (1 to 1000) keys that start with a prefix, from
+/// `cursor`; answers the keys and the cursor of the next page, when there is one.
+pub async fn list_page(
+    account: &Account,
+    bucket: &Bucket,
+    prefix: &str,
+    cursor: Option<&str>,
+    per_page: u32,
+) -> Result<(Vec<String>, Option<String>)> {
+    let token = open(account, "r2 list").await?;
+    let result = async {
+        let path = list_path(&account.id, bucket, prefix, cursor).replacen(
+            "per_page=1000",
+            &format!("per_page={}", per_page.clamp(1, 1000)),
+            1,
+        );
+        let (status, body) = raw_get(token.value(), &path, &bucket_headers(bucket)).await?;
+        let page = parse_list(status, &path, &body)?;
+        let next = page
+            .cursor
+            .filter(|next| page.truncated && cursor != Some(next.as_str()));
+        Ok((page.keys, next))
+    }
+    .await;
+    token.finish(result).await
+}
+
 /// Lists the keys that start with a prefix.
 pub async fn list(account: &Account, bucket: &Bucket, prefix: &str) -> Result<Vec<String>> {
     let token = open(account, "r2 list").await?;

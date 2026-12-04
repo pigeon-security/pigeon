@@ -62,6 +62,11 @@ pub struct Ledger {
     /// The already queued inventory generation for Data backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_inventory: Option<String>,
+    /// How many owner-approved rescans of the Data backup have been queued
+    /// (`instance_plan {data_backup_rescan: true}`); 0 keeps the first generation
+    /// (`data_plan::backup_generation_at`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub backup_rescans: u32,
     /// Zones pigeon turned Email Routing on for, and whose catch-all it set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub email_zones: Vec<String>,
@@ -306,6 +311,11 @@ pub enum Step {
         scaleway_compute: Option<crate::ingest::scaleway_compute::Registry>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         digitalocean_compute: Option<Box<crate::ingest::digitalocean_compute::Registry>>,
+        /// The backup rescan whose inventory generation it binds (`data_plan::
+        /// backup_generation_at`); none for the first generation, so a never-rescanned
+        /// backup's step is as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_rescan: Option<u32>,
         module: String,
         replaces: bool,
         /// Why it is uploaded again when nothing else about it changed, such as the store's
@@ -335,6 +345,10 @@ pub enum Step {
     QueueBackupInventory {
         queue: String,
         generation: String,
+        /// The rescan this generation belongs to; none for the first inventory. The ledger
+        /// takes it only once the kickoff is queued.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rescan: Option<u32>,
     },
     /// Replays retained ingest manifests into the private Data browse projection.
     StartBrowseBackfill,
@@ -454,6 +468,10 @@ pub fn with_inline(module: &str, data: Option<&InlineData>) -> String {
             .to_string(),
         ),
     }
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 fn is_public(protected: &bool) -> bool {
@@ -1503,8 +1521,13 @@ pub fn record(ledger: &mut Ledger, step: &Step) {
         Step::CreateQueue { name, .. } if !ledger.queues.contains(name) => {
             ledger.queues.push(name.clone());
         }
-        Step::QueueBackupInventory { generation, .. } => {
+        Step::QueueBackupInventory {
+            generation, rescan, ..
+        } => {
             ledger.backup_inventory = Some(generation.clone());
+            if let Some(rescan) = rescan {
+                ledger.backup_rescans = *rescan;
+            }
         }
         Step::EnableEmailRouting { zone, .. } | Step::SetCatchAll { zone, .. }
             if !ledger.email_zones.contains(zone) =>
@@ -1707,6 +1730,7 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 mail_import,
                 mail_import_audit,
                 publisher,
+                backup_rescan,
                 replaces,
                 reason,
                 ..
@@ -1716,7 +1740,13 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 catalog.as_deref().map(|d| format!(" and D1 {d} as CATALOG")).unwrap_or_default(),
                 backup
                     .as_deref()
-                    .map(|b| format!(", copying new objects to B2 bucket {b}"))
+                    .map(|b| match backup_rescan {
+                        Some(n) => format!(
+                            ", copying new objects to B2 bucket {b} and binding backup rescan \
+                             {n}'s inventory generation before its kickoff is queued"
+                        ),
+                        None => format!(", copying new objects to B2 bucket {b}"),
+                    })
                     .unwrap_or_default(),
                 if *mail_import { ", authorizing the historical mail importer" } else { "" },
                 mail_import_audit.as_ref()
@@ -1752,6 +1782,15 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
             )),
             Step::ConfigureBackupConsumer { queue, worker, dead_letter } => json!(format!(
                 "have {worker} consume backup queue {queue}, with failures sent to {dead_letter}"
+            )),
+            Step::QueueBackupInventory {
+                queue,
+                rescan: Some(rescan),
+                ..
+            } => json!(format!(
+                "rescan {rescan} of the B2 backup: re-list every Data object in bounded pages \
+                 and enqueue each on {queue}; only what B2 does not already hold is copied, \
+                 since a backup object's name identifies its bytes (replays are safe)"
             )),
             Step::QueueBackupInventory { queue, .. } => json!(format!(
                 "scan existing Data objects in bounded pages and enqueue their B2 backups on {queue}"
