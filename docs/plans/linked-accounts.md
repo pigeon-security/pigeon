@@ -626,7 +626,9 @@ naming that proof, and stops when a sibling or the incumbent claims, binds or se
 Then the tenant's reservations and admission leave the inventory through its revision check,
 then its keys, its link (its own grant revoked; siblings' links untouched), and its record. The
 approval also binds the inventory revision. An instance in a shared account that is not a
-tenant (the converted incumbent) is still refused.
+tenant (the converted incumbent) is still refused. An ingest run blocks it only while it is not
+finished, by the same rule as the dehydrate freeze ([data-dehydrate.md](data-dehydrate.md)):
+VM deleted, or a Container run's terminal stored or Jobs state ended, or every shard finished.
 
 **A Data store** ([data-dehydrate.md](data-dehydrate.md#retire)): its bucket's objects are
 deleted only when a verify run proved its B2 backup holds them and the bucket is as the run saw

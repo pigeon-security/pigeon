@@ -269,7 +269,8 @@ pub struct RunRecord {
     /// Cleanup and audit state for managed Scaleway runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaleway: Option<scaleway::Lifecycle>,
-    /// Whether the VM was deleted (or the Container stopped).
+    /// Whether the VM was deleted (or the Container stopped). A Container run may end without
+    /// it: [`unfinished_runs`] also reads its terminal Jobs record and Jobs state.
     pub vm_deleted: bool,
     /// The bound R2 destination for new runs. Legacy rows have no snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +409,71 @@ pub async fn runs(env: &Env, instance: &str) -> Result<Vec<RunRecord>> {
     out.extend(digitalocean::runs(env, instance).await?);
     out.sort_by_key(|record| record.started_ms);
     Ok(out)
+}
+
+/// Whether one run is finished, apart from its shards: its VM is deleted (or its Container
+/// stopped), or, for a Cloudflare Container run, its terminal Jobs record is stored whatever
+/// the outcome, or its Jobs state ([`crate::jobs::from_ingest`]) has ended (`Done`, `Failed`,
+/// `Stopped`, `Gone`, past-deadline included). A VM run (DigitalOcean or Scaleway) is finished
+/// only once its VM is deleted. Pure.
+fn finished_alone(rec: &RunRecord, facts: &crate::jobs::IngestFacts, now_ms: i64) -> bool {
+    rec.vm_deleted
+        || (rec.host == "cloudflare"
+            && (facts.terminal.is_some()
+                || !crate::jobs::from_ingest(rec, facts, now_ms).state.active()))
+}
+
+/// The runs among `runs` that are not finished, in their order: the one notion of a finished
+/// run that the dehydrate freeze and every retire check share. A run is finished by
+/// [`finished_alone`]; a sharded run's parent also once every one of its shards is. Pure.
+pub fn unfinished_runs(runs: &[(RunRecord, crate::jobs::IngestFacts)], now_ms: i64) -> Vec<String> {
+    let alone = |run: &str| {
+        runs.iter()
+            .find(|(rec, _)| rec.run == run)
+            .is_some_and(|(rec, facts)| finished_alone(rec, facts, now_ms))
+    };
+    runs.iter()
+        .filter(|(rec, facts)| {
+            !(finished_alone(rec, facts, now_ms)
+                || (rec.host == "cloudflare"
+                    && !facts.shards.is_empty()
+                    && facts.shards.iter().all(|shard| alone(shard))))
+        })
+        .map(|(rec, _)| rec.run.clone())
+        .collect()
+}
+
+/// The ids of `instance`'s runs that are not finished ([`unfinished_runs`]), oldest first. It
+/// only reads: the run records and, for a Container run, its Jobs record.
+pub(crate) async fn unfinished(env: &Env, instance: &str) -> Result<Vec<String>> {
+    let records = runs(env, instance).await?;
+    let read =
+        pigeon_core::fanout::bounded(records, pigeon_core::fanout::READS, |rec| async move {
+            let mut facts = crate::jobs::IngestFacts::default();
+            if rec.host == "cloudflare" && !rec.vm_deleted {
+                backblaze::facts(env, instance, &rec.run, &mut facts).await?;
+            }
+            Ok::<_, Error>((rec, facts))
+        })
+        .await;
+    let mut all = Vec::new();
+    for one in read {
+        all.push(one?);
+    }
+    Ok(unfinished_runs(&all, now_ms()))
+}
+
+/// After `data_ingest_stop` on a Container run whose Jobs record says it ended
+/// (`{"state":"ended"}`): marks the record finished (`vm_deleted`) and says so in the answer.
+/// True when the record changed and must be saved; a record already marked is left as it is,
+/// and so is the answer. Pure.
+pub fn mark_ended(rec: &mut RunRecord, answer: &mut Value) -> bool {
+    if rec.vm_deleted || answer["state"] != "ended" {
+        return false;
+    }
+    rec.vm_deleted = true;
+    answer["note"] = json!("The run had already ended; its record is now marked finished.");
+    true
 }
 
 /// `data_ingest_plan`'s `transform_links` argument, each named bucket resolved to the source
@@ -1888,8 +1954,11 @@ impl Ingest {
         }
         let mut rec = run_of(cx.env, instance, run).await?;
         if rec.host == "cloudflare"
-            && let Some(result) = backblaze::stop(cx.env, instance, run).await?
+            && let Some(mut result) = backblaze::stop(cx.env, instance, run).await?
         {
+            if mark_ended(&mut rec, &mut result) {
+                save_run(cx.env, &rec).await?;
+            }
             return Ok(result);
         }
         if rec.vm_deleted {

@@ -32,10 +32,14 @@ The record carries `data.dehydrate {state, since_ms, report?}`:
   and the store in a Worker of its own (`own_worker`). The home instance's store is never
   dehydrated. `verified` carries the run's report (generation and digest); `dehydrated` also
   its manifest reference.
-- Freezing is refused while work is unfinished, naming each piece: an ingest run whose VM is
-  not deleted, a publishing job pending or running, historical mail import turned on, the
+- Freezing is refused while work is unfinished, naming each piece: an ingest run that is not
+  finished, a publishing job pending or running, historical mail import turned on, the
   current backup inventory generation still in progress. Let it finish or stop it, then freeze
   again.
+- A finished ingest run (`ingest::unfinished_runs`, shared with retire): its VM is deleted, or,
+  for a Cloudflare Container run, its terminal Jobs record is stored (any outcome) or its Jobs
+  state has ended (`Done`, `Failed`, `Stopped`, `Gone`, past its deadline included); a sharded
+  run's parent also once every shard is finished. A VM run whose VM is not deleted is unfinished.
 
 ### The freeze
 

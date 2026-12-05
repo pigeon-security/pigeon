@@ -954,7 +954,10 @@ written (`GET /v2/account`; Scaleway `GET /instance/v1/zones/{zone}/servers?per_
 
 `data_ingest_status {instance, run?}` reads `status.json` through the link (`r2::get` with the
 instance's account) and the host's state; without `run` it lists the instance's runs, kept in
-the Directory as `ingest:run:{run}` (host, ids, approval, commit). `data_ingest_report {instance,
+the Directory as `ingest:run:{run}` (host, ids, approval, commit, `vm_deleted`). `vm_deleted`
+is set when a VM is deleted; a Cloudflare Container run is finished by its terminal Jobs record
+or its ended Jobs state instead, and `data_ingest_stop` on one that ended marks its record
+`vm_deleted` too (it still answers `{"state":"ended"}`). `data_ingest_report {instance,
 run}` answers `report.json`, at most 200 rows of each list. Nothing on the runner listens on a
 port: results flow back only through R2.
 

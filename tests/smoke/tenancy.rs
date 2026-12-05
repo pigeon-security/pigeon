@@ -4339,3 +4339,196 @@ fn shared_tenant_retire_refusals() {
         println!("  {r}");
     }
 }
+
+/// A run as `ingest:run:{run}` keeps it: a Cloudflare Container (no VM) or a DigitalOcean
+/// Droplet (`vm`), its VM not deleted. Placeholders only.
+fn finished_run(run: &str, host: &str, vm: Option<&str>) -> pigeon_capabilities::ingest::RunRecord {
+    serde_json::from_value(json!({
+        "run": run, "instance": "tenant-a", "host": host, "source": "backblaze:tenant-a",
+        "bucket": "example-source-bucket", "region": "ca-east-006", "vm": vm, "vm_deleted": false,
+        "approval": "a1", "commit": "0000000000000000000000000000000000000001",
+        "dry_run": false, "started_ms": 1_000,
+    }))
+    .unwrap()
+}
+
+/// What makes an ingest run finished, the one rule the dehydrate freeze and the tenant retire
+/// plan share (`ingest::unfinished_runs`): a Container run's stored terminal or ended Jobs
+/// state, a sharded parent's shards, a VM run's deleted VM. And `data_ingest_stop` on an ended
+/// Container run marks its record (`ingest::mark_ended`).
+#[test]
+fn finished_container_runs_do_not_block_a_freeze_or_a_retire() {
+    use pigeon_capabilities::data_store;
+    use pigeon_capabilities::ingest::{RunRecord, mark_ended, unfinished_runs};
+    use pigeon_capabilities::instances::tenancy::retiring::{Step, describe, plan};
+    use pigeon_capabilities::jobs::{Ended, IngestFacts};
+
+    let hour = 3_600_000;
+    let now = 100 * hour;
+    let ended = |outcome: &str| {
+        Some(Ended {
+            outcome: outcome.into(),
+            finished_ms: Some(now - hour),
+            counters: None,
+        })
+    };
+    // A managed Container run before its deadline, so only its terminal ends it.
+    let managed = |terminal: Option<Ended>| IngestFacts {
+        managed: true,
+        deadline_ms: Some(now + hour),
+        terminal,
+        ..Default::default()
+    };
+    let shards = |parent: &str| (0..8).map(|i| format!("{parent}-s{i}")).collect::<Vec<_>>();
+    let sharded =
+        |parent: &str, own: Option<Ended>, shard_outcome: &dyn Fn(usize) -> &'static str| {
+            let mut runs = vec![(
+                finished_run(parent, "cloudflare", None),
+                IngestFacts {
+                    shards: shards(parent),
+                    ..managed(own)
+                },
+            )];
+            for (i, shard) in shards(parent).iter().enumerate() {
+                runs.push((
+                    finished_run(shard, "cloudflare", None),
+                    IngestFacts {
+                        parent: Some(parent.into()),
+                        ..managed(ended(shard_outcome(i)))
+                    },
+                ));
+            }
+            runs
+        };
+    let freeze = |runs: &[(RunRecord, IngestFacts)]| {
+        let work: Vec<String> = unfinished_runs(runs, now)
+            .iter()
+            .map(|run| format!("ingest run {run} is not finished"))
+            .collect();
+        data_store::dehydrate_freeze_refusal(&work)
+    };
+    let account = "a".repeat(32);
+    let (group, incumbent, b) = retire_account(&account);
+    let a = empty_tenant(&account);
+    let others = [b, incumbent];
+    let retire = |runs: &[(RunRecord, IngestFacts)]| -> Vec<String> {
+        let mut seen = linked_seen();
+        seen.unfinished = unfinished_runs(runs, now)
+            .iter()
+            .map(|run| format!("ingest run {run} for tenant-a is not finished"))
+            .collect();
+        plan(&a, Some(&group), &Ledger::default(), &seen, &others, false)
+            .iter()
+            .filter(|s: &&Step| s.stops())
+            .flat_map(|s| describe(std::slice::from_ref(s)))
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Finished Container runs: a stored terminal on the parent and its eight shards, every
+    // record still `vm_deleted: false`.
+    let done = sharded("run-a", ended("succeeded"), &|_| "succeeded");
+    assert!(done.iter().all(|(r, _)| !r.vm_deleted));
+    assert_eq!(unfinished_runs(&done, now), Vec::<String>::new());
+    assert_eq!(freeze(&done), None);
+    assert_eq!(retire(&done), Vec::<String>::new());
+
+    // Mixed outcomes: a parent that failed overall, with or without its own terminal yet,
+    // whose shards all have theirs.
+    let mixed = |i: usize| {
+        if i.is_multiple_of(3) {
+            "failed"
+        } else {
+            "succeeded"
+        }
+    };
+    for own in [ended("failed"), None] {
+        let runs = sharded("run-b", own, &mixed);
+        assert_eq!(unfinished_runs(&runs, now), Vec::<String>::new());
+        assert_eq!(freeze(&runs), None);
+        assert_eq!(retire(&runs), Vec::<String>::new());
+    }
+
+    // A parent whose last shard has no terminal yet still blocks, and so does that shard.
+    let mut partial = sharded("run-p", None, &|_| "succeeded");
+    partial[8].1.terminal = None;
+    assert_eq!(unfinished_runs(&partial, now), vec!["run-p", "run-p-s7"]);
+
+    // A running Container run, before its deadline: blocks both, named.
+    let running: pigeon_ingest::manifest::Status = serde_json::from_value(json!({
+        "run": "run-c", "state": "running", "dry_run": false,
+        "counters": {"listed": 10, "listed_bytes": 100, "files": 4, "members": 0,
+            "bytes_read": 40, "uploaded": 2, "uploaded_bytes": 20, "would_upload": 0,
+            "would_upload_bytes": 0, "duplicates": 2, "duplicate_bytes": 20, "conflicts": 0,
+            "failed": 0, "skipped": 0, "archives_opened": 0, "archives_not_opened": 0},
+        "started_ms": 1_000, "updated_ms": 2_000, "read_rate": 1.0, "eta_s": null,
+        "last_error": null,
+    }))
+    .unwrap();
+    let mut runs = done.clone();
+    runs.push((
+        finished_run("run-c", "cloudflare", None),
+        IngestFacts {
+            status: Some(running),
+            ..managed(None)
+        },
+    ));
+    assert_eq!(unfinished_runs(&runs, now), vec!["run-c"]);
+    let why = freeze(&runs).unwrap();
+    assert!(why.contains("ingest run run-c is not finished"), "{why}");
+    assert!(!why.contains("run-a"), "{why}");
+    let stops = retire(&runs);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert!(
+        stops[0].contains("ingest run run-c for tenant-a is not finished"),
+        "{stops:?}"
+    );
+    // The same run once past its deadline reads as gone in Jobs: finished.
+    let gone = IngestFacts {
+        deadline_ms: Some(now - 2 * hour),
+        ..runs[9].1.clone()
+    };
+    assert_eq!(
+        unfinished_runs(&[(runs[9].0.clone(), gone)], now),
+        Vec::<String>::new()
+    );
+
+    // A DigitalOcean run whose Droplet is not deleted still blocks, whatever its documents say;
+    // once deleted, it does not.
+    let mut droplet = finished_run("run-d", "digitalocean", Some("123"));
+    let facts = IngestFacts {
+        terminal: ended("succeeded"),
+        ..Default::default()
+    };
+    let runs = vec![(droplet.clone(), facts.clone())];
+    assert_eq!(unfinished_runs(&runs, now), vec!["run-d"]);
+    assert!(
+        freeze(&runs)
+            .unwrap()
+            .contains("ingest run run-d is not finished")
+    );
+    assert_eq!(retire(&runs).len(), 1);
+    droplet.vm_deleted = true;
+    assert_eq!(
+        unfinished_runs(&[(droplet, facts)], now),
+        Vec::<String>::new()
+    );
+
+    // `data_ingest_stop` on an ended Container run: the record is marked and must be saved,
+    // the answer keeps `ended` and says so; a second stop answers as before.
+    let mut rec = finished_run("run-a", "cloudflare", None);
+    let answer = json!({"run": "run-a", "state": "ended", "audit_status": "stored"});
+    let mut first = answer.clone();
+    assert!(mark_ended(&mut rec, &mut first));
+    assert!(rec.vm_deleted);
+    assert_eq!(first["state"], "ended");
+    assert!(first["note"].as_str().unwrap().contains("marked finished"));
+    let mut second = answer.clone();
+    assert!(!mark_ended(&mut rec, &mut second));
+    assert_eq!(second, answer);
+    // A stop that only asked the Container to cancel marks nothing.
+    let mut live = finished_run("run-c", "cloudflare", None);
+    let mut asked = json!({"run": "run-c", "state": "cancel_requested"});
+    assert!(!mark_ended(&mut live, &mut asked));
+    assert!(!live.vm_deleted);
+}

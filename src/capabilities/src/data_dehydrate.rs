@@ -282,10 +282,8 @@ pub(crate) async fn latest_run(env: &Env, instance: &str) -> Result<Option<Run>>
 pub(crate) async fn unfinished(env: &Env, record: &Instance) -> Result<Vec<String>> {
     let id = record.id.as_str();
     let mut out = Vec::new();
-    for run in crate::ingest::runs(env, id).await? {
-        if !run.vm_deleted {
-            out.push(format!("ingest run {} is not finished", run.run));
-        }
+    for run in crate::ingest::unfinished(env, id).await? {
+        out.push(format!("ingest run {run} is not finished"));
     }
     if let Value::String(text) = directory(
         env,

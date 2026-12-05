@@ -80,7 +80,8 @@ pub enum State {
 }
 
 impl State {
-    fn active(self) -> bool {
+    /// Queued, running or cleaning up: not ended.
+    pub fn active(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::CleaningUp)
     }
 

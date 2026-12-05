@@ -760,11 +760,9 @@ impl Instances {
             }
         }
         // Work that has not finished.
-        for run in crate::ingest::runs(env, id).await? {
-            if !run.vm_deleted {
-                seen.unfinished
-                    .push(format!("ingest run {} for {id} is not finished", run.run));
-            }
+        for run in crate::ingest::unfinished(env, id).await? {
+            seen.unfinished
+                .push(format!("ingest run {run} for {id} is not finished"));
         }
         if let Some(text) = setting(env, &crate::github::deploy_key(id)).await?
             && let Ok(row) = serde_json::from_str::<Value>(&text)
