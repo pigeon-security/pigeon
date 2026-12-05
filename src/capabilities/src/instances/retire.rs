@@ -62,6 +62,119 @@ pub struct Seen {
     pub linked: bool,
 }
 
+/// What a retire plan knows of the Data store (docs/plans/data-dehydrate.md): whether its
+/// bucket's objects have a verified B2 copy.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct SeenData {
+    /// The verify report a `verified` record names, read from the Jobs audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<pigeon_ingest::dehydrate::Report>,
+    /// The bucket's newest upload now (read while `verified`, for freshness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_uploaded_ms: Option<u64>,
+}
+
+/// Why the Data bucket's objects may be deleted with the instance.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "copy", rename_all = "snake_case")]
+pub enum DataCopy {
+    /// Its B2 backup holds every object: a verify run proved it, and the bucket is as it saw.
+    Verified {
+        report: String,
+        verified_ms: u64,
+        manifest: String,
+    },
+    /// The person asked to delete it with no verified copy (`discard_data: true`).
+    Discarded,
+}
+
+/// What retiring does with the Data bucket `bucket` holding `objects` objects: `Ok(None)` when
+/// it is not the store's bucket or holds nothing, `Ok(Some(copy))` to delete it, `Err(why)` to
+/// stop. A store's objects go only with a verified, fresh copy, or with `discard_data`.
+pub fn data_copy(
+    instance: &Instance,
+    seen: &SeenData,
+    bucket: &str,
+    objects: u64,
+    discard: bool,
+) -> std::result::Result<Option<DataCopy>, String> {
+    use pigeon_ingest::dehydrate::{self, State};
+    if !crate::data_store::enabled(instance)
+        || crate::data_store::store_name(instance) != bucket
+        || objects == 0
+    {
+        return Ok(None);
+    }
+    let d = crate::data_store::dehydrate(instance);
+    if let (Some(d), Some(report)) = (d, &seen.report)
+        && d.state == State::Verified
+        && d.report
+            .as_ref()
+            .is_some_and(|r| r.digest == report.digest() && r.generation == report.generation)
+        && report.verified()
+        && dehydrate::fresh(report, objects, seen.newest_uploaded_ms)
+        && let Some(manifest) = &report.manifest
+    {
+        return Ok(Some(DataCopy::Verified {
+            report: report.digest(),
+            verified_ms: report.finished_ms,
+            manifest: manifest.digest.clone(),
+        }));
+    }
+    if discard {
+        return Ok(Some(DataCopy::Discarded));
+    }
+    Err(format!(
+        "Data bucket {bucket} holds {objects} object{} with no verified B2 copy{}: verify the \
+         backup first (`data_dehydrate_verify`), or pass `discard_data: true` to delete Data \
+         with no verified copy",
+        if objects == 1 { "" } else { "s" },
+        if crate::data_store::backup(instance).is_none() {
+            " (the store has no B2 backup)"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// The B2 side of the Data store, which retiring never touches: the backup bucket, its key's
+/// slot and, once known, the verify run's manifest. Each as `(what, name, why)`.
+pub fn data_kept(instance: &Instance, seen: &SeenData) -> Vec<(String, String, String)> {
+    let Some(backup) = crate::data_store::backup(instance) else {
+        return Vec::new();
+    };
+    let manifest = crate::data_store::dehydrate(instance)
+        .and_then(|d| d.report.as_ref())
+        .and_then(|r| r.manifest.clone())
+        .or_else(|| seen.report.as_ref().and_then(|r| r.manifest.clone()));
+    let mut out = vec![
+        (
+            "B2 backup bucket".to_string(),
+            backup.bucket.clone(),
+            match &manifest {
+                Some(m) => format!(
+                    "the B2 backup is kept, manifest {}: pigeon never deletes from B2",
+                    m.digest
+                ),
+                None => "the B2 backup is kept: pigeon never deletes from B2".into(),
+            },
+        ),
+        (
+            "B2 key slot".to_string(),
+            crate::data_store::b2_slot(instance),
+            "the backup's key is kept with the backup".into(),
+        ),
+    ];
+    if let Some(m) = manifest {
+        out.push((
+            "B2 manifest".to_string(),
+            m.index.clone(),
+            format!("digest {}, in B2 bucket {}", m.digest, m.bucket),
+        ));
+    }
+    out
+}
+
 /// One step of a retire plan, in the order it runs.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "step", rename_all = "snake_case")]
@@ -86,11 +199,13 @@ pub enum Step {
     DisableWorkersDev { name: String },
     /// Delete pigeon's Worker.
     DeleteWorker { name: String },
-    /// Delete every object in pigeon's bucket.
+    /// Delete every object in pigeon's bucket; for the Data store's, with why (`data`).
     EmptyBucket {
         name: String,
         jurisdiction: Option<String>,
         objects: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<DataCopy>,
     },
     /// Delete pigeon's (now empty) bucket.
     DeleteBucket {
@@ -259,6 +374,29 @@ pub fn plan(
     others: &[Instance],
     keep_link: bool,
 ) -> Vec<Step> {
+    plan_with(
+        instance,
+        seen,
+        ledger,
+        others,
+        keep_link,
+        &SeenData::default(),
+        false,
+    )
+}
+
+/// [`plan`], with what is known of the Data store's B2 copy (`data`) and `discard_data` as
+/// `instance_retire_plan` takes it (docs/plans/data-dehydrate.md): the store's objects go only
+/// with a verified, fresh copy, or when the person discards them.
+pub fn plan_with(
+    instance: &Instance,
+    seen: &Seen,
+    ledger: &Ledger,
+    others: &[Instance],
+    keep_link: bool,
+    data: &SeenData,
+    discard_data: bool,
+) -> Vec<Step> {
     let mut steps = Vec::new();
     if let Some(why) = refusal(instance) {
         return vec![Step::Blocked { why }];
@@ -359,17 +497,28 @@ pub fn plan(
             });
             continue;
         }
+        let data = match data_copy(instance, data, &b.name, b.objects, discard_data) {
+            Ok(data) => data,
+            Err(why) => {
+                steps.push(Step::Blocked { why });
+                continue;
+            }
+        };
         if b.objects > 0 {
             steps.push(Step::EmptyBucket {
                 name: b.name.clone(),
                 jurisdiction: b.jurisdiction.clone(),
                 objects: b.objects,
+                data,
             });
         }
         steps.push(Step::DeleteBucket {
             name: b.name.clone(),
             jurisdiction: b.jurisdiction.clone(),
         });
+    }
+    for (what, name, why) in data_kept(instance, data) {
+        steps.push(Step::Keep { what, name, why });
     }
     for u in &seen.site_users {
         steps.push(Step::RemoveSiteUser {
@@ -447,9 +596,15 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                     format!("turn off {name}'s workers.dev address")
                 }
                 Step::DeleteWorker { name } => format!("delete Worker {name}"),
-                Step::EmptyBucket { name, objects, .. } => {
-                    format!("delete the {objects} objects in R2 bucket {name}")
-                }
+                Step::EmptyBucket {
+                    name,
+                    objects,
+                    data,
+                    ..
+                } => format!(
+                    "delete the {objects} objects in R2 bucket {name}{}",
+                    copy_text(data)
+                ),
                 Step::DeleteBucket { name, .. } => format!("delete R2 bucket {name}"),
                 Step::RemoveSiteUser { id, host } =>
                     format!("remove site user {id} of {host}, with their passkeys and sessions"),
@@ -463,6 +618,24 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// What an `EmptyBucket` of the Data store adds to its line.
+pub fn copy_text(data: &Option<DataCopy>) -> String {
+    match data {
+        None => String::new(),
+        Some(DataCopy::Verified {
+            verified_ms,
+            manifest,
+            ..
+        }) => format!(
+            ": the B2 backup holds every object, verified at {}, manifest digest {manifest}",
+            pigeon_ingest::dehydrate::ms_iso(*verified_ms)
+        ),
+        Some(DataCopy::Discarded) => {
+            ", with no verified B2 copy: discarded, as asked (discard_data)".into()
+        }
+    }
 }
 
 /// The Directory key of the journal of the retire plan approved as `approval`.

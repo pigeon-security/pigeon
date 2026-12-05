@@ -628,6 +628,12 @@ then its keys, its link (its own grant revoked; siblings' links untouched), and 
 approval also binds the inventory revision. An instance in a shared account that is not a
 tenant (the converted incumbent) is still refused.
 
+**A Data store** ([data-dehydrate.md](data-dehydrate.md#retire)): its bucket's objects are
+deleted only when a verify run proved its B2 backup holds them and the bucket is as the run saw
+it; a dehydrated store's bucket is already gone. Otherwise the plan stops, unless
+`instance_retire_plan {instance, discard_data: true}` asks to delete Data with no verified copy.
+B2 is never touched: the backup bucket, its key's slot and the manifest are listed as kept.
+
 Runbook, retire an empty tenant: `instance_retire_plan {instance}`, approve,
 `instance_retire_apply {plan}` until `complete`.
 

@@ -114,7 +114,9 @@ apply; follow `data_backup_status`.
 A tenant's store dehydrates as a dedicated instance's does
 ([data-dehydrate.md](data-dehydrate.md)): the freeze is its own Data Worker's redeploy, the
 verify job runs on its own backup queue against its own B2 bucket, and the report goes to its
-own Jobs audit bucket, read with the tenant's own link.
+own Jobs audit bucket, read with the tenant's own link. Retiring a tenant with a backup keeps
+its B2 key's slot (it is no longer deleted with the tenant's other secrets), and deletes its
+Data objects only with a verified copy or `discard_data`.
 
 ## Not yet
 

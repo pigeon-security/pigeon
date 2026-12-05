@@ -1177,3 +1177,408 @@ fn data_dehydrate_plan_deletes_only_a_verified_fresh_store() {
         assert!(!rest.iter().any(Step::stops), "{rest:#?}");
     }
 }
+
+/// A verified record, its proving report and the manifest, as a verify run leaves them.
+fn verified_fixture(shared: bool) -> (Instance, Report, ManifestRef) {
+    let (_, totals, index) = two_pages();
+    let checks = BucketChecks::of(
+        PRIVATE_ACL,
+        GOVERNANCE,
+        &allowed(&[]),
+        "example-backup-bucket",
+        &json!([]),
+    );
+    let manifest = ManifestRef {
+        bucket: "example-backup-bucket".into(),
+        index: format!("{}index.json", dehydrate::manifest_prefix("1796000000000")),
+        parts: 2,
+        digest: index.digest.clone(),
+    };
+    let report = report_of(&totals, checks, Some(manifest.clone()), None);
+    let run = Run {
+        generation: "1796000000000".into(),
+        requested_ms: 1_796_000_000_000,
+        frozen_since_ms: NOW - DAY,
+        min_retention_days: 30,
+    };
+    let verified =
+        data_dehydrate::verified_record(&record(shared, Some(frozen())), &run, &report).unwrap();
+    (verified, report, manifest)
+}
+
+fn dehydrated_of(verified: &Instance, manifest: &ManifestRef) -> Instance {
+    let mut d = data_store::dehydrate(verified).unwrap().clone();
+    d.state = State::Dehydrated;
+    if let Some(r) = &mut d.report {
+        r.manifest = Some(manifest.clone());
+    }
+    data_store::with_dehydrate(verified, Some(d))
+}
+
+/// Retiring a dedicated instance with a Data store: its objects go only with a verified, fresh
+/// B2 copy, or with `discard_data`; a store with no backup likewise; a dehydrated one retires
+/// as before; an empty bucket needs neither. B2 is listed as kept, never touched.
+#[test]
+fn data_dehydrate_retire_needs_a_verified_copy_or_discard_data() {
+    use pigeon_capabilities::instances::retire::{
+        self, DataCopy, Seen, SeenBucket, SeenData, SeenWorker, Step as R,
+    };
+    let (verified, report, manifest) = verified_fixture(false);
+    let frozen_rec = record(false, Some(frozen()));
+    let ledger = Ledger {
+        workers: vec![("tenant-a-data".into(), "d".into())],
+        buckets: vec!["tenant-a-data".into()],
+        databases: vec!["tenant-a-data".into(), "tenant-a-data-catalog".into()],
+        ..Ledger::default()
+    };
+    let seen = |objects: u64, exists: bool| Seen {
+        account_id: Some("00000000000000000000000000000001".into()),
+        workers: vec![SeenWorker {
+            name: "tenant-a-data".into(),
+            exists: true,
+            workers_dev: Some(true),
+        }],
+        buckets: vec![SeenBucket {
+            name: "tenant-a-data".into(),
+            jurisdiction: None,
+            exists,
+            objects,
+        }],
+        linked: true,
+        ..Seen::default()
+    };
+    let fresh = SeenData {
+        report: Some(report.clone()),
+        newest_uploaded_ms: report.newest_uploaded_ms,
+    };
+    let lines = |steps: &[R]| {
+        retire::describe(steps)
+            .into_iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let stop_of = |steps: &[R]| {
+        steps
+            .iter()
+            .find_map(|s| match s {
+                R::Blocked { why } => Some(why.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{steps:#?}"))
+    };
+    let empties = |steps: &[R]| -> Option<Option<DataCopy>> {
+        steps.iter().find_map(|s| match s {
+            R::EmptyBucket { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+    };
+
+    // Not verified: the plan stops, naming both ways on.
+    for (instance, data) in [
+        (&frozen_rec, SeenData::default()),
+        (&record(false, None), SeenData::default()),
+    ] {
+        let steps = retire::plan_with(instance, &seen(6, true), &ledger, &[], false, &data, false);
+        let why = stop_of(&steps);
+        assert!(
+            why.contains(
+                "verify the backup first (`data_dehydrate_verify`), or pass \
+                          `discard_data: true` to delete Data with no verified copy"
+            ),
+            "{why}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, R::EmptyBucket { .. } | R::DeleteBucket { .. }))
+        );
+    }
+    println!(
+        "retire unverified: {}",
+        lines(&retire::plan_with(
+            &frozen_rec,
+            &seen(6, true),
+            &ledger,
+            &[],
+            false,
+            &SeenData::default(),
+            false
+        ))
+        .join("\n  ")
+    );
+    // discard_data deletes it, and says so.
+    let steps = retire::plan_with(
+        &frozen_rec,
+        &seen(6, true),
+        &ledger,
+        &[],
+        false,
+        &SeenData::default(),
+        true,
+    );
+    assert!(!steps.iter().any(R::stops), "{steps:#?}");
+    assert_eq!(empties(&steps), Some(Some(DataCopy::Discarded)));
+    println!("retire discard_data:\n  {}", lines(&steps).join("\n  "));
+
+    // Verified and fresh: the deletion is the plan's Data step, with its proof.
+    let steps = retire::plan_with(
+        &verified,
+        &seen(6, true),
+        &ledger,
+        &[],
+        false,
+        &fresh,
+        false,
+    );
+    assert!(!steps.iter().any(R::stops), "{steps:#?}");
+    let Some(Some(DataCopy::Verified {
+        report: digest,
+        manifest: m,
+        ..
+    })) = empties(&steps)
+    else {
+        panic!("{steps:#?}")
+    };
+    assert_eq!(digest, report.digest());
+    assert_eq!(m, manifest.digest);
+    let text = lines(&steps);
+    assert!(text.iter().any(|l| l.contains(
+        "the B2 backup holds every object, verified at 2026-12-01T00:00:00Z, manifest digest"
+    )));
+    // B2 is kept: the bucket, the key slot, the manifest.
+    for kept in [
+        "keep B2 backup bucket example-backup-bucket: the B2 backup is kept, manifest",
+        "keep B2 key slot DATA_B2_TENANT_A_DATA",
+        "keep B2 manifest backup/v1/manifests/1796000000000/index.json",
+    ] {
+        assert!(
+            text.iter().any(|l| l.starts_with(kept)),
+            "{kept}: {text:#?}"
+        );
+    }
+    println!("retire verified:\n  {}", text.join("\n  "));
+    // Stale, or a report the record does not name: stops.
+    let steps = retire::plan_with(
+        &verified,
+        &seen(7, true),
+        &ledger,
+        &[],
+        false,
+        &fresh,
+        false,
+    );
+    assert!(stop_of(&steps).contains("no verified B2 copy"));
+    let mut other = report.clone();
+    other.finished_ms += 1;
+    let foreign = SeenData {
+        report: Some(other),
+        ..fresh.clone()
+    };
+    let steps = retire::plan_with(
+        &verified,
+        &seen(6, true),
+        &ledger,
+        &[],
+        false,
+        &foreign,
+        false,
+    );
+    assert!(stop_of(&steps).contains("no verified B2 copy"));
+
+    // Dehydrated: the bucket is gone; it retires as today and lists the B2 backup as kept.
+    let dehydrated = dehydrated_of(&verified, &manifest);
+    let steps = retire::plan_with(
+        &dehydrated,
+        &seen(0, false),
+        &ledger,
+        &[],
+        false,
+        &SeenData::default(),
+        false,
+    );
+    assert!(!steps.iter().any(R::stops), "{steps:#?}");
+    let text = lines(&steps);
+    assert!(text.iter().any(|l| l.contains(&format!(
+        "the B2 backup is kept, manifest {}",
+        manifest.digest
+    ))));
+    println!("retire dehydrated:\n  {}", text.join("\n  "));
+
+    // No backup at all: the same stop, unless discarded.
+    let mut bare = serde_json::to_value(record(false, None)).unwrap();
+    bare["data"].as_object_mut().unwrap().remove("backup");
+    let bare: Instance = serde_json::from_value(bare).unwrap();
+    let steps = retire::plan_with(
+        &bare,
+        &seen(6, true),
+        &ledger,
+        &[],
+        false,
+        &SeenData::default(),
+        false,
+    );
+    let why = stop_of(&steps);
+    assert!(why.contains("the store has no B2 backup"), "{why}");
+    println!("retire no backup: {why}");
+    assert!(!lines(&steps).iter().any(|l| l.contains("B2 backup bucket")));
+    let steps = retire::plan_with(
+        &bare,
+        &seen(6, true),
+        &ledger,
+        &[],
+        false,
+        &SeenData::default(),
+        true,
+    );
+    assert_eq!(empties(&steps), Some(Some(DataCopy::Discarded)));
+    // An empty bucket holds nothing to lose.
+    let steps = retire::plan_with(
+        &bare,
+        &seen(0, true),
+        &ledger,
+        &[],
+        false,
+        &SeenData::default(),
+        false,
+    );
+    assert!(!steps.iter().any(R::stops), "{steps:#?}");
+    assert!(steps.iter().any(|s| matches!(s, R::DeleteBucket { .. })));
+}
+
+/// The same for a shared account tenant: its own Data bucket only with a verified copy or
+/// `discard_data`, and its B2 key slot kept, never deleted.
+#[test]
+fn data_dehydrate_tenant_retire_needs_a_verified_copy_or_discard_data() {
+    use pigeon_capabilities::instances::retire::{DataCopy, SeenBucket, SeenData, SeenWorker};
+    use pigeon_capabilities::instances::tenancy::retiring::{
+        Seen, SeenNamed, Step as T, describe, plan_with,
+    };
+    use pigeon_capabilities::instances::tenancy::{Claim, Group, Kind, Resource};
+    let account = "00000000000000000000000000000001";
+    let (verified, report, manifest) = verified_fixture(true);
+    let mut group = Group::new(account.into());
+    group.members.insert("tenant-a".into());
+    for (kind, id, provider) in [
+        (Kind::Worker, "tenant-a-data", None),
+        (Kind::Bucket, "tenant-a-data", None),
+        (Kind::Secret, "DATA_B2_TENANT_A_DATA", Some("secret-1")),
+    ] {
+        group.claims.push(Claim {
+            resource: Resource {
+                kind,
+                id: id.into(),
+            },
+            owner: "tenant-a".into(),
+            provider_id: provider.map(str::to_string),
+        });
+    }
+    let ledger = Ledger {
+        workers: vec![("tenant-a-data".into(), "d".into())],
+        buckets: vec!["tenant-a-data".into()],
+        ..Ledger::default()
+    };
+    let seen = |objects: u64| Seen {
+        provider_read: true,
+        linked: true,
+        workers: vec![SeenWorker {
+            name: "tenant-a-data".into(),
+            exists: true,
+            workers_dev: Some(false),
+        }],
+        buckets: vec![SeenBucket {
+            name: "tenant-a-data".into(),
+            jurisdiction: None,
+            exists: true,
+            objects,
+        }],
+        secrets: vec![SeenNamed {
+            name: "DATA_B2_TENANT_A_DATA".into(),
+            id: Some("secret-1".into()),
+        }],
+        ..Seen::default()
+    };
+    let fresh = SeenData {
+        report: Some(report.clone()),
+        newest_uploaded_ms: report.newest_uploaded_ms,
+    };
+    let frozen_rec = record(true, Some(frozen()));
+    let plan = |i: &Instance, objects, data: &SeenData, discard| {
+        plan_with(
+            i,
+            Some(&group),
+            &ledger,
+            &seen(objects),
+            &[],
+            false,
+            data,
+            discard,
+        )
+    };
+    let text = |steps: &[T]| {
+        describe(steps)
+            .into_iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let steps = plan(&frozen_rec, 6, &SeenData::default(), false);
+    let lines = text(&steps);
+    assert!(
+        lines.iter().any(|l| l.starts_with("stop: ")
+            && l.contains("or pass `discard_data: true` to delete Data with no verified copy")),
+        "{lines:#?}"
+    );
+    assert!(!steps.iter().any(|s| matches!(s, T::EmptyBucket { .. })));
+
+    let steps = plan(&frozen_rec, 6, &SeenData::default(), true);
+    assert!(!steps.iter().any(T::stops), "{:#?}", text(&steps));
+    assert!(steps.iter().any(|s| matches!(
+        s,
+        T::EmptyBucket {
+            data: Some(DataCopy::Discarded),
+            ..
+        }
+    )));
+
+    let steps = plan(&verified, 6, &fresh, false);
+    assert!(!steps.iter().any(T::stops), "{:#?}", text(&steps));
+    assert!(steps.iter().any(|s| matches!(
+        s,
+        T::EmptyBucket {
+            data: Some(DataCopy::Verified { .. }),
+            ..
+        }
+    )));
+    // Its B2 key slot is kept, never deleted, though the tenant claims it.
+    assert!(!steps.iter().any(|s| matches!(s, T::DeleteSecret { .. })));
+    let lines = text(&steps);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("keep B2 key slot DATA_B2_TENANT_A_DATA"))
+    );
+    assert!(lines.iter().any(|l| l.starts_with("keep B2 manifest")));
+    println!("tenant retire verified:\n  {}", lines.join("\n  "));
+
+    let steps = plan(&verified, 7, &fresh, false);
+    assert!(steps.iter().any(T::stops));
+
+    let dehydrated = dehydrated_of(&verified, &manifest);
+    let mut gone = seen(0);
+    gone.buckets[0].exists = false;
+    let steps = plan_with(
+        &dehydrated,
+        Some(&group),
+        &ledger,
+        &gone,
+        &[],
+        false,
+        &SeenData::default(),
+        false,
+    );
+    assert!(!steps.iter().any(T::stops), "{:#?}", text(&steps));
+    assert!(text(&steps).iter().any(|l| l.contains(&format!(
+        "the B2 backup is kept, manifest {}",
+        manifest.digest
+    ))));
+}

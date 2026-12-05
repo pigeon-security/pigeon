@@ -2721,12 +2721,16 @@ impl Capability for Instances {
                               it and pigeon's receipts say pigeon made, each step with that \
                               proof, then its reservations and admission, its keys, its own \
                               link grant and its record; it stops when a sibling or the \
-                              incumbent holds any of it. A converted incumbent is refused.",
+                              incumbent holds any of it. A converted incumbent is refused. \
+                              A Data store's objects are deleted only when a verify run proved \
+                              its B2 backup holds them (docs/plans/data-dehydrate.md), or with \
+                              `discard_data`; otherwise the plan stops. B2 is never touched.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "instance": { "type": "string" },
-                        "keep_link": { "type": "boolean", "description": "Keep the account link (default false: revoke and forget it)." }
+                        "keep_link": { "type": "boolean", "description": "Keep the account link (default false: revoke and forget it)." },
+                        "discard_data": { "type": "boolean", "description": "Delete the Data store's objects even with no verified B2 copy (default false: the plan stops)." }
                     },
                     "required": ["instance"]
                 }),

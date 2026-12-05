@@ -110,12 +110,14 @@ pub enum Step {
         id: String,
         proof: String,
     },
-    /// Delete every object in the tenant's bucket.
+    /// Delete every object in the tenant's bucket; for its Data store's, with why (`data`).
     EmptyBucket {
         name: String,
         jurisdiction: Option<String>,
         objects: u64,
         proof: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<crate::instances::retire::DataCopy>,
     },
     /// Delete the tenant's (now empty) bucket.
     DeleteBucket {
@@ -375,6 +377,31 @@ pub fn plan(
     others: &[Instance],
     keep_link: bool,
 ) -> Vec<Step> {
+    plan_with(
+        instance,
+        group,
+        ledger,
+        seen,
+        others,
+        keep_link,
+        &crate::instances::retire::SeenData::default(),
+        false,
+    )
+}
+
+/// [`plan`], with what is known of the Data store's B2 copy (`data`) and `discard_data`, as
+/// the dedicated plan takes them (`retire::plan_with`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with(
+    instance: &Instance,
+    group: Option<&Group>,
+    ledger: &Ledger,
+    seen: &Seen,
+    others: &[Instance],
+    keep_link: bool,
+    data: &crate::instances::retire::SeenData,
+    discard_data: bool,
+) -> Vec<Step> {
     if let Some(why) = refusal(instance, group) {
         return vec![Step::Blocked { why }];
     }
@@ -485,12 +512,26 @@ pub fn plan(
                     unreceipted(&mut steps);
                     continue;
                 };
+                let data = match crate::instances::retire::data_copy(
+                    instance,
+                    data,
+                    &name,
+                    b.objects,
+                    discard_data,
+                ) {
+                    Ok(data) => data,
+                    Err(why) => {
+                        blocked(&mut steps, why);
+                        continue;
+                    }
+                };
                 if b.objects > 0 {
                     steps.push(Step::EmptyBucket {
                         name: name.clone(),
                         jurisdiction: b.jurisdiction.clone(),
                         objects: b.objects,
                         proof: proof(r),
+                        data,
                     });
                 }
                 steps.push(Step::DeleteBucket {
@@ -563,10 +604,15 @@ pub fn plan(
             }
             Kind::Secret | Kind::SecretPrefix => {
                 let store = g.store_id().map(str::to_string);
+                // The B2 backup's key stays with the backup (docs/plans/data-dehydrate.md).
+                let backup_slot = super::tenant_backup_slot(instance);
                 for s in seen.secrets.iter().filter(|s| match resource.kind {
                     Kind::Secret => s.name == name,
                     _ => covers(&resource, &s.name),
                 }) {
+                    if backup_slot.as_deref() == Some(s.name.as_str()) {
+                        continue;
+                    }
                     let by_claim = g
                         .owner(&Resource {
                             kind: Kind::Secret,
@@ -669,6 +715,9 @@ pub fn plan(
             });
         }
     }
+    for (what, name, why) in crate::instances::retire::data_kept(instance, data) {
+        steps.push(Step::Keep { what, name, why });
+    }
     for u in &seen.site_users {
         steps.push(Step::RemoveSiteUser {
             id: u.id.clone(),
@@ -759,8 +808,12 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                     name,
                     objects,
                     proof,
+                    data,
                     ..
-                } => format!("delete the {objects} objects in R2 bucket {name} ({proof})"),
+                } => format!(
+                    "delete the {objects} objects in R2 bucket {name}{} ({proof})",
+                    crate::instances::retire::copy_text(data)
+                ),
                 Step::DeleteBucket { name, proof, .. } => {
                     format!("delete R2 bucket {name} ({proof})")
                 }

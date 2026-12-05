@@ -1,8 +1,8 @@
 # Dehydrating a Data store: prove its B2 backup is complete, then let its R2 bucket go
 
-Status: landings (a), the freeze, the verify job and `data_dehydrate_status`, and (b), the
-deletion step in `instance_plan`, built on `claude/data-dehydrate`. Landing (c), the retire
-integration and `discard_data`, follows.
+Status: built on `claude/data-dehydrate` in three landings: (a) the freeze, the verify job and
+`data_dehydrate_status`; (b) the deletion step in `instance_plan`; (c) the retire integration
+and `discard_data`.
 
 A Data store whose B2 backup ([backblaze-backup.md](backblaze-backup.md)) holds every object can
 give up its R2 bucket: the bytes live on in B2 under Object Lock, and the bucket's storage stops
@@ -164,13 +164,31 @@ bucket again nor plans its notification, multipart lifecycle rule or publisher m
 step reads "R2 bucket ... deleted by dehydration: its objects are in the B2 backup (restore
 from B2)"). A shared account tenant's deletion steps are permitted only on its own Data bucket.
 
-## Retire (landing c)
+## Retire
 
-A `dehydrated` store retires as today and lists the B2 backup as kept with its manifest digest;
-a `verified` and fresh one puts the deletion in the retire plan as its Data step; any other
-store with data stops: verify the backup first (`data_dehydrate_verify`), or pass
-`discard_data: true` to delete Data with no verified copy. B2 is never touched: the bucket, the
-key slot and the manifest are listed as kept.
+`instance_retire_plan {instance, keep_link?, discard_data?}`, for a dedicated instance and a
+shared account tenant alike, decides the Data store's bucket by what is known of its B2 copy
+(`retire::data_copy`):
+
+- `dehydrated`: the bucket is gone; the instance retires as before, and the plan lists "keep
+  B2 backup bucket <bucket>: the B2 backup is kept, manifest <digest>".
+- `verified`, with the report the record names (read again from the Jobs audit), proving the
+  backup, and fresh (the bucket's count and newest upload are the report's): the plan's Data
+  step is the deletion, "delete the N objects in R2 bucket <bucket>: the B2 backup holds every
+  object, verified at <time>, manifest digest <digest>".
+- Any other bucket with objects, a store with no backup included, stops the plan: "Data bucket
+  <bucket> holds N objects with no verified B2 copy: verify the backup first
+  (`data_dehydrate_verify`), or pass `discard_data: true` to delete Data with no verified copy".
+  With `discard_data: true` the step reads "..., with no verified B2 copy: discarded, as asked
+  (discard_data)". The approval binds the steps, so it binds which of these it is; the apply
+  plans again with the same `discard_data`.
+- An empty bucket has nothing to lose and is deleted as before.
+
+B2 is never touched. With a backup, the plan lists as kept the B2 bucket, the key's Secrets
+Store slot (a tenant's claimed slot is no longer deleted) and, once known, the manifest.
+
+This changes retire for every Data store: before, its objects were deleted with no check. The
+D1 databases are as before: a dedicated instance's are kept, a tenant's are deleted with it.
 
 ## Runbook
 
@@ -190,7 +208,9 @@ counted; bucket checks stopping on a lifecycle rule and on key rights; manifest 
 index digest; a report that names no object; a resumed run not counting twice; the verify and
 status tools; the plan's deletion only for a verified, fresh store, in order, its text, what
 its approval binds, stale and foreign reports stopping it, resuming, and a dehydrated store's
-plan with nothing to do.
+plan with nothing to do; retire with a verified copy, unverified (stopping, and with
+`discard_data`), dehydrated, with no backup and with an empty bucket, on both account kinds,
+the tenant's B2 key slot kept.
 
 ## Not verified
 

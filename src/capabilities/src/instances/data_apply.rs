@@ -328,7 +328,7 @@ pub async fn observe(
 
 /// A `verified` store's report, from its Jobs audit, and its bucket's object count and newest
 /// upload now (docs/plans/data-dehydrate.md); `None` unless the record says `verified`.
-async fn observe_dehydrate(
+pub(super) async fn observe_dehydrate(
     token: &str,
     a: &str,
     instance: &Instance,

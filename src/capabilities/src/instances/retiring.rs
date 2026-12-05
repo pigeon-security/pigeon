@@ -76,12 +76,13 @@ impl Instances {
         instance: &record::Instance,
         ledger: &super::plan::Ledger,
         account: Option<&Account>,
-    ) -> worker::Result<retire::Seen> {
+    ) -> worker::Result<(retire::Seen, retire::SeenData)> {
         let env = cx.env;
         let mut seen = retire::Seen {
             account_id: account.map(|a| a.id.clone()),
             ..Default::default()
         };
+        let mut data = retire::SeenData::default();
         if let Some(account) = account {
             let mut names: Vec<String> = ledger.workers.iter().map(|(n, _)| n.clone()).collect();
             names.extend(instance.worker.clone());
@@ -134,6 +135,7 @@ impl Instances {
                     objects,
                 });
             }
+            data = retire_data(token, &account.id, instance, &seen.buckets).await?;
             // Each Domain target and each redirect host: both are custom domains of the Worker.
             let mut domain_hosts: Vec<String> = instance
                 .sites
@@ -189,7 +191,7 @@ impl Instances {
             }
         }
         seen.linked = crate::linked::link(env, &instance.id).await?.is_some();
-        Ok(seen)
+        Ok((seen, data))
     }
 
     /// The retire plan for instance `id` as things are now, with its digest.
@@ -198,6 +200,7 @@ impl Instances {
         cx: &Context<'_>,
         id: &str,
         keep_link: bool,
+        discard_data: bool,
     ) -> worker::Result<(record::Instance, Option<String>, Vec<Step>, String)> {
         let instance = one(cx.env, id)
             .await?
@@ -218,7 +221,7 @@ impl Instances {
         }
         let l = ledger(cx.env, id).await?;
         let account = self.retire_account(cx, &instance).await?;
-        let seen = self
+        let (seen, data) = self
             .retire_seen(cx, &instance, &l, account.as_ref())
             .await?;
         let others: Vec<record::Instance> = super::all(cx.env)
@@ -226,7 +229,15 @@ impl Instances {
             .into_iter()
             .filter(|o| o.id != id)
             .collect();
-        let steps = retire::plan(&instance, &seen, &l, &others, keep_link);
+        let steps = retire::plan_with(
+            &instance,
+            &seen,
+            &l,
+            &others,
+            keep_link,
+            &data,
+            discard_data,
+        );
         let digest = retire::digest(&instance, seen.account_id.as_deref(), &steps);
         Ok((instance, seen.account_id, steps, digest))
     }
@@ -246,12 +257,14 @@ impl Instances {
             .ok_or_else(|| bad("the caller acts for no person who could approve this"))?;
         let id = arg(args, "instance")?;
         let keep_link = args["keep_link"].as_bool().unwrap_or(false);
+        let discard_data = args["discard_data"].as_bool().unwrap_or(false);
         if one(cx.env, id).await?.is_some_and(|i| i.shared_sites) {
             return self
-                .tenant_retire_plan(cx, &caller.user.id, &person.id, id, keep_link)
+                .tenant_retire_plan(cx, &caller.user.id, &person.id, id, keep_link, discard_data)
                 .await;
         }
-        let (instance, account_id, steps, digest) = self.retire_planned(cx, id, keep_link).await?;
+        let (instance, account_id, steps, digest) =
+            self.retire_planned(cx, id, keep_link, discard_data).await?;
         let lines = retire::describe(&steps);
         if steps.iter().any(Step::stops) {
             return Ok(json!({ "instance": id, "plan": lines, "applies": false,
@@ -266,7 +279,8 @@ impl Instances {
                 "digest": digest,
                 "summary": { "retire": true, "instance": id, "account_id": account_id,
                              "version": instance.version, "plan": lines },
-                "payload": { "retire": true, "keep_link": keep_link, "steps": steps },
+                "payload": { "retire": true, "keep_link": keep_link,
+                             "discard_data": discard_data, "steps": steps },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
             }),
@@ -319,8 +333,10 @@ impl Instances {
                     .ok_or_else(|| bad(&format!("there is no retire plan approval {approval_id}")))?
                     .to_string();
                 let keep_link = got["payload"]["keep_link"].as_bool().unwrap_or(false);
-                let (_, account_id, steps, digest) =
-                    self.retire_planned(cx, &id, keep_link).await?;
+                let discard_data = got["payload"]["discard_data"].as_bool().unwrap_or(false);
+                let (_, account_id, steps, digest) = self
+                    .retire_planned(cx, &id, keep_link, discard_data)
+                    .await?;
                 let taken = directory(
                     cx.env,
                     "approval.take",
@@ -531,11 +547,12 @@ impl Instances {
         group: Option<&super::tenancy::Group>,
         ledger: &super::plan::Ledger,
         others: &[record::Instance],
-    ) -> worker::Result<tenant::Seen> {
+    ) -> worker::Result<(tenant::Seen, retire::SeenData)> {
         use super::tenancy::Kind;
         let env = cx.env;
         let id = instance.id.as_str();
         let mut seen = tenant::Seen::default();
+        let mut data = retire::SeenData::default();
         let link = crate::linked::link(env, id).await?;
         seen.linked = link.is_some();
         seen.linked_by_id = link.and_then(|l| l.linked_by_id);
@@ -722,6 +739,7 @@ impl Instances {
                     Kind::Token | Kind::SecretsStore => {}
                 }
             }
+            data = retire_data(&token, account, instance, &seen.buckets).await?;
         }
         // Its site users, as the dedicated path finds them.
         let hosts = retire::hosts(instance, &self.zone);
@@ -755,7 +773,7 @@ impl Instances {
             seen.unfinished
                 .push(format!("a publishing job for {id} is not finished"));
         }
-        Ok(seen)
+        Ok((seen, data))
     }
 
     /// The tenant retire plan for `id` as things are now: the record, the account read, the
@@ -766,6 +784,7 @@ impl Instances {
         cx: &Context<'_>,
         id: &str,
         keep_link: bool,
+        discard_data: bool,
     ) -> worker::Result<(
         record::Instance,
         Option<String>,
@@ -790,10 +809,19 @@ impl Instances {
             .into_iter()
             .filter(|o| o.id != id)
             .collect();
-        let seen = self
+        let (seen, data) = self
             .tenant_seen(cx, &instance, group.as_ref(), &l, &others)
             .await?;
-        let steps = tenant::plan(&instance, group.as_ref(), &l, &seen, &others, keep_link);
+        let steps = tenant::plan_with(
+            &instance,
+            group.as_ref(),
+            &l,
+            &seen,
+            &others,
+            keep_link,
+            &data,
+            discard_data,
+        );
         let revision = group.as_ref().map(|g| g.revision);
         let digest = tenant::digest(&instance, account_id.as_deref(), revision, &steps);
         Ok((instance, account_id, revision, steps, digest))
@@ -807,9 +835,10 @@ impl Instances {
         approver_id: &str,
         id: &str,
         keep_link: bool,
+        discard_data: bool,
     ) -> worker::Result<Value> {
         let (instance, account_id, revision, steps, digest) =
-            self.tenant_planned(cx, id, keep_link).await?;
+            self.tenant_planned(cx, id, keep_link, discard_data).await?;
         let lines = tenant::describe(&steps);
         if steps.iter().any(tenant::Step::stops) {
             return Ok(json!({ "instance": id, "shared_sites": true, "plan": lines,
@@ -828,7 +857,7 @@ impl Instances {
                              "revision": revision, "plan": lines,
                              "steps": tenant::summary_steps(&steps) },
                 "payload": { "retire": true, "tenant": true, "keep_link": keep_link,
-                             "steps": steps },
+                             "discard_data": discard_data, "steps": steps },
                 "caller_id": caller_id,
                 "approver_id": approver_id,
             }),
@@ -863,7 +892,9 @@ impl Instances {
             .as_str()
             .ok_or_else(|| bad(&format!("there is no retire plan approval {approval_id}")))?;
         let keep_link = got["payload"]["keep_link"].as_bool().unwrap_or(false);
-        let (_, account_id, _, steps, digest) = self.tenant_planned(cx, id, keep_link).await?;
+        let discard_data = got["payload"]["discard_data"].as_bool().unwrap_or(false);
+        let (_, account_id, _, steps, digest) =
+            self.tenant_planned(cx, id, keep_link, discard_data).await?;
         let taken = directory(
             cx.env,
             "approval.take",
@@ -970,11 +1001,13 @@ impl Instances {
                 name,
                 jurisdiction,
                 objects,
+                data,
                 ..
             } => Some(Step::EmptyBucket {
                 name: name.clone(),
                 jurisdiction: jurisdiction.clone(),
                 objects: *objects,
+                data: data.clone(),
             }),
             T::DeleteBucket {
                 name, jurisdiction, ..
@@ -1088,4 +1121,27 @@ async fn keep_tenant_journal(
     )
     .await?;
     Ok(())
+}
+
+/// What retiring needs of the Data store (docs/plans/data-dehydrate.md): a `verified` store's
+/// report and its bucket's newest upload, read only then.
+async fn retire_data(
+    token: &str,
+    account_id: &str,
+    instance: &record::Instance,
+    buckets: &[SeenBucket],
+) -> worker::Result<retire::SeenData> {
+    let name = crate::data_store::store_name(instance);
+    let exists = buckets.iter().any(|b| b.name == name && b.exists);
+    Ok(
+        match super::data_apply::observe_dehydrate(token, account_id, instance, &name, exists)
+            .await?
+        {
+            Some(seen) => retire::SeenData {
+                report: seen.report,
+                newest_uploaded_ms: seen.newest_uploaded_ms,
+            },
+            None => retire::SeenData::default(),
+        },
+    )
 }
