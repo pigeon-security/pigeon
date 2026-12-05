@@ -422,11 +422,43 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                             min_retention_days,
                             totals,
                             bucket_checks,
+                            hashed: Vec::new(),
                         };
                         match dehydrate::verify(&env, page).await {
                             Ok(()) => message.ack(),
                             Err(err) => {
                                 console_log!("a dehydrate verify page failed: {err}");
+                                message.retry();
+                            }
+                        }
+                        continue;
+                    }
+                    Message::VerifyLarge {
+                        generation,
+                        run,
+                        page,
+                        cursor,
+                        frozen_since_ms,
+                        min_retention_days,
+                        totals,
+                        bucket_checks,
+                        hashing,
+                    } => {
+                        let page = dehydrate::Page {
+                            generation,
+                            run,
+                            page,
+                            cursor,
+                            frozen_since_ms,
+                            min_retention_days,
+                            totals,
+                            bucket_checks,
+                            hashed: Vec::new(),
+                        };
+                        match dehydrate::verify_large(&env, page, hashing, final_attempt).await {
+                            Ok(()) => message.ack(),
+                            Err(err) => {
+                                console_log!("a dehydrate large-object hash failed: {err}");
                                 message.retry();
                             }
                         }

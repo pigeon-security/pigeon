@@ -46,6 +46,20 @@ pub enum Message {
         totals: crate::dehydrate::Totals,
         bucket_checks: Option<crate::dehydrate::BucketChecks>,
     },
+    /// A verify page's large objects, hashed one bounded range per delivery
+    /// (`crate::dehydrate::LargeHashing`) before the page runs again with their SHA-256s: the
+    /// page's own arguments, as its `Verify` message carried them, and the hashing so far.
+    VerifyLarge {
+        generation: String,
+        run: String,
+        page: u32,
+        cursor: Option<String>,
+        frozen_since_ms: u64,
+        min_retention_days: u32,
+        totals: crate::dehydrate::Totals,
+        bucket_checks: Option<crate::dehydrate::BucketChecks>,
+        hashing: crate::dehydrate::LargeHashing,
+    },
 }
 
 impl Message {
@@ -54,7 +68,8 @@ impl Message {
             Self::Inventory { generation, .. }
             | Self::Copy { generation, .. }
             | Self::Multipart { generation, .. }
-            | Self::Verify { generation, .. } => generation,
+            | Self::Verify { generation, .. }
+            | Self::VerifyLarge { generation, .. } => generation,
         }
     }
 }

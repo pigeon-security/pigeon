@@ -69,13 +69,21 @@ Worker binds, so a stale Worker drops it).
 Each page lists at most 48 R2 objects from its cursor. For each:
 
 1. its SHA-256: from its key when the key is content addressed, else its R2 SHA-256 checksum,
-   else by hashing it when it is at most 16 MiB; otherwise `unreadable`;
+   else by hashing it: in the page when it is at most 16 MiB, on its own queue messages up to
+   156.25 GiB (see Large objects); otherwise `unreadable` (`too_large_unhashed`);
 2. `HEAD` of `backup/v1/<sha256 of R2 key>/<sha256 of bytes>` in B2, which must carry the
    object's length, `x-amz-meta-sha256`, `x-amz-meta-pigeon-r2-key` (the key, base64url) and an
    Object Lock whose retain-until is at least `min_retention_days` from now;
 3. one outcome: `ok`, `missing` (no copy), `mismatch` (length, hash or key differ),
-   `lock_short` (no lock, or one ending too soon) or `unreadable` (the object or the copy could
-   not be read).
+   `lock_short` (no lock, or one ending too soon) or `unreadable`, with one of three reasons:
+   - `too_large_unhashed`: over 156.25 GiB with its SHA-256 in neither its key nor its
+     checksum, so its B2 name cannot be known;
+   - `r2_read_failed`: its R2 `HEAD` failed or found it gone, or reading its bytes to hash
+     them failed (on a large object, on the last attempt) or found it changed;
+   - `b2_head_failed`: the `HEAD` of its B2 copy failed (a 404 is `missing`, not this).
+
+   An `unreadable` object gets no manifest line: a store with one has an incomplete manifest,
+   and is never `verified`.
 
 The first page checks the bucket once, and every later page carries the result: the bucket is
 private (`GET ?acl`), its default Object Lock is in Governance mode (`GET ?object-lock`), the
@@ -90,6 +98,41 @@ already recorded is skipped, so a resumed run does not count twice. The last pag
 manifest's index and the report. A run stops after 100,000 pages (4.8 million objects).
 
 The store is `verified` only when every object is `ok` and the bucket checks passed.
+
+### Large objects
+
+An object over 16 MiB whose SHA-256 is in neither its key nor its R2 checksum is hashed on its
+own queue messages, the way the backup copy path hashes the objects it copies in parts
+(`backup/multipart.rs`): one bounded range per delivery, with SHA-256's chaining state
+checkpointed at a block boundary (`BackupDigest`) between deliveries. The backup copy path
+keeps no SHA-256 the verify could read (its checkpoint row ends without one, and the only
+other copy is B2's own `x-amz-meta-sha256`, which the verify must not trust alone), so the
+verify hashes the R2 bytes itself.
+
+- A page whose listing holds such an object writes nothing yet (no summary, manifest part,
+  progress or next page). It queues `pigeon_backup: "verify_large"` with its own arguments
+  (cursor, totals, bucket checks) and the objects to hash, by key, ETag and size.
+- Each delivery reads the next 128 MiB of the object being hashed, as one ranged R2 `GET`
+  conditional on the listed ETag, and streams it through SHA-256 without buffering it. It
+  then queues the next delivery with the new checkpoint. A 156.25 GiB object takes 1,250
+  deliveries. Hashing 128 MiB is far inside the Worker's CPU limit (the plan sets no
+  `limits.cpu_ms`, so the platform default of 30 s applies). The limit is unchanged.
+- Once every deferred object has a result, the same delivery runs the page again from the
+  same cursor, with those SHA-256s. It is checked and counted then, once, like any other
+  page. The run's next page is queued only after that, so a run never finishes while a
+  deferred object is pending.
+- The whole state rides in the message. A redelivered message reads the same range from the
+  same checkpoint and sends the same next message, and the page's totals come from the
+  message, as for every page, so a retry counts nothing twice. A delivery for a page that
+  the run's progress already records is dropped.
+- A transient read error retries the message. On its last attempt (and at once when the
+  object is gone, changed or read short) the object is `r2_read_failed` and hashing goes on.
+  A dead letter never stalls the run.
+- The maximum, 156.25 GiB (10,000 parts of 16 MiB), is the backup copy path's own: a larger
+  object cannot have a B2 copy, so it stays `too_large_unhashed`.
+
+Keys travel in the queue messages only, as the backup's own copy messages carry them. The
+Jobs audit, the report and the tool answers never hold a key.
 
 ### Manifest format
 
@@ -111,7 +154,10 @@ object names live only in B2; the Jobs audit and every tool answer hold counts a
 
 In the Jobs audit at `audit/v1/instances/<instance>/dehydrate/<generation>/`: `report.json`
 (instance, generation, frozen since, requested, finished, `min_retention_days`, bucket checks,
-R2 object count and bytes, the five counts, the newest object's upload time, the shortest
+R2 object count and bytes, the five counts with `unreadable_by_reason`
+`{too_large_unhashed, r2_read_failed, b2_head_failed}` (left out when nothing is unreadable,
+and absent from reports written before the reasons were counted; `unreadable` is their sum,
+except in those older reports), the newest object's upload time, the shortest
 retain-until, the manifest reference `{bucket, index, parts, digest}`, and why it `stopped` if
 it did), `progress.json`, and one summary per page under `pages/`. None names an object. The
 report's digest is the SHA-256 of its JSON.
@@ -120,7 +166,8 @@ report's digest is the SHA-256 of its JSON.
 
 Answers `{instance, state, since_ms, record_report, run, progress: {pages_done,
 objects_checked, updated_ms}, totals: {r2_objects, bytes, ok, missing, mismatch, lock_short,
-unreadable}, bucket_checks: {private, governance, key_rights, lifecycle}, manifest: {bucket,
+unreadable, unreadable_by_reason: {too_large_unhashed, r2_read_failed, b2_head_failed}},
+bucket_checks: {private, governance, key_rights, lifecycle}, manifest: {bucket,
 index, parts, digest}, report: {finished_ms, digest, verified, stopped, newest_uploaded_ms,
 min_retain_until_ms}, notes}`. When the store is frozen and the latest run's report proves the
 backup complete, it moves the record to `verified` and says so (`moved_to_verified`). It never
@@ -204,12 +251,27 @@ A run that ends with anything but `ok`: fix the backup (a rescan,
 `instance_plan {instance, data_backup_rescan: true}`, catches up `missing` copies; a short lock
 waits for the bucket's default retention) and verify again. To give up, unfreeze.
 
+If any object is `unreadable`, read `totals.unreadable_by_reason` in `data_dehydrate_status`
+before you rescan. A rescan copies objects, and none of these reasons is a missing copy:
+
+- `r2_read_failed` or `b2_head_failed`: usually transient (an R2 or B2 error). Verify again.
+  If the count holds across runs, read the Data Worker's logs for the failing reads.
+- `too_large_unhashed`: an object over 156.25 GiB with no SHA-256 in its key or checksum. No
+  rescan or verify fixes it, and its B2 copy cannot exist either. Remove the object from the
+  store (unfreeze first) or keep the bucket.
+- A report written before the reasons were counted has none: verify again for them.
+
 ## Tests (smoke)
 
 `tests/smoke/data_dehydrate.rs`: freezing refused while work is unfinished and the record's
 rules, on both account kinds; the frozen Worker's refusals and mail's 4xx; every outcome
 counted; bucket checks stopping on a lifecycle rule and on key rights; manifest parts and the
-index digest; a report that names no object; a resumed run not counting twice; the verify and
+index digest; a report that names no object; a resumed run not counting twice; an object over
+16 MiB with no known SHA-256 hashed on its own messages (`ok` with a manifest line against a
+matching copy, `missing` with none), hashing checkpointed between ranges, `unreadable` by
+reason (`too_large_unhashed` over the maximum, `b2_head_failed`, `r2_read_failed`) in the page,
+totals, report and status, a retried large-object message not counting twice, a page waiting
+for its deferred objects, and an older report without reasons parsing; the verify and
 status tools; the plan's deletion only for a verified, fresh store, in order, its text, what
 its approval binds, stale and foreign reports stopping it, resuming, and a dehydrated store's
 plan with nothing to do; retire with a verified copy, unverified (stopping, and with
@@ -224,3 +286,8 @@ the tenant's B2 key slot kept.
 - The freshness check lists the whole bucket in the plan (as retire's emptying does): a very
   large bucket makes for a slow plan.
 - Nothing here ran against a live instance.
+- The large-object hashing (`verify_large`) is tested through its pure parts only (what a
+  page defers, the checkpointed hashing, the counts); the ranged R2 reads and the queue
+  hand-off ran in no Worker before landing.
+- A page's `verify_large` message carries the keys of its deferred objects and their results:
+  at most 48 keys of at most 1 KiB each, inside a queue message's 128 KB.

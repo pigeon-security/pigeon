@@ -6,6 +6,11 @@
 //! it. It uploads its manifest part to B2 (the names stay there), writes its summary and the
 //! run's progress to the Jobs audit (counts only), and queues the next page with the totals so
 //! far. The last page writes the manifest's `index.json` to B2 and the report to the Jobs audit.
+//!
+//! A page whose objects include one over `dehydrate::HASH_MAX_BYTES` with its SHA-256 in
+//! neither its key nor its checksum writes nothing yet: it queues `Message::VerifyLarge`, which
+//! hashes those objects one bounded range per delivery ([`verify_large`]) and then runs the page
+//! again with their SHA-256s.
 
 use std::collections::BTreeMap;
 
@@ -13,11 +18,12 @@ use futures_util::StreamExt;
 use pigeon_ingest::backup_inventory::Message;
 use pigeon_ingest::datastore;
 use pigeon_ingest::dehydrate::{
-    self, Binding, BucketChecks, Index, ManifestLine, ManifestRef, Outcome, PageResults, PartRef,
-    Progress, Report, Totals,
+    self, Binding, BucketChecks, Candidate, Hashed, Index, LargeHashing, LargeObject, ManifestLine,
+    ManifestRef, PageResults, PageStep, PartRef, Progress, RangeHasher, Report, ShaSource, Totals,
+    UnreadableReason,
 };
 use sha2::{Digest, Sha256};
-use worker::{Env, Include, Result};
+use worker::{Conditional, Env, Include, Range, Result};
 
 use crate::backup::Target;
 
@@ -46,6 +52,25 @@ pub struct Page {
     pub min_retention_days: u32,
     pub totals: Totals,
     pub bucket_checks: Option<BucketChecks>,
+    /// The large objects an earlier `VerifyLarge` hashed for this page; none from `Verify`.
+    pub hashed: Vec<Hashed>,
+}
+
+impl Page {
+    /// The `VerifyLarge` message that hashes this page's large objects.
+    fn large(&self, hashing: LargeHashing) -> Message {
+        Message::VerifyLarge {
+            generation: self.generation.clone(),
+            run: self.run.clone(),
+            page: self.page,
+            cursor: self.cursor.clone(),
+            frozen_since_ms: self.frozen_since_ms,
+            min_retention_days: self.min_retention_days,
+            totals: self.totals.clone(),
+            bucket_checks: self.bucket_checks.clone(),
+            hashing,
+        }
+    }
 }
 
 async fn put_json(bucket: &worker::Bucket, key: &str, body: &impl serde::Serialize) -> Result<()> {
@@ -154,10 +179,53 @@ pub async fn verify(env: &Env, page: Page) -> Result<()> {
     } else {
         None
     };
+    // First how each object's SHA-256 is found: a page with large objects to hash defers to
+    // `VerifyLarge` before it checks or writes anything.
+    let objects = listed.objects();
+    let mut checksums: Vec<(Option<String>, bool)> = Vec::with_capacity(objects.len());
+    for object in &objects {
+        let key = object.key();
+        checksums.push(if dehydrate::known_sha(&key, None).is_some() {
+            (None, false)
+        } else {
+            match r2_checksum(&data, &key).await {
+                Ok(Some(checksum)) => (checksum, false),
+                Ok(None) => (None, true),
+                Err(err) => {
+                    worker::console_log!("a dehydrate check could not HEAD an object: {err}");
+                    (None, true)
+                }
+            }
+        });
+    }
+    let keys: Vec<String> = objects.iter().map(|o| o.key()).collect();
+    let etags: Vec<String> = objects.iter().map(|o| o.etag()).collect();
+    let candidates: Vec<Candidate<'_>> = objects
+        .iter()
+        .enumerate()
+        .map(|(i, object)| Candidate {
+            key: &keys[i],
+            etag: &etags[i],
+            size: object.size(),
+            checksum: checksums[i].0.as_deref(),
+            head_failed: checksums[i].1,
+        })
+        .collect();
+    let sources = match dehydrate::page_step(&candidates, &page.hashed) {
+        PageStep::Check(sources) => sources,
+        PageStep::Defer(hashing) => {
+            let message = Page {
+                bucket_checks: Some(checks),
+                ..page
+            }
+            .large(hashing);
+            return env.queue("BACKUP_QUEUE")?.send(message).await;
+        }
+    };
+
     let now = now_ms();
     let mut results = PageResults::new(page.page);
-    for object in listed.objects() {
-        let key = object.key();
+    for ((object, source), key) in objects.iter().zip(sources).zip(&keys) {
         let size = object.size();
         let uploaded = object.uploaded().as_millis();
         let content_type = object.http_metadata().content_type;
@@ -166,36 +234,40 @@ pub async fn verify(env: &Env, page: Page) -> Result<()> {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let sha = match sha_of(&data, &key, size).await {
-            Ok(sha) => sha,
-            Err(err) => {
-                worker::console_log!("a dehydrate check could not read an object: {err}");
-                None
+        let sha = match source {
+            ShaSource::Known(sha) => sha,
+            ShaSource::HashInline => match hash_inline(&data, key, size).await {
+                Ok(Some(sha)) => sha,
+                Ok(None) => {
+                    results.add_unreadable(size, uploaded, UnreadableReason::R2ReadFailed);
+                    continue;
+                }
+                Err(err) => {
+                    worker::console_log!("a dehydrate check could not read an object: {err}");
+                    results.add_unreadable(size, uploaded, UnreadableReason::R2ReadFailed);
+                    continue;
+                }
+            },
+            ShaSource::Unreadable(reason) => {
+                results.add_unreadable(size, uploaded, reason);
+                continue;
             }
+            // `page_step` defers the page while any object is to be deferred.
+            ShaSource::Defer => return Err(fail("a deferred object reached the page's check")),
         };
-        let Some(sha) = sha else {
-            results.add(size, uploaded, Outcome::Unreadable, None, None);
-            continue;
-        };
-        let b2 = datastore::backup_object_key(&key, &sha);
+        let b2 = datastore::backup_object_key(key, &sha);
         let (outcome, until) = match target.head(&b2).await {
             Ok(head) => (
-                dehydrate::classify(
-                    &key,
-                    size,
-                    &sha,
-                    head.as_ref(),
-                    now,
-                    page.min_retention_days,
-                ),
+                dehydrate::classify(key, size, &sha, head.as_ref(), now, page.min_retention_days),
                 head.as_ref().and_then(|h| h.locked_until_ms()),
             ),
             Err(failure) => {
                 worker::console_log!("a dehydrate check could not read a B2 copy: {failure}");
-                (Outcome::Unreadable, None)
+                results.add_unreadable(size, uploaded, UnreadableReason::B2HeadFailed);
+                continue;
             }
         };
-        let line = ManifestLine::new(&key, size, &sha, content_type, custom, uploaded);
+        let line = ManifestLine::new(key, size, &sha, content_type, custom, uploaded);
         results.add(size, uploaded, outcome, until, Some(line));
     }
     let (body, summary) = results.finish();
@@ -325,22 +397,20 @@ async fn parts(audit: &worker::Bucket, instance: &str, run: &str) -> Result<Vec<
     Ok(out)
 }
 
-/// An object's SHA-256: from its key or R2 checksum (`dehydrate::known_sha`), else by hashing
-/// it when it is at most `dehydrate::HASH_MAX_BYTES`; `None` when it cannot be known.
-async fn sha_of(data: &worker::Bucket, key: &str, size: u64) -> Result<Option<String>> {
-    if let Some(sha) = dehydrate::known_sha(key, None) {
-        return Ok(Some(sha));
-    }
+/// An object's R2 SHA-256 checksum (lowercase hex) from its `HEAD`: `Ok(Some(None))` when it
+/// has none, `Ok(None)` when it is gone.
+async fn r2_checksum(data: &worker::Bucket, key: &str) -> Result<Option<Option<String>>> {
     let Some(head) = data.head(key).await? else {
         return Ok(None);
     };
-    let checksum = head
-        .checksum()
-        .sha256
-        .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
-    if let Some(sha) = dehydrate::known_sha(key, checksum.as_deref()) {
-        return Ok(Some(sha));
-    }
+    Ok(Some(head.checksum().sha256.map(|bytes| {
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    })))
+}
+
+/// Hashes an object of at most `dehydrate::HASH_MAX_BYTES` in the page; `None` when it is gone
+/// or its length is not `size`.
+async fn hash_inline(data: &worker::Bucket, key: &str, size: u64) -> Result<Option<String>> {
     if size > dehydrate::HASH_MAX_BYTES {
         return Ok(None);
     }
@@ -359,4 +429,94 @@ async fn sha_of(data: &worker::Bucket, key: &str, size: u64) -> Result<Option<St
         digest.update(&chunk);
     }
     Ok((read == size).then(|| format!("{:x}", digest.finalize())))
+}
+
+/// One delivery of `Message::VerifyLarge`: one bounded range of the object being hashed,
+/// streamed through SHA-256 from the message's checkpoint. Then either the next delivery is
+/// queued with the new checkpoint, or, once every deferred object has a result, the page runs
+/// here with their SHA-256s. A transient read error retries the same message, which reads the
+/// same range from the same state; on the last attempt the object is `r2_read_failed` and the
+/// run goes on, so it never stalls. A gone or changed object is `r2_read_failed` at once.
+pub async fn verify_large(
+    env: &Env,
+    page: Page,
+    mut hashing: LargeHashing,
+    final_attempt: bool,
+) -> Result<()> {
+    if !dehydrate::valid_generation(&page.run) {
+        return Ok(());
+    }
+    let instance = env.var("INSTANCE")?.to_string();
+    let audit = env.bucket("JOBS_AUDIT")?;
+    let progress: Option<Progress> =
+        get_json(&audit, &dehydrate::progress_key(&instance, &page.run)).await?;
+    if dehydrate::already_done(progress.as_ref(), &page.run, page.page) {
+        return Ok(());
+    }
+    // Unfrozen meanwhile: the page itself writes the stopped report.
+    if binding(env) != Some(Binding::Frozen) {
+        return verify(
+            env,
+            Page {
+                hashed: hashing.hashed,
+                ..page
+            },
+        )
+        .await;
+    }
+    if let Some(object) = hashing.current().cloned() {
+        let (offset, length) = hashing
+            .next_range()
+            .ok_or_else(|| fail("an invalid large-object hash checkpoint"))?;
+        match read_range(env, &object, offset, length, hashing.hasher()).await {
+            Ok(Some(hasher)) => hashing
+                .range_read(hasher)
+                .ok_or_else(|| fail("an invalid large-object hash checkpoint"))?,
+            Ok(None) => hashing.fail_current(),
+            Err(err) if final_attempt => {
+                worker::console_log!("a dehydrate check could not hash a large object: {err}");
+                hashing.fail_current();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if hashing.done() {
+        let hashed = std::mem::take(&mut hashing.hashed);
+        return verify(env, Page { hashed, ..page }).await;
+    }
+    env.queue("BACKUP_QUEUE")?.send(page.large(hashing)).await
+}
+
+/// Streams `length` bytes of `object` from `offset` through `hasher`, only while the object is
+/// still the version listed; `None` when it is gone or changed.
+async fn read_range(
+    env: &Env,
+    object: &LargeObject,
+    offset: u64,
+    length: u64,
+    mut hasher: RangeHasher,
+) -> Result<Option<RangeHasher>> {
+    let data = env.bucket("DATA")?;
+    let Some(got) = data
+        .get(&object.key)
+        .only_if(Conditional {
+            etag_matches: Some(object.etag.clone()),
+            ..Default::default()
+        })
+        .range(Range::OffsetWithLength { offset, length })
+        .execute()
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(body) = got.body() else {
+        return Ok(None);
+    };
+    let mut stream = body.stream()?;
+    while let Some(chunk) = stream.next().await {
+        hasher
+            .update(&chunk?)
+            .ok_or_else(|| fail("a large object's range could not be hashed"))?;
+    }
+    Ok(Some(hasher))
 }

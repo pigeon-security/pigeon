@@ -57,7 +57,9 @@ pub fn tools() -> Vec<Tool> {
             name: STATUS,
             description: "Read a Data store's dehydration (docs/plans/data-dehydrate.md): its \
                 state, the latest verify run's progress (pages done, objects checked), totals \
-                per outcome (ok, missing, mismatch, lock_short, unreadable), the bucket-level \
+                per outcome (ok, missing, mismatch, lock_short, unreadable, and \
+                unreadable_by_reason: too_large_unhashed, r2_read_failed, b2_head_failed), the \
+                bucket-level \
                 checks, the manifest's B2 location and digest, and the report's time. When the \
                 run proved every object ok while the store stayed frozen, the record moves to \
                 verified with the report's digest. Never names an object.",
@@ -180,6 +182,13 @@ pub fn status_answer(
             .push("The verify run is in progress: call data_dehydrate_status again later.".into()),
         (Some(State::Frozen), Some(_), Some(r)) if !r.verified() => notes.push(match &r.stopped {
             Some(why) => format!("The verify run stopped: {why}. Fix it, then verify again."),
+            None if r.counts.unreadable > 0 => "Not every object is ok, and some are unreadable: \
+                     read totals.unreadable_by_reason before a rescan (a rescan cannot fix \
+                     too_large_unhashed; r2_read_failed and b2_head_failed are usually \
+                     transient: verify again). Then run a rescan (instance_plan \
+                     {data_backup_rescan: true}) for the rest, wait for data_backup_status to \
+                     finish, then verify again."
+                .into(),
             None => "Not every object is ok: run a rescan (instance_plan {data_backup_rescan: \
                      true}), wait for data_backup_status to finish, then verify again."
                 .into(),
@@ -216,6 +225,7 @@ pub fn status_answer(
             "r2_objects": objects, "bytes": bytes,
             "ok": c.ok, "missing": c.missing, "mismatch": c.mismatch,
             "lock_short": c.lock_short, "unreadable": c.unreadable,
+            "unreadable_by_reason": c.unreadable_by_reason,
         })),
         "bucket_checks": checks,
         "manifest": report.and_then(|r| r.manifest.as_ref()).map(|m| json!({

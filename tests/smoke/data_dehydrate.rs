@@ -16,6 +16,9 @@ use pigeon_ingest::dehydrate::{
     self, B2Head, Binding, BucketChecks, Counts, Index, MailAnswer, ManifestLine, ManifestRef,
     Outcome, PageResults, Progress, Report, State, Totals,
 };
+use pigeon_ingest::dehydrate::{
+    Candidate, LargeHashing, PageStep, ShaSource, UnreadableByReason, UnreadableReason,
+};
 use serde_json::{Value, json};
 
 const DAY: u64 = 86_400_000;
@@ -457,7 +460,8 @@ fn data_dehydrate_verify_counts_every_outcome() {
             missing: 1,
             mismatch: 1,
             lock_short: 1,
-            unreadable: 1
+            unreadable: 1,
+            ..Counts::default()
         }
     );
     assert_eq!(summary.objects, 6);
@@ -1581,4 +1585,463 @@ fn data_dehydrate_tenant_retire_needs_a_verified_copy_or_discard_data() {
         "the B2 backup is kept, manifest {}",
         manifest.digest
     ))));
+}
+
+/// A large object's bytes: `size` of a pattern no block repeats in.
+fn large_bytes(size: u64) -> Vec<u8> {
+    (0..size)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8)
+        .collect()
+}
+
+fn candidate<'a>(key: &'a str, etag: &'a str, size: u64) -> Candidate<'a> {
+    Candidate {
+        key,
+        etag,
+        size,
+        checksum: None,
+        head_failed: false,
+    }
+}
+
+/// One `VerifyLarge` delivery as the Data Worker runs it: the message read back from JSON, its
+/// next range streamed through the hasher in uneven chunks, and the message it sends next.
+fn deliver(message: &Message, bytes: &[u8]) -> Message {
+    let text = serde_json::to_string(message).unwrap();
+    let Message::VerifyLarge {
+        generation,
+        run,
+        page,
+        cursor,
+        frozen_since_ms,
+        min_retention_days,
+        totals,
+        bucket_checks,
+        mut hashing,
+    } = serde_json::from_str(&text).unwrap()
+    else {
+        panic!("not a VerifyLarge message")
+    };
+    let (offset, length) = hashing.next_range().unwrap();
+    let range = &bytes[offset as usize..(offset + length) as usize];
+    let mut hasher = hashing.hasher();
+    // R2 streams chunks of any size: never a whole number of SHA-256 blocks here.
+    for chunk in range.chunks(65_537) {
+        let (a, b) = chunk.split_at(chunk.len().min(13));
+        hasher.update(a).unwrap();
+        hasher.update(b).unwrap();
+    }
+    hashing.range_read(hasher).unwrap();
+    Message::VerifyLarge {
+        generation,
+        run,
+        page,
+        cursor,
+        frozen_since_ms,
+        min_retention_days,
+        totals,
+        bucket_checks,
+        hashing,
+    }
+}
+
+fn large_message(hashing: LargeHashing) -> Message {
+    Message::VerifyLarge {
+        generation: "inventory-generation".into(),
+        run: "1796000000000".into(),
+        page: 0,
+        cursor: None,
+        frozen_since_ms: NOW - DAY,
+        min_retention_days: 30,
+        totals: Totals::default(),
+        bucket_checks: Some(BucketChecks::default()),
+        hashing,
+    }
+}
+
+fn hashing_of(message: &Message) -> &LargeHashing {
+    let Message::VerifyLarge { hashing, .. } = message else {
+        panic!("not a VerifyLarge message")
+    };
+    hashing
+}
+
+/// An object over 16 MiB whose SHA-256 is in neither its key nor its checksum is hashed on its
+/// own queue messages, then comes out `ok` against a matching B2 copy, with a manifest line;
+/// with no B2 copy it is `missing`, never `unreadable`.
+#[test]
+fn data_dehydrate_large_object_is_hashed_on_its_own_messages() {
+    let size = dehydrate::HASH_MAX_BYTES + 1000;
+    let bytes = large_bytes(size);
+    let want = pigeon_ingest::datastore::sha256_hex(&bytes);
+    let key = "derived/video/tenant-a/large.mov";
+    let small = pigeon_ingest::blob_key(&sha("small"));
+    let objects = [candidate(&small, "e0", 5), candidate(key, "e1", size)];
+
+    // The page defers: nothing is checked or written yet.
+    let PageStep::Defer(hashing) = dehydrate::page_step(&objects, &[]) else {
+        panic!("a large object without a known SHA-256 must be deferred")
+    };
+    assert_eq!(hashing.pending.len(), 1);
+    assert_eq!(hashing.pending[0].key, key);
+    assert_eq!(
+        hashing.next_range(),
+        Some((0, size.min(dehydrate::LARGE_HASH_STEP_BYTES)))
+    );
+    let mut message = large_message(hashing);
+    let mut deliveries = 0;
+    while !hashing_of(&message).done() {
+        message = deliver(&message, &bytes);
+        deliveries += 1;
+    }
+    assert_eq!(deliveries, 1);
+    let hashed = hashing_of(&message).hashed.clone();
+    assert_eq!(hashed.len(), 1);
+    assert_eq!(hashed[0].sha256.as_deref(), Some(want.as_str()));
+    // What the queue carries names no B2 bucket or URL, and the audit gets none of it.
+    let text = serde_json::to_value(&message).unwrap();
+    assert_eq!(text["pigeon_backup"], "verify_large");
+
+    // The page runs again with the result: every SHA-256 known.
+    let PageStep::Check(sources) = dehydrate::page_step(&objects, &hashed) else {
+        panic!("the page must run once every deferred object has a result")
+    };
+    assert_eq!(sources[0], ShaSource::Known(sha("small")));
+    assert_eq!(sources[1], ShaSource::Known(want.clone()));
+
+    for (copy, outcome) in [
+        (Some(head(key, size, &want, 90)), Outcome::Ok),
+        (None, Outcome::Missing),
+    ] {
+        let mut page = PageResults::new(0);
+        let got = dehydrate::classify(key, size, &want, copy.as_ref(), NOW, 30);
+        assert_eq!(got, outcome);
+        let line = ManifestLine::new(key, size, &want, None, BTreeMap::new(), NOW);
+        assert_eq!(
+            line.b2,
+            pigeon_ingest::datastore::backup_object_key(key, &want)
+        );
+        page.add(
+            size,
+            NOW,
+            got,
+            copy.as_ref().and_then(|h| h.locked_until_ms()),
+            Some(line),
+        );
+        let (body, summary) = page.finish();
+        assert_eq!(summary.counts.unreadable, 0);
+        assert_eq!(summary.part.unwrap().lines, 1);
+        assert!(body.unwrap().contains(&want));
+        if outcome == Outcome::Ok {
+            assert!(summary.counts.all_ok());
+        } else {
+            assert_eq!(summary.counts.missing, 1);
+        }
+    }
+}
+
+/// Hashing across deliveries: each nonterminal range checkpoints at a block boundary and the
+/// last finishes, giving the object's SHA-256 for any chunking; a range that read short is
+/// `r2_read_failed`.
+#[test]
+fn data_dehydrate_large_hash_checkpoints_between_ranges() {
+    let bytes = large_bytes(3 * 4096 + 77);
+    let want = pigeon_ingest::datastore::sha256_hex(&bytes);
+    let mut digest = pigeon_ingest::backup_digest::BackupDigest::default();
+    for range in [&bytes[..4096], &bytes[4096..8192 + 4096]] {
+        let mut hasher = dehydrate::RangeHasher::new(digest.clone());
+        for chunk in range.chunks(100) {
+            hasher.update(chunk).unwrap();
+        }
+        digest = hasher.checkpoint().unwrap();
+    }
+    let mut hasher = dehydrate::RangeHasher::new(digest);
+    for chunk in bytes[3 * 4096..].chunks(7) {
+        hasher.update(chunk).unwrap();
+    }
+    assert_eq!(hasher.finish().unwrap(), want);
+    // A checkpoint mid-block is refused.
+    let mut odd = dehydrate::RangeHasher::new(Default::default());
+    odd.update(&bytes[..100]).unwrap();
+    assert!(odd.checkpoint().is_none());
+
+    // A short read: the object changed, and is r2_read_failed, not hashed.
+    let size = dehydrate::HASH_MAX_BYTES + 1;
+    let objects = [candidate("derived/a.bin", "e1", size)];
+    let PageStep::Defer(mut hashing) = dehydrate::page_step(&objects, &[]) else {
+        panic!()
+    };
+    let mut hasher = hashing.hasher();
+    hasher.update(&bytes[..10]).unwrap();
+    hashing.range_read(hasher).unwrap();
+    assert!(hashing.done());
+    assert_eq!(hashing.hashed[0].sha256, None);
+    assert_eq!(
+        dehydrate::page_step(&objects, &hashing.hashed),
+        PageStep::Check(vec![ShaSource::Unreadable(UnreadableReason::R2ReadFailed)])
+    );
+}
+
+/// Over the new maximum an object is not hashed at all: `unreadable`, `too_large_unhashed`.
+/// At the maximum it is deferred. A failed R2 `HEAD` is `r2_read_failed`, a failed B2 `HEAD`
+/// `b2_head_failed`; `unreadable` stays their sum, in the page, the totals, the report and the
+/// status, and none names an object.
+#[test]
+fn data_dehydrate_unreadable_counts_why() {
+    assert_eq!(dehydrate::LARGE_HASH_MAX_BYTES, 10_000 * 16 * 1024 * 1024);
+    let max = dehydrate::LARGE_HASH_MAX_BYTES;
+    let too_large = candidate("derived/secret-archive.zip", "e1", max + 1);
+    assert_eq!(
+        dehydrate::sha_source(&too_large, &[]),
+        ShaSource::Unreadable(UnreadableReason::TooLargeUnhashed)
+    );
+    assert_eq!(
+        dehydrate::sha_source(&candidate("derived/at-max.zip", "e1", max), &[]),
+        ShaSource::Defer
+    );
+    // Its R2 checksum or content-addressed key still gives the SHA-256 of any size.
+    let s = sha("big");
+    let mut checked = too_large;
+    checked.checksum = Some(&s);
+    assert_eq!(
+        dehydrate::sha_source(&checked, &[]),
+        ShaSource::Known(s.clone())
+    );
+    let mut gone = candidate("derived/gone.txt", "e1", 10);
+    gone.head_failed = true;
+    assert_eq!(
+        dehydrate::sha_source(&gone, &[]),
+        ShaSource::Unreadable(UnreadableReason::R2ReadFailed)
+    );
+    // A page of only these needs no deferral.
+    assert!(matches!(
+        dehydrate::page_step(&[too_large, gone], &[]),
+        PageStep::Check(_)
+    ));
+
+    let mut page = PageResults::new(0);
+    page.add_unreadable(max + 1, NOW, UnreadableReason::TooLargeUnhashed);
+    page.add_unreadable(10, NOW, UnreadableReason::R2ReadFailed);
+    page.add_unreadable(10, NOW, UnreadableReason::B2HeadFailed);
+    page.add_unreadable(10, NOW, UnreadableReason::B2HeadFailed);
+    page.add(
+        3,
+        NOW,
+        Outcome::Ok,
+        Some(NOW + 40 * DAY),
+        Some(ManifestLine::new(
+            "derived/ok.txt",
+            3,
+            &sha("ok"),
+            None,
+            BTreeMap::new(),
+            NOW,
+        )),
+    );
+    let (_, summary) = page.finish();
+    let reasons = UnreadableByReason {
+        too_large_unhashed: 1,
+        r2_read_failed: 1,
+        b2_head_failed: 2,
+    };
+    assert_eq!(summary.counts.unreadable, 4);
+    assert_eq!(summary.counts.unreadable_by_reason, reasons);
+    assert_eq!(summary.part.as_ref().unwrap().lines, 1);
+    let totals = Totals::default().with(&summary).with(&summary);
+    assert_eq!(totals.counts.unreadable, 8);
+    assert_eq!(totals.counts.unreadable_by_reason.b2_head_failed, 4);
+    assert_eq!(
+        totals.counts.unreadable,
+        totals.counts.unreadable_by_reason.total()
+    );
+
+    let report = report_of(&totals, BucketChecks::default(), None, None);
+    let text = serde_json::to_string(&report).unwrap();
+    assert!(
+        text.contains(r#""unreadable_by_reason":{"too_large_unhashed":2,"r2_read_failed":2,"b2_head_failed":4}"#),
+        "{text}"
+    );
+    let back: Report = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, report);
+    assert!(!report.verified());
+
+    let rec = record(false, Some(frozen()));
+    let run = Run {
+        generation: "1796000000000".into(),
+        requested_ms: 1_796_000_000_000,
+        frozen_since_ms: NOW - DAY,
+        min_retention_days: 30,
+    };
+    let answer = data_dehydrate::status_answer(&rec, Some(&run), None, Some(&report));
+    assert_eq!(answer["totals"]["unreadable"], 8);
+    assert_eq!(
+        answer["totals"]["unreadable_by_reason"],
+        json!({"too_large_unhashed": 2, "r2_read_failed": 2, "b2_head_failed": 4})
+    );
+    assert!(
+        answer["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("unreadable_by_reason")
+    );
+    for text in [
+        serde_json::to_string(&summary).unwrap(),
+        text,
+        answer.to_string(),
+    ] {
+        assert!(!text.contains("secret-archive"), "{text}");
+    }
+}
+
+/// A `VerifyLarge` message delivered again reads the same range from the same checkpoint and
+/// sends the same next message; the page counts each deferred object once, however many
+/// deliveries hashed it. An object that could not be read on the last attempt is
+/// `r2_read_failed` and the run goes on.
+#[test]
+fn data_dehydrate_retried_large_hash_does_not_double_count() {
+    let size = dehydrate::HASH_MAX_BYTES + 64;
+    let bytes = large_bytes(size);
+    let objects = [
+        candidate("derived/a.bin", "ea", size),
+        candidate("derived/b.bin", "eb", size),
+    ];
+    let PageStep::Defer(hashing) = dehydrate::page_step(&objects, &[]) else {
+        panic!()
+    };
+    let first = large_message(hashing);
+    let once = deliver(&first, &bytes);
+    let again = deliver(&first, &bytes);
+    assert_eq!(
+        serde_json::to_string(&once).unwrap(),
+        serde_json::to_string(&again).unwrap()
+    );
+    assert_eq!(hashing_of(&once).hashed.len(), 1);
+    assert_eq!(hashing_of(&once).pending.len(), 1);
+
+    // The second object fails on its last attempt: no SHA-256, and hashing is done.
+    let mut hashing = hashing_of(&once).clone();
+    hashing.fail_current();
+    assert!(hashing.done());
+    // Failing again with nothing pending changes nothing.
+    let before = hashing.clone();
+    hashing.fail_current();
+    assert_eq!(hashing, before);
+
+    let PageStep::Check(sources) = dehydrate::page_step(&objects, &hashing.hashed) else {
+        panic!()
+    };
+    let want = pigeon_ingest::datastore::sha256_hex(&bytes);
+    assert_eq!(
+        sources,
+        vec![
+            ShaSource::Known(want.clone()),
+            ShaSource::Unreadable(UnreadableReason::R2ReadFailed)
+        ]
+    );
+    // The page, run (twice, as a redelivery would), counts two objects, once each.
+    let run_page = || {
+        let mut page = PageResults::new(0);
+        page.add(
+            size,
+            NOW,
+            Outcome::Ok,
+            Some(NOW + 40 * DAY),
+            Some(ManifestLine::new(
+                "derived/a.bin",
+                size,
+                &want,
+                None,
+                BTreeMap::new(),
+                NOW,
+            )),
+        );
+        page.add_unreadable(size, NOW, UnreadableReason::R2ReadFailed);
+        page.finish().1
+    };
+    let totals = Totals::default().with(&run_page());
+    assert_eq!(totals, Totals::default().with(&run_page()));
+    assert_eq!(totals.objects, 2);
+    assert_eq!(totals.counts.ok, 1);
+    assert_eq!(totals.counts.unreadable_by_reason.r2_read_failed, 1);
+    assert_eq!(totals.lines, 1);
+}
+
+/// A page with a deferred object pending neither checks nor finishes: it defers until every
+/// deferred object has a result for the very version listed (a result for another ETag or
+/// size does not count).
+#[test]
+fn data_dehydrate_run_waits_for_deferred_objects() {
+    let size = dehydrate::HASH_MAX_BYTES + 1;
+    let objects = [
+        candidate("derived/a.bin", "ea", size),
+        candidate("derived/b.bin", "eb", size),
+    ];
+    let PageStep::Defer(mut hashing) = dehydrate::page_step(&objects, &[]) else {
+        panic!()
+    };
+    hashing.fail_current();
+    assert!(!hashing.done());
+    // One of two has a result: the page still defers, with only the other pending.
+    let PageStep::Defer(next) = dehydrate::page_step(&objects, &hashing.hashed) else {
+        panic!("the page must not run while an object is pending")
+    };
+    assert_eq!(next.pending.len(), 1);
+    assert_eq!(next.pending[0].key, "derived/b.bin");
+    assert_eq!(next.hashed.len(), 1);
+
+    // A result for another version of the object is not this one's.
+    let mut stale = hashing.hashed.clone();
+    stale[0].etag = "other".into();
+    let PageStep::Defer(again) = dehydrate::page_step(&objects, &stale) else {
+        panic!()
+    };
+    assert_eq!(again.pending.len(), 2);
+
+    hashing.fail_current();
+    assert!(hashing.done());
+    assert!(matches!(
+        dehydrate::page_step(&objects, &hashing.hashed),
+        PageStep::Check(_)
+    ));
+}
+
+/// A report written before the reasons were counted (no `unreadable_by_reason`) still parses,
+/// with no reasons, and reads back byte for byte, so its digest (which the record binds) holds.
+#[test]
+fn data_dehydrate_old_report_without_reasons_parses() {
+    let old = json!({
+        "schema_version": 1, "instance": "tenant-a", "generation": "1796000000000",
+        "frozen_since_ms": NOW - DAY, "requested_ms": 1_796_000_000_000u64, "finished_ms": NOW,
+        "min_retention_days": 30,
+        "bucket_checks": {"private": true, "governance": true, "key_rights": true,
+            "lifecycle": true},
+        "r2_objects": 109_277, "bytes": 234_000_000_000u64,
+        "counts": {"ok": 109_271, "missing": 1, "mismatch": 0, "lock_short": 0,
+            "unreadable": 5},
+        "newest_uploaded_ms": NOW - 2 * DAY
+    })
+    .to_string();
+    let report: Report = serde_json::from_str(&old).unwrap();
+    assert_eq!(report.counts.unreadable, 5);
+    assert_eq!(
+        report.counts.unreadable_by_reason,
+        UnreadableByReason::default()
+    );
+    let back = serde_json::to_string(&report).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&back).unwrap(),
+        serde_json::from_str::<Value>(&old).unwrap()
+    );
+    assert!(!back.contains("unreadable_by_reason"));
+    // Progress and page summaries of the same age parse too.
+    let progress: Progress = serde_json::from_value(json!({
+        "schema_version": 1, "generation": "1796000000000", "pages_done": 3,
+        "totals": {"objects": 3, "bytes": 3, "lines": 3,
+            "counts": {"ok": 3, "missing": 0, "mismatch": 0, "lock_short": 0, "unreadable": 0}},
+        "bucket_checks": {"private": true, "governance": true, "key_rights": true,
+            "lifecycle": true},
+        "updated_ms": NOW
+    }))
+    .unwrap();
+    assert_eq!(progress.totals.counts.ok, 3);
 }

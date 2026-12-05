@@ -19,6 +19,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backup_digest::BackupDigest;
 use crate::datastore::{self, sha256_hex};
 
 /// The shortest retention a verified copy must still have, in days, unless the run asks for
@@ -32,8 +33,20 @@ pub const MIN_RETENTION_DAYS: u32 = 30;
 pub const PAGE: u32 = 48;
 
 /// The largest object hashed inline when neither its key nor its R2 checksum gives its SHA-256:
-/// the copy path's single-request bound. A larger one is `unreadable` (never guessed).
+/// the copy path's single-request bound. A larger one is hashed on its own queue messages
+/// ([`LargeHashing`]), up to [`LARGE_HASH_MAX_BYTES`].
 pub const HASH_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest object a verify hashes at all, on its own queue messages: the backup copy
+/// path's own bound (10,000 multipart parts of 16 MiB, 156.25 GiB), so every object the backup
+/// can copy can be checked. A larger one has no B2 copy to find, and stays `unreadable`
+/// (`too_large_unhashed`).
+pub const LARGE_HASH_MAX_BYTES: u64 = 10_000 * HASH_MAX_BYTES;
+
+/// The bytes of a large object hashed in one delivery: one ranged R2 read, streamed through
+/// SHA-256 and never buffered whole, well inside a Worker invocation's default CPU limit. A
+/// whole number of SHA-256 blocks, so the digest checkpoints between deliveries.
+pub const LARGE_HASH_STEP_BYTES: u64 = 8 * HASH_MAX_BYTES;
 
 /// The most manifest parts one run writes: the page counter's width (`part-NNNNN`), 4.8
 /// million objects.
@@ -175,8 +188,57 @@ pub enum Outcome {
     Mismatch,
     /// B2's object is not locked, or its retain-until is sooner than the minimum.
     LockShort,
-    /// The R2 object or its B2 copy could not be read, or its SHA-256 could not be found.
+    /// The R2 object or its B2 copy could not be read, or its SHA-256 could not be found: why
+    /// is an [`UnreadableReason`] ([`PageResults::add_unreadable`]).
     Unreadable,
+}
+
+/// Why an object is `unreadable`. Fixed reasons only: never a key, bucket name or URL.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableReason {
+    /// Larger than [`LARGE_HASH_MAX_BYTES`], with its SHA-256 in neither its key nor its R2
+    /// checksum: its B2 name cannot be known.
+    TooLargeUnhashed,
+    /// Reading the R2 object (its `HEAD`, or its bytes to hash them) failed, or it changed or
+    /// went while it was read.
+    R2ReadFailed,
+    /// The `HEAD` of its B2 copy failed (not a 404, which is `missing`).
+    B2HeadFailed,
+}
+
+/// `unreadable` objects per [`UnreadableReason`]. Their sum is `unreadable`, except in reports
+/// written before the reasons were counted, which have none.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnreadableByReason {
+    pub too_large_unhashed: u64,
+    pub r2_read_failed: u64,
+    pub b2_head_failed: u64,
+}
+
+impl UnreadableByReason {
+    pub fn add(&mut self, reason: UnreadableReason) {
+        match reason {
+            UnreadableReason::TooLargeUnhashed => self.too_large_unhashed += 1,
+            UnreadableReason::R2ReadFailed => self.r2_read_failed += 1,
+            UnreadableReason::B2HeadFailed => self.b2_head_failed += 1,
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.too_large_unhashed += other.too_large_unhashed;
+        self.r2_read_failed += other.r2_read_failed;
+        self.b2_head_failed += other.b2_head_failed;
+    }
+
+    pub fn total(&self) -> u64 {
+        self.too_large_unhashed + self.r2_read_failed + self.b2_head_failed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
 }
 
 /// Objects per outcome.
@@ -187,10 +249,17 @@ pub struct Counts {
     pub missing: u64,
     pub mismatch: u64,
     pub lock_short: u64,
+    /// Every `unreadable` object, the sum of `unreadable_by_reason`.
     pub unreadable: u64,
+    /// `unreadable` by why. Left out when there are none, so a report without unreadable
+    /// objects (and its digest) reads as before, and an older report parses.
+    #[serde(default, skip_serializing_if = "UnreadableByReason::is_empty")]
+    pub unreadable_by_reason: UnreadableByReason,
 }
 
 impl Counts {
+    /// One object by its outcome. An `unreadable` one counted here has no reason: the Worker
+    /// counts those with [`Counts::add_unreadable`].
     pub fn add(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Ok => self.ok += 1,
@@ -201,12 +270,19 @@ impl Counts {
         }
     }
 
+    /// One `unreadable` object, and why.
+    pub fn add_unreadable(&mut self, reason: UnreadableReason) {
+        self.unreadable += 1;
+        self.unreadable_by_reason.add(reason);
+    }
+
     pub fn merge(&mut self, other: &Counts) {
         self.ok += other.ok;
         self.missing += other.missing;
         self.mismatch += other.mismatch;
         self.lock_short += other.lock_short;
         self.unreadable += other.unreadable;
+        self.unreadable_by_reason.merge(&other.unreadable_by_reason);
     }
 
     pub fn total(&self) -> u64 {
@@ -232,6 +308,255 @@ pub fn known_sha(key: &str, checksum: Option<&str>) -> Option<String> {
     checksum
         .map(str::to_ascii_lowercase)
         .filter(|sha| datastore::is_sha256(sha))
+}
+
+/// One listed R2 object, as a verify page decides how to find its SHA-256.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate<'a> {
+    pub key: &'a str,
+    pub etag: &'a str,
+    pub size: u64,
+    /// Its R2 SHA-256 checksum (lowercase hex), when its `HEAD` gave one.
+    pub checksum: Option<&'a str>,
+    /// Whether its R2 `HEAD` failed, or found it gone.
+    pub head_failed: bool,
+}
+
+/// Where a verify page gets one object's SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShaSource {
+    /// From its key, its R2 checksum, or an earlier delivery's [`LargeHashing`].
+    Known(String),
+    /// Hash it now, in the page: at most [`HASH_MAX_BYTES`].
+    HashInline,
+    /// Hash it on its own queue messages first ([`LargeHashing`]): at most
+    /// [`LARGE_HASH_MAX_BYTES`].
+    Defer,
+    /// It cannot be found.
+    Unreadable(UnreadableReason),
+}
+
+/// How a page finds `object`'s SHA-256: its key, else its R2 checksum, else a hash, inline up to
+/// [`HASH_MAX_BYTES`], from `hashed` (an earlier [`LargeHashing`] of this very version, by key,
+/// ETag and size) up to [`LARGE_HASH_MAX_BYTES`], else deferred to one. Never guessed.
+pub fn sha_source(object: &Candidate<'_>, hashed: &[Hashed]) -> ShaSource {
+    if let Some(sha) = known_sha(object.key, None) {
+        return ShaSource::Known(sha);
+    }
+    if object.head_failed {
+        return ShaSource::Unreadable(UnreadableReason::R2ReadFailed);
+    }
+    if let Some(sha) = known_sha(object.key, object.checksum) {
+        return ShaSource::Known(sha);
+    }
+    if object.size <= HASH_MAX_BYTES {
+        return ShaSource::HashInline;
+    }
+    if object.size > LARGE_HASH_MAX_BYTES {
+        return ShaSource::Unreadable(UnreadableReason::TooLargeUnhashed);
+    }
+    match hashed
+        .iter()
+        .find(|h| h.key == object.key && h.etag == object.etag && h.size == object.size)
+    {
+        Some(Hashed {
+            sha256: Some(sha), ..
+        }) => ShaSource::Known(sha.clone()),
+        Some(Hashed { sha256: None, .. }) => ShaSource::Unreadable(UnreadableReason::R2ReadFailed),
+        None => ShaSource::Defer,
+    }
+}
+
+/// What a verify page does with its listed objects: check them all now (each one's
+/// [`ShaSource`], in order), or first hash the large ones on their own queue messages. A page
+/// with any object to defer writes nothing (no summary, part, progress or next page): it runs
+/// again, from the same listing, once every deferred object has a result. So a run never
+/// finishes, nor counts a page, while a deferred object is pending.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PageStep {
+    Check(Vec<ShaSource>),
+    Defer(LargeHashing),
+}
+
+pub fn page_step(objects: &[Candidate<'_>], hashed: &[Hashed]) -> PageStep {
+    let sources: Vec<ShaSource> = objects.iter().map(|o| sha_source(o, hashed)).collect();
+    let pending: Vec<LargeObject> = objects
+        .iter()
+        .zip(&sources)
+        .filter(|(_, s)| **s == ShaSource::Defer)
+        .map(|(o, _)| LargeObject {
+            key: o.key.into(),
+            etag: o.etag.into(),
+            size: o.size,
+        })
+        .collect();
+    if pending.is_empty() {
+        PageStep::Check(sources)
+    } else {
+        PageStep::Defer(LargeHashing::new(pending, hashed.to_vec()))
+    }
+}
+
+/// A large object to hash: one R2 version, by key, ETag and size. Carried only in queue
+/// messages, never written to the Jobs audit.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LargeObject {
+    pub key: String,
+    pub etag: String,
+    pub size: u64,
+}
+
+/// A large object's result: its SHA-256, or none when it could not be read.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hashed {
+    pub key: String,
+    pub etag: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Hashing one page's large objects, one bounded range ([`LARGE_HASH_STEP_BYTES`]) per
+/// delivery, as the backup copy path hashes its multipart objects: the SHA-256 chaining state
+/// is checkpointed at a block boundary ([`BackupDigest`]) between deliveries. The whole state
+/// rides in the `VerifyLarge` message, so a redelivered message reads the same range from the
+/// same state and sends the same next message: nothing counts twice.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LargeHashing {
+    /// Still to hash; the first is being hashed.
+    pub pending: Vec<LargeObject>,
+    /// The first pending object's digest so far.
+    pub digest: BackupDigest,
+    /// Results so far, with those of earlier deferrals of the same page.
+    pub hashed: Vec<Hashed>,
+}
+
+impl LargeHashing {
+    pub fn new(pending: Vec<LargeObject>, hashed: Vec<Hashed>) -> Self {
+        Self {
+            pending,
+            digest: BackupDigest::default(),
+            hashed,
+        }
+    }
+
+    /// The object being hashed.
+    pub fn current(&self) -> Option<&LargeObject> {
+        self.pending.first()
+    }
+
+    /// Whether every deferred object has a result.
+    pub fn done(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// The next range of the current object to read: `(offset, length)`.
+    pub fn next_range(&self) -> Option<(u64, u64)> {
+        let object = self.current()?;
+        let offset = self.digest.bytes();
+        let left = object.size.checked_sub(offset).filter(|l| *l > 0)?;
+        Some((offset, left.min(LARGE_HASH_STEP_BYTES)))
+    }
+
+    /// A hasher for the next range, to stream its bytes through.
+    pub fn hasher(&self) -> RangeHasher {
+        RangeHasher::new(self.digest.clone())
+    }
+
+    /// The next range was read through `hasher`: the digest moves on, or, after the last range,
+    /// the object gets its SHA-256. A range that read other than its length marks the object
+    /// `r2_read_failed` (it changed). `None` when nothing is pending or the checkpoint is bad.
+    pub fn range_read(&mut self, hasher: RangeHasher) -> Option<()> {
+        let (offset, length) = self.next_range()?;
+        let size = self.current()?.size;
+        if hasher.read() != length {
+            self.fail_current();
+            return Some(());
+        }
+        if offset + length == size {
+            let sha = hasher.finish()?;
+            self.complete(Some(sha));
+        } else {
+            self.digest = hasher.checkpoint()?;
+        }
+        Some(())
+    }
+
+    /// The current object could not be read: it is `r2_read_failed`, and hashing moves on.
+    pub fn fail_current(&mut self) {
+        self.complete(None);
+    }
+
+    fn complete(&mut self, sha256: Option<String>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let object = self.pending.remove(0);
+        self.hashed.push(Hashed {
+            key: object.key,
+            etag: object.etag,
+            size: object.size,
+            sha256,
+        });
+        self.digest = BackupDigest::default();
+    }
+}
+
+/// Streams one range of an object through SHA-256 in whatever chunks R2 sends: whole blocks go
+/// to the [`BackupDigest`], the rest (under one block) waits for the next chunk.
+#[derive(Clone, Debug)]
+pub struct RangeHasher {
+    digest: BackupDigest,
+    carry: Vec<u8>,
+    read: u64,
+}
+
+const BLOCK: usize = 64;
+
+impl RangeHasher {
+    pub fn new(digest: BackupDigest) -> Self {
+        Self {
+            digest,
+            carry: Vec::with_capacity(BLOCK),
+            read: 0,
+        }
+    }
+
+    /// The range's bytes read so far.
+    pub fn read(&self) -> u64 {
+        self.read
+    }
+
+    pub fn update(&mut self, mut chunk: &[u8]) -> Option<()> {
+        self.read += chunk.len() as u64;
+        if !self.carry.is_empty() {
+            let take = (BLOCK - self.carry.len()).min(chunk.len());
+            self.carry.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+            if self.carry.len() < BLOCK {
+                return Some(());
+            }
+            self.digest.update(&self.carry)?;
+            self.carry.clear();
+        }
+        let full = chunk.len() / BLOCK * BLOCK;
+        self.digest.update(&chunk[..full])?;
+        self.carry.extend_from_slice(&chunk[full..]);
+        Some(())
+    }
+
+    /// The digest after a range that is not the object's last: it must end on a block.
+    pub fn checkpoint(self) -> Option<BackupDigest> {
+        self.carry.is_empty().then_some(self.digest)
+    }
+
+    /// The object's SHA-256, after its last range.
+    pub fn finish(self) -> Option<String> {
+        self.digest.finish(&self.carry)
+    }
 }
 
 /// The R2 key as a backup object's `x-amz-meta-pigeon-r2-key` carries it: base64url, unpadded.
@@ -632,6 +957,16 @@ impl PageResults {
             s.min_retain_until_ms = Some(s.min_retain_until_ms.map_or(until, |m| m.min(until)));
         }
         self.lines.extend(line);
+    }
+
+    /// One `unreadable` object and why: counted, with no manifest line (its SHA-256, and so its
+    /// B2 name, is not known to be right).
+    pub fn add_unreadable(&mut self, size: u64, uploaded_ms: u64, reason: UnreadableReason) {
+        let s = &mut self.summary;
+        s.objects += 1;
+        s.bytes += size;
+        s.counts.add_unreadable(reason);
+        s.newest_uploaded_ms = s.newest_uploaded_ms.max(Some(uploaded_ms));
     }
 
     /// The part's body and the finished summary (with its part, when it has lines).
