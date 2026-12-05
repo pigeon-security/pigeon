@@ -214,6 +214,7 @@ pub async fn observe(
     seen.bucket_exists = get(token, &format!("/accounts/{a}/r2/buckets/{name}"))
         .await?
         .is_some();
+    seen.dehydrate = observe_dehydrate(token, a, instance, &name, seen.bucket_exists).await?;
     seen.database = find_database(token, a, &name).await?;
     if let Some(db) = &seen.database {
         seen.database_bytes = database_bytes(token, a, db).await;
@@ -323,6 +324,58 @@ pub async fn observe(
         }
     }
     Ok(seen)
+}
+
+/// A `verified` store's report, from its Jobs audit, and its bucket's object count and newest
+/// upload now (docs/plans/data-dehydrate.md); `None` unless the record says `verified`.
+async fn observe_dehydrate(
+    token: &str,
+    a: &str,
+    instance: &Instance,
+    name: &str,
+    bucket_exists: bool,
+) -> Result<Option<data_plan::SeenDehydrate>> {
+    use pigeon_ingest::dehydrate;
+    let Some(d) =
+        crate::data_store::dehydrate(instance).filter(|d| d.state == dehydrate::State::Verified)
+    else {
+        return Ok(None);
+    };
+    let mut seen = data_plan::SeenDehydrate::default();
+    if let (Some(audit), Some(r)) = (crate::data_store::backup_audit_bucket(instance), &d.report) {
+        let audit = pigeon_core::r2::Bucket {
+            name: audit.to_string(),
+            jurisdiction: None,
+        };
+        let key = dehydrate::report_key(&instance.id, &r.generation);
+        seen.report = pigeon_core::r2::get_bounded_with(
+            token,
+            a,
+            &audit,
+            &key,
+            crate::data_dehydrate::AUDIT_BYTES,
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|body| serde_json::from_slice(&body).ok());
+    }
+    if bucket_exists {
+        let bucket = pigeon_core::r2::Bucket {
+            name: name.to_string(),
+            jurisdiction: None,
+        };
+        let (objects, newest) = pigeon_core::r2::census_with(token, a, &bucket).await?;
+        seen.objects = objects;
+        seen.newest_uploaded_ms =
+            match newest {
+                Some(text) => Some(dehydrate::iso_ms(&text).ok_or_else(|| {
+                    bad("R2 answered an object time pigeon cannot read: plan again")
+                })?),
+                None => None,
+            };
+    }
+    Ok(Some(seen))
 }
 
 /// Use the full name because Cloudflare's search does not match the common INGEST_SRC_ prefix.
@@ -1328,7 +1381,12 @@ pub async fn run(
                 replaces,
                 ..
             } => {
-                if *dehydrate != crate::data_store::dehydrate_binding(instance) {
+                // The deletion's own upload binds `dehydrated` while the record still says
+                // `verified`: the plan includes it only then.
+                let deletion = *dehydrate == Some(pigeon_ingest::dehydrate::Binding::Dehydrated)
+                    && crate::data_store::dehydrate(instance)
+                        .is_some_and(|d| d.state == pigeon_ingest::dehydrate::State::Verified);
+                if *dehydrate != crate::data_store::dehydrate_binding(instance) && !deletion {
                     return Err(bad(
                         "the store's approved dehydrate state changed: plan again",
                     ));
@@ -1754,6 +1812,67 @@ pub async fn run(
                 ledger.email_rules.push((zone_id.clone(), id));
                 format!("literal rule {address} sends to {worker}")
             }
+            // Dehydrating (docs/plans/data-dehydrate.md): only the store's own bucket, only for
+            // the report the record was verified with; the plan re-read the bucket's count and
+            // newest upload just now, and the approval binds them.
+            Step::EmptyDataBucket { bucket, report, .. } => {
+                dehydrating(instance, &name, bucket, report)?;
+                // Kept even if emptying stops part way, so the next plan resumes it.
+                ledger.dehydrating = Some(report.clone());
+                let b = pigeon_core::r2::Bucket {
+                    name: bucket.clone(),
+                    jurisdiction: None,
+                };
+                let keys = pigeon_core::r2::list_with(t, acc, &b, "").await?;
+                let count = keys.len();
+                pigeon_core::r2::put_in_batches(keys, |key| {
+                    let b = &b;
+                    async move { pigeon_core::r2::delete_with(t, acc, b, &key).await }
+                })
+                .await?;
+                format!("deleted {count} objects of bucket {bucket}")
+            }
+            Step::DeleteDataBucket { bucket } => {
+                let report = crate::data_store::dehydrate(instance)
+                    .and_then(|d| d.report.as_ref())
+                    .map(|r| r.digest.clone())
+                    .unwrap_or_default();
+                dehydrating(instance, &name, bucket, &report)?;
+                if ledger.dehydrating.as_deref() != Some(report.as_str()) {
+                    return Err(bad(
+                        "the bucket was not emptied for this report: plan again",
+                    ));
+                }
+                let path = format!("/accounts/{acc}/r2/buckets/{bucket}");
+                if get(t, &path).await?.is_some() {
+                    call(t, Method::Delete, &path, None).await?;
+                }
+                format!("deleted bucket {bucket}")
+            }
+            Step::MarkDehydrated { report, manifest } => {
+                let Some(current) = crate::data_store::dehydrate(instance) else {
+                    return Err(bad("the store is no longer being dehydrated: plan again"));
+                };
+                dehydrating(instance, &name, &name, report)?;
+                let next = crate::data_store::with_dehydrate(
+                    instance,
+                    Some(crate::data_store::Dehydrate {
+                        state: pigeon_ingest::dehydrate::State::Dehydrated,
+                        since_ms: current.since_ms,
+                        report: current.report.clone().map(|r| {
+                            crate::data_store::DehydrateReport {
+                                manifest: Some(manifest.clone()),
+                                ..r
+                            }
+                        }),
+                    }),
+                );
+                crate::data_dehydrate::save(a.env, instance, &next).await?;
+                format!(
+                    "recorded the store as dehydrated; manifest {} (digest {})",
+                    manifest.index, manifest.digest
+                )
+            }
             Step::AddDestination { email } => {
                 call(
                     t,
@@ -1775,6 +1894,24 @@ pub async fn run(
         done.push(line);
     }
     Ok(done)
+}
+
+/// Refuses a deletion step that is not the store's own bucket, or not for the report the
+/// record was verified with.
+fn dehydrating(instance: &Instance, store: &str, bucket: &str, report: &str) -> Result<()> {
+    let verified = crate::data_store::dehydrate(instance).is_some_and(|d| {
+        d.state == pigeon_ingest::dehydrate::State::Verified
+            && d.report.as_ref().is_some_and(|r| r.digest == report)
+    });
+    if bucket != store
+        || !verified
+        || instance.account == crate::instances::record::AccountRef::Home
+    {
+        return Err(bad(
+            "the store's approved dehydration changed, or the step names another bucket: plan again",
+        ));
+    }
+    Ok(())
 }
 
 async fn migrate(

@@ -1930,6 +1930,12 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
         // The minted multipart publisher: only for its own Data bucket, its credential only in
         // its own slot namespace; the lifecycle rule only on that bucket.
         Step::SetMultipartLifecycle { bucket } => *bucket == data && has(Kind::Bucket, bucket),
+        // Dehydrating (docs/plans/data-dehydrate.md): only its own Data bucket; the run step
+        // checks the record's verified report again.
+        Step::EmptyDataBucket { bucket, .. } | Step::DeleteDataBucket { bucket } => {
+            *bucket == data && has(Kind::Bucket, bucket)
+        }
+        Step::MarkDehydrated { .. } => has(Kind::Bucket, &data),
         Step::MintPublisherToken { bucket, store } => {
             *bucket == data
                 && has(Kind::Bucket, bucket)
@@ -2134,6 +2140,8 @@ fn permit_incumbent_step(
                 })
         }
         Step::SetMultipartLifecycle { bucket } => data(bucket),
+        Step::EmptyDataBucket { bucket, .. } | Step::DeleteDataBucket { bucket } => data(bucket),
+        Step::MarkDehydrated { .. } => data(&data_bucket),
         Step::ConfigureBackupConsumer {
             queue,
             worker,

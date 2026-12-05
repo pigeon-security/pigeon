@@ -782,3 +782,37 @@ pub fn fresh(report: &Report, objects: u64, newest_uploaded_ms: Option<u64>) -> 
     report.r2_objects == objects
         && report.newest_uploaded_ms.map(|ms| ms / 1000) == newest_uploaded_ms.map(|ms| ms / 1000)
 }
+
+/// What emptying left of a bucket the report saw: no more objects and none newer, so only
+/// deletions happened since (an interrupted emptying, resumed).
+pub fn only_deleted_since(report: &Report, objects: u64, newest_uploaded_ms: Option<u64>) -> bool {
+    objects <= report.r2_objects
+        && match (newest_uploaded_ms, report.newest_uploaded_ms) {
+            (None, _) => true,
+            (Some(now), Some(then)) => now / 1000 <= then / 1000,
+            (Some(_), None) => false,
+        }
+}
+
+/// `ms` since the epoch as an ISO 8601 UTC time to the second, `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn ms_iso(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    // The civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}

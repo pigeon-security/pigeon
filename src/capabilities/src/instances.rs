@@ -2460,6 +2460,9 @@ fn data_step(step: &plan::Step) -> bool {
             | S::Migrate { .. }
             | S::DropLegacyCatalog { .. }
             | S::UploadDataWorker { .. }
+            | S::EmptyDataBucket { .. }
+            | S::DeleteDataBucket { .. }
+            | S::MarkDehydrated { .. }
             | S::WriteEmailConfig { .. }
             | S::CreateQueue { .. }
             | S::ConfigureBackupConsumer { .. }

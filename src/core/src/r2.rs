@@ -180,6 +180,8 @@ struct Page {
     cursor: Option<String>,
     /// True when more pages follow.
     truncated: bool,
+    /// The newest `last_modified` on this page, as the API wrote it (ISO 8601 UTC).
+    newest: Option<String>,
 }
 
 /// The JSON envelope of a listing answer.
@@ -195,6 +197,8 @@ struct ListEnvelope {
 #[derive(Deserialize)]
 struct ListItem {
     key: String,
+    #[serde(default)]
+    last_modified: Option<String>,
 }
 
 /// The paging information of a listing answer.
@@ -214,15 +218,16 @@ fn parse_list(status: u16, path: &str, body: &[u8]) -> Result<Page> {
     let envelope: ListEnvelope = serde_json::from_slice(body)
         .map_err(|_| Error::RustError(format!("{path}: {status}: unreadable list response")))?;
     let info = envelope.result_info.unwrap_or_default();
+    let items = envelope.result.unwrap_or_default();
+    let newest = items
+        .iter()
+        .filter_map(|item| item.last_modified.clone())
+        .max();
     Ok(Page {
-        keys: envelope
-            .result
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| item.key)
-            .collect(),
+        keys: items.into_iter().map(|item| item.key).collect(),
         cursor: info.cursor.filter(|cursor| !cursor.is_empty()),
         truncated: info.is_truncated,
+        newest,
     })
 }
 
@@ -680,6 +685,38 @@ pub async fn delete_bucket(account: &Account, bucket: &Bucket) -> Result<bool> {
         Err(error) => Err(error),
     };
     token.finish(r).await
+}
+
+/// How many objects a bucket holds and the newest one's `last_modified` (ISO 8601 UTC, as the
+/// API writes it, so the newest is the greatest), using an open token: every page, to the end.
+pub async fn census_with(
+    token: &str,
+    account_id: &str,
+    bucket: &Bucket,
+) -> Result<(u64, Option<String>)> {
+    let headers = bucket_headers(bucket);
+    let mut count = 0u64;
+    let mut newest: Option<String> = None;
+    let mut cursor: Option<String> = None;
+    loop {
+        let path = list_path(account_id, bucket, "", cursor.as_deref());
+        let (status, body) = raw_get(token, &path, &headers).await?;
+        let page = parse_list(status, &path, &body)?;
+        count += page.keys.len() as u64;
+        newest = newest.max(page.newest);
+        if !page.truncated {
+            return Ok((count, newest));
+        }
+        let Some(next) = page
+            .cursor
+            .filter(|next| cursor.as_deref() != Some(next.as_str()))
+        else {
+            return Err(Error::RustError(format!(
+                "{path}: list cursor did not advance"
+            )));
+        };
+        cursor = Some(next);
+    }
 }
 
 /// Lists the keys that start with a prefix, using an open token. It follows the cursor to the end.

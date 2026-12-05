@@ -86,6 +86,10 @@ pub struct Ledger {
     /// Every mint and revoke, newest last (at most [`super::data_mint::AUDIT_KEPT`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multipart_audit: Vec<super::data_mint::AuditLine>,
+    /// The verify report (its digest) whose Data bucket an apply started emptying
+    /// (docs/plans/data-dehydrate.md), so a plan after a stopped apply resumes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dehydrating: Option<String>,
 }
 
 /// The Directory key of instance `id`'s ledger.
@@ -328,6 +332,36 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    // ---- Dehydrating the store (docs/plans/data-dehydrate.md). ----
+    /// Delete every object of the Data bucket, whose B2 backup a verify run proved complete:
+    /// the approval binds the report's digest, the count and newest upload it saw (which the
+    /// bucket still has), the manifest's digest and the shortest lock. `resumes` when an
+    /// earlier apply already deleted some of them.
+    EmptyDataBucket {
+        bucket: String,
+        objects: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        newest_uploaded_ms: Option<u64>,
+        report: String,
+        verified_ms: u64,
+        manifest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_until_ms: Option<u64>,
+        backup: String,
+        /// The store's D1 databases, which are not in B2 and are kept.
+        databases: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resumes: bool,
+    },
+    /// Delete the emptied Data bucket.
+    DeleteDataBucket {
+        bucket: String,
+    },
+    /// Record the store as `dehydrated`, with its verify run's report and manifest.
+    MarkDehydrated {
+        report: String,
+        manifest: pigeon_ingest::dehydrate::ManifestRef,
+    },
     /// Write the email handler's configuration row (its digest) into the store's D1.
     WriteEmailConfig {
         database: String,
@@ -497,6 +531,9 @@ impl Step {
                 | Step::Migrate { .. }
                 | Step::DropLegacyCatalog { .. }
                 | Step::UploadDataWorker { .. }
+                | Step::EmptyDataBucket { .. }
+                | Step::DeleteDataBucket { .. }
+                | Step::MarkDehydrated { .. }
                 | Step::WriteEmailConfig { .. }
                 | Step::CreateQueue { .. }
                 | Step::ConfigureBackupConsumer { .. }
@@ -1476,6 +1513,12 @@ pub fn stable_digest(instance: &Instance, account_id: &str, steps: &[Step]) -> S
 /// The ledger after `step` was applied.
 pub fn record(ledger: &mut Ledger, step: &Step) {
     match step {
+        Step::EmptyDataBucket { report, .. } => ledger.dehydrating = Some(report.clone()),
+        Step::DeleteDataBucket { bucket } => {
+            ledger.buckets.retain(|b| b != bucket);
+            ledger.protected_buckets.retain(|b| b != bucket);
+        }
+        Step::MarkDehydrated { .. } => ledger.dehydrating = None,
         Step::CreateBucket {
             name, protected, ..
         } => {
@@ -1741,8 +1784,13 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 reason,
                 ..
             } => json!(format!(
-                "{} data Worker {name} from build {artifact}, reading bucket {bucket} as DATA and                  D1 {database} as DB{}{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests{}{}",
+                "{} data Worker {name} from build {artifact}, {} and                  D1 {database} as DB{}{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests{}{}",
                 if *replaces { "update" } else { "upload" },
+                if *dehydrate == Some(pigeon_ingest::dehydrate::Binding::Dehydrated) {
+                    "binding no R2 bucket (DATA)".to_string()
+                } else {
+                    format!("reading bucket {bucket} as DATA")
+                },
                 catalog.as_deref().map(|d| format!(" and D1 {d} as CATALOG")).unwrap_or_default(),
                 backup
                     .as_deref()
@@ -1769,8 +1817,8 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                     Some(pigeon_ingest::dehydrate::Binding::Frozen) => ", frozen for dehydration: \
                         it refuses every write and answers mail with a temporary failure (4xx) so \
                         senders retry; reads keep working",
-                    Some(pigeon_ingest::dehydrate::Binding::Dehydrated) => ", dehydrated: no R2 \
-                        bucket is bound, and reads that need it answer \"dehydrated: restore from B2\"",
+                    Some(pigeon_ingest::dehydrate::Binding::Dehydrated) => ", dehydrated: reads \
+                        that need the bucket answer \"dehydrated: restore from B2\"",
                     None => "",
                 },
                 reason.as_deref().map(|r| format!(". {r}")).unwrap_or_default(),
@@ -1832,6 +1880,39 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 "revoke the earlier minted R2 token {token} for {bucket}"
             )),
             Step::Pending { what, why } => json!(format!("pending: {what}: {why}")),
+            Step::EmptyDataBucket {
+                bucket,
+                objects,
+                report,
+                verified_ms,
+                manifest,
+                retain_until_ms,
+                backup,
+                databases,
+                resumes,
+                ..
+            } => json!(format!(
+                "{} R2 bucket {bucket} ({objects} object{}{}): the B2 backup holds every \
+                 object, verified at {}, manifest digest {manifest} (in B2 bucket {backup}, \
+                 report {report}); the shortest retain-until is {}; the D1 database{} {} \
+                 {} not in B2 and {} kept",
+                if *resumes { "finish deleting every object of" } else { "delete every object of" },
+                if *objects == 1 { "" } else { "s" },
+                if *resumes { " left" } else { "" },
+                pigeon_ingest::dehydrate::ms_iso(*verified_ms),
+                retain_until_ms.map_or("unknown (no object)".to_string(), pigeon_ingest::dehydrate::ms_iso),
+                if databases.len() == 1 { "" } else { "s" },
+                databases.join(" and "),
+                if databases.len() == 1 { "is" } else { "are" },
+                if databases.len() == 1 { "is" } else { "are" },
+            )),
+            Step::DeleteDataBucket { bucket } => json!(format!(
+                "delete the emptied R2 bucket {bucket}"
+            )),
+            Step::MarkDehydrated { manifest, .. } => json!(format!(
+                "record the store as dehydrated, with manifest {} (digest {}) in B2 bucket {}",
+                manifest.index, manifest.digest, manifest.bucket
+            )),
             Step::RemoveStaleDns {
                 name,
                 kind,

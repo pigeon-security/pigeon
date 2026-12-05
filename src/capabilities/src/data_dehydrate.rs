@@ -24,7 +24,7 @@ pub(crate) const STATUS: &str = "data_dehydrate_status";
 const RUN_KEPT_MS: i64 = 180 * 24 * 3_600_000;
 
 /// The largest report or progress object read.
-const AUDIT_BYTES: usize = 64 * 1024;
+pub(crate) const AUDIT_BYTES: usize = 64 * 1024;
 
 fn bad(why: impl Into<String>) -> Error {
     Error::RustError(why.into())

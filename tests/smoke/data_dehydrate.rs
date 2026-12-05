@@ -872,3 +872,308 @@ fn data_dehydrate_verify_and_status() {
         }
     }
 }
+
+/// The ledger once `instance`'s plan against `seen` was applied on top of `ledger`.
+fn settle(instance: &Instance, seen: &SeenData, mut ledger: Ledger) -> Ledger {
+    for step in data_plan::data_steps(instance, seen, &ledger, None)
+        .iter()
+        .filter(|s| s.changes())
+    {
+        plan::record(&mut ledger, step);
+    }
+    ledger
+}
+
+fn position(steps: &[Step], wanted: impl Fn(&Step) -> bool) -> usize {
+    steps
+        .iter()
+        .position(wanted)
+        .unwrap_or_else(|| panic!("{steps:#?}"))
+}
+
+fn stop(steps: &[Step]) -> String {
+    steps
+        .iter()
+        .find_map(|s| match s {
+            Step::Blocked { why } => Some(why.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no stop in {steps:#?}"))
+}
+
+/// `instance_plan` deletes the bucket only for a `verified` store whose report is the record's,
+/// proves the backup and is fresh; in order: empty, delete, mark, the Worker without `DATA`.
+/// A stale bucket or another report stops it; a stopped apply resumes; a dehydrated store's
+/// plan then has nothing to do. Both account kinds.
+#[test]
+fn data_dehydrate_plan_deletes_only_a_verified_fresh_store() {
+    for shared in [false, true] {
+        let frozen_rec = record(shared, Some(frozen()));
+        let (_, totals, index) = two_pages();
+        let checks = BucketChecks::of(
+            PRIVATE_ACL,
+            GOVERNANCE,
+            &allowed(&[]),
+            "example-backup-bucket",
+            &json!([]),
+        );
+        let manifest = ManifestRef {
+            bucket: "example-backup-bucket".into(),
+            index: format!("{}index.json", dehydrate::manifest_prefix("1796000000000")),
+            parts: 2,
+            digest: index.digest.clone(),
+        };
+        let report = report_of(&totals, checks.clone(), Some(manifest.clone()), None);
+        let run = Run {
+            generation: "1796000000000".into(),
+            requested_ms: 1_796_000_000_000,
+            frozen_since_ms: NOW - DAY,
+            min_retention_days: 30,
+        };
+        let verified = data_dehydrate::verified_record(&frozen_rec, &run, &report).unwrap();
+        let seen = ready();
+        // The frozen Worker is deployed.
+        let ledger = settle(&frozen_rec, &seen, deployed(&seen));
+        let fresh = SeenData {
+            dehydrate: Some(data_plan::SeenDehydrate {
+                report: Some(report.clone()),
+                objects: totals.objects,
+                newest_uploaded_ms: totals.newest_uploaded_ms,
+            }),
+            ..seen.clone()
+        };
+
+        // Frozen: no deletion, whatever the bucket holds.
+        let at_rest = data_plan::data_steps(&frozen_rec, &fresh, &ledger, None);
+        assert!(
+            !at_rest.iter().any(|s| matches!(
+                s,
+                Step::EmptyDataBucket { .. } | Step::DeleteDataBucket { .. }
+            )),
+            "{at_rest:#?}"
+        );
+
+        // Verified and fresh: the deletion, in order.
+        let steps = data_plan::data_steps(&verified, &fresh, &ledger, None);
+        assert!(!steps.iter().any(Step::stops), "{steps:#?}");
+        let empty = position(&steps, |s| matches!(s, Step::EmptyDataBucket { .. }));
+        let delete = position(&steps, |s| matches!(s, Step::DeleteDataBucket { .. }));
+        let mark = position(&steps, |s| matches!(s, Step::MarkDehydrated { .. }));
+        let unbind = position(&steps, |s| {
+            matches!(
+                s,
+                Step::UploadDataWorker {
+                    dehydrate: Some(Binding::Dehydrated),
+                    ..
+                }
+            )
+        });
+        assert!(
+            empty < delete && delete < mark && mark < unbind,
+            "{steps:#?}"
+        );
+        let Step::EmptyDataBucket {
+            bucket,
+            objects,
+            report: digest,
+            manifest: manifest_digest,
+            databases,
+            resumes,
+            ..
+        } = &steps[empty]
+        else {
+            unreachable!()
+        };
+        assert_eq!(bucket, "tenant-a-data");
+        assert_eq!(*objects, 6);
+        assert_eq!(*digest, report.digest());
+        assert_eq!(*manifest_digest, index.digest);
+        assert_eq!(databases, &["tenant-a-data", "tenant-a-data-catalog"]);
+        assert!(!resumes);
+        assert!(
+            !steps.iter().any(|s| matches!(
+                s,
+                Step::CreateBucket { .. } | Step::QueueBackupInventory { .. }
+            )),
+            "{steps:#?}"
+        );
+        let text = plan::describe(&steps)
+            .into_iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        let line = &text[empty];
+        assert!(
+            line.contains("the B2 backup holds every object, verified at 2026-12-01T00:00:00Z"),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("manifest digest {}", index.digest)),
+            "{line}"
+        );
+        assert!(line.contains("6 objects"), "{line}");
+        assert!(line.contains("are not in B2 and are kept"), "{line}");
+        assert!(line.contains("shortest retain-until is 2027-"), "{line}");
+        if !shared {
+            for i in [empty, delete, mark, unbind] {
+                println!("dehydrate plan step: {}", text[i]);
+            }
+        }
+
+        // The approval binds the report, the count and newest upload, and the version.
+        let digest_of = |i: &Instance, s: &[Step]| {
+            plan::stable_digest(i, "00000000000000000000000000000001", s)
+        };
+        let base = digest_of(&verified, &steps);
+        let mut later = verified.clone();
+        later.version += 1;
+        assert_ne!(digest_of(&later, &steps), base);
+        let mut other_count = steps.clone();
+        if let Step::EmptyDataBucket { objects, .. } = &mut other_count[empty] {
+            *objects += 1;
+        }
+        assert_ne!(digest_of(&verified, &other_count), base);
+
+        // Stale: another count, another newest upload; another report; none at all.
+        for (objects, newest) in [
+            (totals.objects + 1, totals.newest_uploaded_ms),
+            (
+                totals.objects,
+                totals.newest_uploaded_ms.map(|ms| ms + 5_000),
+            ),
+        ] {
+            let stale = SeenData {
+                dehydrate: Some(data_plan::SeenDehydrate {
+                    report: Some(report.clone()),
+                    objects,
+                    newest_uploaded_ms: newest,
+                }),
+                ..seen.clone()
+            };
+            let steps = data_plan::data_steps(&verified, &stale, &ledger, None);
+            let why = stop(&steps);
+            assert!(
+                why.contains("changed since the backup was verified"),
+                "{why}"
+            );
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| matches!(s, Step::EmptyDataBucket { .. }))
+            );
+            if !shared && objects != totals.objects {
+                println!("dehydrate plan stale: {why}");
+            }
+        }
+        let mut other = report.clone();
+        other.finished_ms += 1;
+        let another = SeenData {
+            dehydrate: Some(data_plan::SeenDehydrate {
+                report: Some(other),
+                objects: totals.objects,
+                newest_uploaded_ms: totals.newest_uploaded_ms,
+            }),
+            ..seen.clone()
+        };
+        let why = stop(&data_plan::data_steps(&verified, &another, &ledger, None));
+        assert!(
+            why.contains("not the one the record was verified with"),
+            "{why}"
+        );
+        let unread = SeenData {
+            dehydrate: Some(data_plan::SeenDehydrate::default()),
+            ..seen.clone()
+        };
+        let why = stop(&data_plan::data_steps(&verified, &unread, &ledger, None));
+        assert!(why.contains("could not be read"), "{why}");
+
+        // An apply that stopped while emptying resumes: fewer objects, none newer.
+        let mut started = ledger.clone();
+        plan::record(&mut started, &steps[empty]);
+        let part = SeenData {
+            dehydrate: Some(data_plan::SeenDehydrate {
+                report: Some(report.clone()),
+                objects: 2,
+                newest_uploaded_ms: totals.newest_uploaded_ms,
+            }),
+            ..seen.clone()
+        };
+        let resumed = data_plan::data_steps(&verified, &part, &started, None);
+        assert!(
+            resumed.iter().any(|s| matches!(
+                s,
+                Step::EmptyDataBucket {
+                    resumes: true,
+                    objects: 2,
+                    ..
+                }
+            )),
+            "{resumed:#?}"
+        );
+        // Without the ledger's mark the same bucket is stale.
+        let why = stop(&data_plan::data_steps(&verified, &part, &ledger, None));
+        assert!(why.contains("changed since"), "{why}");
+        // Stopped after the bucket was deleted: mark and unbind only, the bucket not created.
+        for step in &steps[empty..=delete] {
+            plan::record(&mut started, step);
+        }
+        let gone = SeenData {
+            bucket_exists: false,
+            dehydrate: Some(data_plan::SeenDehydrate {
+                report: Some(report.clone()),
+                objects: 0,
+                newest_uploaded_ms: None,
+            }),
+            ..seen.clone()
+        };
+        let after = data_plan::data_steps(&verified, &gone, &started, None);
+        assert!(!after.iter().any(Step::stops), "{after:#?}");
+        assert!(
+            after
+                .iter()
+                .any(|s| matches!(s, Step::MarkDehydrated { .. }))
+        );
+        assert!(!after.iter().any(|s| matches!(
+            s,
+            Step::CreateBucket { .. }
+                | Step::EmptyDataBucket { .. }
+                | Step::AddBucketNotification { .. }
+        )));
+        // A verified store whose bucket vanished without pigeon is not marked dehydrated.
+        let why = stop(&data_plan::data_steps(&verified, &gone, &ledger, None));
+        assert!(
+            why.contains("is gone, and pigeon did not delete it"),
+            "{why}"
+        );
+
+        // Applied: the record is dehydrated and its plan has nothing left to do.
+        let mut done = ledger.clone();
+        for step in steps.iter().filter(|s| s.changes()) {
+            plan::record(&mut done, step);
+        }
+        assert_eq!(done.dehydrating, None);
+        assert!(!done.buckets.contains(&"tenant-a-data".to_string()));
+        let mut with_manifest = data_store::dehydrate(&verified).unwrap().clone();
+        with_manifest.state = State::Dehydrated;
+        if let Some(r) = &mut with_manifest.report {
+            r.manifest = Some(manifest.clone());
+        }
+        let dehydrated = data_store::with_dehydrate(&verified, Some(with_manifest));
+        assert_eq!(
+            data_store::dehydrate_system_problem(&verified, &dehydrated),
+            None
+        );
+        let gone = SeenData {
+            bucket_exists: false,
+            ..seen.clone()
+        };
+        let rest = data_plan::data_steps(&dehydrated, &gone, &done, None);
+        // (The fixture's D1 records no migrations, so only those are planned.)
+        assert!(
+            rest.iter()
+                .filter(|s| s.changes())
+                .all(|s| matches!(s, Step::Migrate { .. })),
+            "{rest:#?}"
+        );
+        assert!(!rest.iter().any(Step::stops), "{rest:#?}");
+    }
+}

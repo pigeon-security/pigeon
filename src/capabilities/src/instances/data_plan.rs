@@ -159,6 +159,121 @@ pub struct SeenData {
     /// The address core reaches the store at (`data_url:{instance}`), if one is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_url: Option<String>,
+    /// The store's dehydration as the account has it, read only while the record says
+    /// `verified` (docs/plans/data-dehydrate.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dehydrate: Option<SeenDehydrate>,
+}
+
+/// What a `verified` store's deletion is decided on: the verify run's report from the Jobs
+/// audit (`None` when it could not be read), and the bucket's object count and newest upload
+/// now (none read when the bucket is gone).
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeenDehydrate {
+    pub report: Option<pigeon_ingest::dehydrate::Report>,
+    pub objects: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_uploaded_ms: Option<u64>,
+}
+
+/// What a plan does about the store's dehydration (docs/plans/data-dehydrate.md).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dehydration {
+    /// The store is not `verified`, or is already `dehydrated`: nothing to delete.
+    None,
+    /// `verified`, but the deletion cannot be planned: why.
+    Stop(String),
+    /// Delete the bucket: the steps that empty it (none once it is gone), delete it and mark
+    /// the store; the upload without `DATA` follows them.
+    Delete(Vec<Step>),
+}
+
+/// The deletion a `verified` store's plan includes, and only when the verify run's report is
+/// the record's, proves the backup and is fresh: the bucket holds the count and newest upload
+/// it saw. An apply that stopped part way resumes: the ledger names the report it started
+/// emptying for, and the bucket has lost objects but gained none (or is gone).
+pub fn dehydration(instance: &Instance, seen: &SeenData, ledger: &Ledger) -> Dehydration {
+    use pigeon_ingest::dehydrate::{self, State};
+    let Some(d) = crate::data_store::dehydrate(instance) else {
+        return Dehydration::None;
+    };
+    if d.state != State::Verified {
+        return Dehydration::None;
+    }
+    let verify_again = "verify again (`data_dehydrate_verify`), then plan";
+    let Some(record_report) = &d.report else {
+        return Dehydration::Stop(format!(
+            "the record's verified dehydrate carries no report: {verify_again}"
+        ));
+    };
+    let Some(seen_dehydrate) = &seen.dehydrate else {
+        return Dehydration::Stop("the store's dehydration could not be read: plan again".into());
+    };
+    let Some(report) = &seen_dehydrate.report else {
+        return Dehydration::Stop(format!(
+            "the verify run's report could not be read from the Jobs audit: {verify_again}"
+        ));
+    };
+    if report.digest() != record_report.digest || report.generation != record_report.generation {
+        return Dehydration::Stop(format!(
+            "the verify run's report is not the one the record was verified with: {verify_again}"
+        ));
+    }
+    let Some(manifest) = report.manifest.clone().filter(|_| report.verified()) else {
+        return Dehydration::Stop(format!(
+            "the verify run's report does not prove the backup complete: {verify_again}"
+        ));
+    };
+    let name = crate::data_store::store_name(instance);
+    if !ledger.buckets.contains(&name) && seen.bucket_exists {
+        return Dehydration::Stop(format!(
+            "R2 bucket {name} was not created by pigeon, so pigeon does not delete it"
+        ));
+    }
+    let started = ledger.dehydrating.as_deref() == Some(record_report.digest.as_str());
+    let (objects, newest) = (seen_dehydrate.objects, seen_dehydrate.newest_uploaded_ms);
+    let fresh = dehydrate::fresh(report, objects, newest);
+    let resumes = started && !fresh && dehydrate::only_deleted_since(report, objects, newest);
+    if seen.bucket_exists && !fresh && !resumes {
+        return Dehydration::Stop(format!(
+            "R2 bucket {name} changed since the backup was verified: it holds {objects} \
+             object{} (newest {}), and the report saw {} (newest {}). {verify_again}",
+            if objects == 1 { "" } else { "s" },
+            newest.map_or("none".into(), dehydrate::ms_iso),
+            report.r2_objects,
+            report
+                .newest_uploaded_ms
+                .map_or("none".into(), dehydrate::ms_iso),
+        ));
+    }
+    if !seen.bucket_exists && !started {
+        return Dehydration::Stop(format!(
+            "R2 bucket {name} is gone, and pigeon did not delete it: {verify_again}"
+        ));
+    }
+    let mut steps = Vec::new();
+    if seen.bucket_exists {
+        steps.push(Step::EmptyDataBucket {
+            bucket: name.clone(),
+            objects,
+            newest_uploaded_ms: newest,
+            report: record_report.digest.clone(),
+            verified_ms: report.finished_ms,
+            manifest: manifest.digest.clone(),
+            retain_until_ms: report.min_retain_until_ms,
+            backup: manifest.bucket.clone(),
+            databases: vec![name.clone(), datastore::catalog_name(&name)],
+            resumes,
+        });
+        steps.push(Step::DeleteDataBucket {
+            bucket: name.clone(),
+        });
+    }
+    steps.push(Step::MarkDehydrated {
+        report: record_report.digest.clone(),
+        manifest,
+    });
+    Dehydration::Delete(steps)
 }
 
 /// One consumer of a queue, as the provider lists it: a Worker (with its script) or an HTTP
@@ -894,8 +1009,25 @@ pub fn data_parts_with(
         );
     };
     let mut steps = Vec::new();
+    // Dehydrating (docs/plans/data-dehydrate.md): a `verified` store's plan deletes the bucket,
+    // and a dehydrated one's bucket stays gone.
+    let dehydration = dehydration(instance, seen, ledger);
+    let dehydrated = crate::data_store::dehydrate(instance)
+        .is_some_and(|d| d.state == pigeon_ingest::dehydrate::State::Dehydrated);
+    let deleting = matches!(dehydration, Dehydration::Delete(_));
+    let gone = !seen.bucket_exists && (dehydrated || deleting);
+    let settled = dehydrated || deleting || matches!(dehydration, Dehydration::Stop(_));
+    if let Dehydration::Stop(why) = &dehydration {
+        steps.push(Step::Blocked { why: why.clone() });
+    }
     let bucket_ours = ledger.buckets.contains(&name);
     steps.push(match (seen.bucket_exists, bucket_ours) {
+        (false, _) if gone => Step::Keep {
+            what: "R2 bucket".into(),
+            name: name.clone(),
+            why: "deleted by dehydration: its objects are in the B2 backup (restore from B2)"
+                .into(),
+        },
         (false, _) => Step::CreateBucket {
             name: name.clone(),
             jurisdiction: None,
@@ -1110,12 +1242,14 @@ pub fn data_parts_with(
             // Dehydrating binds the Worker anew: frozen, then with no bucket
             // (docs/plans/data-dehydrate.md). A store not being dehydrated keeps its digest.
             let dehydrate = crate::data_store::dehydrate_binding(instance);
-            let module = match dehydrate {
+            let bound = |binding: Option<pigeon_ingest::dehydrate::Binding>| match binding {
                 Some(binding) => pigeon_core::oauth::hash(
                     &json!({ "data_worker": module, "dehydrate": binding.as_str() }).to_string(),
                 ),
-                None => module,
+                None => module.clone(),
             };
+            let dehydrated_module = bound(Some(pigeon_ingest::dehydrate::Binding::Dehydrated));
+            let module = bound(dehydrate);
             let uploaded = ledger
                 .workers
                 .iter()
@@ -1141,7 +1275,7 @@ pub fn data_parts_with(
                 replaces,
                 reason,
             };
-            if publisher.is_some() {
+            if publisher.is_some() && !gone {
                 steps.push(if seen.multipart_lifecycle {
                     Step::Ok {
                         what: "multipart lifecycle rule".into(),
@@ -1174,6 +1308,19 @@ pub fn data_parts_with(
                     why: "a Worker with this name exists, and pigeon did not upload it".into(),
                 },
             });
+            // The deletion, then the Worker again with no bucket bound.
+            if let Dehydration::Delete(deletion) = &dehydration {
+                steps.extend(deletion.iter().cloned());
+                let mut last = upload(true, None);
+                if let Step::UploadDataWorker {
+                    dehydrate, module, ..
+                } = &mut last
+                {
+                    *dehydrate = Some(pigeon_ingest::dehydrate::Binding::Dehydrated);
+                    *module = dehydrated_module.clone();
+                }
+                steps.push(last);
+            }
             // After the upload binds the current credential: the earlier ones go. A failed
             // upload stops the apply before these run.
             if let Some(p) = publisher {
@@ -1193,7 +1340,7 @@ pub fn data_parts_with(
             }
             // Minting comes last, so the upload above still binds what was approved; the next
             // plan binds the new token.
-            if mints && seen.mint_due {
+            if mints && seen.mint_due && !gone {
                 steps.push(match &seen.mint_store {
                     Some(store) => Step::MintPublisherToken {
                         bucket: name.clone(),
@@ -1242,18 +1389,21 @@ pub fn data_parts_with(
                     why: consumer_conflict(&queue, &worker, consumers),
                 },
             });
-            steps.push(if seen.notification {
-                Step::Ok {
-                    what: "bucket notification".into(),
-                    name: format!("{name} → {queue}"),
-                }
-            } else {
-                Step::AddBucketNotification {
-                    bucket: name.clone(),
-                    queue: queue.clone(),
-                }
-            });
+            if !gone {
+                steps.push(if seen.notification {
+                    Step::Ok {
+                        what: "bucket notification".into(),
+                        name: format!("{name} → {queue}"),
+                    }
+                } else {
+                    Step::AddBucketNotification {
+                        bucket: name.clone(),
+                        queue: queue.clone(),
+                    }
+                });
+            }
             if let Some(generation) = backup_config
+                && !settled
                 && seen.backup_key
                 && ledger.backup_inventory.as_deref() != Some(&generation)
             {

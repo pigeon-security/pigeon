@@ -1,8 +1,8 @@
 # Dehydrating a Data store: prove its B2 backup is complete, then let its R2 bucket go
 
-Status: landing (a), the freeze, the verify job and `data_dehydrate_status`, built on
-`claude/data-dehydrate`. Landing (b), the deletion step in `instance_plan`, and landing (c), the
-retire integration and `discard_data`, follow in that order.
+Status: landings (a), the freeze, the verify job and `data_dehydrate_status`, and (b), the
+deletion step in `instance_plan`, built on `claude/data-dehydrate`. Landing (c), the retire
+integration and `discard_data`, follows.
 
 A Data store whose B2 backup ([backblaze-backup.md](backblaze-backup.md)) holds every object can
 give up its R2 bucket: the bytes live on in B2 under Object Lock, and the bucket's storage stops
@@ -127,15 +127,42 @@ names an object.
 The B2 backup copies the R2 bucket only. The store's D1 databases (the store's own and its
 catalog) are not in B2, and dehydrating keeps them: the plan says so, and nothing deletes them.
 
-## The deletion (landing b)
+## The deletion
 
-`instance_plan` includes the deletion only when the store is `verified` and the report is still
-fresh: the bucket's object count and newest upload equal the report's. The plan names the
-bucket and its count, says "the B2 backup holds every object, verified at <time>, manifest
-digest <...>", gives the shortest retain-until, and says the D1 databases are not in B2 and
-are kept. Its steps: empty the bucket, delete it, set the state to `dehydrated` with the
-manifest, and redeploy the Worker without `DATA`. The approval is bound to the report's digest,
-the count, the newest upload and the record version.
+`instance_plan` includes the deletion only when the store is `verified` and the verify run's
+report, read again from the Jobs audit, is the one the record names (same generation and
+digest), proves the backup, and is still fresh: the bucket's object count and newest upload
+(a full listing of the bucket, newest `last_modified`, to the second) equal the report's.
+Otherwise the plan stops and says why (`... changed since the backup was verified: it holds N
+objects (newest T), and the report saw M (newest T'). verify again`). A bucket pigeon did not
+create is never deleted.
+
+Its steps, after the store's usual ones:
+
+1. `empty_data_bucket`: "delete every object of R2 bucket <bucket> (N objects): the B2 backup
+   holds every object, verified at <time>, manifest digest <digest> (in B2 bucket <backup>,
+   report <digest>); the shortest retain-until is <time>; the D1 databases <store> and
+   <catalog> are not in B2 and are kept". Before it deletes anything it writes the report's
+   digest to the ledger (`dehydrating`).
+2. `delete_data_bucket`: the emptied bucket, which leaves the ledger.
+3. `mark_dehydrated`: the platform's own write of `dehydrated`, with the manifest reference.
+4. The Data Worker again, binding `DEHYDRATE=dehydrated` and no `DATA`: what needs the bucket
+   answers `dehydrated: restore from B2`.
+
+The step carries the report's digest, the count, the newest upload, the manifest's digest and
+the shortest lock, so the approval (with the record version, as every plan's) binds them;
+`instance_apply` plans again and refuses any difference. The apply steps check again that the
+record is `verified` with that report and that the bucket is the store's own.
+
+An apply that stopped part way resumes: with the ledger's `dehydrating` naming the record's
+report, a bucket that only lost objects (no more than the report saw, none newer) is emptied
+the rest of the way, and a bucket already deleted goes straight to steps 3 and 4. A `verified`
+store whose bucket vanished without that mark stops.
+
+While `verified` the plan queues no backup inventory; once `dehydrated` it neither creates the
+bucket again nor plans its notification, multipart lifecycle rule or publisher mint (the bucket
+step reads "R2 bucket ... deleted by dehydration: its objects are in the B2 backup (restore
+from B2)"). A shared account tenant's deletion steps are permitted only on its own Data bucket.
 
 ## Retire (landing c)
 
@@ -161,11 +188,15 @@ waits for the bucket's default retention) and verify again. To give up, unfreeze
 rules, on both account kinds; the frozen Worker's refusals and mail's 4xx; every outcome
 counted; bucket checks stopping on a lifecycle rule and on key rights; manifest parts and the
 index digest; a report that names no object; a resumed run not counting twice; the verify and
-status tools.
+status tools; the plan's deletion only for a verified, fresh store, in order, its text, what
+its approval binds, stale and foreign reports stopping it, resuming, and a dehydrated store's
+plan with nothing to do.
 
 ## Not verified
 
 - Whether Email Routing answers the sending server with a 4xx (rather than a 5xx bounce) when
   the email handler fails was not checked live. If it bounces, the frozen Worker needs another
   way to defer mail.
+- The freshness check lists the whole bucket in the plan (as retire's emptying does): a very
+  large bucket makes for a slow plan.
 - Nothing here ran against a live instance.
