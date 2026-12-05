@@ -109,6 +109,13 @@ A tenant's backup takes the rescan, the named-consumer stop and `data_backup_sta
 To finish a stalled backup: `instance_plan {instance, data_backup_rescan: true}`, approve,
 apply; follow `data_backup_status`.
 
+## Dehydrating a tenant's store
+
+A tenant's store dehydrates as a dedicated instance's does
+([data-dehydrate.md](data-dehydrate.md)): the freeze is its own Data Worker's redeploy, the
+verify job runs on its own backup queue against its own B2 bucket, and the report goes to its
+own Jobs audit bucket, read with the tenant's own link.
+
 ## Not yet
 
 - A tenant that drops its backup keeps its queues, claims and slot (claims are never

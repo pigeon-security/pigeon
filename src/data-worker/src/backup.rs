@@ -110,7 +110,8 @@ pub struct Target {
 }
 
 impl Target {
-    async fn open(env: &Env) -> Outcome<Self> {
+    /// The destination bound to the Worker, unchecked: its checks are the caller's.
+    pub(crate) async fn open(env: &Env) -> Outcome<Self> {
         let config: Backup =
             serde_json::from_str(&env.var("BACKUP").map_err(misconfigured)?.to_string())
                 .map_err(|_| fail(FailureCategory::Config, "BACKUP is not set"))?;
@@ -200,6 +201,146 @@ impl Target {
             .send()
             .await
             .map_err(unavailable)
+    }
+
+    /// The backup bucket's name.
+    pub(crate) fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// `b2_authorize_account` with the key: its answer, for the key's scope and the native
+    /// API's address and token.
+    async fn authorize(&self) -> Outcome<serde_json::Value> {
+        let credentials = format!(
+            "{}:{}",
+            self.keys.access_key_id, self.keys.secret_access_key
+        );
+        let headers = Headers::new();
+        headers.set(
+            "authorization",
+            &format!("Basic {}", pigeon_core::git::base64(credentials.as_bytes())),
+        )?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get)
+            .with_headers(headers)
+            .with_redirect(RequestRedirect::Manual);
+        let mut res = Fetch::Request(Request::new_with_init(
+            "https://api.backblazeb2.com/b2api/v4/b2_authorize_account",
+            &init,
+        )?)
+        .send()
+        .await
+        .map_err(unavailable)?;
+        require_ok(&mut res).await?;
+        res.json().await.map_err(unavailable)
+    }
+
+    /// What the bucket-level checks of a dehydrate verify run read, once per run
+    /// (`pigeon_ingest::dehydrate::BucketChecks::of`): the bucket's ACL and Object Lock
+    /// configuration, the key's `allowed`, and the bucket's lifecycle rules from
+    /// `b2_list_buckets`, which the key's `readBuckets` allows.
+    pub(crate) async fn bucket_checks(&self) -> Outcome<pigeon_ingest::dehydrate::BucketChecks> {
+        let auth = self.authorize().await?;
+        let allowed = auth["apiInfo"]["storageApi"]["allowed"].clone();
+        let api = auth["apiInfo"]["storageApi"]["apiUrl"]
+            .as_str()
+            .filter(|url| url.starts_with("https://") && url.ends_with(".backblazeb2.com"))
+            .ok_or_else(|| fail(FailureCategory::B2Refused, "B2 named no API address"))?
+            .to_string();
+        let token = auth["authorizationToken"].as_str().unwrap_or_default();
+        let account = auth["accountId"].as_str().unwrap_or_default();
+        let headers = Headers::new();
+        headers.set("authorization", token)?;
+        headers.set("content-type", "application/json")?;
+        let body = serde_json::json!({ "accountId": account, "bucketName": self.bucket });
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_redirect(RequestRedirect::Manual)
+            .with_body(Some(worker::wasm_bindgen::JsValue::from_str(
+                &body.to_string(),
+            )));
+        let mut res = Fetch::Request(Request::new_with_init(
+            &format!("{api}/b2api/v4/b2_list_buckets"),
+            &init,
+        )?)
+        .send()
+        .await
+        .map_err(unavailable)?;
+        require_ok(&mut res).await?;
+        let listed: serde_json::Value = res.json().await.map_err(unavailable)?;
+        let lifecycle = listed["buckets"]
+            .as_array()
+            .and_then(|b| b.iter().find(|b| b["bucketName"] == self.bucket.as_str()))
+            .map(|b| b["lifecycleRules"].clone())
+            .unwrap_or(serde_json::Value::Bool(false));
+        let mut acl = self
+            .request(Method::Get, "", &[("acl".into(), String::new())], &[], None)
+            .await?;
+        require_ok(&mut acl).await?;
+        let acl = acl.text().await.map_err(unavailable)?;
+        let mut lock = self
+            .request(
+                Method::Get,
+                "",
+                &[("object-lock".into(), String::new())],
+                &[],
+                None,
+            )
+            .await?;
+        require_ok(&mut lock).await?;
+        let lock = lock.text().await.map_err(unavailable)?;
+        Ok(pigeon_ingest::dehydrate::BucketChecks::of(
+            &acl,
+            &lock,
+            &allowed,
+            &self.bucket,
+            &lifecycle,
+        ))
+    }
+
+    /// A backup object's `HEAD`, by the headers a dehydrate check compares; `None` on 404.
+    pub(crate) async fn head(
+        &self,
+        key: &str,
+    ) -> Outcome<Option<pigeon_ingest::dehydrate::B2Head>> {
+        let mut res = self.request(Method::Head, key, &[], &[], None).await?;
+        if res.status_code() == 404 {
+            return Ok(None);
+        }
+        require_ok(&mut res).await?;
+        let h = res.headers();
+        Ok(Some(pigeon_ingest::dehydrate::B2Head {
+            length: h.get("content-length")?.and_then(|n| n.parse::<u64>().ok()),
+            sha256: h.get("x-amz-meta-sha256")?,
+            r2_key: h.get("x-amz-meta-pigeon-r2-key")?,
+            lock_mode: h.get("x-amz-object-lock-mode")?,
+            retain_until: h.get("x-amz-object-lock-retain-until-date")?,
+        }))
+    }
+
+    /// Uploads a dehydrate manifest file (a part or the index) under the bucket's default
+    /// Object Lock, like any backup object: private, encrypted, with its `content-md5`.
+    pub(crate) async fn put_manifest(
+        &self,
+        key: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Outcome<()> {
+        let mut headers = vec![
+            ("content-type".to_string(), content_type.to_string()),
+            ("x-amz-acl".to_string(), "private".to_string()),
+            (
+                "x-amz-server-side-encryption".to_string(),
+                "AES256".to_string(),
+            ),
+            ("x-amz-meta-sha256".to_string(), datastore::sha256_hex(body)),
+        ];
+        headers.extend(backup_upload::part_headers(body));
+        let mut res = self
+            .request(Method::Put, key, &[], &headers, Some(body))
+            .await?;
+        require_ok(&mut res).await
     }
 
     async fn require_restricted_key(&self) -> Outcome<()> {

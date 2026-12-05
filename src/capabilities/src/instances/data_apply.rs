@@ -384,7 +384,7 @@ fn queue_id<'a>(queues: &'a Value, name: &str) -> Option<&'a str> {
         .and_then(|q| q["queue_id"].as_str())
 }
 
-async fn backup_queue_id(token: &str, account: &str, name: &str) -> Result<String> {
+pub(crate) async fn backup_queue_id(token: &str, account: &str, name: &str) -> Result<String> {
     let queues = call(
         token,
         Method::Get,
@@ -1324,9 +1324,15 @@ pub async fn run(
                 scaleway_compute,
                 digitalocean_compute,
                 backup_rescan,
+                dehydrate,
                 replaces,
                 ..
             } => {
+                if *dehydrate != crate::data_store::dehydrate_binding(instance) {
+                    return Err(bad(
+                        "the store's approved dehydrate state changed: plan again",
+                    ));
+                }
                 // The generation it binds is the ledger's rescan, or the next one a rescan plan
                 // asked for, never another.
                 if backup_rescan.is_some_and(|n| {
@@ -1420,6 +1426,7 @@ pub async fn run(
                         catalog_id: catalog_id.as_deref(),
                         backup: backup.is_some(),
                         backup_rescan: backup_rescan.unwrap_or(0),
+                        dehydrate: *dehydrate,
                         ingest_runtime: ingest_runtime.as_ref(),
                         publisher: publisher.as_ref(),
                         expected: super::data_mint::expected(instance, ledger).map(str::to_string),
@@ -2214,6 +2221,8 @@ struct UploadOptions<'a> {
     backup: bool,
     /// The backup rescan whose inventory generation the upload binds (0: the first).
     backup_rescan: u32,
+    /// The store's dehydrate binding (`data_plan::bind_dehydrate`).
+    dehydrate: Option<pigeon_ingest::dehydrate::Binding>,
     ingest_runtime: Option<&'a pigeon_ingest::container_job::Runtime>,
     publisher: Option<&'a super::data_publisher::Publisher>,
     /// The fingerprint the publisher must have now (`data_mint::expected`).
@@ -2236,6 +2245,7 @@ async fn upload(
         catalog_id,
         backup,
         backup_rescan,
+        dehydrate,
         ingest_runtime,
         publisher,
         expected,
@@ -2314,6 +2324,7 @@ async fn upload(
     if let Some(bucket) = audit_bucket {
         data_plan::bind_jobs_audit(&mut metadata, bucket);
     }
+    data_plan::bind_dehydrate(&mut metadata, dehydrate);
     if let Some(compute) = scaleway_compute {
         crate::ingest::scaleway_compute::verify_registry(&account, &instance.id, compute).await?;
         compute.bind(&mut metadata, &instance.id)?;

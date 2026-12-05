@@ -316,6 +316,11 @@ pub enum Step {
         /// backup's step is as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup_rescan: Option<u32>,
+        /// The store's dehydrate binding (docs/plans/data-dehydrate.md): `frozen` refuses
+        /// writes, `dehydrated` binds no R2 bucket. None while the store is not being
+        /// dehydrated, so its step is as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dehydrate: Option<pigeon_ingest::dehydrate::Binding>,
         module: String,
         replaces: bool,
         /// Why it is uploaded again when nothing else about it changed, such as the store's
@@ -1731,11 +1736,12 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 mail_import_audit,
                 publisher,
                 backup_rescan,
+                dehydrate,
                 replaces,
                 reason,
                 ..
             } => json!(format!(
-                "{} data Worker {name} from build {artifact}, reading bucket {bucket} as DATA and                  D1 {database} as DB{}{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests{}",
+                "{} data Worker {name} from build {artifact}, reading bucket {bucket} as DATA and                  D1 {database} as DB{}{}{}{}{}{}, with a new DATA_KEY that core keeps sealed; then turn on                  its workers.dev address for signed Data requests{}{}",
                 if *replaces { "update" } else { "upload" },
                 catalog.as_deref().map(|d| format!(" and D1 {d} as CATALOG")).unwrap_or_default(),
                 backup
@@ -1759,6 +1765,14 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 publisher.as_ref()
                     .map(|p| format!(", binding Secrets Store slot {} for multipart publishing to {}", p.slot, p.bucket))
                     .unwrap_or_default(),
+                match dehydrate {
+                    Some(pigeon_ingest::dehydrate::Binding::Frozen) => ", frozen for dehydration: \
+                        it refuses every write and answers mail with a temporary failure (4xx) so \
+                        senders retry; reads keep working",
+                    Some(pigeon_ingest::dehydrate::Binding::Dehydrated) => ", dehydrated: no R2 \
+                        bucket is bound, and reads that need it answer \"dehydrated: restore from B2\"",
+                    None => "",
+                },
                 reason.as_deref().map(|r| format!(". {r}")).unwrap_or_default(),
             )),
             Step::WriteEmailConfig { database, digest } => json!(format!(

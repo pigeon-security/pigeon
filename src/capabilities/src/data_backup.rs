@@ -311,7 +311,7 @@ fn arguments(args: &Value) -> Result<Args> {
     })
 }
 
-async fn authorized(cx: &Context<'_>, instance: &str) -> Result<Instance> {
+pub(crate) async fn authorized(cx: &Context<'_>, instance: &str) -> Result<Instance> {
     if cx
         .instance
         .is_some_and(|scope| scope.instance() != instance)

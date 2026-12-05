@@ -190,6 +190,11 @@ pub struct CapabilitySettings {
     /// `data` only: the Backblaze B2 bucket the store is backed up to (ingest.md decision 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<crate::data_store::Backup>,
+    /// `data` only: the store is being dehydrated (docs/plans/data-dehydrate.md): `frozen`
+    /// (the person's passkey), `verified` (a verify run proved the B2 backup) or `dehydrated`
+    /// (the approved deletion removed the R2 bucket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dehydrate: Option<crate::data_store::Dehydrate>,
     /// SHA-256 of the exact credential JSON in the linked Data Worker's Secrets Store slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multipart_publisher: Option<String>,

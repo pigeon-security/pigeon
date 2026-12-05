@@ -1,0 +1,171 @@
+# Dehydrating a Data store: prove its B2 backup is complete, then let its R2 bucket go
+
+Status: landing (a), the freeze, the verify job and `data_dehydrate_status`, built on
+`claude/data-dehydrate`. Landing (b), the deletion step in `instance_plan`, and landing (c), the
+retire integration and `discard_data`, follow in that order.
+
+A Data store whose B2 backup ([backblaze-backup.md](backblaze-backup.md)) holds every object can
+give up its R2 bucket: the bytes live on in B2 under Object Lock, and the bucket's storage stops
+costing. Before pigeon deletes anything, it proves the copy is complete against a store that no
+longer changes, writes that proof down where nothing can rewrite it, and binds the deletion's
+approval to it.
+
+## States
+
+The record carries `data.dehydrate {state, since_ms, report?}`:
+
+| State | Who sets it | What the Data Worker does |
+| --- | --- | --- |
+| (absent) | | everything, as today |
+| `frozen` | the person, by a record change (`instance_propose`, passkey), then `instance_plan`/`instance_apply` to redeploy the Worker | refuses every write; answers mail with a temporary failure; reads work |
+| `verified` | the platform, when a verify run proves the backup complete (`data_dehydrate_status` moves it) | as `frozen` |
+| `dehydrated` | the platform, when the deletion step has deleted the bucket (landing b) | no `DATA` binding; every read answers `dehydrated: restore from B2` |
+
+- A person freezes, and unfreezes from `frozen` or `verified` (removing `data.dehydrate`, or
+  setting it back to `frozen`). Nobody unfreezes a `dehydrated` store: the bucket is gone.
+- A person never writes `verified` or `dehydrated`; only the platform's own write does
+  (Directory op `instance.dehydrate_save`): `frozen` to `verified` with the run's report,
+  `verified` back to `frozen`, `verified` to `dehydrated` with the manifest. That write changes
+  `data.dehydrate` and nothing else, checks the record has not changed since it was read, and
+  does not bump the record's version (so it asks no fresh review); a person's next change does.
+- `data.dehydrate` needs `data.backup`, the instance's Jobs audit bucket (the report's home)
+  and the store in a Worker of its own (`own_worker`). The home instance's store is never
+  dehydrated. `verified` carries the run's report (generation and digest); `dehydrated` also
+  its manifest reference.
+- Freezing is refused while work is unfinished, naming each piece: an ingest run whose VM is
+  not deleted, a publishing job pending or running, historical mail import turned on, the
+  current backup inventory generation still in progress. Let it finish or stop it, then freeze
+  again.
+
+### The freeze
+
+The plan uploads the Data Worker with a plain-text binding `DEHYDRATE` (`frozen`, or
+`dehydrated` from landing b) and says so in its step. The binding is part of the step's module
+hash, so freezing and unfreezing each plan an upload; `instance_apply` refuses when the
+approved binding no longer matches the record. While the binding says `frozen`, the Worker:
+
+- answers `409 FROZEN` to ingest starts, the broker and compute registrations, the managed
+  destination and its canary, archive deletion, mail backfill, the mail import endpoints and
+  browse backfill: every path that writes into the store, so ingest runs, multipart publishing
+  and site publishing into the store stop there;
+- refuses an inbound message from Email Routing with
+  `451 4.3.2 this mailbox is temporarily not accepting mail; please retry later` (the email
+  handler fails, meant to reach the sender as a temporary failure so it retries; see
+  Not verified);
+- keeps serving reads (browse, mail reading, object reads), its backup queue and the verify job.
+
+## The verify job
+
+`data_dehydrate_verify {instance, min_retention_days?}` (default 30, at least 30) is refused
+unless the store is frozen. It records a run (Directory setting `dehydrate_run:{instance}`,
+kept 180 days) whose generation is the request time in milliseconds, and queues the first page
+on the instance's backup queue (`pigeon_backup: "verify"`, carrying the backup generation the
+Worker binds, so a stale Worker drops it).
+
+Each page lists at most 48 R2 objects from its cursor. For each:
+
+1. its SHA-256: from its key when the key is content addressed, else its R2 SHA-256 checksum,
+   else by hashing it when it is at most 16 MiB; otherwise `unreadable`;
+2. `HEAD` of `backup/v1/<sha256 of R2 key>/<sha256 of bytes>` in B2, which must carry the
+   object's length, `x-amz-meta-sha256`, `x-amz-meta-pigeon-r2-key` (the key, base64url) and an
+   Object Lock whose retain-until is at least `min_retention_days` from now;
+3. one outcome: `ok`, `missing` (no copy), `mismatch` (length, hash or key differ),
+   `lock_short` (no lock, or one ending too soon) or `unreadable` (the object or the copy could
+   not be read).
+
+The first page checks the bucket once, and every later page carries the result: the bucket is
+private (`GET ?acl`), its default Object Lock is in Governance mode (`GET ?object-lock`), the
+key holds only the rights the backup allows and is restricted to the bucket
+(`b2_authorize_account`), and no lifecycle rule (`b2_list_buckets`, with the key's
+`readBuckets`) hides or deletes anything under `backup/`: the one allowed is a rule that only
+cancels unfinished multipart uploads. A failed bucket check stops the run with its reasons.
+
+A page uploads its manifest part to B2, writes its summary and the run's progress to the Jobs
+audit, then queues the next page with the totals so far. A redelivered page whose progress is
+already recorded is skipped, so a resumed run does not count twice. The last page writes the
+manifest's index and the report. A run stops after 100,000 pages (4.8 million objects).
+
+The store is `verified` only when every object is `ok` and the bucket checks passed.
+
+### Manifest format
+
+In the backup bucket, under Object Lock like every backup object:
+
+- `backup/v1/manifests/<generation>/part-NNNNN.jsonl`, one per page (`NNNNN` is the page,
+  from `00000`), one JSON line per object:
+  `{"key", "b2", "size", "sha256", "content_type"?, "custom_metadata"?, "uploaded_ms"}`:
+  the R2 key, its B2 name, and what restoring it needs;
+- `backup/v1/manifests/<generation>/index.json`:
+  `{"schema_version": 1, "generation", "layout": "backup/v1/<sha256 of R2 key>/<sha256 of bytes>",
+  "parts": [{"name", "sha256", "lines"}], "totals": {"objects", "bytes", "counts", "lines",
+  "newest_uploaded_ms", "min_retain_until_ms"}, "digest"}`.
+
+`digest` is the SHA-256 of the parts' lines `"<name> <sha256> <lines>\n"` in page order. The
+object names live only in B2; the Jobs audit and every tool answer hold counts and digests.
+
+### The report
+
+In the Jobs audit at `audit/v1/instances/<instance>/dehydrate/<generation>/`: `report.json`
+(instance, generation, frozen since, requested, finished, `min_retention_days`, bucket checks,
+R2 object count and bytes, the five counts, the newest object's upload time, the shortest
+retain-until, the manifest reference `{bucket, index, parts, digest}`, and why it `stopped` if
+it did), `progress.json`, and one summary per page under `pages/`. None names an object. The
+report's digest is the SHA-256 of its JSON.
+
+### `data_dehydrate_status {instance}`
+
+Answers `{instance, state, since_ms, record_report, run, progress: {pages_done,
+objects_checked, updated_ms}, totals: {r2_objects, bytes, ok, missing, mismatch, lock_short,
+unreadable}, bucket_checks: {private, governance, key_rights, lifecycle}, manifest: {bucket,
+index, parts, digest}, report: {finished_ms, digest, verified, stopped, newest_uploaded_ms,
+min_retain_until_ms}, notes}`. When the store is frozen and the latest run's report proves the
+backup complete, it moves the record to `verified` and says so (`moved_to_verified`). It never
+names an object.
+
+## The D1 databases
+
+The B2 backup copies the R2 bucket only. The store's D1 databases (the store's own and its
+catalog) are not in B2, and dehydrating keeps them: the plan says so, and nothing deletes them.
+
+## The deletion (landing b)
+
+`instance_plan` includes the deletion only when the store is `verified` and the report is still
+fresh: the bucket's object count and newest upload equal the report's. The plan names the
+bucket and its count, says "the B2 backup holds every object, verified at <time>, manifest
+digest <...>", gives the shortest retain-until, and says the D1 databases are not in B2 and
+are kept. Its steps: empty the bucket, delete it, set the state to `dehydrated` with the
+manifest, and redeploy the Worker without `DATA`. The approval is bound to the report's digest,
+the count, the newest upload and the record version.
+
+## Retire (landing c)
+
+A `dehydrated` store retires as today and lists the B2 backup as kept with its manifest digest;
+a `verified` and fresh one puts the deletion in the retire plan as its Data step; any other
+store with data stops: verify the backup first (`data_dehydrate_verify`), or pass
+`discard_data: true` to delete Data with no verified copy. B2 is never touched: the bucket, the
+key slot and the manifest are listed as kept.
+
+## Runbook
+
+Freeze (record change, passkey; `instance_plan`, approve, `instance_apply`) ->
+`data_dehydrate_verify {instance}` -> `data_dehydrate_status {instance}` until `verified` ->
+`instance_plan` (passkey) -> bucket deleted; or retire the instance.
+
+A run that ends with anything but `ok`: fix the backup (a rescan,
+`instance_plan {instance, data_backup_rescan: true}`, catches up `missing` copies; a short lock
+waits for the bucket's default retention) and verify again. To give up, unfreeze.
+
+## Tests (smoke)
+
+`tests/smoke/data_dehydrate.rs`: freezing refused while work is unfinished and the record's
+rules, on both account kinds; the frozen Worker's refusals and mail's 4xx; every outcome
+counted; bucket checks stopping on a lifecycle rule and on key rights; manifest parts and the
+index digest; a report that names no object; a resumed run not counting twice; the verify and
+status tools.
+
+## Not verified
+
+- Whether Email Routing answers the sending server with a 4xx (rather than a 5xx bounce) when
+  the email handler fails was not checked live. If it bounces, the frozen Worker needs another
+  way to defer mail.
+- Nothing here ran against a live instance.

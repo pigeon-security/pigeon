@@ -2381,6 +2381,27 @@ impl Directory {
                 self.setting_keep(&key, s("record"), t.saturating_add(instances::KEPT_MS))?;
                 json!(true)
             }
+            // The platform's own write of `data.dehydrate` (docs/plans/data-dehydrate.md): a
+            // verify run's `verified`, a stale report's `frozen`, the deletion's `dehydrated`.
+            // Nothing else of the record changes, and only against the record as stored.
+            "instance.dehydrate_save" => {
+                use crate::instances::{self, rename::Stored};
+                let key = instances::key(s("instance"));
+                let prior = self.setting_value(&key, t)?;
+                let current = match prior.as_deref().map(Stored::parse).transpose()? {
+                    Some(Stored::Record(record)) => record,
+                    _ => return Ok(json!(false)),
+                };
+                if serde_json::to_value(&current)? != a["base"] {
+                    return Ok(json!(false));
+                }
+                let next: instances::record::Instance = serde_json::from_str(s("record"))?;
+                if let Some(why) = crate::data_store::dehydrate_system_problem(&current, &next) {
+                    return Err(bad(&why));
+                }
+                self.setting_keep(&key, s("record"), t.saturating_add(instances::KEPT_MS))?;
+                json!(true)
+            }
             "instance.jobs_audit_save" => {
                 use crate::instances::{self, rename::Stored};
                 let key = instances::key(s("instance"));

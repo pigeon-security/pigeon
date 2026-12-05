@@ -20,6 +20,7 @@ mod browse_file;
 mod browse_projection;
 mod browse_run;
 mod catalog_cleanup;
+mod dehydrate;
 mod digitalocean_compute;
 mod immutable_multipart;
 mod ingest_job;
@@ -99,8 +100,34 @@ async fn to_job(env: &Env, run: &str, path: &str, body: Vec<u8>) -> Result<Respo
 
 /// The HTTP surface: signed `POST /ingest/start` and `/ingest/stop`, open `GET /ingest/health`,
 /// and the data store's signed `POST /data/call`, which answers 404 with no body unless signed.
+///
+/// While the store is frozen for dehydration (docs/plans/data-dehydrate.md) every write route
+/// answers 409 and reads keep working; once it is dehydrated (no `DATA` binding) a write
+/// answers 410, and a read that needed the bucket answers 410 "dehydrated: restore from B2".
 #[event(fetch)]
-async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    use pigeon_ingest::dehydrate::{self as dh, Binding};
+    let path = req.path();
+    match dehydrate::binding(&env) {
+        Some(Binding::Frozen) if dh::refuses_while_frozen(&path) => {
+            json_answer(409, json!({ "error": dh::FROZEN }))
+        }
+        Some(Binding::Dehydrated) if dh::refuses_while_frozen(&path) => {
+            json_answer(410, json!({ "error": dh::DEHYDRATED }))
+        }
+        Some(Binding::Dehydrated) => match route(req, &env, ctx).await {
+            Ok(response) => Ok(response),
+            Err(err) => {
+                console_log!("a request of a dehydrated store failed: {err}");
+                json_answer(410, json!({ "error": dh::DEHYDRATED }))
+            }
+        },
+        _ => route(req, &env, ctx).await,
+    }
+}
+
+async fn route(mut req: Request, env: &Env, _ctx: Context) -> Result<Response> {
+    let env = env.clone();
     let path = req.path();
     match (req.method(), path.as_str()) {
         (Method::Post, pigeon_ingest::browse_call::PATH) => browse::fetch(&env, &mut req).await,
@@ -202,8 +229,17 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 use store::js;
 
 /// Email Routing's handler (docs/plans/email.md): the catch-all rule sends every message here.
+///
+/// While the store is frozen or dehydrated (docs/plans/data-dehydrate.md, the owner's decision
+/// 4) mail is answered with a temporary failure: the handler fails before reading the message,
+/// so Email Routing answers the sender with a 4xx and the sender retries; nothing bounces.
 #[event(email)]
 async fn email(message: ForwardableEmailMessage, env: Env, _ctx: Context) -> Result<()> {
+    use pigeon_ingest::dehydrate::{MailAnswer, mail_answer};
+    if let MailAnswer::TemporaryFailure(why) = mail_answer(dehydrate::binding(&env)) {
+        console_log!("mail answered with a temporary failure: the store is frozen");
+        return Err(fail(why));
+    }
     store::email(message, &env).await
 }
 
@@ -367,6 +403,35 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                         continue;
                     }
                     Message::Copy { key, etag, .. } => (key, Some(etag)),
+                    Message::Verify {
+                        generation,
+                        run,
+                        page,
+                        cursor,
+                        frozen_since_ms,
+                        min_retention_days,
+                        totals,
+                        bucket_checks,
+                    } => {
+                        let page = dehydrate::Page {
+                            generation,
+                            run,
+                            page,
+                            cursor,
+                            frozen_since_ms,
+                            min_retention_days,
+                            totals,
+                            bucket_checks,
+                        };
+                        match dehydrate::verify(&env, page).await {
+                            Ok(()) => message.ack(),
+                            Err(err) => {
+                                console_log!("a dehydrate verify page failed: {err}");
+                                message.retry();
+                            }
+                        }
+                        continue;
+                    }
                     Message::Multipart { generation, id } => {
                         match backup::resume(
                             &env,

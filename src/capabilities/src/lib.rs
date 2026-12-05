@@ -40,6 +40,7 @@ pub use pigeon_core::notify;
 pub mod data_archive_delete;
 pub mod data_backup;
 pub mod data_browse;
+pub mod data_dehydrate;
 pub mod data_read;
 pub mod oauth;
 pub mod observability;

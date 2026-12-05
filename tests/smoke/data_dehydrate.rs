@@ -1,0 +1,874 @@
+//! Dehydrating a Data store (docs/plans/data-dehydrate.md): the freeze, the verify job's pure
+//! parts (outcomes, bucket checks, manifest, report, resumption) and `data_dehydrate_status`.
+//! Both a dedicated linked account and a shared account tenant. Placeholders only.
+
+use std::collections::BTreeMap;
+
+use pigeon_capabilities::data_dehydrate::{self, Run};
+use pigeon_capabilities::data_store::{self, Dehydrate, DehydrateReport};
+use pigeon_capabilities::instances::{
+    data_plan::{self, QueueConsumer, SeenData},
+    plan::{self, Ledger, Step},
+    record::Instance,
+};
+use pigeon_ingest::backup_inventory::Message;
+use pigeon_ingest::dehydrate::{
+    self, B2Head, Binding, BucketChecks, Counts, Index, MailAnswer, ManifestLine, ManifestRef,
+    Outcome, PageResults, Progress, Report, State, Totals,
+};
+use serde_json::{Value, json};
+
+const DAY: u64 = 86_400_000;
+/// A fixed "now": 2026-12-01T00:00:00Z.
+const NOW: u64 = 1_796_083_200_000;
+
+/// A Data store with a B2 backup and its Jobs audit bucket, in a dedicated linked account or,
+/// `shared`, as a shared account tenant; `dehydrate` its `data.dehydrate`, if any.
+fn record(shared: bool, dehydrate: Option<Value>) -> Instance {
+    let mut data = json!({
+        "placement": "own_worker",
+        "backup": {"bucket": "example-backup-bucket",
+            "endpoint": "https://s3.ca-east-006.backblazeb2.com", "region": "ca-east-006"},
+    });
+    if let Some(d) = dehydrate {
+        data["dehydrate"] = d;
+    }
+    serde_json::from_value(json!({
+        "id": "tenant-a",
+        "title": "tenant-a",
+        "account": {"kind": "linked", "account_id": "00000000000000000000000000000001"},
+        "shared_sites": shared,
+        "data": data,
+        "jobs": {"audit_bucket": "tenant-a-jobs-audit"},
+        "version": 7
+    }))
+    .unwrap()
+}
+
+fn frozen() -> Value {
+    json!({"state": "frozen", "since_ms": NOW - DAY})
+}
+
+/// What the account has once the backup was planned and applied.
+fn ready() -> SeenData {
+    SeenData {
+        bucket_exists: true,
+        database: Some("db".into()),
+        catalog: Some("catalog".into()),
+        bound_catalog: Some("catalog".into()),
+        worker_exists: true,
+        artifact: Some("artifact".into()),
+        queues: vec![
+            "tenant-a-data-backup-dlq".into(),
+            "tenant-a-data-backup".into(),
+        ],
+        backup_consumers: vec![QueueConsumer::worker("tenant-a-data")],
+        notification: true,
+        backup_key: true,
+        ..SeenData::default()
+    }
+}
+
+/// The ledger of a store planned and applied once, not being dehydrated.
+fn deployed(seen: &SeenData) -> Ledger {
+    let base = Ledger {
+        buckets: vec!["tenant-a-data".into()],
+        databases: vec!["tenant-a-data".into(), "tenant-a-data-catalog".into()],
+        queues: vec![
+            "tenant-a-data-backup-dlq".into(),
+            "tenant-a-data-backup".into(),
+        ],
+        ..Ledger::default()
+    };
+    let first = SeenData {
+        worker_exists: false,
+        ..seen.clone()
+    };
+    let mut ledger = base.clone();
+    for step in data_plan::data_steps(&record(false, None), &first, &base, None)
+        .iter()
+        .filter(|s| s.changes())
+    {
+        plan::record(&mut ledger, step);
+    }
+    ledger
+}
+
+const PRIVATE_ACL: &str = "<AccessControlPolicy><Owner><ID>account</ID></Owner><AccessControlList><Grant><Grantee><ID>account</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>";
+const GOVERNANCE: &str = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>";
+
+/// The backup key's `allowed`, exactly the backup's rights, plus `extra`.
+fn allowed(extra: &[&str]) -> Value {
+    let mut caps = vec![
+        "listBuckets",
+        "listFiles",
+        "readBuckets",
+        "readFiles",
+        "writeFiles",
+        "readBucketRetentions",
+        "readFileRetentions",
+    ];
+    caps.extend(extra);
+    json!({"buckets": [{"id": "b", "name": "example-backup-bucket"}], "capabilities": caps,
+           "namePrefix": null})
+}
+
+/// B2's HEAD of a good copy of `key` with bytes `sha` and `size`, locked `days` from NOW.
+fn head(key: &str, size: u64, sha: &str, days: u64) -> B2Head {
+    B2Head {
+        length: Some(size),
+        sha256: Some(sha.into()),
+        r2_key: Some(dehydrate::encoded_key(key)),
+        lock_mode: Some("GOVERNANCE".into()),
+        retain_until: Some(iso(NOW + days * DAY)),
+    }
+}
+
+/// `ms` as `YYYY-MM-DDTHH:MM:SS.mmmZ`, for B2's retain-until header.
+fn iso(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Civil from days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        ms % 1000
+    )
+}
+
+fn sha(text: &str) -> String {
+    pigeon_ingest::datastore::sha256_hex(text.as_bytes())
+}
+
+/// Freezing is refused while work is unfinished, naming each piece; a person freezes and
+/// unfreezes, but only a verify run sets `verified` and only the deletion `dehydrated`, which
+/// then stays. The record checks what `data.dehydrate` needs, on both account kinds.
+#[test]
+fn data_dehydrate_freeze_is_refused_while_work_is_unfinished() {
+    let why = data_store::dehydrate_freeze_refusal(&[
+        "ingest run run-0001 is not finished".into(),
+        "a publishing job is not finished".into(),
+    ])
+    .unwrap();
+    println!("freeze refused: {why}");
+    assert!(why.contains("ingest run run-0001 is not finished"), "{why}");
+    assert!(why.contains("a publishing job is not finished"), "{why}");
+    assert_eq!(data_store::dehydrate_freeze_refusal(&[]), None);
+
+    for shared in [false, true] {
+        let none = record(shared, None);
+        let frozen_rec = record(shared, Some(frozen()));
+        let report = json!({"generation": "1796000000000", "digest": "d".repeat(64)});
+        let verified = record(
+            shared,
+            Some(json!({"state": "verified", "since_ms": NOW - DAY, "report": report})),
+        );
+        let mut manifest = report.clone();
+        manifest["manifest"] = json!({"bucket": "example-backup-bucket",
+            "index": "backup/v1/manifests/1796000000000/index.json", "parts": 1,
+            "digest": "e".repeat(64)});
+        let dehydrated = record(
+            shared,
+            Some(json!({"state": "dehydrated", "since_ms": NOW - DAY, "report": manifest})),
+        );
+
+        // The record's own checks: none for these, on either account kind.
+        for r in [&frozen_rec, &verified, &dehydrated] {
+            let problems = data_store::own_field_problems(r);
+            assert!(
+                !problems.iter().any(|(_, m)| m.contains("ehydrat")),
+                "{problems:?}"
+            );
+        }
+        // A dehydrate with no backup, or a verified one with no report, is refused.
+        let mut bare = serde_json::to_value(&frozen_rec).unwrap();
+        bare["data"].as_object_mut().unwrap().remove("backup");
+        let bare: Instance = serde_json::from_value(bare).unwrap();
+        assert!(
+            data_store::own_field_problems(&bare)
+                .iter()
+                .any(|(p, m)| *p == "dehydrate" && m.contains("B2 backup"))
+        );
+        let reportless = record(shared, Some(json!({"state": "verified", "since_ms": 1})));
+        assert!(
+            data_store::own_field_problems(&reportless)
+                .iter()
+                .any(|(p, _)| *p == "dehydrate")
+        );
+
+        // A person freezes, and unfreezes from frozen or verified.
+        assert!(data_store::freezes(Some(&none), &frozen_rec));
+        assert!(!data_store::freezes(Some(&frozen_rec), &frozen_rec));
+        assert_eq!(
+            data_store::dehydrate_edit_problem(Some(&none), &frozen_rec),
+            None
+        );
+        assert_eq!(
+            data_store::dehydrate_edit_problem(Some(&frozen_rec), &none),
+            None
+        );
+        assert_eq!(
+            data_store::dehydrate_edit_problem(Some(&verified), &none),
+            None
+        );
+        assert_eq!(
+            data_store::dehydrate_edit_problem(Some(&verified), &frozen_rec),
+            None
+        );
+        // Never verified or dehydrated by hand; never unfrozen once dehydrated.
+        assert!(data_store::dehydrate_edit_problem(Some(&frozen_rec), &verified).is_some());
+        assert!(data_store::dehydrate_edit_problem(Some(&verified), &dehydrated).is_some());
+        let stays = data_store::dehydrate_edit_problem(Some(&dehydrated), &none).unwrap();
+        assert!(stays.contains("R2 bucket is deleted"), "{stays}");
+
+        // The platform's own writes: frozen to verified, verified to dehydrated, verified back
+        // to frozen; nothing else, and nothing else of the record.
+        assert_eq!(
+            data_store::dehydrate_system_problem(&frozen_rec, &verified),
+            None
+        );
+        assert_eq!(
+            data_store::dehydrate_system_problem(&verified, &dehydrated),
+            None
+        );
+        assert_eq!(
+            data_store::dehydrate_system_problem(&verified, &frozen_rec),
+            None
+        );
+        assert!(data_store::dehydrate_system_problem(&frozen_rec, &dehydrated).is_some());
+        assert!(data_store::dehydrate_system_problem(&dehydrated, &frozen_rec).is_some());
+        let mut retitled = verified.clone();
+        retitled.title = "another".into();
+        assert!(data_store::dehydrate_system_problem(&frozen_rec, &retitled).is_some());
+    }
+}
+
+/// A frozen store's Worker refuses every write route and keeps its reads; mail gets a
+/// temporary failure (4xx), never a bounce. The plan re-uploads the Worker frozen, then with
+/// no bucket once dehydrated, on both account kinds; a store not being dehydrated is as before.
+#[test]
+fn data_dehydrate_frozen_worker_refuses_writes_and_answers_mail_4xx() {
+    use pigeon_ingest::{
+        archive_delete, browse_call, datastore, mail_backfill, managed_destination, protocol,
+    };
+    for write in [
+        protocol::START_PATH,
+        managed_destination::PATH,
+        archive_delete::PATH,
+        mail_backfill::PATH,
+        "/data/mail-import",
+        "/data/mail-import/staged",
+    ] {
+        assert!(dehydrate::refuses_while_frozen(write), "{write}");
+    }
+    for read in [
+        datastore::CALL_PATH,
+        browse_call::PATH,
+        protocol::STOP_PATH,
+        "/ingest/health",
+    ] {
+        assert!(!dehydrate::refuses_while_frozen(read), "{read}");
+    }
+    let mail = dehydrate::mail_answer(Some(Binding::Frozen));
+    assert_eq!(mail.smtp_class(), 4);
+    let MailAnswer::TemporaryFailure(reply) = mail else {
+        panic!("{mail:?}")
+    };
+    assert!(reply.starts_with("451 4."), "{reply}");
+    println!("frozen mail answer: {reply}");
+    assert_eq!(dehydrate::mail_answer(None), MailAnswer::Accept);
+    assert_eq!(dehydrate::mail_answer(None).smtp_class(), 2);
+
+    for shared in [false, true] {
+        let seen = ready();
+        let ledger = deployed(&seen);
+        // Not being dehydrated: the Worker is at rest and its step binds nothing new.
+        let rest = data_plan::data_steps(&record(shared, None), &seen, &ledger, None);
+        assert!(
+            !rest
+                .iter()
+                .any(|s| matches!(s, Step::UploadDataWorker { .. }))
+        );
+        assert!(!serde_json::to_string(&rest).unwrap().contains("dehydrate"));
+
+        let frozen_rec = record(shared, Some(frozen()));
+        assert_eq!(
+            data_store::dehydrate_binding(&frozen_rec),
+            Some(Binding::Frozen)
+        );
+        let steps = data_plan::data_steps(&frozen_rec, &seen, &ledger, None);
+        let upload = steps
+            .iter()
+            .find(|s| matches!(s, Step::UploadDataWorker { .. }))
+            .unwrap_or_else(|| panic!("{steps:?}"));
+        let Step::UploadDataWorker {
+            dehydrate,
+            replaces,
+            ..
+        } = upload
+        else {
+            unreachable!()
+        };
+        assert_eq!(*dehydrate, Some(Binding::Frozen));
+        assert!(*replaces);
+        let line = plan::describe(std::slice::from_ref(upload))[0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(line.contains("frozen for dehydration"), "{line}");
+        if !shared {
+            println!("freeze plan: {line}");
+        }
+    }
+
+    // The binding: frozen keeps DATA; dehydrated removes it.
+    let bindings = || {
+        json!({"bindings": [
+            {"type": "r2_bucket", "name": "DATA", "bucket_name": "tenant-a-data"},
+            {"type": "d1", "name": "DB", "id": "db"}]})
+    };
+    let mut frozen_meta = bindings();
+    data_plan::bind_dehydrate(&mut frozen_meta, Some(Binding::Frozen));
+    let names = |m: &Value| -> Vec<String> {
+        m["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names(&frozen_meta), ["DATA", "DB", "DEHYDRATE"]);
+    assert_eq!(frozen_meta["bindings"][2]["text"], "frozen");
+    let mut gone = bindings();
+    data_plan::bind_dehydrate(&mut gone, Some(Binding::Dehydrated));
+    assert_eq!(names(&gone), ["DB", "DEHYDRATE"]);
+    assert_eq!(gone["bindings"][1]["text"], "dehydrated");
+    let mut untouched = bindings();
+    data_plan::bind_dehydrate(&mut untouched, None);
+    assert_eq!(untouched, bindings());
+}
+
+/// Every outcome is counted: ok, missing, mismatch (length, SHA-256 or R2 key), lock_short (no
+/// lock, or a retain-until under the minimum) and unreadable.
+#[test]
+fn data_dehydrate_verify_counts_every_outcome() {
+    let key = "derived/mail/tenant-a/one.json";
+    let s = sha("one");
+    let min = dehydrate::MIN_RETENTION_DAYS;
+    assert_eq!(min, 30);
+    let classify = |h: Option<&B2Head>| dehydrate::classify(key, 3, &s, h, NOW, min);
+
+    assert_eq!(classify(Some(&head(key, 3, &s, 90))), Outcome::Ok);
+    assert_eq!(classify(Some(&head(key, 3, &s, 30))), Outcome::Ok);
+    assert_eq!(classify(None), Outcome::Missing);
+    assert_eq!(classify(Some(&head(key, 4, &s, 90))), Outcome::Mismatch);
+    assert_eq!(
+        classify(Some(&head(key, 3, &sha("two"), 90))),
+        Outcome::Mismatch
+    );
+    assert_eq!(
+        classify(Some(&head("derived/other", 3, &s, 90))),
+        Outcome::Mismatch
+    );
+    // Retain-until under the minimum, or no active lock.
+    assert_eq!(classify(Some(&head(key, 3, &s, 29))), Outcome::LockShort);
+    let mut unlocked = head(key, 3, &s, 90);
+    unlocked.lock_mode = None;
+    assert_eq!(classify(Some(&unlocked)), Outcome::LockShort);
+    let mut past = head(key, 3, &s, 90);
+    past.retain_until = Some(iso(NOW - DAY));
+    assert_eq!(classify(Some(&past)), Outcome::LockShort);
+    // A longer minimum asked for by the run.
+    assert_eq!(
+        dehydrate::classify(key, 3, &s, Some(&head(key, 3, &s, 60)), NOW, 90),
+        Outcome::LockShort
+    );
+
+    // ISO times as B2 sends them.
+    assert_eq!(dehydrate::iso_ms("2026-12-01T00:00:00Z"), Some(NOW));
+    assert_eq!(
+        dehydrate::iso_ms("2026-12-01T00:00:00.250Z"),
+        Some(NOW + 250)
+    );
+    assert_eq!(
+        dehydrate::iso_ms(&iso(NOW + 31 * DAY)),
+        Some(NOW + 31 * DAY)
+    );
+    assert_eq!(dehydrate::iso_ms("2026-12-01"), None);
+    assert_eq!(dehydrate::iso_ms("2026-12-01T00:00:00+02:00"), None);
+
+    // The SHA-256 from the key, from the checksum, or not known.
+    let blob = pigeon_ingest::blob_key(&s);
+    assert_eq!(dehydrate::known_sha(&blob, None), Some(s.clone()));
+    assert_eq!(
+        dehydrate::known_sha(key, Some(&s.to_uppercase())),
+        Some(s.clone())
+    );
+    assert_eq!(dehydrate::known_sha(key, None), None);
+    assert_eq!(
+        dehydrate::known_sha("blobs/sha256/aa/bb/notahash", None),
+        None
+    );
+
+    // One page counts each object once, by its outcome.
+    let mut page = PageResults::new(0);
+    for (i, outcome) in [
+        Outcome::Ok,
+        Outcome::Ok,
+        Outcome::Missing,
+        Outcome::Mismatch,
+        Outcome::LockShort,
+        Outcome::Unreadable,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let until = (outcome == Outcome::Ok).then_some(NOW + (40 + i as u64) * DAY);
+        let line = (outcome != Outcome::Unreadable).then(|| {
+            ManifestLine::new(
+                &format!("derived/{i}"),
+                10,
+                &sha(&i.to_string()),
+                None,
+                BTreeMap::new(),
+                NOW - i as u64,
+            )
+        });
+        page.add(10, NOW - i as u64, outcome, until, line);
+    }
+    let (body, summary) = page.finish();
+    assert_eq!(
+        summary.counts,
+        Counts {
+            ok: 2,
+            missing: 1,
+            mismatch: 1,
+            lock_short: 1,
+            unreadable: 1
+        }
+    );
+    assert_eq!(summary.objects, 6);
+    assert_eq!(summary.bytes, 60);
+    assert_eq!(summary.newest_uploaded_ms, Some(NOW));
+    assert_eq!(summary.min_retain_until_ms, Some(NOW + 40 * DAY));
+    assert_eq!(summary.part.as_ref().unwrap().lines, 5);
+    assert_eq!(body.unwrap().lines().count(), 5);
+    assert!(!summary.counts.all_ok());
+}
+
+/// The bucket-level checks: a lifecycle rule that hides or deletes under `backup/` stops the
+/// run, as does a `deleteFiles` (or bypass, or retention-change) right on the key; the
+/// multipart-cancel rule, and rules elsewhere, do not.
+#[test]
+fn data_dehydrate_bucket_checks_stop_on_lifecycle_and_key_rights() {
+    let bucket = "example-backup-bucket";
+    let good = BucketChecks::of(PRIVATE_ACL, GOVERNANCE, &allowed(&[]), bucket, &json!([]));
+    assert!(good.passed(), "{good:?}");
+    let cancel = json!([{"fileNamePrefix": "", "daysFromUploadingToHiding": null,
+        "daysFromHidingToDeleting": null, "daysFromStartingToCancelingUnfinishedLargeFiles": 7}]);
+    assert!(BucketChecks::of(PRIVATE_ACL, GOVERNANCE, &allowed(&[]), bucket, &cancel).passed());
+    let elsewhere = json!([{"fileNamePrefix": "scratch/", "daysFromUploadingToHiding": 1,
+        "daysFromHidingToDeleting": 1}]);
+    assert!(BucketChecks::of(PRIVATE_ACL, GOVERNANCE, &allowed(&[]), bucket, &elsewhere).passed());
+
+    for rules in [
+        json!([{"fileNamePrefix": "backup/", "daysFromUploadingToHiding": null,
+            "daysFromHidingToDeleting": 1}]),
+        json!([{"fileNamePrefix": "", "daysFromUploadingToHiding": 30}]),
+        json!([{"fileNamePrefix": "backup/v1/abc", "daysFromHidingToDeleting": 2}]),
+    ] {
+        let checks = BucketChecks::of(PRIVATE_ACL, GOVERNANCE, &allowed(&[]), bucket, &rules);
+        assert!(!checks.passed() && !checks.lifecycle, "{rules}");
+        println!("lifecycle stop: {}", checks.problems.join("; "));
+    }
+    for right in ["deleteFiles", "bypassGovernance", "writeFileRetentions"] {
+        let checks = BucketChecks::of(
+            PRIVATE_ACL,
+            GOVERNANCE,
+            &allowed(&[right]),
+            bucket,
+            &json!([]),
+        );
+        assert!(!checks.passed() && !checks.key_rights, "{right}");
+    }
+    let public = PRIVATE_ACL.replace(
+        "</AccessControlList>",
+        "<Grant><Permission>READ</Permission></Grant></AccessControlList>",
+    );
+    assert!(!BucketChecks::of(&public, GOVERNANCE, &allowed(&[]), bucket, &json!([])).private);
+    assert!(
+        !BucketChecks::of(
+            PRIVATE_ACL,
+            "<ObjectLockConfiguration/>",
+            &allowed(&[]),
+            bucket,
+            &json!([])
+        )
+        .governance
+    );
+    // A stopped run's report is not a proof.
+    let checks = BucketChecks::of(
+        PRIVATE_ACL,
+        GOVERNANCE,
+        &allowed(&["deleteFiles"]),
+        bucket,
+        &json!([]),
+    );
+    let stopped = report_of(
+        &Totals::default(),
+        checks.clone(),
+        None,
+        Some(checks.problems.join("; ")),
+    );
+    assert!(!stopped.verified());
+}
+
+fn report_of(
+    totals: &Totals,
+    checks: BucketChecks,
+    manifest: Option<ManifestRef>,
+    stopped: Option<String>,
+) -> Report {
+    Report {
+        schema_version: 1,
+        instance: "tenant-a".into(),
+        generation: "1796000000000".into(),
+        frozen_since_ms: NOW - DAY,
+        requested_ms: 1_796_000_000_000,
+        finished_ms: NOW,
+        min_retention_days: 30,
+        bucket_checks: checks,
+        r2_objects: totals.objects,
+        bytes: totals.bytes,
+        counts: totals.counts,
+        newest_uploaded_ms: totals.newest_uploaded_ms,
+        min_retain_until_ms: totals.min_retain_until_ms,
+        manifest,
+        stopped,
+    }
+}
+
+/// Two pages of `ok` objects with distinctive names, as the Data Worker writes them: each
+/// page's part and summary, the totals carried page to page, and the index.
+fn two_pages() -> (Vec<(String, dehydrate::PageSummary)>, Totals, Index) {
+    let mut totals = Totals::default();
+    let mut out = Vec::new();
+    for page in 0..2u32 {
+        let mut results = PageResults::new(page);
+        for i in 0..3 {
+            let key = format!("derived/secret-mailbox-name/{page}-{i}.eml");
+            let bytes = format!("{page}-{i}");
+            let mut meta = BTreeMap::new();
+            meta.insert("subject-hash".to_string(), sha(&bytes)[..8].to_string());
+            results.add(
+                bytes.len() as u64,
+                NOW - u64::from(page) * 1000 - i,
+                Outcome::Ok,
+                Some(NOW + 45 * DAY),
+                Some(ManifestLine::new(
+                    &key,
+                    bytes.len() as u64,
+                    &sha(&bytes),
+                    Some("message/rfc822".into()),
+                    meta,
+                    NOW - u64::from(page) * 1000 - i,
+                )),
+            );
+        }
+        let (body, summary) = results.finish();
+        totals = totals.with(&summary);
+        out.push((body.unwrap(), summary));
+    }
+    let parts = out.iter().map(|(_, s)| s.part.clone().unwrap()).collect();
+    let index = Index::new("1796000000000", parts, totals.clone());
+    (out, totals, index)
+}
+
+/// The manifest parts carry one line per object with what a restore needs; each part's digest
+/// is its bytes', and the index's digest covers every part in order.
+#[test]
+fn data_dehydrate_manifest_parts_and_index_digest_are_correct() {
+    let (pages, totals, index) = two_pages();
+    for (page, (body, summary)) in pages.iter().enumerate() {
+        let part = summary.part.as_ref().unwrap();
+        assert_eq!(part.name, format!("part-{page:05}.jsonl"));
+        assert_eq!(part.sha256, sha(body));
+        assert_eq!(part.lines, 3);
+        for line in body.lines() {
+            let parsed: ManifestLine = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                parsed.b2,
+                pigeon_ingest::datastore::backup_object_key(&parsed.key, &parsed.sha256)
+            );
+            assert_eq!(parsed.content_type.as_deref(), Some("message/rfc822"));
+            assert_eq!(parsed.custom_metadata.len(), 1);
+        }
+        if page == 0 {
+            println!("manifest line: {}", body.lines().next().unwrap());
+        }
+    }
+    let mut text = String::new();
+    for (body, s) in &pages {
+        text.push_str(&format!(
+            "{} {} 3\n",
+            s.part.as_ref().unwrap().name,
+            sha(body)
+        ));
+    }
+    assert_eq!(index.digest, sha(&text));
+    assert_eq!(index.digest, dehydrate::manifest_digest(&index.parts));
+    assert_eq!(index.parts.len(), 2);
+    assert_eq!(totals.counts.ok, 6);
+    assert_eq!(totals.lines, 6);
+    assert_eq!(
+        dehydrate::manifest_prefix("1796000000000"),
+        "backup/v1/manifests/1796000000000/"
+    );
+    println!("manifest index: {}", serde_json::to_string(&index).unwrap());
+    // Reordering or changing a part changes the digest.
+    let mut swapped = index.parts.clone();
+    swapped.reverse();
+    assert_ne!(dehydrate::manifest_digest(&swapped), index.digest);
+}
+
+/// Nothing the Jobs audit or a tool answer holds names an object: the page summaries, the
+/// progress, the report and `data_dehydrate_status`.
+#[test]
+fn data_dehydrate_report_names_no_object() {
+    let (pages, totals, index) = two_pages();
+    let checks = BucketChecks::of(
+        PRIVATE_ACL,
+        GOVERNANCE,
+        &allowed(&[]),
+        "example-backup-bucket",
+        &json!([]),
+    );
+    let manifest = ManifestRef {
+        bucket: "example-backup-bucket".into(),
+        index: format!("{}index.json", dehydrate::manifest_prefix("1796000000000")),
+        parts: 2,
+        digest: index.digest.clone(),
+    };
+    let report = report_of(&totals, checks.clone(), Some(manifest), None);
+    assert!(report.verified());
+    let progress = Progress {
+        schema_version: 1,
+        generation: "1796000000000".into(),
+        pages_done: 2,
+        totals: totals.clone(),
+        bucket_checks: checks,
+        updated_ms: NOW,
+    };
+    let rec = record(false, Some(frozen()));
+    let run = Run {
+        generation: "1796000000000".into(),
+        requested_ms: 1_796_000_000_000,
+        frozen_since_ms: NOW - DAY,
+        min_retention_days: 30,
+    };
+    let answer = data_dehydrate::status_answer(&rec, Some(&run), Some(&progress), Some(&report));
+    let mut written: Vec<String> = pages
+        .iter()
+        .map(|(_, s)| serde_json::to_string(s).unwrap())
+        .collect();
+    written.push(serde_json::to_string(&progress).unwrap());
+    written.push(serde_json::to_string(&report).unwrap());
+    written.push(answer.to_string());
+    for text in &written {
+        assert!(!text.contains("secret-mailbox-name"), "{text}");
+        assert!(!text.contains(".eml"), "{text}");
+    }
+    // The manifest itself does name them, and stays in B2.
+    assert!(pages[0].0.contains("secret-mailbox-name"));
+    println!("verify report: {}", serde_json::to_string(&report).unwrap());
+}
+
+/// A page delivered again computes the same results from the same message: the totals carried
+/// in the message never count a page twice, and a page a later delivery already finished is
+/// skipped.
+#[test]
+fn data_dehydrate_resumed_check_does_not_double_count() {
+    let (pages, totals, _) = two_pages();
+    let first = Totals::default().with(&pages[0].1);
+    // The page-1 message carries `first`; running page 1 twice gives the same totals.
+    let once = first.with(&pages[1].1);
+    let again = first.with(&pages[1].1);
+    assert_eq!(once, again);
+    assert_eq!(once, totals);
+    assert_eq!(once.objects, 6);
+
+    let progress = Progress {
+        schema_version: 1,
+        generation: "1796000000000".into(),
+        pages_done: 1,
+        totals: first.clone(),
+        bucket_checks: BucketChecks::default(),
+        updated_ms: NOW,
+    };
+    // Page 0 was done: a redelivery of it is skipped. Page 1 runs.
+    assert!(dehydrate::already_done(Some(&progress), "1796000000000", 0));
+    assert!(!dehydrate::already_done(
+        Some(&progress),
+        "1796000000000",
+        1
+    ));
+    assert!(!dehydrate::already_done(
+        Some(&progress),
+        "1796000000001",
+        0
+    ));
+    assert!(!dehydrate::already_done(None, "1796000000000", 0));
+
+    // The page message round-trips with its totals, under the backup's inventory generation.
+    let run = Run {
+        generation: "1796000000000".into(),
+        requested_ms: 1_796_000_000_000,
+        frozen_since_ms: NOW - DAY,
+        min_retention_days: 30,
+    };
+    let message = data_dehydrate::first_page("inventory-generation", &run);
+    let text = serde_json::to_value(&message).unwrap();
+    assert_eq!(text["pigeon_backup"], "verify");
+    assert_eq!(text["page"], 0);
+    let back: Message = serde_json::from_value(text).unwrap();
+    assert_eq!(back.generation(), "inventory-generation");
+    let next = Message::Verify {
+        generation: "inventory-generation".into(),
+        run: run.generation.clone(),
+        page: 1,
+        cursor: Some("opaque".into()),
+        frozen_since_ms: run.frozen_since_ms,
+        min_retention_days: 30,
+        totals: first,
+        bucket_checks: Some(BucketChecks::default()),
+    };
+    let back: Message = serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+    let Message::Verify { totals, page, .. } = back else {
+        unreachable!()
+    };
+    assert_eq!(page, 1);
+    assert_eq!(totals.objects, 3);
+}
+
+/// `data_dehydrate_verify` runs only while frozen; `data_dehydrate_status` reports progress and
+/// the report, and the record moves to verified only when the report proves every object of
+/// the run that froze it, on both account kinds.
+#[test]
+fn data_dehydrate_verify_and_status() {
+    for shared in [false, true] {
+        let none = record(shared, None);
+        let frozen_rec = record(shared, Some(frozen()));
+        assert!(
+            data_dehydrate::verify_refusal(&none)
+                .unwrap()
+                .contains("frozen first")
+        );
+        assert_eq!(data_dehydrate::verify_refusal(&frozen_rec), None);
+
+        let (_, totals, index) = two_pages();
+        let checks = BucketChecks::of(
+            PRIVATE_ACL,
+            GOVERNANCE,
+            &allowed(&[]),
+            "example-backup-bucket",
+            &json!([]),
+        );
+        let manifest = ManifestRef {
+            bucket: "example-backup-bucket".into(),
+            index: format!("{}index.json", dehydrate::manifest_prefix("1796000000000")),
+            parts: 2,
+            digest: index.digest.clone(),
+        };
+        let report = report_of(&totals, checks.clone(), Some(manifest.clone()), None);
+        let run = Run {
+            generation: "1796000000000".into(),
+            requested_ms: 1_796_000_000_000,
+            frozen_since_ms: NOW - DAY,
+            min_retention_days: 30,
+        };
+        let verified = data_dehydrate::verified_record(&frozen_rec, &run, &report).unwrap();
+        let d = data_store::dehydrate(&verified).unwrap();
+        assert_eq!(d.state, State::Verified);
+        assert_eq!(
+            d.report,
+            Some(DehydrateReport {
+                generation: "1796000000000".into(),
+                digest: report.digest(),
+                manifest: None
+            })
+        );
+        assert_eq!(verified.version, frozen_rec.version);
+        assert_eq!(
+            data_store::dehydrate_system_problem(&frozen_rec, &verified),
+            None
+        );
+        assert!(
+            data_dehydrate::verify_refusal(&verified)
+                .unwrap()
+                .contains("verified")
+        );
+
+        // Not a proof: an object not ok, a stopped run, another freeze, another run.
+        let mut short = totals.clone();
+        short.counts.ok -= 1;
+        short.counts.lock_short += 1;
+        let not_ok = report_of(&short, checks.clone(), Some(manifest.clone()), None);
+        assert!(data_dehydrate::verified_record(&frozen_rec, &run, &not_ok).is_none());
+        let stopped = report_of(&totals, checks.clone(), None, Some("stopped".into()));
+        assert!(data_dehydrate::verified_record(&frozen_rec, &run, &stopped).is_none());
+        let refrozen = data_store::with_dehydrate(
+            &frozen_rec,
+            Some(Dehydrate {
+                state: State::Frozen,
+                since_ms: NOW,
+                report: None,
+            }),
+        );
+        assert!(data_dehydrate::verified_record(&refrozen, &run, &report).is_none());
+        let other_run = Run {
+            generation: "1796000000001".into(),
+            ..run.clone()
+        };
+        assert!(data_dehydrate::verified_record(&frozen_rec, &other_run, &report).is_none());
+
+        // The status answer: state, progress, totals, checks, manifest and report time.
+        let progress = Progress {
+            schema_version: 1,
+            generation: run.generation.clone(),
+            pages_done: 2,
+            totals: totals.clone(),
+            bucket_checks: checks.clone(),
+            updated_ms: NOW,
+        };
+        let running = data_dehydrate::status_answer(&frozen_rec, Some(&run), Some(&progress), None);
+        assert_eq!(running["state"], "frozen");
+        assert_eq!(running["progress"]["pages_done"], 2);
+        assert_eq!(running["progress"]["objects_checked"], 6);
+        assert_eq!(running["report"], Value::Null);
+        let answer =
+            data_dehydrate::status_answer(&verified, Some(&run), Some(&progress), Some(&report));
+        assert_eq!(answer["state"], "verified");
+        assert_eq!(answer["totals"]["ok"], 6);
+        assert_eq!(answer["totals"]["lock_short"], 0);
+        assert_eq!(answer["bucket_checks"]["lifecycle"], true);
+        assert_eq!(answer["manifest"]["digest"], index.digest);
+        assert_eq!(answer["report"]["verified"], true);
+        assert_eq!(answer["report"]["finished_ms"], NOW);
+        if !shared {
+            println!("data_dehydrate_status: {answer}");
+        }
+    }
+}

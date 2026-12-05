@@ -23,6 +23,7 @@ pub mod container_job;
 pub mod datastore;
 pub mod datastore_stats;
 pub mod decide;
+pub mod dehydrate;
 pub mod engine;
 pub mod estimate;
 pub mod immutable_multipart;

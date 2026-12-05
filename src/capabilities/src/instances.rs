@@ -233,6 +233,14 @@ impl Instances {
                 &ledger(cx.env, &record.id).await?,
             ));
         }
+        // Dehydrating (docs/plans/data-dehydrate.md): a person freezes and unfreezes; a
+        // freeze waits for unfinished work.
+        if let Some(why) = crate::data_store::dehydrate_edit_problem(current.as_ref(), &record) {
+            problems.push(why);
+        } else if problems.is_empty() && crate::data_store::freezes(current.as_ref(), &record) {
+            let unfinished = crate::data_dehydrate::unfinished(cx.env, &record).await?;
+            problems.extend(crate::data_store::dehydrate_freeze_refusal(&unfinished));
+        }
         let carried: Vec<pigeon_core::versions::Component> = cx
             .hosted
             .capabilities
@@ -2756,6 +2764,10 @@ impl Capability for Instances {
                     }
                 }),
             },
+        ]
+        .into_iter()
+        .chain(crate::data_dehydrate::tools())
+        .chain([
             Tool::bare(
                 "instance_subdomains",
                 "The platform subdomains approved plans attached, each with the instance \
@@ -2774,7 +2786,8 @@ impl Capability for Instances {
                     "required": ["record"]
                 }),
             },
-        ]
+        ])
+        .collect()
     }
 
     fn call<'a>(&'a self, cx: &'a Context<'a>, tool: &'a str, args: &'a Value) -> Call<'a> {
@@ -2835,6 +2848,8 @@ impl Capability for Instances {
                 "instance_apply" => self.apply(cx, args).await,
                 "instance_retire_plan" => self.retire_plan(cx, args).await,
                 "instance_retire_apply" => self.retire_apply(cx, args).await,
+                crate::data_dehydrate::VERIFY => crate::data_dehydrate::verify(cx, args).await,
+                crate::data_dehydrate::STATUS => crate::data_dehydrate::status(cx, args).await,
                 rename::TOOL => self.rename_home(cx, args).await,
                 other => Err(unknown(other)),
             }

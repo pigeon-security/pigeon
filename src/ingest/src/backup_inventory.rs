@@ -33,6 +33,19 @@ pub enum Message {
         generation: String,
         id: String,
     },
+    /// One page of a dehydrate verify run (`crate::dehydrate`): the R2 listing `cursor` to
+    /// continue from, the page's number and the totals of the pages before it, so a page
+    /// delivered again counts the same. `run` names the run (its manifest generation).
+    Verify {
+        generation: String,
+        run: String,
+        page: u32,
+        cursor: Option<String>,
+        frozen_since_ms: u64,
+        min_retention_days: u32,
+        totals: crate::dehydrate::Totals,
+        bucket_checks: Option<crate::dehydrate::BucketChecks>,
+    },
 }
 
 impl Message {
@@ -40,7 +53,8 @@ impl Message {
         match self {
             Self::Inventory { generation, .. }
             | Self::Copy { generation, .. }
-            | Self::Multipart { generation, .. } => generation,
+            | Self::Multipart { generation, .. }
+            | Self::Verify { generation, .. } => generation,
         }
     }
 }

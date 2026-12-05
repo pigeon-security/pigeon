@@ -181,6 +181,13 @@ A shared tenant's store name is reserved like its other names
    home-a.example.test's redirect to incumbent-a.example.test is unchanged: it is answered by
    `home-a`, which the own-Worker store does not touch.
 
+## Dehydrating the store
+
+A store in a Worker of its own (`own_worker`) with a B2 backup can be frozen, its backup proved
+complete and its R2 bucket deleted ([data-dehydrate.md](data-dehydrate.md)). An inline store
+cannot: its writes are the instance Worker's, which the freeze does not redeploy. The D1
+databases are not in B2 and are kept.
+
 ## Tests (smoke)
 
 - home `own_worker` unchanged: the same steps and digest as before for pigeon.dev's record;

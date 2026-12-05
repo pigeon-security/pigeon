@@ -1107,6 +1107,15 @@ pub fn data_parts_with(
                 ),
                 None => module,
             };
+            // Dehydrating binds the Worker anew: frozen, then with no bucket
+            // (docs/plans/data-dehydrate.md). A store not being dehydrated keeps its digest.
+            let dehydrate = crate::data_store::dehydrate_binding(instance);
+            let module = match dehydrate {
+                Some(binding) => pigeon_core::oauth::hash(
+                    &json!({ "data_worker": module, "dehydrate": binding.as_str() }).to_string(),
+                ),
+                None => module,
+            };
             let uploaded = ledger
                 .workers
                 .iter()
@@ -1127,6 +1136,7 @@ pub fn data_parts_with(
                 scaleway_compute: seen.scaleway_compute.clone(),
                 digitalocean_compute: seen.digitalocean_compute.clone().map(Box::new),
                 backup_rescan: backup_rescan_bound,
+                dehydrate,
                 module: module.clone(),
                 replaces,
                 reason,
@@ -1688,6 +1698,28 @@ pub fn bind_backup_inventory(
 }
 
 /// Bind the Jobs bucket the Data planner verified is private and approved for this instance.
+/// Bind the store's dehydrate state (docs/plans/data-dehydrate.md): the `DEHYDRATE` text the
+/// Worker reads, and once dehydrated no `DATA` bucket, which is gone.
+pub fn bind_dehydrate(
+    metadata: &mut serde_json::Value,
+    binding: Option<pigeon_ingest::dehydrate::Binding>,
+) {
+    let Some(binding) = binding else {
+        return;
+    };
+    if let Some(bindings) = metadata["bindings"].as_array_mut() {
+        if binding == pigeon_ingest::dehydrate::Binding::Dehydrated {
+            bindings.retain(|b| !(b["name"] == "DATA" && b["type"] == "r2_bucket"));
+        }
+        bindings.retain(|b| b["name"] != pigeon_ingest::dehydrate::BINDING);
+        bindings.push(json!({
+            "type": "plain_text",
+            "name": pigeon_ingest::dehydrate::BINDING,
+            "text": binding.as_str(),
+        }));
+    }
+}
+
 pub fn bind_jobs_audit(metadata: &mut serde_json::Value, bucket: &str) {
     if let Some(bindings) = metadata["bindings"].as_array_mut()
         && !bindings

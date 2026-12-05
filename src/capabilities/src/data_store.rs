@@ -101,6 +101,147 @@ pub struct Backup {
     pub region: String,
 }
 
+/// The record's `data.dehydrate` (docs/plans/data-dehydrate.md): the state, when it began,
+/// and the verify run that proved the backup (`verified`, `dehydrated`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Dehydrate {
+    pub state: pigeon_ingest::dehydrate::State,
+    /// When the store was frozen, ms since the epoch.
+    pub since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<DehydrateReport>,
+}
+
+/// The verify run a `verified` or `dehydrated` record rests on: its generation and its report's
+/// digest; once dehydrated, also where its manifest is in B2.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DehydrateReport {
+    pub generation: String,
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<pigeon_ingest::dehydrate::ManifestRef>,
+}
+
+/// The record's `data.dehydrate`, when the store is being dehydrated.
+pub fn dehydrate(record: &Instance) -> Option<&Dehydrate> {
+    settings(record)?.dehydrate.as_ref()
+}
+
+/// The Data Worker's dehydrate binding for the record (`pigeon_ingest::dehydrate::Binding`).
+pub fn dehydrate_binding(record: &Instance) -> Option<pigeon_ingest::dehydrate::Binding> {
+    dehydrate(record).map(|d| pigeon_ingest::dehydrate::Binding::of(d.state))
+}
+
+/// Whether the store refuses writes: frozen, verified or dehydrated.
+pub fn frozen(record: &Instance) -> bool {
+    dehydrate(record).is_some()
+}
+
+/// Why a person's record edit may not make this change to `data.dehydrate`, if it may not.
+/// A person freezes (none to `frozen`) and unfreezes (removes it) with their passkey; only a
+/// verify run sets `verified` (`dehydrate_system_problem`) and only the approved deletion
+/// sets `dehydrated`; once dehydrated it stays, since the R2 bucket is gone. Freezing is also
+/// refused while work is unfinished (`dehydrate_freeze_refusal`).
+pub fn dehydrate_edit_problem(current: Option<&Instance>, next: &Instance) -> Option<String> {
+    use pigeon_ingest::dehydrate::State;
+    let was = current.and_then(dehydrate);
+    let now = dehydrate(next);
+    if was == now {
+        return None;
+    }
+    if was.is_some_and(|d| d.state == State::Dehydrated) {
+        return Some(
+            "data.dehydrate is dehydrated: the R2 bucket is deleted, so the store cannot be \
+             unfrozen or changed (restore from B2 is a later tool)"
+                .into(),
+        );
+    }
+    match now {
+        None => None,
+        Some(d) if d.state == State::Frozen && d.report.is_none() => None,
+        Some(d) if d.state == State::Frozen => {
+            Some("a frozen data.dehydrate carries no report: a verify run records it".into())
+        }
+        Some(_) => Some(
+            "only a verify run sets data.dehydrate to verified, and only the approved deletion \
+             sets it to dehydrated: propose frozen to freeze, or remove it to unfreeze"
+                .into(),
+        ),
+    }
+}
+
+/// Whether a record edit freezes the store: `data.dehydrate` set where it was not.
+pub fn freezes(current: Option<&Instance>, next: &Instance) -> bool {
+    current.and_then(dehydrate).is_none() && dehydrate(next).is_some()
+}
+
+/// The refusal to freeze while work is unfinished, naming each piece of work.
+pub fn dehydrate_freeze_refusal(unfinished: &[String]) -> Option<String> {
+    (!unfinished.is_empty()).then(|| {
+        format!(
+            "the Data store cannot be frozen while work is unfinished: {}. Let it finish or \
+             stop it, then freeze again",
+            unfinished.join("; ")
+        )
+    })
+}
+
+/// Why the platform's own write of `data.dehydrate` (`instance.dehydrate_save`) is not one it
+/// may make, if it is not: only `data.dehydrate` changes, the version stays, and the change is
+/// `frozen` to `verified` (a verify run with its report), `verified` to `frozen` (its report
+/// is no longer fresh) or `verified` to `dehydrated` (the approved deletion, with its manifest).
+pub fn dehydrate_system_problem(current: &Instance, next: &Instance) -> Option<String> {
+    use pigeon_ingest::dehydrate::State;
+    let mut same = next.clone();
+    if let (Some(a), Some(b)) = (
+        same.capabilities.get_mut(NAME),
+        current.capabilities.get(NAME),
+    ) {
+        a.dehydrate = b.dehydrate.clone();
+    }
+    if &same != current {
+        return Some("only data.dehydrate may change".into());
+    }
+    let (Some(was), Some(now)) = (dehydrate(current), dehydrate(next)) else {
+        return Some("the store is not being dehydrated".into());
+    };
+    if was.since_ms != now.since_ms {
+        return Some("the frozen-since time may not change".into());
+    }
+    let ok = match (was.state, now.state) {
+        (State::Frozen, State::Verified) => now
+            .report
+            .as_ref()
+            .is_some_and(|r| r.manifest.is_none() && !r.digest.is_empty()),
+        (State::Verified, State::Frozen) => now.report.is_none(),
+        (State::Verified, State::Dehydrated) => match (&was.report, &now.report) {
+            (Some(a), Some(b)) => {
+                a.generation == b.generation && a.digest == b.digest && b.manifest.is_some()
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    (!ok).then(|| {
+        format!(
+            "data.dehydrate may not move from {} to {} this way",
+            was.state.as_str(),
+            now.state.as_str()
+        )
+    })
+}
+
+/// `record` with `data.dehydrate` set to `to`; the rest as it is.
+pub fn with_dehydrate(record: &Instance, to: Option<Dehydrate>) -> Instance {
+    let mut next = record.clone();
+    if let Some(s) = next.capabilities.get_mut(NAME) {
+        s.dehydrate = to;
+    }
+    next
+}
+
 /// The record's `data` settings, when it enables the store.
 pub fn settings(record: &Instance) -> Option<&CapabilitySettings> {
     record.capabilities.get(NAME)
@@ -513,7 +654,7 @@ fn valid_bucket(name: &str) -> bool {
 /// What is wrong with the data store's own fields on `record`, each as `(path, message)`: a
 /// tier not built, a bad backup. A field on another capability is the placement check's
 /// (`console::options::misplaced`).
-fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
+pub fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let Some(s) = settings(record) else {
         return out;
@@ -525,6 +666,13 @@ fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
             "tier",
             format!("The data store's tier \"{t}\" is not built yet: only \"lite\" is."),
         ));
+    }
+    if let Some(d) = &s.dehydrate {
+        out.extend(
+            dehydrate_problems(record, d)
+                .into_iter()
+                .map(|m| ("dehydrate", m)),
+        );
     }
     if let Some(b) = &s.backup {
         if !valid_bucket(&b.bucket) {
@@ -546,6 +694,49 @@ fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
                     .into(),
             ));
         }
+    }
+    out
+}
+
+/// What is wrong with `data.dehydrate` itself: it needs a B2 backup and the linked instance's
+/// Jobs audit bucket (the report's home), and the store in a Worker of its own; `verified` and
+/// `dehydrated` carry their report, and `dehydrated` its manifest.
+fn dehydrate_problems(record: &Instance, d: &Dehydrate) -> Vec<String> {
+    use pigeon_ingest::dehydrate::State;
+    let mut out = Vec::new();
+    if backup(record).is_none() {
+        out.push("Dehydrating needs the store's B2 backup (data.backup).".into());
+    }
+    if record.account == AccountRef::Home {
+        out.push("The home instance's data store is never dehydrated.".into());
+    } else if backup(record).is_some() && backup_audit_bucket(record).is_none() {
+        out.push("Dehydrating needs the instance's Jobs audit bucket for its report.".into());
+    }
+    if inline(record) {
+        out.push("Dehydrating needs the store in a Worker of its own (own_worker).".into());
+    }
+    match (d.state, &d.report) {
+        (State::Frozen, None) => {}
+        (State::Frozen, Some(_)) => {
+            out.push("A frozen data.dehydrate carries no report.".into());
+        }
+        (State::Verified, Some(r)) if r.manifest.is_none() => {}
+        (State::Dehydrated, Some(r)) if r.manifest.is_some() => {}
+        (state, _) => out.push(format!(
+            "A {} data.dehydrate carries its verify run's report{}.",
+            state.as_str(),
+            if state == State::Dehydrated {
+                " and manifest"
+            } else {
+                ""
+            }
+        )),
+    }
+    if d.report
+        .as_ref()
+        .is_some_and(|r| !pigeon_ingest::dehydrate::valid_generation(&r.generation))
+    {
+        out.push("The dehydrate report's generation is not a verify run's.".into());
     }
     out
 }
