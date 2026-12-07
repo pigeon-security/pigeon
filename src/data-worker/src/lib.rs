@@ -364,6 +364,9 @@ mod backup;
 async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()> {
     if batch.queue().ends_with("-backup") {
         let mut target = backup::Batch::default();
+        // A batch's export steps run side by side once the rest is done: copy lanes that come
+        // in one batch then copy at once (docs/plans/data-export.md).
+        let mut exports = Vec::new();
         for message in batch.messages()? {
             use pigeon_ingest::backup_inventory::Message;
             let final_attempt = message.attempts() > pigeon_ingest::datastore::BACKUP_MAX_RETRIES;
@@ -405,13 +408,7 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                     }
                     Message::Copy { key, etag, .. } => (key, Some(etag)),
                     Message::Export { export, step, .. } => {
-                        match export::step(&env, &export, step, final_attempt).await {
-                            Ok(()) => message.ack(),
-                            Err(err) => {
-                                console_log!("a Data export step failed: {err}");
-                                message.retry();
-                            }
-                        }
+                        exports.push((message, export, step, final_attempt));
                         continue;
                     }
                     Message::Verify {
@@ -533,6 +530,22 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                 }
             }
         }
+        use futures_util::StreamExt;
+        let env = &env;
+        futures_util::stream::iter(exports)
+            .for_each_concurrent(
+                pigeon_ingest::export::BATCH_CONCURRENCY,
+                |(message, export, step, final_attempt)| async move {
+                    match export::step(env, &export, step, final_attempt).await {
+                        Ok(()) => message.ack(),
+                        Err(err) => {
+                            console_log!("a Data export step failed: {err}");
+                            message.retry();
+                        }
+                    }
+                },
+            )
+            .await;
         return Ok(());
     }
     for message in batch.messages()? {

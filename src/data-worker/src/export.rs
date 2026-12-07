@@ -5,7 +5,8 @@
 //! 1. **Naming** (`Step::Name`): the stored blobs in `(first_seen_ms, sha256)` order, then the
 //!    received messages, each named by `pigeon_ingest::export` and recorded in
 //!    `export_objects`. A dry run stops here and writes its report.
-//! 2. **Copying** (`Step::Copy`): the named rows in `seq` order. An object of at most 16 MiB is
+//! 2. **Copying** (`Step::Copy`): the named rows, in [`export::COPY_LANES`] lanes by `seq` that
+//!    run side by side, each its own chain of pages with its cursor in D1. An object of at most 16 MiB is
 //!    read from R2 (or, gone from R2, from the backup's B2 copy), checked against its SHA-256
 //!    and written in one `PUT`; a larger one goes on its own deliveries (`Step::Large`), a few
 //!    16 MiB parts each, its SHA-256 carried between them.
@@ -130,7 +131,16 @@ pub async fn step(env: &Env, generation: &str, step: Step, final_attempt: bool) 
             after,
             page,
         } => name(env, &b, mail, after_ms, after, page).await,
-        Step::Copy { after_seq, page } => copy(env, &b, after_seq, page).await,
+        Step::Copy {
+            after_seq,
+            lane: None,
+            ..
+        } => fan_out(env, &b, after_seq).await,
+        Step::Copy {
+            after_seq,
+            page,
+            lane: Some(lane),
+        } => copy_lane(env, &b, lane, after_seq, page, final_attempt).await,
         Step::Large(large) => copy_large(env, &b, *large, final_attempt).await,
         Step::Index {
             file,
@@ -153,7 +163,9 @@ async fn name(
     page: u64,
 ) -> Result<()> {
     if page == 0 && !mail {
-        store::batch(env, vec![stmt(export::FILL_PARENTS, vec![])]).await?;
+        let mut first = vec![stmt(export::FILL_PARENTS, vec![])];
+        first.extend(export::RESET_LANES.iter().map(|sql| stmt(*sql, vec![])));
+        store::batch(env, first).await?;
     }
     progress(env, b, "naming", page).await?;
     let (named, next) = if mail {
@@ -336,6 +348,7 @@ async fn named_all(env: &Env, b: &Binding) -> Result<()> {
                 Step::Copy {
                     after_seq: 0,
                     page: 0,
+                    lane: None,
                 },
                 None,
             )
@@ -397,18 +410,74 @@ async fn read(
     target.get_range(&key, offset, length).await
 }
 
-/// One copy page.
-async fn copy(env: &Env, b: &Binding, after_seq: i64, page: u64) -> Result<()> {
-    progress(env, b, "copying", page).await?;
+/// The first copy step of a run (or one an earlier Worker queued): make the lanes' cursors,
+/// each after `after_seq`, and queue each lane's first page. A fan-out delivered again finds
+/// the cursors made and queues nothing.
+async fn fan_out(env: &Env, b: &Binding, after_seq: i64) -> Result<()> {
+    progress(env, b, "copying", 0).await?;
+    for lane in 0..export::COPY_LANES {
+        let made = store::rows(
+            env,
+            &stmt(export::FAN_OUT_LANE, vec![json!(lane), json!(after_seq)]),
+        )
+        .await?;
+        if !made.is_empty() {
+            let first = Step::Copy {
+                after_seq,
+                page: 0,
+                lane: Some(lane),
+            };
+            send(env, b, first, None).await?;
+        }
+    }
+    Ok(())
+}
+
+/// One page of copy lane `lane`: its rows after `after_seq`, the same rows however often the
+/// message comes ([`export::lane_page`]). Its rows copied, it moves the lane's cursor and
+/// queues the lane's next page, unless a copy of this message already moved it elsewhere. A
+/// lane with nothing left is done; the last one done queues the index.
+async fn copy_lane(
+    env: &Env,
+    b: &Binding,
+    lane: u32,
+    after_seq: i64,
+    page: u64,
+    final_attempt: bool,
+) -> Result<()> {
+    progress(
+        env,
+        b,
+        "copying",
+        page * u64::from(export::COPY_LANES) + u64::from(lane),
+    )
+    .await?;
     let rows = store::rows(
         env,
         &stmt(
-            export::SELECT_COPY,
-            vec![json!(after_seq), json!(export::COPY_PAGE)],
+            export::SELECT_LANE,
+            vec![
+                json!(after_seq),
+                json!(export::COPY_PAGE),
+                json!(export::COPY_LANES),
+                json!(lane),
+            ],
         ),
     )
     .await?;
     if rows.is_empty() {
+        store::batch(
+            env,
+            vec![stmt(
+                export::FINISH_LANE,
+                vec![json!(lane), json!(after_seq)],
+            )],
+        )
+        .await?;
+        let claimed = store::rows(env, &stmt(export::CLAIM_INDEX, vec![])).await?;
+        if claimed.is_empty() {
+            return Ok(());
+        }
         let first = Step::Index {
             file: IndexFile::Csv,
             cursor: IndexCursor::default(),
@@ -418,12 +487,49 @@ async fn copy(env: &Env, b: &Binding, after_seq: i64, page: u64) -> Result<()> {
         };
         return send(env, b, first, None).await;
     }
+    let sizes: Vec<u64> = rows.iter().map(|r| int(r, "size") as u64).collect();
+    let rows = &rows[..export::lane_page(&sizes)];
+    let last = rows.last().map_or(after_seq, |r| int(r, "seq"));
+    // On its last delivery a page that still cannot reach B2 leaves its rows uncopied (shown
+    // `named` in the report, tried again by a new round) rather than stall the lane.
+    if let Err(err) = copy_rows(env, b, rows).await {
+        if !final_attempt {
+            return Err(err);
+        }
+        worker::console_log!("a Data export copy page gave up: {err}");
+    }
+    let moved = store::rows(
+        env,
+        &stmt(
+            export::ADVANCE_LANE,
+            vec![json!(lane), json!(after_seq), json!(last)],
+        ),
+    )
+    .await?;
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let next = Step::Copy {
+        after_seq: last,
+        page: page + 1,
+        lane: Some(lane),
+    };
+    send(env, b, next, None).await
+}
+
+/// Copy the rows still to copy: a small object here, verified; a large one queued as its own
+/// step. B2 being unavailable fails the delivery, to be tried again; anything else marks the
+/// row and goes on.
+async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
+    if !rows.iter().any(|r| export::copy_wanted(&text(r, "state"))) {
+        return Ok(());
+    }
     let target = Target::verified_export(env).await.map_err(b2)?;
     let mut backup = None;
-    let mut copied_bytes = 0;
-    let mut last = after_seq;
-    for row in &rows {
-        last = int(row, "seq");
+    for row in rows {
+        if !export::copy_wanted(&text(row, "state")) {
+            continue;
+        }
         let sha = text(row, "sha256");
         let path = text(row, "path");
         let size = int(row, "size") as u64;
@@ -486,21 +592,8 @@ async fn copy(env: &Env, b: &Binding, after_seq: i64, page: u64) -> Result<()> {
             Err(f) if f.reason.category == FailureCategory::B2Unavailable => return Err(b2(f)),
             Err(f) => set_state(env, &sha, state::FAILED, Some(&reason_of(&f))).await?,
         }
-        copied_bytes += size;
-        if copied_bytes >= export::COPY_PAGE_BYTES {
-            break;
-        }
     }
-    send(
-        env,
-        b,
-        Step::Copy {
-            after_seq: last,
-            page: page + 1,
-        },
-        None,
-    )
-    .await
+    Ok(())
 }
 
 /// A few parts of one large object's copy.

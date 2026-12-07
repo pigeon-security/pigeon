@@ -660,3 +660,228 @@ fn data_export_record_plan_binding_and_tools() {
     assert!(stale["run"].is_null());
     assert!(stale["notes"].to_string().contains("Not started"));
 }
+
+/// One delivery of a copy lane's page, against the store, as the Data Worker runs it: read the
+/// page, copy its wanted rows (here: mark them copied, counting each copy), move the lane's
+/// cursor and answer the next page, or finish the lane and answer whether it claimed the index.
+enum Delivered {
+    Next(i64),
+    Dropped,
+    Finished { claimed: bool },
+}
+
+fn deliver(
+    db: &rusqlite::Connection,
+    lane: u32,
+    after_seq: i64,
+    copies: &mut std::collections::BTreeMap<i64, u32>,
+) -> Delivered {
+    let mut read = db.prepare(export::SELECT_LANE).unwrap();
+    let rows: Vec<(i64, u64, String)> = read
+        .query_map(
+            rusqlite::params![after_seq, export::COPY_PAGE, export::COPY_LANES, lane],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(4)? as u64, r.get(7)?)),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    if rows.is_empty() {
+        db.execute(export::FINISH_LANE, rusqlite::params![lane, after_seq])
+            .unwrap();
+        let claimed = db
+            .prepare(export::CLAIM_INDEX)
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .count()
+            > 0;
+        return Delivered::Finished { claimed };
+    }
+    let sizes: Vec<u64> = rows.iter().map(|r| r.1).collect();
+    let page = &rows[..export::lane_page(&sizes)];
+    for (seq, _, state) in page {
+        if export::copy_wanted(state) {
+            *copies.entry(*seq).or_default() += 1;
+            db.execute(
+                "UPDATE export_objects SET state = 'copied' WHERE seq = ?1",
+                [seq],
+            )
+            .unwrap();
+        }
+    }
+    let last = page.last().unwrap().0;
+    let moved = db
+        .prepare(export::ADVANCE_LANE)
+        .unwrap()
+        .query_map(rusqlite::params![lane, after_seq, last], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+        .count();
+    if moved > 0 {
+        Delivered::Next(last)
+    } else {
+        Delivered::Dropped
+    }
+}
+
+/// The copy runs in lanes side by side (docs/plans/data-export.md): a fan-out makes each lane
+/// once, however often it comes; each lane copies its own rows in pages fixed by `seq` and
+/// size; a page delivered twice copies nothing twice and never forks its lane; every row is
+/// copied once; and only the last lane to finish claims the index, once. A step queued by the
+/// Worker before lanes (no `lane`) still reads, and fans out from where it stood.
+#[test]
+fn data_export_copy_lanes_copy_every_row_once_and_claim_the_index_once() {
+    use std::collections::BTreeMap;
+    // Pages: by count, and by bytes over the small objects only, whatever their state.
+    assert_eq!(export::lane_page(&[1, 2, 3]), 3);
+    // 16 MiB objects: four reach the page's 64 MiB.
+    let big = export::SINGLE_MAX;
+    assert_eq!(export::lane_page(&[big, big, big, big, big, big]), 4);
+    assert_eq!(
+        export::lane_page(&[export::SINGLE_MAX + 1, export::SINGLE_MAX + 1, 1]),
+        3
+    );
+    assert!(export::copy_wanted(export::state::NAMED));
+    assert!(export::copy_wanted(export::state::FAILED));
+    assert!(export::copy_wanted(export::state::MISSING));
+    assert!(!export::copy_wanted(export::state::COPIED));
+    assert!(!export::copy_wanted(export::state::QUEUED));
+    assert!(!export::copy_wanted(export::state::SKIPPED));
+
+    // An earlier Worker's step reads as the fan-out; a lane's step keeps its lane.
+    let legacy: export::Step =
+        serde_json::from_value(json!({"step": "copy", "after_seq": 2976, "page": 62})).unwrap();
+    assert_eq!(
+        legacy,
+        export::Step::Copy {
+            after_seq: 2976,
+            page: 62,
+            lane: None
+        }
+    );
+    let lane_step = export::Step::Copy {
+        after_seq: 10,
+        page: 3,
+        lane: Some(5),
+    };
+    let text = serde_json::to_string(&lane_step).unwrap();
+    assert_eq!(
+        serde_json::from_str::<export::Step>(&text).unwrap(),
+        lane_step
+    );
+    assert!(!serde_json::to_string(&legacy).unwrap().contains("lane"));
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(export::SCHEMA).unwrap();
+    db.execute_batch(export::LANES_SCHEMA).unwrap();
+    let ids: Vec<&str> = pigeon_ingest::datastore::MIGRATIONS
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        &ids[ids.len() - 2..],
+        [export::MIGRATION, export::LANES_MIGRATION]
+    );
+    // 500 rows; the first 100 copied before the lanes (the earlier Worker's single chain),
+    // one queued large copy and one unpacked zip among the rest.
+    for seq in 1..=500_i64 {
+        let state = match seq {
+            1..=100 => "copied",
+            250 => "queued",
+            300 => "skipped",
+            _ => "named",
+        };
+        db.execute(
+            "INSERT INTO export_objects (sha256, seq, path, path_key, folder, r2_key, size, \
+             content_type, origin, renamed, ext_added, state) \
+             VALUES (?1, ?2, ?3, ?3, 'pdf', 'k', 10, 'application/pdf', 'file', 0, 0, ?4)",
+            rusqlite::params![format!("{seq:064}"), seq, format!("pdf/{seq}.pdf"), state],
+        )
+        .unwrap();
+    }
+
+    // The fan-out, from where the single chain stood; delivered twice, it makes each lane once.
+    let fan_out = |db: &rusqlite::Connection, after: i64| -> Vec<u32> {
+        (0..export::COPY_LANES)
+            .filter(|lane| {
+                db.prepare(export::FAN_OUT_LANE)
+                    .unwrap()
+                    .query_map(rusqlite::params![lane, after], |r| r.get::<_, i64>(0))
+                    .unwrap()
+                    .count()
+                    > 0
+            })
+            .collect()
+    };
+    let lanes = fan_out(&db, 100);
+    assert_eq!(lanes, (0..export::COPY_LANES).collect::<Vec<_>>());
+    assert!(fan_out(&db, 100).is_empty());
+
+    // Every lane runs, its deliveries interleaved with the others', each page delivered twice
+    // (the second a stale copy) and some after the lane moved on.
+    let mut copies: BTreeMap<i64, u32> = BTreeMap::new();
+    let mut cursors: Vec<(u32, i64)> = lanes.iter().map(|l| (*l, 100)).collect();
+    let mut claims = 0;
+    let mut finished = 0;
+    let mut rounds = 0;
+    while !cursors.is_empty() {
+        rounds += 1;
+        assert!(rounds < 1_000, "the lanes never finish");
+        let mut next = Vec::new();
+        for (lane, after) in cursors {
+            let first = deliver(&db, lane, after, &mut copies);
+            // The same message again: it copies nothing more and queues nothing more.
+            let again = deliver(&db, lane, after, &mut copies);
+            match first {
+                Delivered::Next(last) => {
+                    assert!(last > after);
+                    assert!(
+                        matches!(again, Delivered::Next(l) if l == last),
+                        "a page delivered again resumes the same lane, never a fork"
+                    );
+                    next.push((lane, last));
+                }
+                Delivered::Finished { claimed } => {
+                    finished += 1;
+                    claims += usize::from(claimed);
+                    assert!(
+                        matches!(again, Delivered::Finished { claimed: false }),
+                        "the index is claimed once"
+                    );
+                }
+                Delivered::Dropped => panic!("a lane's own message was dropped"),
+            }
+        }
+        cursors = next;
+    }
+    assert_eq!(finished, export::COPY_LANES as usize);
+    assert_eq!(claims, 1);
+    // Every named row copied exactly once; nothing before the fan-out, nothing queued or
+    // skipped, copied again.
+    let wanted: Vec<i64> = (101..=500).filter(|s| *s != 250 && *s != 300).collect();
+    assert_eq!(copies.keys().copied().collect::<Vec<_>>(), wanted);
+    assert!(copies.values().all(|n| *n == 1), "{copies:?}");
+    // A stale message for a lane that moved on queues nothing.
+    assert!(matches!(
+        deliver(&db, 0, 100, &mut BTreeMap::new()),
+        Delivered::Dropped | Delivered::Finished { claimed: false }
+    ));
+
+    // A new run resets the lanes, and a large copy left queued is copied again.
+    for sql in export::RESET_LANES {
+        db.execute(sql, []).unwrap();
+    }
+    let left: i64 = db
+        .query_row("SELECT COUNT(*) FROM export_lanes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM export_objects WHERE state = 'queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 0);
+}

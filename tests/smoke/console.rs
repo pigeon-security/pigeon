@@ -5273,7 +5273,8 @@ mod email {
                 "0010_archive_delete",
                 "0013_compact_browse_history",
                 "0014_mail_parse_warnings",
-                "0015_export"
+                "0015_export",
+                "0016_export_lanes"
             ]
         );
     }

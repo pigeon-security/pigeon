@@ -45,6 +45,21 @@ pub const NAME_MAX: usize = 180;
 
 /// The D1 migration that adds the export's tables to the store's main database.
 pub const MIGRATION: &str = "0015_export";
+/// The copy lanes' cursors ([`LANES_SCHEMA`]).
+pub const LANES_MIGRATION: &str = "0016_export_lanes";
+/// One row per copy lane: how far it has copied, and whether it is done; lane `-1` marks that
+/// the index was claimed (by the last lane to finish).
+pub const LANES_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS export_lanes (
+  lane INTEGER PRIMARY KEY,
+  after_seq INTEGER NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0
+)";
+
+/// Copy lanes running at once, each its own chain of pages on the backup queue.
+pub const COPY_LANES: u32 = 8;
+/// Export steps of one queue batch run at most this many at once.
+pub const BATCH_CONCURRENCY: usize = 4;
 /// The export's tables: one row per distinct content to write (`export_objects`), and the zips
 /// that have members (`export_parents`), filled once per naming pass.
 pub const SCHEMA: &str = "\
@@ -823,8 +838,16 @@ pub enum Step {
         after: String,
         page: u64,
     },
-    /// A copy page: the objects after `after_seq`.
-    Copy { after_seq: i64, page: u64 },
+    /// A copy page. Without `lane`, it fans the copy out into [`COPY_LANES`] lanes, each
+    /// starting after `after_seq` (an export's first copy step, or one queued by an earlier
+    /// Worker); with it, one page of that lane: its objects after `after_seq` with
+    /// `seq % COPY_LANES == lane` ([`lane_page`]).
+    Copy {
+        after_seq: i64,
+        page: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<u32>,
+    },
     /// One large object's copy, a few parts per delivery.
     Large(Box<Large>),
     /// One index file's next part; `waits` counts the checks for large copies still running.
@@ -901,12 +924,56 @@ path_key, folder, r2_key, size, content_type, origin, source_id, renamed, ext_ad
 state, reason) VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM export_objects), ?2, ?3, ?4, \
 ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL)";
 
-/// The copy page's rows: every row not yet copied, so a new round (or a restart) tries again
-/// the failed and missing ones and a large copy an older generation left queued. A pass goes
-/// by `seq` once, so a row it leaves failed is not read again in the same pass.
-pub const SELECT_COPY: &str = "SELECT seq, sha256, path, r2_key, size, content_type, modified, \
-state FROM export_objects WHERE seq > ?1 AND state IN ('named','failed','missing','queued') \
-ORDER BY seq LIMIT ?2";
+/// A lane's next rows, in every state, so the same message always reads the same page: rows
+/// after `?1` with `seq % ?3 = ?4`, at most `?2`. [`lane_page`] cuts them by bytes, and the
+/// copy acts only on [`copy_wanted`] ones.
+pub const SELECT_LANE: &str = "SELECT seq, sha256, path, r2_key, size, content_type, modified, \
+state FROM export_objects WHERE seq > ?1 AND (seq % ?3) = ?4 ORDER BY seq LIMIT ?2";
+
+/// Whether a row in `state` is to be copied: not yet copied, failed or missing (a new round or
+/// a restart tries those again). A queued row's large copy is running; a skipped one is an
+/// unpacked zip.
+pub fn copy_wanted(state: &str) -> bool {
+    matches!(state, state::NAMED | state::FAILED | state::MISSING)
+}
+
+/// How many of a lane's rows (`sizes`, in `seq` order) make its page: up to and including the
+/// row that brings the small objects' bytes to [`COPY_PAGE_BYTES`]. Counted over every row,
+/// whatever its state, so a page delivered again is the same page.
+pub fn lane_page(sizes: &[u64]) -> usize {
+    let mut bytes = 0;
+    for (i, size) in sizes.iter().enumerate() {
+        if *size <= SINGLE_MAX {
+            bytes += size;
+        }
+        if bytes >= COPY_PAGE_BYTES {
+            return i + 1;
+        }
+    }
+    sizes.len()
+}
+
+/// Make each lane's cursor, starting after `?2`, unless it is there already (a fan-out
+/// delivered twice): answers the lane when it was made.
+pub const FAN_OUT_LANE: &str = "INSERT OR IGNORE INTO export_lanes (lane, after_seq, done) \
+VALUES (?1, ?2, 0) RETURNING lane";
+/// Move lane `?1` from `?2` to `?3`, or find it at `?3` already (this page's earlier delivery
+/// moved it): answers the lane when this delivery is to queue the next page. A copy of the
+/// message that finds the lane elsewhere queues nothing, so a lane never forks.
+pub const ADVANCE_LANE: &str = "UPDATE export_lanes SET after_seq = ?3 \
+WHERE lane = ?1 AND done = 0 AND (after_seq = ?2 OR after_seq = ?3) RETURNING lane";
+/// Lane `?1`, at `?2`, has nothing left: done.
+pub const FINISH_LANE: &str =
+    "UPDATE export_lanes SET done = 1 WHERE lane = ?1 AND after_seq = ?2 AND done = 0";
+/// Claim the index, once every lane is done: answers a row to the one delivery that claims it.
+pub const CLAIM_INDEX: &str = "INSERT OR IGNORE INTO export_lanes (lane, after_seq, done) \
+SELECT -1, 0, 1 WHERE NOT EXISTS (SELECT 1 FROM export_lanes WHERE lane >= 0 AND done = 0) \
+RETURNING lane";
+/// A new run's lanes start afresh, and a large copy an earlier run left queued is copied again.
+pub const RESET_LANES: &[&str] = &[
+    "DELETE FROM export_lanes",
+    "UPDATE export_objects SET state = 'named' WHERE state = 'queued'",
+];
 
 pub const SET_STATE: &str = "UPDATE export_objects SET state = ?2, reason = ?3 WHERE sha256 = ?1";
 

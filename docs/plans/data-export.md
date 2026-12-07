@@ -116,13 +116,26 @@ and queues the next:
    the paths it may take against those stored (`export_objects.path_key` is unique) and inserts
    them. Naming is sequential, so the order and every name are deterministic; a page delivered
    twice inserts nothing new. A dry run ends here and writes its report.
-2. **Copy** (`Step::Copy`): pages of named rows (up to 48, or 64 MiB). A row already in B2,
-   verified, is marked copied; else its bytes are read from R2 (or the backup's copy, if R2 no
-   longer has them), their SHA-256 checked, put and verified. A file over 16 MiB becomes its
-   own **Large** step: a multipart upload of 16 MiB parts, 4 parts per delivery, the SHA-256
-   state carried in the message, completed then verified, aborted on failure. B2 being
-   unavailable retries the delivery; anything else marks the row `failed` with its reason, or
-   `missing` when neither R2 nor the backup has it.
+2. **Copy** (`Step::Copy`), in **8 lanes side by side**. The first copy step (with no lane)
+   fans out: it makes each lane's cursor in D1 (`export_lanes`, migration
+   `0016_export_lanes`) after its `after_seq` and queues each lane's first page; delivered
+   again, it finds them made and queues nothing. Lane `n` copies the rows with
+   `seq % 8 == n`, a page at a time (up to 48 rows, or 64 MiB of small objects). A page is
+   fixed by `seq` and size, never by state, so the same message always reads the same page;
+   once its rows are copied it moves the lane's cursor by compare-and-swap and queues the next
+   page, and a copy of the message that finds the cursor elsewhere queues nothing: a lane
+   never forks. A lane with nothing left is done; the last one done claims the index in one
+   statement, so it is queued once. The Data Worker runs up to 4 export steps of one queue
+   batch at once.
+
+   A row already in B2, verified, is marked copied; else its bytes are read from R2 (or the
+   backup's copy, if R2 no longer has them), their SHA-256 checked, put and verified. A file
+   over 16 MiB becomes its own **Large** step: a multipart upload of 16 MiB parts, 4 parts per
+   delivery, the SHA-256 state carried in the message, completed then verified, aborted on
+   failure. B2 being unavailable retries the delivery (on the last one, the page's rows stay
+   `named` and the lane goes on); anything else marks the row `failed` with its reason, or
+   `missing` when neither R2 nor the backup has it. A new run (round or restart) resets the
+   lanes, and a large copy left queued is copied again.
 3. **Index** (`Step::Index`): waits (5 minutes at a time, at most a day) for large copies to
    finish, then writes `INDEX.csv`, `INDEX.jsonl` and `SHA256SUMS` in parts of at least
    6 MiB.
