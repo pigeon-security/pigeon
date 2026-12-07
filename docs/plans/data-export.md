@@ -90,13 +90,15 @@ The Data Worker checks all three before every copy page and stops on any failure
 - `data.export` needs `data.backup` (the export runs on its queue), a bucket other than the
   backup's, the endpoint of its region, the instance's Jobs audit bucket (its report's home),
   the store in a Worker of its own, and a linked account. The home instance's store is not
-  exported this way; a shared account tenant's is not yet (`tenancy::permit_step` refuses it).
+  exported this way. A shared account tenant's record claims its export key's slot beside its
+  backup's (`tenancy::tenant_export_slot`), and `tenancy::permit_step` binds an export only on
+  its own Data Worker with that slot; the incumbent of a shared account is not offered one yet.
 - Its **generation** is 16 hex digits of SHA-256 over `export-v1`, the bucket, the endpoint,
   the mode and `round`. A new mode or round is a new run; the same is the same run.
 - The plan's `UploadDataWorker` step carries the binding, and the module digest covers it, so
   approving the plan with the passkey is what approves the export: no policy change. The Worker
   is uploaded with `EXPORT` (the binding's JSON) and `EXPORT_B2_KEYS` (the Secrets Store
-  secret `DATA_B2_EXPORT_<STORE>`, or `<STORE>_B2_EXPORT_KEY` for a store with its own name).
+  secret `DATA_B2X_<STORE>`, or `<STORE>_B2_EXPORT_KEY` for a store with its own name).
   `instance_apply` refuses an upload whose record no longer gives the approved binding.
 - The key is stored by the console write `data-export-key-set` ("Check and store the Data
   export's B2 key"), which checks the key against the bucket exactly as `data-backup-key-set`

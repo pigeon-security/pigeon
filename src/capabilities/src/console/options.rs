@@ -1081,7 +1081,7 @@ pub const KEPT: &[(&str, &[&str])] = &[
     ),
     (
         crate::data_store::NAME,
-        &["tier", "backup", "read", "dehydrate"],
+        &["tier", "backup", "read", "dehydrate", "export"],
     ),
     (crate::email::NAME, &["domain", "recipient_mailboxes"]),
 ];
@@ -1153,6 +1153,7 @@ fn field_words(field: &str) -> &str {
         "tier" => "a tier",
         "backup" => "a backup",
         "dehydrate" => "a dehydrate state: it is the data store's (data.dehydrate)",
+        "export" => "an export: it is the data store's (data.export)",
         "read" => "read: it is the data store's (data.read)",
         "domain" | "addresses" | "forward" => "a domain, addresses or forward",
         other => other,

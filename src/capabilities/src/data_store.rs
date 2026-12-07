@@ -135,14 +135,20 @@ pub fn export_binding(record: &Instance) -> Option<pigeon_ingest::export::Bindin
     })
 }
 
-/// The Secrets Store secret holding the export bucket's B2 key: `DATA_B2_EXPORT_{STORE}`, or
-/// `{STORE}_B2_EXPORT_KEY` for a store with its own name, beside [`b2_slot`]'s.
+/// The Secrets Store secret holding the export bucket's B2 key: `DATA_B2X_{STORE}`, or
+/// `{STORE}_B2_EXPORT_KEY` for a store with its own name, beside [`b2_slot`]'s. Neither form is
+/// any store's backup slot (`DATA_B2_…`, `…_B2_KEY`).
 pub fn export_slot(record: &Instance) -> String {
-    let upper = slot_word(&store_name(record));
-    if overridden(record) {
+    export_slot_for(&store_name(record), overridden(record))
+}
+
+/// [`export_slot`] of a store named `store`, `overridden` when it carries a name of its own.
+pub fn export_slot_for(store: &str, overridden: bool) -> String {
+    let upper = slot_word(store);
+    if overridden {
         format!("{upper}_B2_EXPORT_KEY")
     } else {
-        format!("DATA_B2_EXPORT_{upper}")
+        format!("DATA_B2X_{upper}")
     }
 }
 

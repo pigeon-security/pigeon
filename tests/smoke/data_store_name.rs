@@ -169,6 +169,59 @@ fn admitted() -> Group {
     group
 }
 
+/// A shared tenant's Data export (docs/plans/data-export.md): its record claims the export key's
+/// own slot, beside the backup's, its plan binds the export on its own Data Worker, and its
+/// reviewed proof permits every step; with or without the store's own name.
+#[test]
+fn a_tenant_export_claims_and_binds_its_own_key_slot() {
+    for (store, slot, backup_slot) in [
+        (None, "DATA_B2X_TENANT_A_DATA", "DATA_B2_TENANT_A_DATA"),
+        (
+            Some(STORE),
+            "SPACE_TENANT_A_DATA_B2_EXPORT_KEY",
+            "SPACE_TENANT_A_DATA_B2_KEY",
+        ),
+    ] {
+        let mut value = tenant_value(store);
+        value["data"]["export"] = json!({"bucket": "example-export-bucket",
+            "endpoint": "https://s3.ca-east-006.backblazeb2.com", "region": "ca-east-006",
+            "mode": "dry_run"});
+        let record = instance(value);
+        assert_eq!(tenancy::profile_problem(&record), None);
+        assert_eq!(
+            record::validate(&record, &[], &rules()),
+            Vec::<String>::new()
+        );
+        assert_eq!(data_store::export_slot(&record), slot);
+        assert_eq!(tenancy::tenant_export_slot(&record).as_deref(), Some(slot));
+        let claimed: Vec<(Kind, String)> = tenancy::resources(&record)
+            .into_iter()
+            .map(|r| (r.kind, r.id))
+            .collect();
+        for wanted in [slot, backup_slot] {
+            assert!(
+                claimed.contains(&(Kind::Secret, wanted.into())),
+                "{wanted} in {claimed:?}"
+            );
+        }
+
+        let steps = first_plan(&record);
+        assert!(steps.iter().all(|s| !s.stops()), "{steps:#?}");
+        assert!(
+            steps.iter().any(|s| matches!(s,
+                Step::UploadDataWorker { export: Some(e), .. }
+                if e.bucket == "example-export-bucket")),
+            "{steps:#?}"
+        );
+        let proof = admitted().prepare(&record, &steps).unwrap();
+        for s in steps.iter().filter(|s| !matches!(s, Step::Ok { .. })) {
+            assert_eq!(tenancy::permit_step(&proof, s), Ok(()), "{s:?}");
+        }
+        // Another store's export slot is never this one's.
+        assert_ne!(slot, data_store::b2_slot_for("export-tenant-a-data", false));
+    }
+}
+
 /// With `data.store` and the override, the store, its catalog, queues, Container app, B2 key
 /// slot, publisher slots and default audit bucket are all named from `space-tenant-a-data`; the
 /// reviewed proof carries the name, `permit_step` allows exactly those names and refuses the
@@ -286,8 +339,8 @@ fn an_overridden_store_names_everything_from_its_own_name() {
     for s in steps.iter().filter(|s| !matches!(s, Step::Ok { .. })) {
         assert_eq!(tenancy::permit_step(&proof, s), Ok(()), "{s:?}");
     }
-    // A Data export is not offered to a shared account tenant (docs/plans/data-export.md): the
-    // same upload binding one is refused.
+    // A Data export the record does not name, its key slot unclaimed, is refused
+    // (docs/plans/data-export.md): the same upload binding one.
     let mut exporting = steps
         .iter()
         .find(|s| matches!(s, Step::UploadDataWorker { .. }))

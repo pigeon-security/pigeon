@@ -474,7 +474,7 @@ fn data_export_record_plan_binding_and_tools() {
             .any(|(f, m)| *f == "export" && m.contains("data.backup"))
     );
     let slot = data_store::export_slot(&dry);
-    assert_eq!(slot, "DATA_B2_EXPORT_TENANT_A_DATA");
+    assert_eq!(slot, "DATA_B2X_TENANT_A_DATA");
     assert_ne!(slot, data_store::b2_slot(&dry));
 
     // The binding and its generation.

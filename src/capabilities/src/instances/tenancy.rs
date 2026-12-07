@@ -339,6 +339,10 @@ fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     if let Some(slot) = tenant_backup_slot(record) {
         out.push(Resource::new(Kind::Secret, &slot));
     }
+    // A tenant's Data export key, in its own `DATA_B2X_{STORE}` slot (docs/plans/data-export.md).
+    if let Some(slot) = tenant_export_slot(record) {
+        out.push(Resource::new(Kind::Secret, &slot));
+    }
     if !out.is_empty() {
         out.push(Resource::new(Kind::SecretsStore, STORE));
     }
@@ -351,6 +355,16 @@ fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
 pub fn tenant_backup_slot(record: &Instance) -> Option<String> {
     (record.shared_sites && crate::data_store::backup(record).is_some())
         .then(|| crate::data_store::b2_slot(record))
+}
+
+/// The Secrets Store slot of a tenant's Data export key, when its record names an export
+/// beside its backup (docs/plans/data-export.md): `DATA_B2X_{STORE}`, or `{STORE}_B2_EXPORT_KEY`
+/// of a store with its own name (`data_store::export_slot`).
+pub fn tenant_export_slot(record: &Instance) -> Option<String> {
+    (record.shared_sites
+        && crate::data_store::backup(record).is_some()
+        && crate::data_store::export(record).is_some())
+    .then(|| crate::data_store::export_slot(record))
 }
 
 /// The backup queue and its dead-letter queue of a tenant's own store (`{instance}-data`, or
@@ -1715,12 +1729,17 @@ fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
             digitalocean_compute,
             scaleway_compute,
             backup,
+            export,
             ..
         } => {
             let mut slots: Vec<String> = publisher.iter().map(|p| p.slot.clone()).collect();
             // A tenant's backup binds its B2 key slot (docs/plans/shared-tenant-backup.md).
             if record.shared_sites && backup.is_some() {
                 slots.push(crate::data_store::b2_slot(record));
+            }
+            // And its export, its export key's slot (docs/plans/data-export.md).
+            if record.shared_sites && backup.is_some() && export.is_some() {
+                slots.push(crate::data_store::export_slot(record));
             }
             if let Some(compute) = scaleway_compute {
                 slots.extend(
@@ -1876,9 +1895,7 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
             export,
             ..
         } => {
-            // No Data export in a shared account yet (docs/plans/data-export.md).
-            export.is_none()
-                && has(Kind::Worker, name)
+            has(Kind::Worker, name)
                 && *bucket == data
                 && has(Kind::Bucket, bucket)
                 && database == &data
@@ -1890,6 +1907,17 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                     *name == data
                         && backup_owned
                         && has(Kind::Secret, &crate::data_store::b2_slot_for(&data, data_overridden))
+                })
+                // An export only from its own Data Worker, beside its backup, with its key in its
+                // own slot (docs/plans/data-export.md).
+                && export.as_ref().is_none_or(|_| {
+                    *name == data
+                        && backup.is_some()
+                        && backup_owned
+                        && has(
+                            Kind::Secret,
+                            &crate::data_store::export_slot_for(&data, data_overridden),
+                        )
                 })
                 && !*mail_import
                 && mail_import_audit.is_none()
@@ -2019,8 +2047,11 @@ fn permit_incumbent_step(
         } => {
             use super::data_ingest_runtime as runtime;
             if export.is_some() {
-                // No Data export in a shared account yet (docs/plans/data-export.md).
-                return Err("a Data export is not offered in a shared account yet".into());
+                // No Data export for a shared account's incumbent yet (docs/plans/data-export.md):
+                // its tenants have theirs.
+                return Err(
+                    "a Data export is not offered to a shared account's incumbent yet".into(),
+                );
             }
             let app = runtime::application_name(name);
             let store_ok = |store: &str| {
