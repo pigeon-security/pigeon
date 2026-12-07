@@ -286,6 +286,23 @@ fn an_overridden_store_names_everything_from_its_own_name() {
     for s in steps.iter().filter(|s| !matches!(s, Step::Ok { .. })) {
         assert_eq!(tenancy::permit_step(&proof, s), Ok(()), "{s:?}");
     }
+    // A Data export is not offered to a shared account tenant (docs/plans/data-export.md): the
+    // same upload binding one is refused.
+    let mut exporting = steps
+        .iter()
+        .find(|s| matches!(s, Step::UploadDataWorker { .. }))
+        .cloned()
+        .unwrap();
+    if let Step::UploadDataWorker { export, .. } = &mut exporting {
+        *export = Some(Box::new(pigeon_ingest::export::Binding::new(
+            "example-export-bucket",
+            "https://s3.ca-east-006.backblazeb2.com",
+            "ca-east-006",
+            pigeon_ingest::export::Mode::DryRun,
+            0,
+        )));
+    }
+    assert!(tenancy::permit_step(&proof, &exporting).is_err());
 
     // Nothing anywhere names the derived store.
     for (what, value) in [

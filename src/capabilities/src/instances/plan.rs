@@ -325,6 +325,10 @@ pub enum Step {
         /// dehydrated, so its step is as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dehydrate: Option<pigeon_ingest::dehydrate::Binding>,
+        /// The approved Data export it binds (docs/plans/data-export.md): its bucket, mode and
+        /// generation. None without `data.export`, so the step is as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        export: Option<Box<pigeon_ingest::export::Binding>>,
         module: String,
         replaces: bool,
         /// Why it is uploaded again when nothing else about it changed, such as the store's
@@ -1780,6 +1784,7 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 publisher,
                 backup_rescan,
                 dehydrate,
+                export,
                 replaces,
                 reason,
                 ..
@@ -1820,7 +1825,26 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                     Some(pigeon_ingest::dehydrate::Binding::Dehydrated) => ", dehydrated: reads \
                         that need the bucket answer \"dehydrated: restore from B2\"",
                     None => "",
-                },
+                }
+                .to_string()
+                    + &export
+                        .as_ref()
+                        .map(|e| match e.mode {
+                            pigeon_ingest::export::Mode::DryRun => format!(
+                                ", binding a dry run of the Data export to B2 bucket {} \
+                                 (generation {}, its key in its own slot): it names every file \
+                                 and reports, and copies nothing",
+                                e.bucket, e.generation
+                            ),
+                            pigeon_ingest::export::Mode::Run => format!(
+                                ", binding the Data export to B2 bucket {} (generation {}, its \
+                                 key in its own slot): once started (data_export_start) it \
+                                 copies every stored file there once, as real files by type, \
+                                 with an index",
+                                e.bucket, e.generation
+                            ),
+                        })
+                        .unwrap_or_default(),
                 reason.as_deref().map(|r| format!(". {r}")).unwrap_or_default(),
             )),
             Step::WriteEmailConfig { database, digest } => json!(format!(

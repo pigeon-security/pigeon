@@ -1378,9 +1378,13 @@ pub async fn run(
                 digitalocean_compute,
                 backup_rescan,
                 dehydrate,
+                export,
                 replaces,
                 ..
             } => {
+                if export.as_deref() != crate::data_store::export_binding(instance).as_ref() {
+                    return Err(bad("the approved Data export changed: plan again"));
+                }
                 // The deletion's own upload binds `dehydrated` while the record still says
                 // `verified`: the plan includes it only then.
                 let deletion = *dehydrate == Some(pigeon_ingest::dehydrate::Binding::Dehydrated)
@@ -1485,6 +1489,7 @@ pub async fn run(
                         backup: backup.is_some(),
                         backup_rescan: backup_rescan.unwrap_or(0),
                         dehydrate: *dehydrate,
+                        export: export.as_deref(),
                         ingest_runtime: ingest_runtime.as_ref(),
                         publisher: publisher.as_ref(),
                         expected: super::data_mint::expected(instance, ledger).map(str::to_string),
@@ -2360,6 +2365,8 @@ struct UploadOptions<'a> {
     backup_rescan: u32,
     /// The store's dehydrate binding (`data_plan::bind_dehydrate`).
     dehydrate: Option<pigeon_ingest::dehydrate::Binding>,
+    /// The approved Data export (`data_plan::bind_export`).
+    export: Option<&'a pigeon_ingest::export::Binding>,
     ingest_runtime: Option<&'a pigeon_ingest::container_job::Runtime>,
     publisher: Option<&'a super::data_publisher::Publisher>,
     /// The fingerprint the publisher must have now (`data_mint::expected`).
@@ -2383,6 +2390,7 @@ async fn upload(
         backup,
         backup_rescan,
         dehydrate,
+        export,
         ingest_runtime,
         publisher,
         expected,
@@ -2462,6 +2470,17 @@ async fn upload(
         data_plan::bind_jobs_audit(&mut metadata, bucket);
     }
     data_plan::bind_dehydrate(&mut metadata, dehydrate);
+    if export.is_some() && !backup {
+        return Err(bad(
+            "the Data export runs on the backup queue: the plan must bind the backup too",
+        ));
+    }
+    data_plan::bind_export(
+        &mut metadata,
+        export,
+        a.secrets_store,
+        &crate::data_store::export_slot(instance),
+    );
     if let Some(compute) = scaleway_compute {
         crate::ingest::scaleway_compute::verify_registry(&account, &instance.id, compute).await?;
         compute.bind(&mut metadata, &instance.id)?;

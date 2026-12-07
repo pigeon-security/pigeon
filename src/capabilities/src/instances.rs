@@ -2774,6 +2774,7 @@ impl Capability for Instances {
         ]
         .into_iter()
         .chain(crate::data_dehydrate::tools())
+        .chain(crate::data_export::tools())
         .chain([
             Tool::bare(
                 "instance_subdomains",
@@ -2857,6 +2858,8 @@ impl Capability for Instances {
                 "instance_retire_apply" => self.retire_apply(cx, args).await,
                 crate::data_dehydrate::VERIFY => crate::data_dehydrate::verify(cx, args).await,
                 crate::data_dehydrate::STATUS => crate::data_dehydrate::status(cx, args).await,
+                crate::data_export::START => crate::data_export::start(cx, args).await,
+                crate::data_export::STATUS => crate::data_export::status(cx, args).await,
                 rename::TOOL => self.rename_home(cx, args).await,
                 other => Err(unknown(other)),
             }

@@ -342,6 +342,10 @@ CREATE INDEX IF NOT EXISTS deliveries_outcome ON email_deliveries (outcome, at)"
               CREATE INDEX IF NOT EXISTS mail_failed_parse ON items(item_id) \
               WHERE status = 'failed' AND media_type = 'message/rfc822'",
     },
+    Migration {
+        id: crate::export::MIGRATION,
+        sql: crate::export::SCHEMA,
+    },
 ];
 
 /// The authoritative schema applied to standalone Data's primary database.

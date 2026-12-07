@@ -1248,8 +1248,18 @@ pub fn data_parts_with(
                 ),
                 None => module.clone(),
             };
-            let dehydrated_module = bound(Some(pigeon_ingest::dehydrate::Binding::Dehydrated));
-            let module = bound(dehydrate);
+            // The approved export binds the Worker anew (docs/plans/data-export.md); without
+            // one the digest is as before.
+            let export = crate::data_store::export_binding(instance);
+            let exported = |module: String| match &export {
+                Some(e) => pigeon_core::oauth::hash(
+                    &json!({ "data_worker": module, "export": e }).to_string(),
+                ),
+                None => module,
+            };
+            let dehydrated_module =
+                exported(bound(Some(pigeon_ingest::dehydrate::Binding::Dehydrated)));
+            let module = exported(bound(dehydrate));
             let uploaded = ledger
                 .workers
                 .iter()
@@ -1271,6 +1281,7 @@ pub fn data_parts_with(
                 digitalocean_compute: seen.digitalocean_compute.clone().map(Box::new),
                 backup_rescan: backup_rescan_bound,
                 dehydrate,
+                export: export.clone().map(Box::new),
                 module: module.clone(),
                 replaces,
                 reason,
@@ -1848,6 +1859,34 @@ pub fn bind_backup_inventory(
 }
 
 /// Bind the Jobs bucket the Data planner verified is private and approved for this instance.
+/// Bind the approved Data export (docs/plans/data-export.md): the `EXPORT` text the Worker
+/// reads (bucket, mode, generation) and its B2 key from `slot` of the Secrets Store `store_id`.
+pub fn bind_export(
+    metadata: &mut serde_json::Value,
+    export: Option<&pigeon_ingest::export::Binding>,
+    store_id: &str,
+    slot: &str,
+) {
+    let Some(bindings) = metadata["bindings"].as_array_mut() else {
+        return;
+    };
+    bindings.retain(|b| {
+        b["name"] != pigeon_ingest::export::BINDING
+            && b["name"] != pigeon_ingest::export::KEYS_BINDING
+    });
+    let Some(export) = export else {
+        return;
+    };
+    bindings.push(json!({
+        "type": "plain_text", "name": pigeon_ingest::export::BINDING,
+        "text": serde_json::to_string(export).unwrap_or_default(),
+    }));
+    bindings.push(json!({
+        "type": "secrets_store_secret", "name": pigeon_ingest::export::KEYS_BINDING,
+        "store_id": store_id, "secret_name": slot,
+    }));
+}
+
 /// Bind the store's dehydrate state (docs/plans/data-dehydrate.md): the `DEHYDRATE` text the
 /// Worker reads, and once dehydrated no `DATA` bucket, which is gone.
 pub fn bind_dehydrate(

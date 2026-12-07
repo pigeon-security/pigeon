@@ -40,6 +40,7 @@ pub const WRITES: &[&str] = &[
     multipart::SET_KEY,
     connections::SET_KEY,
     backup_key::SET_KEY,
+    backup_key::SET_EXPORT_KEY,
 ];
 /// The checks of an ingest plan's card (`data-ingest-plan`, docs/plans/console-approvals-home.md
 /// phase 3): the connection it reads, verified as `data_ingest_connection_verify` verifies it,
@@ -2294,7 +2295,9 @@ impl Capability for Ingest {
                 digitalocean_compute::SET => digitalocean_compute::check_write(cx, w).await,
                 multipart::SET_KEY => multipart::check_write(cx, w).await,
                 connections::SET_KEY => connections::check_write(cx, w).await,
-                backup_key::SET_KEY => backup_key::check_write(cx, w).await,
+                backup_key::SET_KEY | backup_key::SET_EXPORT_KEY => {
+                    backup_key::check_write(cx, w).await
+                }
                 other => Err(bad(format!("Data Ingest makes no write `{other}`."))),
             }
         })
@@ -2315,7 +2318,9 @@ impl Capability for Ingest {
                 digitalocean_compute::SET => digitalocean_compute::register_probe(cx, w).await,
                 multipart::SET_KEY => multipart::probe_write(cx, self.host_name(), w).await,
                 connections::SET_KEY => connections::probe_write(cx, w).await,
-                backup_key::SET_KEY => backup_key::probe_write(cx, w).await,
+                backup_key::SET_KEY | backup_key::SET_EXPORT_KEY => {
+                    backup_key::probe_write(cx, w).await
+                }
                 _ => Ok(crate::cards::probe_default(self.write_check(cx, w).await)),
             }
         })
@@ -2334,7 +2339,7 @@ impl Capability for Ingest {
                 digitalocean_compute::SET => digitalocean_compute::save(cx, w).await,
                 multipart::SET_KEY => multipart::save(cx, self.host_name(), w).await,
                 connections::SET_KEY => connections::save(cx, w).await,
-                backup_key::SET_KEY => backup_key::save(cx, w).await,
+                backup_key::SET_KEY | backup_key::SET_EXPORT_KEY => backup_key::save(cx, w).await,
                 other => Err(bad(format!("Data Ingest makes no write `{other}`."))),
             }
         })

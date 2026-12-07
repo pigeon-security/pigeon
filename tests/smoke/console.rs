@@ -5272,7 +5272,8 @@ mod email {
                 "0008_data_browse",
                 "0010_archive_delete",
                 "0013_compact_browse_history",
-                "0014_mail_parse_warnings"
+                "0014_mail_parse_warnings",
+                "0015_export"
             ]
         );
     }

@@ -195,6 +195,10 @@ pub struct CapabilitySettings {
     /// (the approved deletion removed the R2 bucket).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dehydrate: Option<crate::data_store::Dehydrate>,
+    /// `data` only: a one-off copy of the store into a B2 bucket of its own as real files
+    /// (docs/plans/data-export.md): the bucket, its endpoint and region, `dry_run` or `run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<crate::data_store::Export>,
     /// SHA-256 of the exact credential JSON in the linked Data Worker's Secrets Store slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multipart_publisher: Option<String>,

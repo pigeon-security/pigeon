@@ -1873,9 +1873,12 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
             publisher,
             scaleway_compute,
             digitalocean_compute,
+            export,
             ..
         } => {
-            has(Kind::Worker, name)
+            // No Data export in a shared account yet (docs/plans/data-export.md).
+            export.is_none()
+                && has(Kind::Worker, name)
                 && *bucket == data
                 && has(Kind::Bucket, bucket)
                 && database == &data
@@ -2011,9 +2014,14 @@ fn permit_incumbent_step(
             publisher,
             scaleway_compute,
             digitalocean_compute,
+            export,
             ..
         } => {
             use super::data_ingest_runtime as runtime;
+            if export.is_some() {
+                // No Data export in a shared account yet (docs/plans/data-export.md).
+                return Err("a Data export is not offered in a shared account yet".into());
+            }
             let app = runtime::application_name(name);
             let store_ok = |store: &str| {
                 cloudflare_id(store) && secrets_store.is_none_or(|expected| expected == store)

@@ -24,9 +24,44 @@ use crate::instances::{self, record::AccountRef, record::Instance};
 
 /// The console write that checks and stores the backup's B2 key.
 pub const SET_KEY: &str = "data-backup-key-set";
+/// The console write that checks and stores the Data export bucket's B2 key
+/// (docs/plans/data-export.md): the same checks, for `data.export`'s bucket, into its own slot.
+pub const SET_EXPORT_KEY: &str = "data-export-key-set";
 
-/// The approved instance a backup key is for: linked, with a Data store that names a backup.
-async fn target(env: &Env, id: &str) -> Result<(Instance, Backup)> {
+/// Which bucket's key a write sets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Which {
+    Backup,
+    Export,
+}
+
+impl Which {
+    pub(super) fn of(action: &str) -> Self {
+        if action == SET_EXPORT_KEY {
+            Which::Export
+        } else {
+            Which::Backup
+        }
+    }
+
+    fn slot(self, record: &Instance) -> String {
+        match self {
+            Which::Backup => data_store::b2_slot(record),
+            Which::Export => data_store::export_slot(record),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Which::Backup => "pigeon Data backup key",
+            Which::Export => "pigeon Data export key",
+        }
+    }
+}
+
+/// The approved instance a key is for: linked, with a Data store that names a backup (or, for
+/// the export's key, an export). The export's bucket is checked as a backup's is.
+async fn target(env: &Env, id: &str, which: Which) -> Result<(Instance, Backup)> {
     let record = instances::one(env, id)
         .await?
         .ok_or_else(|| bad("There is no approved instance."))?;
@@ -35,16 +70,26 @@ async fn target(env: &Env, id: &str) -> Result<(Instance, Backup)> {
             "The backup key of a linked instance's Data store is set here; home's is set on Access.",
         ));
     }
-    let backup = data_store::backup(&record)
-        .cloned()
-        .ok_or_else(|| bad("The approved record names no Data backup (data.backup)."))?;
-    Ok((record, backup))
+    let dest = match which {
+        Which::Backup => data_store::backup(&record)
+            .cloned()
+            .ok_or_else(|| bad("The approved record names no Data backup (data.backup)."))?,
+        Which::Export => data_store::export(&record)
+            .map(|e| Backup {
+                bucket: e.bucket.clone(),
+                endpoint: e.endpoint.clone(),
+                region: e.region.clone(),
+            })
+            .ok_or_else(|| bad("The approved record names no Data export (data.export)."))?,
+    };
+    Ok((record, dest))
 }
 
 pub(super) async fn check_write(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
-    let (record, backup) = target(cx.env, w.text()).await?;
+    let which = Which::of(w.action.id);
+    let (record, backup) = target(cx.env, w.text(), which).await?;
     Ok(json!({
-        "instance": record.id, "bucket": backup.bucket, "slot": data_store::b2_slot(&record),
+        "instance": record.id, "bucket": backup.bucket, "slot": which.slot(&record),
     }))
 }
 
@@ -141,6 +186,7 @@ async fn checks(
     env: &Env,
     record: &Instance,
     backup: &Backup,
+    which: Which,
     pair: &str,
 ) -> Result<(Vec<Check>, Option<s3::Keys>)> {
     let (format, keys) = probe::pair(pair, 1024);
@@ -166,7 +212,7 @@ async fn checks(
             "Backblaze",
         )),
     }
-    let slot = data_store::b2_slot(record);
+    let slot = which.slot(record);
     let owned = crate::instances::tenancy::require_secret(env, record, &slot).await;
     checks.push(probe::linked_slot(&slot, owned));
     Ok((checks, Some(keys)))
@@ -174,7 +220,8 @@ async fn checks(
 
 /// `write_probe` of `data-backup-key-set`: [`checks`] as a card's checks.
 pub(super) async fn probe_write(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
-    let (record, backup) = match target(cx.env, w.text()).await {
+    let which = Which::of(w.action.id);
+    let (record, backup) = match target(cx.env, w.text(), which).await {
         Ok(found) => found,
         Err(e) => {
             return Ok(probe::answer(vec![Check::new(
@@ -187,7 +234,7 @@ pub(super) async fn probe_write(cx: &Context<'_>, w: &Write<'_>) -> Result<Value
     };
     let pair = w.change["value"].as_str().unwrap_or_default();
     Ok(probe::answer(
-        checks(cx.env, &record, &backup, pair).await?.0,
+        checks(cx.env, &record, &backup, which, pair).await?.0,
     ))
 }
 
@@ -195,12 +242,13 @@ pub(super) async fn probe_write(cx: &Context<'_>, w: &Write<'_>) -> Result<Value
 /// the instance's `DATA_B2_{STORE}` slot (`{STORE}_B2_KEY` for a store with a name of its own)
 /// of its owning account's Secrets Store.
 pub(super) async fn save(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
-    let (record, backup) = target(cx.env, w.text()).await?;
+    let which = Which::of(w.action.id);
+    let (record, backup) = target(cx.env, w.text(), which).await?;
     let pair = crate::arg(&w.change, "value")?;
-    let (checks, keys) = checks(cx.env, &record, &backup, pair).await?;
+    let (checks, keys) = checks(cx.env, &record, &backup, which, pair).await?;
     probe::refuse(&checks)?;
     keys.ok_or_else(|| bad("The key is not KEY_ID:APPLICATION_KEY."))?;
-    let slot = data_store::b2_slot(&record);
+    let slot = which.slot(&record);
     crate::instances::tenancy::require_secret(cx.env, &record, &slot).await?;
     let host = cx.env.var("PLATFORM_HOST")?.to_string();
     let mut account =
@@ -219,7 +267,7 @@ pub(super) async fn save(cx: &Context<'_>, w: &Write<'_>) -> Result<Value> {
         &account,
         &slot,
         pair.trim(),
-        &format!("pigeon Data backup key: {}", backup.bucket),
+        &format!("{}: {}", which.label(), backup.bucket),
     )
     .await?;
     Ok(json!({

@@ -17,6 +17,10 @@ existing copy. Concurrent retries can add a version containing identical bytes. 
 the content hash across the R2 snapshot before publishing and uses bounded 16 MiB multipart pieces
 for larger objects. The backup currently caps each multipart copy at 10,000 pieces.
 
+A person-readable copy of the same store (every file once under its own name and type folder,
+zips unpacked, mail as `.eml`, with an index of original paths) is the Data export, in a bucket
+of its own: see [data-export.md](data-export.md).
+
 ### Integrity header
 
 Every upload with a body, the single `PUT` of an object of 16 MiB or less and each multipart

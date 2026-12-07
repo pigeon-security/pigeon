@@ -244,7 +244,7 @@ pub fn status_answer(
 }
 
 /// The linked account of `record`, checked against its record.
-async fn account(env: &Env, record: &Instance) -> Result<pigeon_core::Account> {
+pub(crate) async fn account(env: &Env, record: &Instance) -> Result<pigeon_core::Account> {
     let host = env.var("PLATFORM_HOST")?.to_string();
     let account = crate::linked::account_for(env, &host, &record.id).await?;
     if let AccountRef::Linked { account_id } = &record.account
@@ -255,7 +255,7 @@ async fn account(env: &Env, record: &Instance) -> Result<pigeon_core::Account> {
     Ok(account)
 }
 
-fn audit_bucket(record: &Instance) -> Result<pigeon_core::r2::Bucket> {
+pub(crate) fn audit_bucket(record: &Instance) -> Result<pigeon_core::r2::Bucket> {
     crate::data_store::backup_audit_bucket(record)
         .map(|bucket| pigeon_core::r2::Bucket {
             name: bucket.to_string(),
@@ -264,7 +264,7 @@ fn audit_bucket(record: &Instance) -> Result<pigeon_core::r2::Bucket> {
         .ok_or_else(|| bad("Dehydrating needs the instance's Jobs audit bucket for its report."))
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(
+pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
     account: &pigeon_core::Account,
     bucket: &pigeon_core::r2::Bucket,
     key: &str,

@@ -22,6 +22,7 @@ mod browse_run;
 mod catalog_cleanup;
 mod dehydrate;
 mod digitalocean_compute;
+mod export;
 mod immutable_multipart;
 mod ingest_job;
 pub mod mail;
@@ -403,6 +404,16 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                         continue;
                     }
                     Message::Copy { key, etag, .. } => (key, Some(etag)),
+                    Message::Export { export, step, .. } => {
+                        match export::step(&env, &export, step, final_attempt).await {
+                            Ok(()) => message.ack(),
+                            Err(err) => {
+                                console_log!("a Data export step failed: {err}");
+                                message.retry();
+                            }
+                        }
+                        continue;
+                    }
                     Message::Verify {
                         generation,
                         run,

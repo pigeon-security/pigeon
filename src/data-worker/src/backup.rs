@@ -36,7 +36,7 @@ pub struct Copy {
 #[derive(Debug)]
 pub struct Failure {
     pub reason: FailureReason,
-    detail: String,
+    pub(crate) detail: String,
 }
 
 impl std::fmt::Display for Failure {
@@ -63,7 +63,7 @@ impl From<worker::Error> for Failure {
 
 pub type Outcome<T> = std::result::Result<T, Failure>;
 
-fn fail(category: FailureCategory, detail: impl Into<String>) -> Failure {
+pub(crate) fn fail(category: FailureCategory, detail: impl Into<String>) -> Failure {
     Failure {
         reason: FailureReason::new(category),
         detail: detail.into(),
@@ -77,7 +77,7 @@ fn misconfigured(err: worker::Error) -> Failure {
     }
 }
 
-fn unavailable(err: worker::Error) -> Failure {
+pub(crate) fn unavailable(err: worker::Error) -> Failure {
     Failure {
         reason: FailureReason::new(FailureCategory::B2Unavailable),
         detail: err.to_string(),
@@ -112,9 +112,39 @@ pub struct Target {
 impl Target {
     /// The destination bound to the Worker, unchecked: its checks are the caller's.
     pub(crate) async fn open(env: &Env) -> Outcome<Self> {
+        Self::open_bound(env, "BACKUP", "B2_KEYS").await
+    }
+
+    /// The Data export's bucket (docs/plans/data-export.md), with its own key, unchecked.
+    pub(crate) async fn open_export(env: &Env) -> Outcome<Self> {
+        Self::open_bound(
+            env,
+            pigeon_ingest::export::BINDING,
+            pigeon_ingest::export::KEYS_BINDING,
+        )
+        .await
+    }
+
+    /// The Data export's bucket, after the backup's own checks: a key restricted to it with
+    /// no delete, bypass or retention change, a private bucket and default Governance
+    /// retention.
+    pub(crate) async fn verified_export(env: &Env) -> Outcome<Self> {
+        let target = Self::open_export(env).await?;
+        target.require_restricted_key().await?;
+        target.require_private().await?;
+        target.require_governance().await?;
+        Ok(target)
+    }
+
+    async fn open_bound(env: &Env, config_binding: &str, keys_binding: &str) -> Outcome<Self> {
         let config: Backup =
-            serde_json::from_str(&env.var("BACKUP").map_err(misconfigured)?.to_string())
-                .map_err(|_| fail(FailureCategory::Config, "BACKUP is not set"))?;
+            serde_json::from_str(&env.var(config_binding).map_err(misconfigured)?.to_string())
+                .map_err(|_| {
+                    fail(
+                        FailureCategory::Config,
+                        format!("{config_binding} is not set"),
+                    )
+                })?;
         if config.endpoint.trim_end_matches('/')
             != format!("https://s3.{}.backblazeb2.com", config.region)
             || config.region.is_empty()
@@ -134,7 +164,7 @@ impl Target {
             ));
         }
         let secret = env
-            .secret_store("B2_KEYS")
+            .secret_store(keys_binding)
             .map_err(misconfigured)?
             .get()
             .await
@@ -412,7 +442,7 @@ impl Target {
         Ok(())
     }
 
-    async fn exists(&self, key: &str, sha: &str, size: u64) -> Outcome<bool> {
+    pub(crate) async fn exists(&self, key: &str, sha: &str, size: u64) -> Outcome<bool> {
         let mut res = self.request(Method::Head, key, &[], &[], None).await?;
         if res.status_code() == 404 {
             return Ok(false);
@@ -508,7 +538,13 @@ impl Target {
         })
     }
 
-    async fn put_part(&self, key: &str, id: &str, number: usize, bytes: &[u8]) -> Outcome<String> {
+    pub(crate) async fn put_part(
+        &self,
+        key: &str,
+        id: &str,
+        number: usize,
+        bytes: &[u8],
+    ) -> Outcome<String> {
         let query = [
             ("partNumber".into(), number.to_string()),
             ("uploadId".into(), id.into()),
@@ -535,7 +571,12 @@ impl Target {
             })
     }
 
-    async fn complete_multipart(&self, key: &str, id: &str, parts: &[String]) -> Outcome<()> {
+    pub(crate) async fn complete_multipart(
+        &self,
+        key: &str,
+        id: &str,
+        parts: &[String],
+    ) -> Outcome<()> {
         let mut manifest = String::from(
             "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
         );
@@ -576,7 +617,7 @@ impl Target {
         Ok(())
     }
 
-    async fn abort_multipart(&self, key: &str, id: &str) -> Outcome<()> {
+    pub(crate) async fn abort_multipart(&self, key: &str, id: &str) -> Outcome<()> {
         // This only cancels an incomplete upload. A completed backup key is never deleted.
         let mut res = self
             .request(
@@ -592,6 +633,71 @@ impl Target {
         } else {
             require_ok(&mut res).await
         }
+    }
+
+    /// A single `PUT` of `body` at `key` with `headers` and its `content-md5`.
+    pub(crate) async fn put_with(
+        &self,
+        key: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Outcome<()> {
+        let mut all = headers.to_vec();
+        all.extend(backup_upload::part_headers(body));
+        let mut res = self
+            .request(Method::Put, key, &[], &all, Some(body))
+            .await?;
+        require_ok(&mut res).await
+    }
+
+    /// Starts a multipart upload at `key` with `headers`: its upload ID.
+    pub(crate) async fn begin_with(
+        &self,
+        key: &str,
+        headers: &[(String, String)],
+    ) -> Outcome<String> {
+        let mut res = self
+            .request(
+                Method::Post,
+                key,
+                &[("uploads".into(), String::new())],
+                headers,
+                None,
+            )
+            .await?;
+        require_ok(&mut res).await?;
+        let xml = res.text().await.map_err(unavailable)?;
+        object_id(&xml).map(str::to_string).ok_or_else(|| {
+            fail(
+                FailureCategory::B2Refused,
+                "B2 did not return a multipart upload ID",
+            )
+        })
+    }
+
+    /// `length` bytes of the object at `key` from `offset`; `None` when there is no object.
+    pub(crate) async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Outcome<Option<Vec<u8>>> {
+        let range = format!("bytes={offset}-{}", offset + length.max(1) - 1);
+        let mut res = self
+            .request(Method::Get, key, &[], &[("range".into(), range)], None)
+            .await?;
+        if res.status_code() == 404 {
+            return Ok(None);
+        }
+        require_ok(&mut res).await?;
+        let bytes = res.bytes().await.map_err(unavailable)?;
+        if bytes.len() as u64 != length {
+            return Err(fail(
+                FailureCategory::B2Refused,
+                "B2 returned an unexpected range size",
+            ));
+        }
+        Ok(Some(bytes))
     }
 
     async fn write_parts(
@@ -626,7 +732,7 @@ fn valid_part_etag(etag: &str) -> bool {
 
 /// A 2xx, or the redacted reason: the status and the error body's `<Code>`, never its
 /// `<Message>`.
-async fn require_ok(response: &mut Response) -> Outcome<()> {
+pub(crate) async fn require_ok(response: &mut Response) -> Outcome<()> {
     let status = response.status_code();
     if (200..300).contains(&status) {
         return Ok(());
@@ -638,7 +744,7 @@ async fn require_ok(response: &mut Response) -> Outcome<()> {
     })
 }
 
-fn object_id(xml: &str) -> Option<&str> {
+pub(crate) fn object_id(xml: &str) -> Option<&str> {
     let id = xml.split_once("<UploadId>")?.1.split_once("</UploadId>")?.0;
     (!id.is_empty()
         && id.len() <= 256

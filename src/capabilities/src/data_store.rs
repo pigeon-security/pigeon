@@ -101,6 +101,51 @@ pub struct Backup {
     pub region: String,
 }
 
+/// The record's `data.export` (docs/plans/data-export.md): the B2 bucket the store is copied
+/// into once, as real files, its endpoint and region, what the run does (`dry_run` or `run`),
+/// and its `round` (a new round is a new run of the same mode). The key is a Secrets Store
+/// secret the person sets ([`export_slot`]), never in the record.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Export {
+    /// Such as `example-export-bucket`.
+    pub bucket: String,
+    /// Such as `https://s3.eu-central-003.backblazeb2.com`.
+    pub endpoint: String,
+    /// Such as `eu-central-003`.
+    pub region: String,
+    pub mode: pigeon_ingest::export::Mode,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub round: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// The record's `data.export`, when it names one.
+pub fn export(record: &Instance) -> Option<&Export> {
+    settings(record)?.export.as_ref()
+}
+
+/// The Data Worker's `EXPORT` binding for the record's export: its bucket, mode and generation.
+pub fn export_binding(record: &Instance) -> Option<pigeon_ingest::export::Binding> {
+    export(record).map(|e| {
+        pigeon_ingest::export::Binding::new(&e.bucket, &e.endpoint, &e.region, e.mode, e.round)
+    })
+}
+
+/// The Secrets Store secret holding the export bucket's B2 key: `DATA_B2_EXPORT_{STORE}`, or
+/// `{STORE}_B2_EXPORT_KEY` for a store with its own name, beside [`b2_slot`]'s.
+pub fn export_slot(record: &Instance) -> String {
+    let upper = slot_word(&store_name(record));
+    if overridden(record) {
+        format!("{upper}_B2_EXPORT_KEY")
+    } else {
+        format!("DATA_B2_EXPORT_{upper}")
+    }
+}
+
 /// The record's `data.dehydrate` (docs/plans/data-dehydrate.md): the state, when it began,
 /// and the verify run that proved the backup (`verified`, `dehydrated`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -674,6 +719,13 @@ pub fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
                 .map(|m| ("dehydrate", m)),
         );
     }
+    if let Some(e) = &s.export {
+        out.extend(
+            export_problems(record, e)
+                .into_iter()
+                .map(|m| ("export", m)),
+        );
+    }
     if let Some(b) = &s.backup {
         if !valid_bucket(&b.bucket) {
             out.push((
@@ -694,6 +746,46 @@ pub fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
                     .into(),
             ));
         }
+    }
+    out
+}
+
+/// What is wrong with `data.export`: a B2 bucket name and endpoint like a backup's, another
+/// bucket than the backup's, and the backup's queue, Jobs audit and own Worker it runs on.
+fn export_problems(record: &Instance, e: &Export) -> Vec<String> {
+    let mut out = Vec::new();
+    if !valid_bucket(&e.bucket) {
+        out.push("The export bucket is not a B2 bucket name.".into());
+    }
+    let host = e.endpoint.strip_prefix("https://").unwrap_or_default();
+    if host.is_empty() || host.contains('/') || host != format!("s3.{}.backblazeb2.com", e.region) {
+        out.push(
+            "The export endpoint is `https://s3.<region>.backblazeb2.com`, with the export's \
+             region."
+                .into(),
+        );
+    }
+    match backup(record) {
+        None => out.push(
+            "The export runs on the store's backup queue: it needs the B2 backup (data.backup)."
+                .into(),
+        ),
+        Some(b) if b.bucket == e.bucket => {
+            out.push("The export needs a bucket of its own, not the backup's.".into())
+        }
+        Some(_) => {}
+    }
+    if record.account == AccountRef::Home {
+        out.push("The home instance's data store is not exported this way.".into());
+    } else if backup(record).is_some() && backup_audit_bucket(record).is_none() {
+        out.push("The export needs the instance's Jobs audit bucket for its report.".into());
+    }
+    if inline(record) {
+        out.push("The export needs the store in a Worker of its own (own_worker).".into());
+    }
+    if record.account != AccountRef::Home && crate::instances::tenancy::linked_id(record).is_none()
+    {
+        out.push("The export needs the instance's linked account.".into());
     }
     out
 }

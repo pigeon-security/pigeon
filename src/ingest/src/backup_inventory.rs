@@ -60,6 +60,13 @@ pub enum Message {
         bucket_checks: Option<crate::dehydrate::BucketChecks>,
         hashing: crate::dehydrate::LargeHashing,
     },
+    /// One step of a Data export (`crate::export`, docs/plans/data-export.md), under the
+    /// export generation the Worker binds (`export`), beside the backup's.
+    Export {
+        generation: String,
+        export: String,
+        step: crate::export::Step,
+    },
 }
 
 impl Message {
@@ -69,7 +76,8 @@ impl Message {
             | Self::Copy { generation, .. }
             | Self::Multipart { generation, .. }
             | Self::Verify { generation, .. }
-            | Self::VerifyLarge { generation, .. } => generation,
+            | Self::VerifyLarge { generation, .. }
+            | Self::Export { generation, .. } => generation,
         }
     }
 }

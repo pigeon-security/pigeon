@@ -26,6 +26,7 @@ pub mod decide;
 pub mod dehydrate;
 pub mod engine;
 pub mod estimate;
+pub mod export;
 pub mod immutable_multipart;
 pub mod index;
 pub mod mail_backfill;

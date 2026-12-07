@@ -126,6 +126,9 @@ mod core;
 /// Dehydrating a Data store: the freeze, the verify job, the deletion and retirement.
 #[path = "smoke/data_dehydrate.rs"]
 mod data_dehydrate;
+/// The Data export: the store as plain files in a B2 bucket of its own.
+#[path = "smoke/data_export.rs"]
+mod data_export;
 /// A Data store's own name: `data.store` with `data.store_override`, and everything named
 /// from it.
 #[path = "smoke/data_store_name.rs"]

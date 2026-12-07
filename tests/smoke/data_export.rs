@@ -1,0 +1,662 @@
+//! The Data export (docs/plans/data-export.md): a store copied to a B2 bucket of its own as plain
+//! files. Its naming (type folders, safe names, collisions, zips, mail), its index lines and
+//! object headers, its large copies' ranges, the record's `data.export`, the plan's binding and
+//! the start and status tools' pure parts. Placeholders only.
+
+use std::collections::BTreeSet;
+
+use pigeon_capabilities::data_export::{self, Run};
+use pigeon_capabilities::data_store;
+use pigeon_capabilities::instances::{
+    data_plan::{self, QueueConsumer, SeenData},
+    plan::{self, Ledger, Step},
+    record::Instance,
+};
+use pigeon_ingest::backup_inventory::Message;
+use pigeon_ingest::export::{
+    self, Binding, Blob, IndexFile, IndexRow, Large, Mode, Origin, Progress, Report, Sighting,
+    Tally,
+};
+use serde_json::{Value, json};
+
+const SHA_A: &str = "aaaaaaaa11111111bbbbbbbb22222222cccccccc33333333dddddddd44444444";
+const SHA_B: &str = "aaaaaaaa99999999bbbbbbbb22222222cccccccc33333333dddddddd44444444";
+const SHA_C: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const ENDPOINT: &str = "https://s3.ca-east-006.backblazeb2.com";
+
+/// A Data store with a B2 backup and its Jobs audit bucket, in a dedicated linked account;
+/// `export` its `data.export`, if any.
+fn record(export: Option<Value>) -> Instance {
+    let mut data = json!({
+        "placement": "own_worker",
+        "backup": {"bucket": "example-backup-bucket", "endpoint": ENDPOINT,
+            "region": "ca-east-006"},
+    });
+    if let Some(e) = export {
+        data["export"] = e;
+    }
+    serde_json::from_value(json!({
+        "id": "tenant-a",
+        "title": "tenant-a",
+        "account": {"kind": "linked", "account_id": "00000000000000000000000000000001"},
+        "data": data,
+        "jobs": {"audit_bucket": "tenant-a-jobs-audit"},
+        "version": 7
+    }))
+    .unwrap()
+}
+
+fn export_value(mode: &str, round: u32) -> Value {
+    let mut e = json!({"bucket": "example-export-bucket", "endpoint": ENDPOINT,
+        "region": "ca-east-006", "mode": mode});
+    if round > 0 {
+        e["round"] = json!(round);
+    }
+    e
+}
+
+fn sighting(id: &str, sha: &str, key: &str, member: Option<&str>, flags: &str) -> Sighting {
+    Sighting {
+        id: id.into(),
+        sha256: sha.into(),
+        key: key.into(),
+        member_path: member.map(str::to_string),
+        modified: Some("2025-03-14T10:00:00Z".into()),
+        decision: "upload".into(),
+        flags: flags.into(),
+        seen_ms: 1,
+    }
+}
+
+fn blob(sha: &str, mime: &str, sightings: Vec<Sighting>, has_members: bool) -> Blob {
+    Blob {
+        sha256: sha.into(),
+        size: 10,
+        mime: mime.into(),
+        r2_key: format!("blobs/sha256/{sha}"),
+        first_seen_ms: 1_741_946_400_000,
+        sightings,
+        has_members,
+    }
+}
+
+/// Files are named by their first sighting and grouped by their own extension, canonical and
+/// lower case; a name without one gets one from its content type, else goes to `no-extension/`;
+/// unsafe names are made safe; zips are unpacked unless opened partly; and two contents never
+/// share a path, case folded, the later one taking `-<sha8>` (then `-<sha16>`).
+#[test]
+fn data_export_names_files_by_type_and_settles_collisions() {
+    // Extensions.
+    assert_eq!(export::canonical_ext("JPEG"), "jpg");
+    assert_eq!(export::canonical_ext("tif"), "tiff");
+    assert_eq!(export::canonical_ext("Docx"), "docx");
+    assert_eq!(export::raw_ext("report.final.PDF"), Some("PDF"));
+    assert_eq!(export::raw_ext(".bashrc"), None);
+    assert_eq!(export::raw_ext("notes."), None);
+    assert_eq!(export::raw_ext("v1.2"), None);
+
+    let t = export::typed("IMG_1.JPEG", "application/octet-stream");
+    assert_eq!((t.folder.as_str(), t.name.as_str()), ("jpg", "IMG_1.jpg"));
+    assert_eq!(t.content_type, "image/jpeg");
+    assert!(!t.ext_added);
+    let t = export::typed("scan", "application/pdf");
+    assert_eq!((t.folder.as_str(), t.name.as_str()), ("pdf", "scan.pdf"));
+    assert!(t.ext_added);
+    let t = export::typed("blob", "application/octet-stream");
+    assert_eq!(t.folder, export::NO_EXTENSION);
+    assert_eq!(t.name, "blob");
+    // The file's own extension wins over a sniff.
+    let t = export::typed("clip.mov", "application/zip");
+    assert_eq!(
+        (t.folder.as_str(), t.content_type.as_str()),
+        ("mov", "video/quicktime")
+    );
+
+    // Safe names.
+    assert_eq!(export::sanitize("a/b\\c"), ("a_b_c".to_string(), true));
+    assert_eq!(export::sanitize("  ..  "), ("unnamed".to_string(), true));
+    assert_eq!(
+        export::sanitize("plain.txt"),
+        ("plain.txt".to_string(), false)
+    );
+    let long = format!("{}.docx", "x".repeat(400));
+    let (cut, changed) = export::sanitize(&long);
+    assert!(changed && cut.len() <= export::NAME_MAX && cut.ends_with(".docx"));
+    assert_eq!(export::base_name("a/b/c.pdf"), "c.pdf");
+    assert_eq!(export::base_name("a\\b\\c.pdf"), "c.pdf");
+
+    // A top-level file, by its first sighting; the later sightings are its duplicates.
+    let file = blob(
+        SHA_A,
+        "application/pdf",
+        vec![
+            sighting("s1", SHA_A, "takeout/Report.PDF", None, "[]"),
+            sighting("s2", SHA_A, "other/copy-of-report.pdf", None, "[]"),
+        ],
+        false,
+    );
+    let named = export::name_blob(&file);
+    assert_eq!(named.path, "pdf/Report.pdf");
+    assert_eq!(named.origin, Origin::File);
+    assert_eq!(named.source_id.as_deref(), Some("s1"));
+    assert_eq!(named.state(), export::state::NAMED);
+
+    // A zip member, by its path in the zip.
+    let member = blob(
+        SHA_C,
+        "image/png",
+        vec![sighting(
+            "s3",
+            SHA_C,
+            "archive.zip",
+            Some("photos/beach.png"),
+            "[]",
+        )],
+        false,
+    );
+    let named_member = export::name_blob(&member);
+    assert_eq!(named_member.path, "png/beach.png");
+    assert_eq!(named_member.origin, Origin::Member);
+
+    // A zip opened completely is unpacked (no path, skipped); one opened partly is kept whole;
+    // a document bundle (docx) is never unpacked.
+    let zip = |flags: &str| {
+        blob(
+            SHA_B,
+            "application/zip",
+            vec![sighting("s4", SHA_B, "archive.zip", None, flags)],
+            true,
+        )
+    };
+    let unpacked = export::name_blob(&zip("[]"));
+    assert_eq!(unpacked.origin, Origin::Unpacked);
+    assert_eq!(unpacked.state(), export::state::SKIPPED);
+    assert_eq!(
+        unpacked.key_for(&unpacked.path),
+        format!("unpacked:{SHA_B}")
+    );
+    let whole = export::name_blob(&zip(r#"["encrypted"]"#));
+    assert_eq!(whole.origin, Origin::ZipWhole);
+    assert_eq!(whole.path, "zip/archive.zip");
+    assert!(export::incomplete("not json"));
+    assert!(!export::incomplete("[]"));
+    assert_eq!(export::zip_origin("docx", true, false), None);
+    assert_eq!(export::zip_origin("zip", false, false), None);
+
+    // An .eml file is named as mail.
+    let eml = blob(
+        SHA_C,
+        "message/rfc822",
+        vec![sighting("s5", SHA_C, "mail/old.eml", None, "[]")],
+        false,
+    );
+    let named_eml = export::name_blob(&eml);
+    assert!(
+        named_eml.path.starts_with("eml/2025-03-14-"),
+        "{}",
+        named_eml.path
+    );
+    assert!(named_eml.fixed);
+
+    // Collisions: case folded, against what is stored and the page's earlier rows.
+    let other = blob(
+        SHA_B,
+        "application/pdf",
+        vec![sighting("s6", SHA_B, "x/report.pdf", None, "[]")],
+        false,
+    );
+    let named_other = export::name_blob(&other);
+    let rows = vec![named.clone(), named_other.clone(), unpacked.clone()];
+    let settled = export::settle(&rows, &BTreeSet::new());
+    assert_eq!(settled[0], ("pdf/Report.pdf".to_string(), false));
+    assert_eq!(settled[1], ("pdf/report-aaaaaaaa.pdf".to_string(), true));
+    assert_eq!(settled[2], (String::new(), false));
+    // Already stored: the first takes the suffix; the second, sharing its 8 digits, the wide one.
+    let taken: BTreeSet<String> = ["pdf/report.pdf".to_string()].into();
+    let settled = export::settle(&rows[..2], &taken);
+    assert_eq!(settled[0], ("pdf/Report-aaaaaaaa.pdf".to_string(), true));
+    assert_eq!(
+        settled[1],
+        ("pdf/report-aaaaaaaa99999999.pdf".to_string(), true)
+    );
+    // The page checks every path it may take.
+    let keys = export::candidate_keys(&rows);
+    for k in [
+        "pdf/report.pdf",
+        "pdf/report-aaaaaaaa.pdf",
+        "pdf/report-aaaaaaaa11111111.pdf",
+        "pdf/report-aaaaaaaa99999999.pdf",
+    ] {
+        assert!(keys.contains(&k.to_string()), "{k} in {keys:?}");
+    }
+    assert!(!keys.iter().any(|k| k.starts_with("unpacked:")));
+    // Naming is the same every time.
+    assert_eq!(export::name_blob(&file), named);
+}
+
+/// Mail is `eml/YYYY-MM-DD-<uuid>.eml`: dated by its `Date:` header, else its first sighting,
+/// else the time it was seen; the UUID (version 8) is the same for the same message.
+#[test]
+fn data_export_names_mail_by_date_and_uuid() {
+    let uuid = export::uuid_of(SHA_C);
+    assert_eq!(uuid, "01234567-89ab-8def-8123-456789abcdef");
+    assert_eq!(uuid.len(), 36);
+    assert_eq!(&uuid[14..15], "8");
+    assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
+    assert_eq!(
+        export::uuid_of("short"),
+        "00000000-0000-8000-8000-000000000000"
+    );
+
+    assert_eq!(
+        export::header_date("Fri, 14 Mar 2025 10:00:00 +0000"),
+        Some((2025, 3, 14))
+    );
+    assert_eq!(
+        export::header_date("3 Jan 2024 08:00 -0500"),
+        Some((2024, 1, 3))
+    );
+    assert_eq!(export::header_date("not a date"), None);
+    assert_eq!(
+        export::iso_date("2024-02-29T00:00:00Z"),
+        Some((2024, 2, 29))
+    );
+    assert_eq!(export::ms_date(0), (1970, 1, 1));
+    assert_eq!(export::ms_date(1_796_083_200_000), (2026, 12, 1));
+
+    assert_eq!(
+        export::eml_path(SHA_C, Some("Fri, 14 Mar 2025 10:00:00 +0000"), None, 0),
+        format!("eml/2025-03-14-{uuid}.eml")
+    );
+    assert_eq!(
+        export::eml_path(SHA_C, Some("garbage"), Some("2024-02-29T00:00:00Z"), 0),
+        format!("eml/2024-02-29-{uuid}.eml")
+    );
+    assert_eq!(
+        export::eml_path(SHA_C, None, None, 1_796_083_200_000),
+        format!("eml/2026-12-01-{uuid}.eml")
+    );
+    let mail = export::name_mail(SHA_C, 42, Some("Fri, 14 Mar 2025 10:00:00 +0000"), None);
+    assert_eq!(mail.origin, Origin::Mail);
+    assert_eq!(mail.content_type, "message/rfc822");
+    assert_eq!(mail.r2_key, pigeon_ingest::blob_key(SHA_C));
+    assert!(mail.fixed);
+}
+
+/// Every original path is one index row, its duplicates included; CSV fields are quoted;
+/// a zip written as its members shows `unpacked`; the objects carry their type, a download
+/// name, their SHA-256, private and encrypted; large copies go part by part.
+#[test]
+fn data_export_index_rows_headers_and_large_ranges() {
+    let row = IndexRow {
+        backup_path: "pdf/Report, final.pdf".into(),
+        sha256: SHA_A.into(),
+        size: 10,
+        content_type: "application/pdf".into(),
+        account: "00000000000000000000000000000001".into(),
+        bucket: "example-source-bucket".into(),
+        original_path: "example/takeout-2025-12-29/Report, \"final\".pdf".into(),
+        member_path: String::new(),
+        modified: "2025-03-14T10:00:00Z".into(),
+        primary: true,
+        state: "copied".into(),
+    };
+    assert_eq!(
+        row.csv(),
+        format!(
+            "\"pdf/Report, final.pdf\",{SHA_A},10,application/pdf,\
+             00000000000000000000000000000001,example-source-bucket,\
+             \"example/takeout-2025-12-29/Report, \"\"final\"\".pdf\",,2025-03-14T10:00:00Z,true,copied\n"
+        )
+    );
+    assert_eq!(export::CSV_HEADER.trim_end().split(',').count(), 11);
+    let line: IndexRow = serde_json::from_str(row.json().trim_end()).unwrap();
+    assert_eq!(line, row);
+    assert!(!row.json().contains("member_path"));
+
+    assert_eq!(
+        IndexRow::shown_state("upload", Some("copied"), Some("file")),
+        "copied"
+    );
+    assert_eq!(
+        IndexRow::shown_state("upload", Some("skipped"), Some("unpacked")),
+        "unpacked"
+    );
+    assert_eq!(IndexRow::shown_state("not_kept", None, None), "unpacked");
+    assert_eq!(
+        IndexRow::shown_state("duplicate", None, None),
+        "not_exported"
+    );
+    assert_eq!(
+        export::sums_line(SHA_A, "pdf/Report.pdf"),
+        format!("{SHA_A}  pdf/Report.pdf\n")
+    );
+    assert_eq!(IndexFile::Csv.next(), Some(IndexFile::Jsonl));
+    assert_eq!(IndexFile::Jsonl.next(), Some(IndexFile::Sums));
+    assert_eq!(IndexFile::Sums.next(), None);
+    assert_eq!(IndexFile::Sums.path(), "SHA256SUMS");
+    let readme = export::readme(3, 5);
+    assert!(readme.contains("(3 files)") && readme.contains("(5 rows)"));
+    assert!(readme.contains("sha256sum -c SHA256SUMS"));
+
+    let headers = export::object_headers(
+        "image/jpeg",
+        "jpg/Été \"1\".jpg",
+        SHA_A,
+        Some("2025-03-14T10:00:00Z"),
+    );
+    let get = |k: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("content-type"), Some("image/jpeg"));
+    assert_eq!(
+        get("content-disposition"),
+        Some("attachment; filename=\"_t_ _1_.jpg\"; filename*=UTF-8''%C3%89t%C3%A9%20%221%22.jpg")
+    );
+    assert_eq!(get("x-amz-meta-sha256"), Some(SHA_A));
+    assert_eq!(get("x-amz-acl"), Some("private"));
+    assert_eq!(get("x-amz-server-side-encryption"), Some("AES256"));
+    assert_eq!(get("x-amz-meta-modified"), Some("2025-03-14T10:00:00Z"));
+    let bare = export::object_headers("text/plain", "txt/a.txt", SHA_A, Some("not ascii é"));
+    assert!(!bare.iter().any(|(n, _)| n == "x-amz-meta-modified"));
+
+    let mut large = Large {
+        sha256: SHA_A.into(),
+        path: "mov/clip.mov".into(),
+        r2_key: format!("blobs/sha256/{SHA_A}"),
+        size: export::PART_BYTES * 2 + 5,
+        content_type: "video/quicktime".into(),
+        modified: None,
+        from_backup: false,
+        upload_id: None,
+        etags: Vec::new(),
+        digest: Default::default(),
+    };
+    assert_eq!(large.parts(), 3);
+    assert_eq!(large.next_range(), Some((0, export::PART_BYTES)));
+    large.etags = vec!["a".into(), "b".into()];
+    assert_eq!(large.next_range(), Some((export::PART_BYTES * 2, 5)));
+    large.etags.push("c".into());
+    assert_eq!(large.next_range(), None);
+    // A step goes round the queue unchanged.
+    let step = export::Step::Large(Box::new(large));
+    let text = serde_json::to_string(&step).unwrap();
+    assert_eq!(serde_json::from_str::<export::Step>(&text).unwrap(), step);
+    assert_eq!(
+        export::progress_key("tenant-a", "0123456789abcdef"),
+        "audit/v1/instances/tenant-a/export/0123456789abcdef/progress.json"
+    );
+}
+
+/// What the store has once the backup was planned and applied.
+fn ready() -> SeenData {
+    SeenData {
+        bucket_exists: true,
+        database: Some("db".into()),
+        catalog: Some("catalog".into()),
+        bound_catalog: Some("catalog".into()),
+        worker_exists: true,
+        artifact: Some("artifact".into()),
+        queues: vec![
+            "tenant-a-data-backup-dlq".into(),
+            "tenant-a-data-backup".into(),
+        ],
+        backup_consumers: vec![QueueConsumer::worker("tenant-a-data")],
+        notification: true,
+        backup_key: true,
+        ..SeenData::default()
+    }
+}
+
+/// The ledger of `instance` planned and applied once.
+fn deployed(instance: &Instance, seen: &SeenData) -> Ledger {
+    let mut ledger = Ledger {
+        buckets: vec!["tenant-a-data".into()],
+        databases: vec!["tenant-a-data".into(), "tenant-a-data-catalog".into()],
+        queues: vec![
+            "tenant-a-data-backup-dlq".into(),
+            "tenant-a-data-backup".into(),
+        ],
+        ..Ledger::default()
+    };
+    let first = SeenData {
+        worker_exists: false,
+        ..seen.clone()
+    };
+    for step in data_plan::data_steps(instance, &first, &ledger.clone(), None)
+        .iter()
+        .filter(|s| s.changes())
+    {
+        plan::record(&mut ledger, step);
+    }
+    ledger
+}
+
+fn upload(steps: &[Step]) -> Option<&Step> {
+    steps
+        .iter()
+        .find(|s| matches!(s, Step::UploadDataWorker { .. }))
+}
+
+/// `data.export` needs the backup, another bucket, a backblazeb2 endpoint in its region and
+/// the Jobs audit; its generation follows its bucket, mode and round; an approved one changes
+/// the Data Worker's digest, so the plan's passkey approves it, and binds `EXPORT` and its key;
+/// the start tool refuses a run already going and the status names no file.
+#[test]
+fn data_export_record_plan_binding_and_tools() {
+    // The record.
+    let dry = record(Some(export_value("dry_run", 0)));
+    assert_eq!(
+        data_store::own_field_problems(&dry)
+            .into_iter()
+            .filter(|(f, _)| *f == "export")
+            .collect::<Vec<_>>(),
+        Vec::<(&str, String)>::new()
+    );
+    let mut same_bucket = export_value("run", 0);
+    same_bucket["bucket"] = json!("example-backup-bucket");
+    let mut wrong_endpoint = export_value("run", 0);
+    wrong_endpoint["endpoint"] = json!("https://s3.eu-central-003.backblazeb2.com");
+    for bad in [same_bucket, wrong_endpoint] {
+        let problems = data_store::own_field_problems(&record(Some(bad)));
+        assert!(problems.iter().any(|(f, _)| *f == "export"), "{problems:?}");
+    }
+    let mut no_backup = record(Some(export_value("run", 0)));
+    let mut v = serde_json::to_value(&no_backup).unwrap();
+    v["data"].as_object_mut().unwrap().remove("backup");
+    no_backup = serde_json::from_value(v).unwrap();
+    assert!(
+        data_store::own_field_problems(&no_backup)
+            .iter()
+            .any(|(f, m)| *f == "export" && m.contains("data.backup"))
+    );
+    let slot = data_store::export_slot(&dry);
+    assert_eq!(slot, "DATA_B2_EXPORT_TENANT_A_DATA");
+    assert_ne!(slot, data_store::b2_slot(&dry));
+
+    // The binding and its generation.
+    let binding = data_store::export_binding(&dry).unwrap();
+    assert_eq!(binding.mode, Mode::DryRun);
+    assert!(export::valid_generation(&binding.generation));
+    assert_eq!(
+        binding,
+        Binding::new(
+            "example-export-bucket",
+            ENDPOINT,
+            "ca-east-006",
+            Mode::DryRun,
+            0
+        )
+    );
+    let run = data_store::export_binding(&record(Some(export_value("run", 0)))).unwrap();
+    let again = data_store::export_binding(&record(Some(export_value("run", 1)))).unwrap();
+    assert_ne!(binding.generation, run.generation);
+    assert_ne!(run.generation, again.generation);
+    assert_eq!(
+        Binding::parse(&serde_json::to_string(&binding).unwrap()),
+        Some(binding.clone())
+    );
+    assert_eq!(
+        Binding::parse(
+            r#"{"bucket":"b","endpoint":"e","region":"r","mode":"run","generation":"nothex"}"#
+        ),
+        None
+    );
+
+    // The plan: the export rides on the upload, and changes its digest.
+    let plain = record(None);
+    let seen = ready();
+    let ledger = deployed(&plain, &seen);
+    let plain_module = ledger
+        .workers
+        .iter()
+        .find(|(n, _)| n == "tenant-a-data")
+        .map(|(_, d)| d.clone())
+        .unwrap();
+    // Without an export, the applied Worker stands as it is.
+    let before = data_plan::data_steps(&plain, &seen, &ledger, None);
+    assert!(
+        upload(&before).is_none_or(|s| matches!(s,
+            Step::UploadDataWorker { module, export: None, .. } if *module == plain_module)),
+        "{before:#?}"
+    );
+    let steps = data_plan::data_steps(&dry, &seen, &ledger, None);
+    let Some(Step::UploadDataWorker {
+        module,
+        export: Some(bound),
+        ..
+    }) = upload(&steps)
+    else {
+        panic!("{steps:#?}")
+    };
+    assert_ne!(*module, plain_module);
+    assert_eq!(**bound, binding);
+    assert!(!steps.iter().any(Step::stops), "{steps:#?}");
+    let run_steps =
+        data_plan::data_steps(&record(Some(export_value("run", 0))), &seen, &ledger, None);
+    let Some(Step::UploadDataWorker {
+        module: run_module, ..
+    }) = upload(&run_steps)
+    else {
+        panic!("{run_steps:#?}")
+    };
+    assert_ne!(run_module, module);
+
+    // The Worker's bindings: the export's text and its key, replaced, never doubled.
+    let mut metadata = json!({"bindings": [{"type": "plain_text", "name": "OTHER", "text": "x"}]});
+    for _ in 0..2 {
+        data_plan::bind_export(&mut metadata, Some(&binding), "store-id", &slot);
+    }
+    let bindings = metadata["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 3, "{bindings:#?}");
+    let text = bindings
+        .iter()
+        .find(|b| b["name"] == export::BINDING)
+        .unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(Binding::parse(text), Some(binding.clone()));
+    assert!(bindings.iter().any(|b| b["name"] == export::KEYS_BINDING
+        && b["secret_name"] == slot.as_str()
+        && b["store_id"] == "store-id"));
+    data_plan::bind_export(&mut metadata, None, "store-id", &slot);
+    assert_eq!(metadata["bindings"].as_array().unwrap().len(), 1);
+
+    // The first step, as the backup queue carries it.
+    let message = data_export::first_step("backup-gen", &binding.generation);
+    let value = serde_json::to_value(&message).unwrap();
+    assert_eq!(value["pigeon_backup"], "export");
+    assert_eq!(value["export"], binding.generation.as_str());
+    assert_eq!(value["step"]["step"], "name");
+    let back: Message = serde_json::from_value(value).unwrap();
+    assert_eq!(back.generation(), "backup-gen");
+
+    // Starting: refused without an export, and while the same run is going.
+    const NOW: u64 = 1_796_083_200_000;
+    const HOUR: u64 = 3_600_000;
+    assert!(data_export::start_refusal(&plain, None, None, false, NOW).is_some());
+    assert_eq!(
+        data_export::start_refusal(&dry, None, None, false, NOW),
+        None
+    );
+    let started = Run {
+        generation: binding.generation.clone(),
+        mode: "dry_run".into(),
+        started_ms: NOW - 2 * HOUR,
+    };
+    let moving = Progress {
+        generation: binding.generation.clone(),
+        phase: "naming".into(),
+        pages: 3,
+        updated_ms: NOW - HOUR,
+    };
+    assert!(data_export::start_refusal(&dry, Some(&started), Some(&moving), false, NOW).is_some());
+    assert!(data_export::start_refusal(&dry, Some(&started), Some(&moving), true, NOW).is_some());
+    assert_eq!(
+        data_export::start_refusal(
+            &dry,
+            Some(&started),
+            Some(&moving),
+            true,
+            NOW + 2 * data_export::STALE_MS
+        ),
+        None
+    );
+    let finished = Progress {
+        phase: "finished".into(),
+        ..moving.clone()
+    };
+    assert_eq!(
+        data_export::start_refusal(&dry, Some(&started), Some(&finished), false, NOW),
+        None
+    );
+    // Another generation's run does not hold this one back.
+    let older = Run {
+        generation: run.generation.clone(),
+        ..started.clone()
+    };
+    assert_eq!(
+        data_export::start_refusal(&dry, Some(&older), None, false, NOW),
+        None
+    );
+
+    // The status: counts only.
+    let mut report = Report {
+        schema_version: 1,
+        instance: "tenant-a".into(),
+        generation: binding.generation.clone(),
+        mode: "dry_run".into(),
+        finished_ms: NOW,
+        objects: Tally {
+            objects: 4,
+            bytes: 40,
+        },
+        index_rows: 6,
+        ..Report::default()
+    };
+    report.by_state.insert(
+        export::state::MISSING.into(),
+        Tally {
+            objects: 1,
+            bytes: 10,
+        },
+    );
+    let answer = data_export::status_answer(&dry, Some(&started), Some(&finished), Some(&report));
+    assert_eq!(answer["export"]["generation"], binding.generation.as_str());
+    assert_eq!(answer["export"]["bucket"], "example-export-bucket");
+    assert_eq!(answer["slot"], slot.as_str());
+    assert_eq!(answer["progress"]["phase"], "finished");
+    assert_eq!(answer["report"]["objects"]["objects"], 4);
+    let notes = answer["notes"].to_string();
+    assert!(notes.contains("Dry run finished"), "{notes}");
+    assert!(notes.contains("failed or are missing"), "{notes}");
+    let text = answer.to_string();
+    assert!(!text.contains(".pdf") && !text.contains("eml/"), "{text}");
+    // Another generation's progress is not this run's.
+    let stale = data_export::status_answer(&dry, Some(&older), None, None);
+    assert!(stale["run"].is_null());
+    assert!(stale["notes"].to_string().contains("Not started"));
+}
