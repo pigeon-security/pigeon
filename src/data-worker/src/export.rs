@@ -369,10 +369,7 @@ async fn set_state(env: &Env, sha: &str, state: &str, reason: Option<&str>) -> R
 }
 
 fn reason_of(failure: &Failure) -> String {
-    serde_json::to_value(failure.reason.category)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "other".into())
+    export::failure_reason(&failure.reason)
 }
 
 /// Reads `length` bytes of a blob from `offset`: from R2, or, R2 not holding it, from the
@@ -588,7 +585,9 @@ async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
         };
         match written {
             Ok(true) => set_state(env, &sha, state::COPIED, None).await?,
-            Ok(false) => set_state(env, &sha, state::FAILED, Some("b2_refused")).await?,
+            Ok(false) => {
+                set_state(env, &sha, state::FAILED, Some(export::ABSENT_AFTER_PUT)).await?
+            }
             Err(f) if f.reason.category == FailureCategory::B2Unavailable => return Err(b2(f)),
             Err(f) => set_state(env, &sha, state::FAILED, Some(&reason_of(&f))).await?,
         }

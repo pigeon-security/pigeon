@@ -977,6 +977,31 @@ pub const RESET_LANES: &[&str] = &[
 
 pub const SET_STATE: &str = "UPDATE export_objects SET state = ?2, reason = ?3 WHERE sha256 = ?1";
 
+/// A failed row's reason: the failure's category, then the provider's HTTP status and error
+/// code when it gave them, as `b2_refused:403:AccessDenied`. The code is a cleaned
+/// [`crate::audit::FailureReason`] code, never a message, so it names no file.
+pub fn failure_reason(reason: &crate::audit::FailureReason) -> String {
+    let mut key = serde_json::to_value(reason.category)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "other".into());
+    if let Some(status) = reason.status {
+        key.push_str(&format!(":{status}"));
+    }
+    if let Some(code) = reason
+        .code
+        .as_deref()
+        .and_then(crate::audit::FailureReason::clean_code)
+    {
+        key.push(':');
+        key.push_str(&code);
+    }
+    key
+}
+
+/// A put B2 accepted whose object a `HEAD` then did not find.
+pub const ABSENT_AFTER_PUT: &str = "b2_absent_after_put";
+
 /// Large copies still running.
 pub const COUNT_QUEUED: &str = "SELECT COUNT(*) AS n FROM export_objects WHERE state = 'queued'";
 

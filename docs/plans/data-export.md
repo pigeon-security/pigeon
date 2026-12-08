@@ -134,7 +134,9 @@ and queues the next:
    delivery, the SHA-256 state carried in the message, completed then verified, aborted on
    failure. B2 being unavailable retries the delivery (on the last one, the page's rows stay
    `named` and the lane goes on); anything else marks the row `failed` with its reason, or
-   `missing` when neither R2 nor the backup has it. A new run (round or restart) resets the
+   `missing` when neither R2 nor the backup has it. A reason is the failure's category, then
+   B2's HTTP status and error code when it gave them (`b2_refused:403:AccessDenied`); a put B2
+   accepted whose object a `HEAD` then does not find is `b2_absent_after_put`. A new run (round or restart) resets the
    lanes, and a large copy left queued is copied again.
 3. **Index** (`Step::Index`): waits (5 minutes at a time, at most a day) for large copies to
    finish, then writes `INDEX.csv`, `INDEX.jsonl` and `SHA256SUMS` in parts of at least

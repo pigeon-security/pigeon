@@ -885,3 +885,32 @@ fn data_export_copy_lanes_copy_every_row_once_and_claim_the_index_once() {
         .unwrap();
     assert_eq!(queued, 0);
 }
+
+#[test]
+fn data_export_failure_reasons_keep_the_status_and_code_b2_gave() {
+    use pigeon_ingest::audit::{FailureCategory, FailureReason};
+    use pigeon_ingest::backup_upload::b2_failure;
+    use pigeon_ingest::export::{ABSENT_AFTER_PUT, failure_reason};
+
+    let body =
+        "<Error><Code>AccessDenied</Code><Message>bucket example-export-bucket</Message></Error>";
+    assert_eq!(
+        failure_reason(&b2_failure(403, body)),
+        "b2_refused:403:AccessDenied"
+    );
+    assert_eq!(
+        failure_reason(&b2_failure(400, "not xml")),
+        "b2_refused:400"
+    );
+    assert_eq!(
+        failure_reason(&FailureReason::new(FailureCategory::B2Refused)),
+        "b2_refused"
+    );
+    let odd = FailureReason {
+        category: FailureCategory::B2Refused,
+        status: Some(403),
+        code: Some("a name/with spaces".into()),
+    };
+    assert_eq!(failure_reason(&odd), "b2_refused:403");
+    assert_ne!(ABSENT_AFTER_PUT, "b2_refused");
+}
