@@ -222,6 +222,53 @@ fn a_tenant_export_claims_and_binds_its_own_key_slot() {
     }
 }
 
+/// A shared tenant's export without a backup: it still claims its export slot and its backup
+/// queues (the export runs on them), claims no backup slot, and its proof permits every step.
+#[test]
+fn a_tenant_export_without_a_backup_claims_its_queues() {
+    let mut value = tenant_value(None);
+    let data = value["data"].as_object_mut().unwrap();
+    data.remove("backup");
+    data.insert(
+        "export".into(),
+        json!({"bucket": "example-export-bucket",
+            "endpoint": "https://s3.ca-east-006.backblazeb2.com", "region": "ca-east-006",
+            "mode": "dry_run"}),
+    );
+    let record = instance(value);
+    assert_eq!(tenancy::profile_problem(&record), None);
+    assert_eq!(
+        record::validate(&record, &[], &rules()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        tenancy::tenant_export_slot(&record).as_deref(),
+        Some("DATA_B2X_TENANT_A_DATA")
+    );
+    assert_eq!(tenancy::tenant_backup_slot(&record), None);
+    assert_eq!(
+        tenancy::tenant_backup_queues(&record),
+        ["tenant-a-data-backup", "tenant-a-data-backup-dlq"]
+    );
+    let steps = first_plan(&record);
+    assert!(steps.iter().all(|s| !s.stops()), "{steps:#?}");
+    assert!(
+        steps.iter().any(|s| matches!(
+            s,
+            Step::UploadDataWorker {
+                backup: None,
+                export: Some(_),
+                ..
+            }
+        )),
+        "{steps:#?}"
+    );
+    let proof = admitted().prepare(&record, &steps).unwrap();
+    for s in steps.iter().filter(|s| s.changes()) {
+        assert_eq!(tenancy::permit_step(&proof, s), Ok(()), "{s:?}");
+    }
+}
+
 /// With `data.store` and the override, the store, its catalog, queues, Container app, B2 key
 /// slot, publisher slots and default audit bucket are all named from `space-tenant-a-data`; the
 /// reviewed proof carries the name, `permit_step` allows exactly those names and refuses the

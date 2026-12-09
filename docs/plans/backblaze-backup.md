@@ -19,7 +19,10 @@ for larger objects. The backup currently caps each multipart copy at 10,000 piec
 
 A person-readable copy of the same store (every file once under its own name and type folder,
 zips unpacked, mail as `.eml`, with an index of original paths) is the Data export, in a bucket
-of its own: see [data-export.md](data-export.md).
+of its own: see [data-export.md](data-export.md). The export runs on the store's backup queue,
+which the plan creates for an export even without a backup. Removing `data.backup` stops new
+copies to the old backup bucket: the store's bucket notification is left in place, and the
+Worker, with no `BACKUP` bound, acknowledges and ignores it, while the export keeps working.
 
 ### Integrity header
 

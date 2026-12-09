@@ -5274,7 +5274,8 @@ mod email {
                 "0013_compact_browse_history",
                 "0014_mail_parse_warnings",
                 "0015_export",
-                "0016_export_lanes"
+                "0016_export_lanes",
+                "0017_export_failure_samples"
             ]
         );
     }

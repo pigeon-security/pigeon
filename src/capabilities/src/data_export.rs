@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use worker::{Error, Method, Result};
 
 use crate::Context;
-use crate::data_dehydrate::{account, audit_bucket, read_json};
-use crate::instances::record::{AccountRef, Instance};
+use crate::data_dehydrate::{account, read_json};
+use crate::instances::record::Instance;
 use crate::users::directory;
 
 pub(crate) const START: &str = "data_export_start";
@@ -131,8 +131,8 @@ pub fn start_refusal(
     })
 }
 
-/// The first step's message: naming from the start, under the backup's inventory `generation`
-/// and the export's own.
+/// The first step's message: naming from the start, under the backup queue's `generation`
+/// (`data_plan::queue_generation_at`) and the export's own.
 pub fn first_step(generation: &str, export: &str) -> Message {
     Message::Export {
         generation: generation.into(),
@@ -224,13 +224,14 @@ async fn audit(
     record: &Instance,
     generation: &str,
 ) -> Result<(Option<Progress>, Option<Report>)> {
-    if record.account == AccountRef::Home
-        || crate::data_store::backup_audit_bucket(record).is_none()
-    {
+    let Some(bucket) = crate::data_store::export_audit_bucket(record) else {
         return Ok((None, None));
-    }
+    };
+    let bucket = pigeon_core::r2::Bucket {
+        name: bucket.to_string(),
+        jurisdiction: None,
+    };
     let account = account(cx.env, record).await?;
-    let bucket = audit_bucket(record)?;
     let progress = read_json(
         &account,
         &bucket,
@@ -272,8 +273,8 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let binding = binding.ok_or_else(|| bad("The record names no Data export."))?;
     let ledger = crate::instances::ledger(cx.env, &record.id).await?;
     let generation =
-        crate::instances::data_plan::backup_generation_at(&record, ledger.backup_rescans)
-            .ok_or_else(|| bad("The export needs the store's B2 backup (data.backup)."))?;
+        crate::instances::data_plan::queue_generation_at(&record, ledger.backup_rescans)
+            .ok_or_else(|| bad("The record names no Data export."))?;
     let account = account(cx.env, &record).await?;
     let token = account
         .bearer

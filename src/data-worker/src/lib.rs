@@ -367,6 +367,11 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
         // A batch's export steps run side by side once the rest is done: copy lanes that come
         // in one batch then copy at once (docs/plans/data-export.md).
         let mut exports = Vec::new();
+        // An export without a backup runs on this queue too, and a store whose backup was
+        // removed keeps its bucket notification (pigeon never removes one): with no `BACKUP`
+        // bound, backup work (new objects, inventory, copies, multipart) is acknowledged and
+        // dropped.
+        let backup_bound = env.var("BACKUP").is_ok();
         for message in batch.messages()? {
             use pigeon_ingest::backup_inventory::Message;
             let final_attempt = message.attempts() > pigeon_ingest::datastore::BACKUP_MAX_RETRIES;
@@ -380,6 +385,17 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                 if !env
                     .var("BACKUP_GENERATION")
                     .is_ok_and(|v| v.to_string() == item.generation())
+                {
+                    message.ack();
+                    continue;
+                }
+                if !backup_bound
+                    && matches!(
+                        item,
+                        Message::Inventory { .. }
+                            | Message::Copy { .. }
+                            | Message::Multipart { .. }
+                    )
                 {
                     message.ack();
                     continue;
@@ -493,8 +509,8 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                     }
                 }
             } else {
-                let Some(event) = protocol::parse_event(body) else {
-                    // A delete, or not an event: nothing to copy.
+                let Some(event) = protocol::parse_event(body).filter(|_| backup_bound) else {
+                    // A delete, not an event, or no backup bound: nothing to copy.
                     message.ack();
                     continue;
                 };

@@ -1104,9 +1104,12 @@ pub fn data_parts_with(
     let backup = settings.backup.as_ref().map(|b| b.bucket.clone());
     // The rescan the Worker binds: the ledger's, or the next one when a rescan is asked for.
     let rescan = ledger.backup_rescans + u32::from(backup_rescan);
-    let backup_config = backup_generation_at(instance, rescan);
+    let backup_config = queue_generation_at(instance, rescan);
     let backup_rescan_bound = (backup.is_some() && rescan > 0).then_some(rescan);
-    if backup.is_some() {
+    // The export runs on the backup queue (docs/plans/data-export.md), so an export without a
+    // backup has the queue too.
+    let queued = backup.is_some() || crate::data_store::export(instance).is_some();
+    if queued {
         for q in [datastore::backup_dlq(&name), datastore::backup_queue(&name)] {
             steps.push(
                 match (seen.queues.contains(&q), ledger.queues.contains(&q)) {
@@ -1373,6 +1376,26 @@ pub fn data_parts_with(
     }
     parts.store = steps;
     let mut steps = Vec::new();
+    // The backup queue's consumer: the store's Worker, for the backup and the export alike.
+    if queued {
+        let queue = datastore::backup_queue(&name);
+        steps.push(match seen.backup_consumers.as_slice() {
+            [] => Step::ConfigureBackupConsumer {
+                queue: queue.clone(),
+                worker: worker.clone(),
+                dead_letter: datastore::backup_dlq(&name),
+            },
+            [consumer] if consumer.is_worker(&worker) => Step::Ok {
+                what: "backup consumer".into(),
+                name: worker.clone(),
+            },
+            consumers => Step::Conflict {
+                what: "backup queue".into(),
+                name: queue.clone(),
+                why: consumer_conflict(&queue, &worker, consumers),
+            },
+        });
+    }
     // The B2 backup (ingest.md decision 10).
     match &settings.backup {
         None => steps.push(Step::Pending {
@@ -1383,23 +1406,6 @@ pub fn data_parts_with(
         }),
         Some(b) => {
             let queue = datastore::backup_queue(&name);
-            let dlq = datastore::backup_dlq(&name);
-            steps.push(match seen.backup_consumers.as_slice() {
-                [] => Step::ConfigureBackupConsumer {
-                    queue: queue.clone(),
-                    worker: worker.clone(),
-                    dead_letter: dlq,
-                },
-                [consumer] if consumer.is_worker(&worker) => Step::Ok {
-                    what: "backup consumer".into(),
-                    name: worker.clone(),
-                },
-                consumers => Step::Conflict {
-                    what: "backup queue".into(),
-                    name: queue.clone(),
-                    why: consumer_conflict(&queue, &worker, consumers),
-                },
-            });
             if !gone {
                 steps.push(if seen.notification {
                     Step::Ok {
@@ -1840,14 +1846,29 @@ pub fn backup_generation_at(instance: &Instance, rescan: u32) -> Option<String> 
     Some(pigeon_core::oauth::hash(&config.to_string()))
 }
 
-/// Bind an approved backup's producer queue and its inventory `generation`, the one the plan
-/// approved (a rescan's, or [`backup_generation`]).
+/// The generation the store's Worker binds as `BACKUP_GENERATION`, which every message on the
+/// backup queue carries: the backup's [`backup_generation_at`] when there is a backup (so a
+/// store with a backup and an export keeps its generation), else, for an export alone, one of
+/// the export's own binding; `None` with neither.
+pub fn queue_generation_at(instance: &Instance, rescan: u32) -> Option<String> {
+    if crate::data_store::backup(instance).is_some() {
+        return backup_generation_at(instance, rescan);
+    }
+    let export = crate::data_store::export_binding(instance)?;
+    Some(pigeon_core::oauth::hash(
+        &json!({ "layout": "export-queue-v1", "export": export.generation }).to_string(),
+    ))
+}
+
+/// Bind the backup queue's producer and its `generation` ([`queue_generation_at`]), the one
+/// the plan approved (a rescan's, or [`backup_generation`]), for a backup or an export.
 pub fn bind_backup_inventory(
     metadata: &mut serde_json::Value,
     instance: &Instance,
     generation: Option<&str>,
 ) {
-    if crate::data_store::backup(instance).is_some()
+    if (crate::data_store::backup(instance).is_some()
+        || crate::data_store::export(instance).is_some())
         && let Some(generation) = generation
         && let Some(bindings) = metadata["bindings"].as_array_mut()
     {

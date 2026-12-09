@@ -87,11 +87,18 @@ The Data Worker checks all three before every copy page and stops on any failure
 }
 ```
 
-- `data.export` needs `data.backup` (the export runs on its queue), a bucket other than the
-  backup's, the endpoint of its region, the instance's Jobs audit bucket (its report's home),
-  the store in a Worker of its own, and a linked account. The home instance's store is not
-  exported this way. A shared account tenant's record claims its export key's slot beside its
-  backup's (`tenancy::tenant_export_slot`), and `tenancy::permit_step` binds an export only on
+- `data.export` needs a bucket other than the backup's (when there is one), the endpoint of
+  its region, the instance's Jobs audit bucket (its report's home,
+  `data_store::export_audit_bucket`), the store in a Worker of its own, and a linked account.
+  It does not need `data.backup`: the export runs on the store's backup queue, which the plan
+  creates (with its dead-letter queue and the store's Worker as consumer) for an export even
+  without a backup; the bucket notification, inventory and B2 backup key stay the backup's.
+  Removing `data.backup` from a record with an export stops new copies to the old backup
+  bucket (the store's bucket notification is left in place, and the Worker acknowledges and
+  ignores it with no `BACKUP` bound) while the export keeps working. The home instance's store
+  is not exported this way. A shared account tenant's record claims its export key's slot, and
+  its backup queues, with or without a backup (`tenancy::tenant_export_slot`,
+  `tenancy::tenant_backup_queues`), and `tenancy::permit_step` binds an export only on
   its own Data Worker with that slot; the incumbent of a shared account is not offered one yet.
 - Its **generation** is 16 hex digits of SHA-256 over `export-v1`, the bucket, the endpoint,
   the mode and `round`. A new mode or round is a new run; the same is the same run.
@@ -107,8 +114,10 @@ The Data Worker checks all three before every copy page and stops on any failure
 ## The job
 
 `data_export_start` queues the first step on the store's backup queue, as
-`Message::Export {generation, export, step}`. The Data Worker drops any message whose backup
-generation or export generation is not the one it binds. Each delivery does one bounded step
+`Message::Export {generation, export, step}`. The Data Worker drops any message whose queue
+generation (`BACKUP_GENERATION`, `data_plan::queue_generation_at`: the backup's inventory
+generation when there is a backup, else one of the export's own) or export generation is not
+the one it binds. Each delivery does one bounded step
 and queues the next:
 
 1. **Name** (`Step::Name`): pages of 80 stored blobs in `(first_seen_ms, sha256)` order, then

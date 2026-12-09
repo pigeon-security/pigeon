@@ -444,7 +444,7 @@ fn upload(steps: &[Step]) -> Option<&Step> {
         .find(|s| matches!(s, Step::UploadDataWorker { .. }))
 }
 
-/// `data.export` needs the backup, another bucket, a backblazeb2 endpoint in its region and
+/// `data.export` needs another bucket than the backup's, a backblazeb2 endpoint in its region and
 /// the Jobs audit; its generation follows its bucket, mode and round; an approved one changes
 /// the Data Worker's digest, so the plan's passkey approves it, and binds `EXPORT` and its key;
 /// the start tool refuses a run already going and the status names no file.
@@ -467,14 +467,14 @@ fn data_export_record_plan_binding_and_tools() {
         let problems = data_store::own_field_problems(&record(Some(bad)));
         assert!(problems.iter().any(|(f, _)| *f == "export"), "{problems:?}");
     }
-    let mut no_backup = record(Some(export_value("run", 0)));
-    let mut v = serde_json::to_value(&no_backup).unwrap();
-    v["data"].as_object_mut().unwrap().remove("backup");
-    no_backup = serde_json::from_value(v).unwrap();
+    // No backup is needed (`data_export_runs_without_a_backup`), but the Jobs audit is.
+    let mut no_audit = serde_json::to_value(record(Some(export_value("run", 0)))).unwrap();
+    no_audit.as_object_mut().unwrap().remove("jobs");
+    let no_audit: Instance = serde_json::from_value(no_audit).unwrap();
     assert!(
-        data_store::own_field_problems(&no_backup)
+        data_store::own_field_problems(&no_audit)
             .iter()
-            .any(|(f, m)| *f == "export" && m.contains("data.backup"))
+            .any(|(f, m)| *f == "export" && m.contains("Jobs audit"))
     );
     let slot = data_store::export_slot(&dry);
     assert_eq!(slot, "DATA_B2X_TENANT_A_DATA");
@@ -662,6 +662,160 @@ fn data_export_record_plan_binding_and_tools() {
     let stale = data_export::status_answer(&dry, Some(&older), None, None);
     assert!(stale["run"].is_null());
     assert!(stale["notes"].to_string().contains("Not started"));
+}
+
+/// `record` without its `data.backup`.
+fn without_backup(record: &Instance) -> Instance {
+    let mut v = serde_json::to_value(record).unwrap();
+    v["data"].as_object_mut().unwrap().remove("backup");
+    serde_json::from_value(v).unwrap()
+}
+
+/// An export needs no backup: the record has no export problem, the backup queue's generation
+/// is the backup's when there is one and the export's own otherwise, the Worker binds the
+/// queue, and the plan keeps the queues and their consumer but adds no bucket notification or
+/// inventory. A record with both plans as it did.
+#[test]
+fn data_export_runs_without_a_backup() {
+    let both = record(Some(export_value("run", 0)));
+    let alone = without_backup(&both);
+    let neither = without_backup(&record(None));
+    assert!(data_store::backup(&alone).is_none());
+    assert_eq!(
+        data_store::own_field_problems(&alone),
+        Vec::<(&str, String)>::new()
+    );
+    assert_eq!(
+        data_store::export_audit_bucket(&alone),
+        Some("tenant-a-jobs-audit")
+    );
+    assert_eq!(data_store::backup_audit_bucket(&alone), None);
+    assert_eq!(
+        data_export::start_refusal(&alone, None, None, false, 0),
+        None
+    );
+
+    // The queue's generation.
+    for rescan in [0, 2] {
+        assert_eq!(
+            data_plan::queue_generation_at(&both, rescan),
+            data_plan::backup_generation_at(&both, rescan)
+        );
+    }
+    let own = data_plan::queue_generation_at(&alone, 0).unwrap();
+    assert_eq!(
+        data_plan::queue_generation_at(&alone, 3).as_deref(),
+        Some(own.as_str())
+    );
+    assert_ne!(
+        Some(own.as_str()),
+        data_plan::backup_generation_at(&both, 0).as_deref()
+    );
+    let next = without_backup(&record(Some(export_value("run", 1))));
+    assert_ne!(data_plan::queue_generation_at(&next, 0), Some(own.clone()));
+    assert_eq!(data_plan::queue_generation_at(&neither, 0), None);
+
+    // The Worker's bindings: the queue and its generation, no backup audit requirement.
+    let mut metadata = json!({"bindings": []});
+    data_plan::bind_backup_audit(&mut metadata, &alone);
+    data_plan::bind_backup_inventory(&mut metadata, &alone, Some(&own));
+    let bindings = metadata["bindings"].as_array().unwrap();
+    assert!(
+        bindings
+            .iter()
+            .any(|b| b["name"] == "BACKUP_QUEUE" && b["queue_name"] == "tenant-a-data-backup")
+    );
+    assert!(
+        bindings
+            .iter()
+            .any(|b| b["name"] == "BACKUP_GENERATION" && b["text"] == own.as_str())
+    );
+    assert!(
+        !bindings
+            .iter()
+            .any(|b| b["name"] == "BACKUP_AUDIT_REQUIRED")
+    );
+    let mut metadata = json!({"bindings": []});
+    data_plan::bind_backup_inventory(&mut metadata, &neither, Some(&own));
+    assert_eq!(metadata["bindings"], json!([]));
+
+    // The plan from nothing: the queues and their consumer, and no backup work.
+    let fresh = SeenData {
+        bucket_exists: true,
+        artifact: Some("artifact".into()),
+        ..SeenData::default()
+    };
+    let steps = data_plan::data_steps(&alone, &fresh, &Ledger::default(), None);
+    for q in ["tenant-a-data-backup-dlq", "tenant-a-data-backup"] {
+        assert!(
+            steps
+                .iter()
+                .any(|s| matches!(s, Step::CreateQueue { name, .. } if name == q)),
+            "{steps:#?}"
+        );
+    }
+    assert!(
+        steps.iter().any(
+            |s| matches!(s, Step::ConfigureBackupConsumer { worker, .. } if worker == "tenant-a-data")
+        ),
+        "{steps:#?}"
+    );
+    assert!(
+        !steps.iter().any(|s| matches!(
+            s,
+            Step::AddBucketNotification { .. } | Step::QueueBackupInventory { .. }
+        )),
+        "{steps:#?}"
+    );
+    let none = data_plan::data_steps(&neither, &fresh, &Ledger::default(), None);
+    assert!(
+        !none.iter().any(|s| matches!(
+            s,
+            Step::CreateQueue { .. } | Step::ConfigureBackupConsumer { .. }
+        )),
+        "{none:#?}"
+    );
+
+    // Removing the backup from a deployed store with an export: the queues and the consumer
+    // stay, and the Worker is uploaded again without the backup.
+    let seen = ready();
+    let ledger = deployed(&both, &seen);
+    let again = data_plan::data_steps(&both, &seen, &ledger, None);
+    // (The fixture's D1 migrations aside: `ready` records none applied.)
+    assert!(
+        !again
+            .iter()
+            .any(|s| s.changes() && !matches!(s, Step::Migrate { .. })),
+        "{again:#?}"
+    );
+    let steps = data_plan::data_steps(&alone, &seen, &ledger, None);
+    assert!(
+        steps
+            .iter()
+            .any(|s| matches!(s, Step::Ok { what, .. } if what == "backup consumer")),
+        "{steps:#?}"
+    );
+    assert!(
+        !steps.iter().any(|s| matches!(
+            s,
+            Step::CreateQueue { .. }
+                | Step::ConfigureBackupConsumer { .. }
+                | Step::AddBucketNotification { .. }
+                | Step::QueueBackupInventory { .. }
+        )),
+        "{steps:#?}"
+    );
+    assert!(
+        matches!(
+            upload(&steps),
+            Some(Step::UploadDataWorker {
+                backup: None,
+                export: Some(_),
+                ..
+            })
+        ),
+        "{steps:#?}"
+    );
 }
 
 /// One delivery of a copy lane's page, against the store, as the Data Worker runs it: read the

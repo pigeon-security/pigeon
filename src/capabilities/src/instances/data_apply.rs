@@ -2405,7 +2405,9 @@ async fn upload(
         token_ledger: None,
     };
     super::data_publisher::verify(&account, instance, name, publisher, expected.as_deref()).await?;
-    let audit_bucket = if (backup && instance.account != crate::instances::record::AccountRef::Home)
+    // The backup's receipts and the export's progress and report go to the Jobs audit.
+    let audit_bucket = if ((backup || export.is_some())
+        && instance.account != crate::instances::record::AccountRef::Home)
         || crate::data_store::mail_import_audit_bucket(instance).is_some()
     {
         Some(crate::data_store::verify_data_jobs_audit(&account, instance).await?)
@@ -2464,17 +2466,12 @@ async fn upload(
     data_plan::bind_backup_inventory(
         &mut metadata,
         instance,
-        data_plan::backup_generation_at(instance, backup_rescan).as_deref(),
+        data_plan::queue_generation_at(instance, backup_rescan).as_deref(),
     );
     if let Some(bucket) = audit_bucket {
         data_plan::bind_jobs_audit(&mut metadata, bucket);
     }
     data_plan::bind_dehydrate(&mut metadata, dehydrate);
-    if export.is_some() && !backup {
-        return Err(bad(
-            "the Data export runs on the backup queue: the plan must bind the backup too",
-        ));
-    }
     data_plan::bind_export(
         &mut metadata,
         export,

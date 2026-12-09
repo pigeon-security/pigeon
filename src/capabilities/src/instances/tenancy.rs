@@ -158,6 +158,16 @@ fn data_problem(record: &Instance) -> Option<&'static str> {
              named for the instance.",
         );
     }
+    // So does the export's report, with or without a backup (docs/plans/data-export.md).
+    if settings.export.is_some()
+        && crate::data_store::export_audit_bucket(record)
+            != Some(crate::jobs_audit::record_default_bucket(record).as_str())
+    {
+        return Some(
+            "A shared account tenant's Data export needs Jobs with its own audit bucket, \
+             named for the instance.",
+        );
+    }
     // The runner image: one, pinned to a digest in this account's registry at a full revision
     // (`data_ingest_runtime::record_problem`), never another registry's or a tag.
     if super::data_ingest_runtime::record_problem(record).is_some() {
@@ -357,22 +367,24 @@ pub fn tenant_backup_slot(record: &Instance) -> Option<String> {
         .then(|| crate::data_store::b2_slot(record))
 }
 
-/// The Secrets Store slot of a tenant's Data export key, when its record names an export
-/// beside its backup (docs/plans/data-export.md): `DATA_B2X_{STORE}`, or `{STORE}_B2_EXPORT_KEY`
-/// of a store with its own name (`data_store::export_slot`).
+/// The Secrets Store slot of a tenant's Data export key, when its record names an export, with
+/// or without a backup (docs/plans/data-export.md): `DATA_B2X_{STORE}`, or
+/// `{STORE}_B2_EXPORT_KEY` of a store with its own name (`data_store::export_slot`).
 pub fn tenant_export_slot(record: &Instance) -> Option<String> {
-    (record.shared_sites
-        && crate::data_store::backup(record).is_some()
-        && crate::data_store::export(record).is_some())
-    .then(|| crate::data_store::export_slot(record))
+    (record.shared_sites && crate::data_store::export(record).is_some())
+        .then(|| crate::data_store::export_slot(record))
 }
 
 /// The backup queue and its dead-letter queue of a tenant's own store (`{instance}-data`, or
 /// the store's own name, `data_store::store_name`), when its
-/// record has a backup (docs/plans/shared-tenant-backup.md). Queue names are unique in an
-/// account, so they are claimed like a Worker; an existing queue is never adopted.
+/// record has a backup (docs/plans/shared-tenant-backup.md) or an export, which runs on the
+/// same queue (docs/plans/data-export.md). Queue names are unique in an account, so they are
+/// claimed like a Worker; an existing queue is never adopted.
 pub fn tenant_backup_queues(record: &Instance) -> Vec<String> {
-    if !record.shared_sites || crate::data_store::backup(record).is_none() {
+    if !record.shared_sites
+        || (crate::data_store::backup(record).is_none()
+            && crate::data_store::export(record).is_none())
+    {
         return Vec::new();
     }
     let data = crate::data_store::store_name(record);
@@ -1738,7 +1750,7 @@ fn step_slots(record: &Instance, step: &Step) -> Vec<String> {
                 slots.push(crate::data_store::b2_slot(record));
             }
             // And its export, its export key's slot (docs/plans/data-export.md).
-            if record.shared_sites && backup.is_some() && export.is_some() {
+            if record.shared_sites && export.is_some() {
                 slots.push(crate::data_store::export_slot(record));
             }
             if let Some(compute) = scaleway_compute {
@@ -1908,11 +1920,10 @@ pub fn permit_step(proof: &Proof, step: &Step) -> std::result::Result<(), String
                         && backup_owned
                         && has(Kind::Secret, &crate::data_store::b2_slot_for(&data, data_overridden))
                 })
-                // An export only from its own Data Worker, beside its backup, with its key in its
-                // own slot (docs/plans/data-export.md).
+                // An export only from its own Data Worker, on its own backup queue (with or
+                // without a backup), with its key in its own slot (docs/plans/data-export.md).
                 && export.as_ref().is_none_or(|_| {
                     *name == data
-                        && backup.is_some()
                         && backup_owned
                         && has(
                             Kind::Secret,

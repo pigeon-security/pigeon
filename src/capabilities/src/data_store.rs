@@ -79,6 +79,15 @@ pub fn backup_audit_bucket(record: &Instance) -> Option<&str> {
     data_jobs_audit_bucket(record)
 }
 
+/// The Jobs audit bucket that holds the Data export's progress and report: the instance's
+/// approved Jobs bucket whenever the record names `data.export`, with or without a backup.
+pub fn export_audit_bucket(record: &Instance) -> Option<&str> {
+    if record.account == AccountRef::Home || export(record).is_none() {
+        return None;
+    }
+    data_jobs_audit_bucket(record)
+}
+
 /// Mail audits use the same approved Jobs destination as other linked Data work.
 pub fn mail_import_audit_bucket(record: &Instance) -> Option<&str> {
     if record.account == AccountRef::Home || !mail_import_enabled(record) {
@@ -757,7 +766,8 @@ pub fn own_field_problems(record: &Instance) -> Vec<(&'static str, String)> {
 }
 
 /// What is wrong with `data.export`: a B2 bucket name and endpoint like a backup's, another
-/// bucket than the backup's, and the backup's queue, Jobs audit and own Worker it runs on.
+/// bucket than the backup's when there is one, and the Jobs audit and own Worker it runs on.
+/// It needs no backup: the plan makes the store's backup queue for the export alone.
 fn export_problems(record: &Instance, e: &Export) -> Vec<String> {
     let mut out = Vec::new();
     if !valid_bucket(&e.bucket) {
@@ -771,19 +781,12 @@ fn export_problems(record: &Instance, e: &Export) -> Vec<String> {
                 .into(),
         );
     }
-    match backup(record) {
-        None => out.push(
-            "The export runs on the store's backup queue: it needs the B2 backup (data.backup)."
-                .into(),
-        ),
-        Some(b) if b.bucket == e.bucket => {
-            out.push("The export needs a bucket of its own, not the backup's.".into())
-        }
-        Some(_) => {}
+    if backup(record).is_some_and(|b| b.bucket == e.bucket) {
+        out.push("The export needs a bucket of its own, not the backup's.".into());
     }
     if record.account == AccountRef::Home {
         out.push("The home instance's data store is not exported this way.".into());
-    } else if backup(record).is_some() && backup_audit_bucket(record).is_none() {
+    } else if export_audit_bucket(record).is_none() {
         out.push("The export needs the instance's Jobs audit bucket for its report.".into());
     }
     if inline(record) {
