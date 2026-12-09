@@ -63,6 +63,15 @@ impl From<worker::Error> for Failure {
 
 pub type Outcome<T> = std::result::Result<T, Failure>;
 
+/// `failure` with the request it came from before its detail: the check before a put makes
+/// two (the object, then its retention), and the reason alone cannot tell them apart.
+pub(crate) fn labelled(request: &str, failure: Failure) -> Failure {
+    Failure {
+        detail: format!("{request}: {}", failure.detail),
+        ..failure
+    }
+}
+
 pub(crate) fn fail(category: FailureCategory, detail: impl Into<String>) -> Failure {
     Failure {
         reason: FailureReason::new(category),
@@ -478,7 +487,9 @@ impl Target {
         if status == 404 {
             return Ok(false);
         }
-        require_ok(&mut res).await?;
+        require_ok(&mut res)
+            .await
+            .map_err(|f| labelled("object GET", f))?;
         let headers = res.headers();
         let checksum = headers.get("x-amz-meta-sha256")?;
         let length = pigeon_ingest::export::native::ranged_size(
@@ -504,7 +515,9 @@ impl Target {
                 "an existing export at this object key has a different checksum or size",
             ));
         }
-        self.require_retention(key).await?;
+        self.require_retention(key)
+            .await
+            .map_err(|f| labelled("retention GET", f))?;
         Ok(true)
     }
 
@@ -791,7 +804,10 @@ pub(crate) async fn require_ok(response: &mut Response) -> Outcome<()> {
     let body = response.text().await.unwrap_or_default();
     Err(Failure {
         reason: backup_upload::b2_failure(status, &body),
-        detail: format!("B2 refused the backup request ({status})"),
+        detail: refused_detail(
+            format!("B2 refused the backup request ({status})"),
+            backup_upload::error_message(&body),
+        ),
     })
 }
 
@@ -805,8 +821,23 @@ pub(crate) async fn require_native_ok(response: &mut Response) -> Outcome<()> {
     let body = response.text().await.unwrap_or_default();
     Err(Failure {
         reason: pigeon_ingest::export::native::native_failure(status, &body),
-        detail: format!("B2 refused the native request ({status})"),
+        detail: refused_detail(
+            format!("B2 refused the native request ({status})"),
+            pigeon_ingest::export::native::native_message(&body),
+        ),
     })
+}
+
+/// A refusal's log detail with B2's own message after it, cut short. The detail stays out of
+/// receipts; the export redacts it before its report shows it.
+fn refused_detail(what: String, message: Option<String>) -> String {
+    match message {
+        Some(message) => {
+            let message: String = message.chars().take(300).collect();
+            format!("{what}: {message}")
+        }
+        None => what,
+    }
 }
 
 pub(crate) fn object_id(xml: &str) -> Option<&str> {

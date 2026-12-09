@@ -52,6 +52,22 @@ pub fn error_code(xml: &str) -> Option<String> {
     FailureReason::clean_code(&xml[start..start + len])
 }
 
+/// The `<Message>` of an S3 `<Error>` body, unescaped and on one line. It can echo an object
+/// name: keep it out of receipts, and redact it ([`crate::export::redact_detail`]) before it
+/// goes anywhere but the Worker's log.
+pub fn error_message(xml: &str) -> Option<String> {
+    let start = xml.find("<Message>")? + "<Message>".len();
+    let len = xml[start..].find("</Message>")?;
+    let message = xml[start..start + len]
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!message.is_empty()).then_some(message)
+}
+
 /// The `<Code>`s of a 400 that are transient: the body arrived short, or too slowly.
 pub const TRANSIENT_400_CODES: &[&str] = &["IncompleteBody", "RequestTimeout"];
 

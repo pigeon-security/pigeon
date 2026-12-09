@@ -778,13 +778,18 @@ fn data_export_copy_lanes_copy_every_row_once_and_claim_the_index_once() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(export::SCHEMA).unwrap();
     db.execute_batch(export::LANES_SCHEMA).unwrap();
+    db.execute_batch(export::SAMPLES_SCHEMA).unwrap();
     let ids: Vec<&str> = pigeon_ingest::datastore::MIGRATIONS
         .iter()
         .map(|m| m.id)
         .collect();
     assert_eq!(
-        &ids[ids.len() - 2..],
-        [export::MIGRATION, export::LANES_MIGRATION]
+        &ids[ids.len() - 3..],
+        [
+            export::MIGRATION,
+            export::LANES_MIGRATION,
+            export::SAMPLES_MIGRATION
+        ]
     );
     // 500 rows; the first 100 copied before the lanes (the earlier Worker's single chain),
     // one queued large copy and one unpacked zip among the rest.
@@ -1131,24 +1136,45 @@ fn data_export_native_errors_keep_status_and_code_never_the_message() {
 }
 
 #[test]
-fn data_export_falls_back_to_the_native_api_only_on_a_403_or_an_absent_put() {
+fn data_export_falls_back_to_the_native_api_on_a_403_an_absent_put_or_a_checks_invalid_request() {
     use pigeon_ingest::audit::{FailureCategory, FailureReason};
     use pigeon_ingest::backup_upload::b2_failure;
     use pigeon_ingest::export::native::{absent_after_put, falls_back};
     use pigeon_ingest::export::{failure_key, stage, via};
 
-    // The HEAD's code-less 403, and a GET's with B2's code.
-    assert!(falls_back(&b2_failure(403, "")));
+    // The HEAD's code-less 403, and a GET's with B2's code, at any stage.
     let signature = "<Error><Code>SignatureDoesNotMatch</Code></Error>";
-    assert!(falls_back(&b2_failure(403, signature)));
-    assert!(falls_back(&absent_after_put()));
+    for at in [
+        stage::CHECK,
+        stage::PUT,
+        stage::PART,
+        stage::COMPLETE,
+        stage::VERIFY,
+    ] {
+        assert!(falls_back(at, &b2_failure(403, "")));
+        assert!(falls_back(at, &b2_failure(403, signature)));
+    }
+    assert!(falls_back(stage::VERIFY, &absent_after_put()));
     assert_eq!(
         failure_key(stage::VERIFY, via::S3, &absent_after_put(), "jpg/a.jpg"),
         "verify:s3:b2_refused:absent_after_put|plain"
     );
-    assert!(!falls_back(&b2_failure(400, "")));
-    assert!(!falls_back(&b2_failure(404, "")));
-    assert!(!falls_back(&b2_failure(503, "")));
+    // Round 3's refusal: a 400 InvalidRequest to the range GET (or the retention GET) of the
+    // check before the put, or of the verify after it. A put B2 calls invalid stays failed.
+    let invalid = "<Error><Code>InvalidRequest</Code><Message>m</Message></Error>";
+    assert!(falls_back(stage::CHECK, &b2_failure(400, invalid)));
+    assert!(falls_back(stage::VERIFY, &b2_failure(400, invalid)));
+    for at in [stage::PUT, stage::PART, stage::COMPLETE] {
+        assert!(!falls_back(at, &b2_failure(400, invalid)));
+    }
+    let other = "<Error><Code>InvalidArgument</Code></Error>";
+    assert!(!falls_back(stage::CHECK, &b2_failure(400, other)));
+    assert!(!falls_back(stage::CHECK, &b2_failure(400, "")));
+    assert!(!falls_back(stage::CHECK, &b2_failure(404, "")));
+    assert!(!falls_back(stage::CHECK, &b2_failure(503, "")));
+    // A transient 400 is B2 being unavailable: retried, never sent native.
+    let short = "<Error><Code>IncompleteBody</Code></Error>";
+    assert!(!falls_back(stage::CHECK, &b2_failure(400, short)));
     for category in [
         FailureCategory::ExistingDiffers,
         FailureCategory::NoRetention,
@@ -1156,14 +1182,130 @@ fn data_export_falls_back_to_the_native_api_only_on_a_403_or_an_absent_put() {
         FailureCategory::SourceChanged,
         FailureCategory::Config,
     ] {
-        assert!(!falls_back(&FailureReason::new(category)));
+        assert!(!falls_back(stage::CHECK, &FailureReason::new(category)));
     }
     let not_refused = FailureReason {
         category: FailureCategory::B2Unavailable,
         status: Some(403),
         code: None,
     };
-    assert!(!falls_back(&not_refused));
+    assert!(!falls_back(stage::CHECK, &not_refused));
+}
+
+#[test]
+fn data_export_keeps_b2s_message_and_redacts_every_form_of_the_name() {
+    use pigeon_ingest::backup_upload::error_message;
+    use pigeon_ingest::export::native::native_message;
+    use pigeon_ingest::export::{SAMPLE_MAX, redact_detail};
+
+    let xml = "<Error><Code>InvalidRequest</Code><Message>Bad  &quot;x&quot;\n &amp; more\
+               </Message></Error>";
+    assert_eq!(error_message(xml).as_deref(), Some("Bad \"x\" & more"));
+    assert_eq!(error_message("<Error><Code>X</Code></Error>"), None);
+    assert_eq!(error_message("<Error><Message> </Message></Error>"), None);
+    assert_eq!(
+        native_message(r#"{"status":400,"code":"bad_request","message":"no\n such  file"}"#)
+            .as_deref(),
+        Some("no such file")
+    );
+    assert_eq!(native_message("not json"), None);
+    assert_eq!(native_message(r#"{"code":"x"}"#), None);
+
+    let path = "jpg/Summer trip/Beach day.jpg";
+    let detail = "object GET: B2 refused the backup request (400): Invalid key \
+                  jpg/Summer%20trip/Beach%20day.jpg, also Beach+day.jpg and Beach day and \
+                  Summer trip and jpg/Summer trip/Beach day.jpg";
+    let redacted = redact_detail(detail, path);
+    assert!(!redacted.contains("Beach"), "{redacted}");
+    assert!(!redacted.contains("Summer"), "{redacted}");
+    assert!(redacted.starts_with("object GET: B2 refused the backup request (400): Invalid key "));
+    assert!(redacted.contains("<name>"));
+    // Short segments (`a`) are left alone, so a message's words survive.
+    assert_eq!(
+        redact_detail("retention GET: B2 refused (400): a request", "pdf/a.pdf"),
+        "retention GET: B2 refused (400): a request"
+    );
+    assert_eq!(
+        redact_detail(&"x".repeat(1000), "pdf/a.pdf")
+            .chars()
+            .count(),
+        SAMPLE_MAX
+    );
+}
+
+#[test]
+fn data_export_keeps_one_sample_per_reason_and_reports_the_ones_still_failing() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(export::SCHEMA).unwrap();
+    db.execute_batch(export::LANES_SCHEMA).unwrap();
+    db.execute_batch(export::SAMPLES_SCHEMA).unwrap();
+    let ids: Vec<&str> = pigeon_ingest::datastore::MIGRATIONS
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.last(), Some(&export::SAMPLES_MIGRATION));
+    for (seq, state, reason) in [
+        (
+            1,
+            "failed",
+            Some("check:s3:b2_refused:400:InvalidRequest|plain"),
+        ),
+        (
+            2,
+            "failed",
+            Some("check:s3:b2_refused:400:InvalidRequest|plain"),
+        ),
+        (3, "copied", None),
+    ] {
+        db.execute(
+            "INSERT INTO export_objects (sha256, seq, path, path_key, folder, r2_key, size, \
+             content_type, origin, renamed, ext_added, state, reason) \
+             VALUES (?1, ?2, ?1, ?1, 'pdf', ?1, 1, 'application/pdf', 'file', 0, 0, ?3, ?4)",
+            rusqlite::params![format!("s{seq}"), seq, state, reason],
+        )
+        .unwrap();
+    }
+    let record = |reason: &str, detail: &str| {
+        db.execute(export::RECORD_SAMPLE, rusqlite::params![reason, detail])
+            .unwrap();
+    };
+    record("check:s3:b2_refused:400:InvalidRequest|plain", "first");
+    record("check:s3:b2_refused:400:InvalidRequest|plain", "second");
+    // A reason no row fails with any more (copied on a later delivery) is not reported.
+    record("put:s3:b2_refused:403|plain", "gone");
+    let mut stmt = db.prepare(export::REPORT_SAMPLES).unwrap();
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [(
+            "check:s3:b2_refused:400:InvalidRequest|plain".to_string(),
+            "first".to_string()
+        )]
+    );
+    // A new run starts without them.
+    for sql in export::RESET_LANES {
+        db.execute(sql, []).unwrap();
+    }
+    let left: i64 = db
+        .query_row("SELECT COUNT(*) FROM export_failure_samples", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // A report without samples reads as before, and writes none.
+    let mut report = Report::default();
+    let text = serde_json::to_string(&report).unwrap();
+    assert!(!text.contains("failure_samples"));
+    report
+        .failure_samples
+        .insert("k".into(), "B2 said <name> is bad".into());
+    let back: Report = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+    assert_eq!(back.failure_samples["k"], "B2 said <name> is bad");
 }
 
 #[test]

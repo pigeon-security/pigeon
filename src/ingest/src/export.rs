@@ -58,6 +58,53 @@ CREATE TABLE IF NOT EXISTS export_lanes (
   done INTEGER NOT NULL DEFAULT 0
 )";
 
+/// One sample of B2's own words per failure reason ([`SAMPLES_SCHEMA`]).
+pub const SAMPLES_MIGRATION: &str = "0017_export_failure_samples";
+/// The first redacted detail ([`redact_detail`]) seen for each failed row's reason in a run:
+/// the report shows it beside the count, so a refusal says why in B2's words.
+pub const SAMPLES_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS export_failure_samples (
+  reason TEXT PRIMARY KEY,
+  detail TEXT NOT NULL
+)";
+/// Keep `?2` as the sample of reason `?1`, unless the run has one already.
+pub const RECORD_SAMPLE: &str =
+    "INSERT OR IGNORE INTO export_failure_samples (reason, detail) VALUES (?1, ?2)";
+/// The samples of reasons rows still fail with, at most 100.
+pub const REPORT_SAMPLES: &str = "SELECT reason AS k, detail AS d FROM export_failure_samples \
+WHERE reason IN (SELECT reason FROM export_objects WHERE state = 'failed') ORDER BY reason LIMIT 100";
+/// The longest sample detail kept, in characters.
+pub const SAMPLE_MAX: usize = 240;
+
+/// A failure's log detail fit for the report: every form of `path` B2 could echo (the whole
+/// path, as is and percent-encoded, each segment of three bytes or more, and the name without
+/// its extension) becomes `<name>`, then it is cut to [`SAMPLE_MAX`] characters. The report
+/// names no file.
+pub fn redact_detail(detail: &str, path: &str) -> String {
+    let mut forms: Vec<String> = vec![
+        path.to_string(),
+        native::encode(path),
+        path.replace(' ', "+"),
+    ];
+    for segment in path.split('/') {
+        forms.push(segment.to_string());
+        forms.push(native::encode(segment));
+        forms.push(segment.replace(' ', "+"));
+        if let Some((stem, _)) = segment.rsplit_once('.') {
+            forms.push(stem.to_string());
+            forms.push(native::encode(stem));
+        }
+    }
+    forms.retain(|f| f.len() >= 3);
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms.dedup();
+    let mut out = detail.to_string();
+    for form in &forms {
+        out = out.replace(form.as_str(), "<name>");
+    }
+    out.chars().take(SAMPLE_MAX).collect()
+}
+
 /// Copy lanes running at once, each its own chain of pages on the backup queue.
 pub const COPY_LANES: u32 = 4;
 /// Export steps of one queue batch run at most this many at once.
@@ -818,6 +865,9 @@ pub struct Report {
     pub index_rows: u64,
     /// Failed copies by reason.
     pub failed_by_reason: std::collections::BTreeMap<String, u64>,
+    /// For each reason, B2's own words for one of its files, redacted ([`redact_detail`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub failure_samples: std::collections::BTreeMap<String, String>,
     /// Whether the index files and README were written (a run, not a dry run).
     pub index_written: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1018,6 +1068,7 @@ RETURNING lane";
 /// A new run's lanes start afresh, and a large copy an earlier run left queued is copied again.
 pub const RESET_LANES: &[&str] = &[
     "DELETE FROM export_lanes",
+    "DELETE FROM export_failure_samples",
     "UPDATE export_objects SET state = 'named' WHERE state = 'queued'",
 ];
 

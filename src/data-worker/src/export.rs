@@ -360,6 +360,24 @@ async fn named_all(env: &Env, b: &Binding) -> Result<()> {
     }
 }
 
+/// Marks the row failed with `staged`'s reason, and keeps its redacted detail as the run's
+/// sample of that reason unless one is kept already.
+async fn set_failed(env: &Env, sha: &str, path: &str, staged: &Staged) -> Result<()> {
+    let key = staged.key(path);
+    let detail = export::redact_detail(&staged.failure.detail, path);
+    store::batch(
+        env,
+        vec![
+            stmt(
+                export::SET_STATE,
+                vec![json!(sha), json!(state::FAILED), json!(key)],
+            ),
+            stmt(export::RECORD_SAMPLE, vec![json!(key), json!(detail)]),
+        ],
+    )
+    .await
+}
+
 async fn set_state(env: &Env, sha: &str, state: &str, reason: Option<&str>) -> Result<()> {
     store::batch(
         env,
@@ -677,9 +695,7 @@ async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
         match copy_small(env, &target, &mut native, &mut backup, &small).await? {
             Row::Copied => set_state(env, &sha, state::COPIED, None).await?,
             Row::Missing => set_state(env, &sha, state::MISSING, None).await?,
-            Row::Failed(staged) => {
-                set_state(env, &sha, state::FAILED, Some(&staged.key(&path))).await?
-            }
+            Row::Failed(staged) => set_failed(env, &sha, &path, &staged).await?,
         }
     }
     Ok(())
@@ -722,7 +738,7 @@ async fn copy_small(
     if refused.unavailable() {
         return Err(b2(refused.failure));
     }
-    if !export::native::falls_back(&refused.failure.reason) {
+    if !export::native::falls_back(refused.stage, &refused.failure.reason) {
         return Ok(Row::Failed(refused));
     }
     worker::console_log!(
@@ -805,7 +821,7 @@ async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: boo
             }
             if !large.native
                 && staged.via == via::S3
-                && export::native::falls_back(&staged.failure.reason)
+                && export::native::falls_back(staged.stage, &staged.failure.reason)
             {
                 worker::console_log!(
                     "export: S3 refused a large file ({}); trying B2's native API",
@@ -814,8 +830,7 @@ async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: boo
                 large.go_native();
                 return send(env, b, Step::Large(Box::new(large)), None).await;
             }
-            let key = staged.key(&large.path);
-            set_state(env, &large.sha256, state::FAILED, Some(&key)).await
+            set_failed(env, &large.sha256, &large.path, &staged).await
         }
     }
 }
@@ -1225,6 +1240,7 @@ async fn finish(env: &Env, b: &Binding) -> Result<()> {
     let folders = tallies(env, export::REPORT_FOLDERS).await?;
     let flags = store::rows(env, &stmt(export::REPORT_FLAGS, vec![])).await?;
     let reasons = store::rows(env, &stmt(export::REPORT_REASONS, vec![])).await?;
+    let samples = store::rows(env, &stmt(export::REPORT_SAMPLES, vec![])).await?;
     let rows = store::rows(env, &stmt(export::count_index_rows(), vec![])).await?;
     let index_rows = rows.first().map_or(0, |r| int(r, "n") as u64);
     let objects = by_origin
@@ -1282,6 +1298,10 @@ async fn finish(env: &Env, b: &Binding) -> Result<()> {
         failed_by_reason: reasons
             .iter()
             .map(|r| (text(r, "k"), int(r, "n") as u64))
+            .collect(),
+        failure_samples: samples
+            .iter()
+            .map(|r| (text(r, "k"), text(r, "d")))
             .collect(),
         index_written: b.mode == Mode::Run,
         stopped: None,

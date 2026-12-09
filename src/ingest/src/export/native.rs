@@ -106,6 +106,18 @@ pub fn native_failure(status: u16, body: &str) -> FailureReason {
     }
 }
 
+/// The `message` of a native API error body, on one line. Like an S3 `<Message>` it can name
+/// the file: see [`crate::backup_upload::error_message`].
+pub fn native_message(body: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let message = parsed["message"]
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!message.is_empty()).then_some(message)
+}
+
 /// A verify that found no object where B2 had just accepted one.
 pub fn absent_after_put() -> FailureReason {
     FailureReason {
@@ -115,13 +127,27 @@ pub fn absent_after_put() -> FailureReason {
     }
 }
 
-/// Whether a failed S3 request sends the file to the native API: a refusal with a 403, with
-/// or without a code, at any stage; or a verify that found nothing after B2 accepted the put.
-/// Anything else (unavailable, a different existing object, no retention, a changed source)
-/// stays the S3 path's failure.
-pub fn falls_back(reason: &FailureReason) -> bool {
-    reason.category == FailureCategory::B2Refused
-        && (reason.status == Some(403) || reason.code.as_deref() == Some(ABSENT_CODE))
+/// The S3 refusal that sends a check (before or after the put) to the native API besides a
+/// 403: B2 answered round 3's range `GET`s of 25,037 files with it, at every kind of name.
+pub const CHECK_FALLBACK_CODES: &[&str] = &["InvalidRequest"];
+
+/// Whether a failed S3 request at `stage` sends the file to the native API: a refusal with a
+/// 403, with or without a code, at any stage; a 400 with a code in [`CHECK_FALLBACK_CODES`]
+/// at the check before the put or the verify after it; or a verify that found nothing after
+/// B2 accepted the put. Anything else (unavailable, a different existing object, no
+/// retention, a changed source, a refused put) stays the S3 path's failure.
+pub fn falls_back(stage: &str, reason: &FailureReason) -> bool {
+    use crate::export::stage;
+    if reason.category != FailureCategory::B2Refused {
+        return false;
+    }
+    let check_400 = reason.status == Some(400)
+        && matches!(stage, stage::CHECK | stage::VERIFY)
+        && reason
+            .code
+            .as_deref()
+            .is_some_and(|c| CHECK_FALLBACK_CODES.contains(&c));
+    reason.status == Some(403) || check_400 || reason.code.as_deref() == Some(ABSENT_CODE)
 }
 
 /// The bucket's ID from a `b2_authorize_account` answer, when the key is restricted to it

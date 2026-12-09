@@ -140,8 +140,8 @@ and queues the next:
    the lane goes on); a failed export step's retry waits 30 s per delivery so far, at most
    5 minutes (`export::retry_delay_seconds`). Anything else marks the row `failed` with its
    reason, or `missing` when neither R2 nor the backup has it ([failure keys](#failure-keys)).
-   A file the S3 path refuses with a 403 is copied again through B2's native API
-   ([below](#when-s3-refuses-a-file)). A new run (round or restart) resets the lanes, and a
+   A file the S3 path refuses with a 403, or with a 400 `InvalidRequest` at a check, is copied
+   again through B2's native API ([below](#when-s3-refuses-a-file)). A new run (round or restart) resets the lanes, and a
    large copy left queued is copied again.
 3. **Index** (`Step::Index`): waits (5 minutes at a time, at most a day) for large copies to
    finish, then writes `INDEX.csv`, `INDEX.jsonl` and `SHA256SUMS` in parts of at least
@@ -177,8 +177,14 @@ punctuation, non-ASCII, decomposed accents) whose SigV4 canonical path B2 comput
 differently. So a file the S3 path refuses with **a 403, with any code or none, at the check,
 the put or the check after it** (or a put the check after it does not find) is copied again
 through **B2's native API** with the same key (its S3 access key ID is the B2 key ID, its
-secret the application key; `src/data-worker/src/export/native.rs`). Nothing else falls back:
-unavailable retries the delivery as before, and any other failure stays the S3 path's.
+secret the application key; `src/data-worker/src/export/native.rs`).
+
+Round 3 showed the names were not it: with the check a ranged `GET`, B2 answered 25,037 files
+of every kind of name (15,813 of them `plain`) with **400 `InvalidRequest`** at the check
+before the put, and 22 at the check after it. So a 400 with a code in
+`native::CHECK_FALLBACK_CODES` (`InvalidRequest`) **at the check or the verify** falls back
+too (`native::falls_back(stage, reason)`); a put B2 calls invalid does not. Nothing else falls
+back: unavailable retries the delivery as before, and any other failure stays the S3 path's.
 
 - One authorization (`b2_authorize_account`) per copy page or large-copy delivery, opened on
   its first refused file, and one upload URL for the page; a refused authorization fails the
@@ -204,7 +210,8 @@ unavailable retries the delivery as before, and any other failure stays the S3 p
   future; the key has `readFileRetentions`). Only a verified file counts as copied.
 - Native errors are JSON `{status, code, message}`: the reason keeps the status and the
   cleaned `code`, never the `message` (it can name the file). 408, 429, 5xx and
-  `service_unavailable` are `b2_unavailable`.
+  `service_unavailable` are `b2_unavailable`. The message goes to the failure's detail, as an
+  S3 `<Message>` does ([samples](#failure-samples)).
 
 ### Failure keys
 
@@ -225,6 +232,19 @@ A failed row's reason is `stage:via:category[:status][:code]|traits`
 For example `check:s3:b2_refused:403:SignatureDoesNotMatch|space+punct`, or
 `put:native:b2_refused:403:unauthorized|non_ascii+decomposed`. The report counts failures by
 this key.
+
+### Failure samples
+
+A key says where and with what code B2 refused, not why. A failure's detail (the Worker's log
+line) carries B2's own message after the status, the S3 `<Message>`
+(`backup_upload::error_message`) or the native `message` (`native::native_message`), and,
+for the check of an existing object, which of its two requests was refused (`object GET` or
+`retention GET`). When a row fails, its detail is redacted (`export::redact_detail`: the
+path, percent-encoded or not, each segment of three bytes or more and the name without its
+extension become `<name>`; at most 240 characters) and kept as its key's sample unless the
+run has one (`export_failure_samples`, migration `0017_export_failure_samples`, emptied when
+a run starts). The report's `failure_samples` maps each key rows still fail with to its
+sample, at most 100; a receipt still keeps only the code.
 
 ## Tools
 
