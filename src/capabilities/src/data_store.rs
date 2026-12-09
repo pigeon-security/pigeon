@@ -137,6 +137,13 @@ pub fn export(record: &Instance) -> Option<&Export> {
     settings(record)?.export.as_ref()
 }
 
+/// Whether the store runs work on its backup queue: a B2 backup, or an export, which runs on
+/// that queue and keeps its B2 key in the linked Secrets Store
+/// (docs/plans/data-export.md). Either needs the queues read, the backup scopes and the store.
+pub fn queued(record: &Instance) -> bool {
+    backup(record).is_some() || export(record).is_some()
+}
+
 /// The Data Worker's `EXPORT` binding for the record's export: its bucket, mode and generation.
 pub fn export_binding(record: &Instance) -> Option<pigeon_ingest::export::Binding> {
     export(record).map(|e| {

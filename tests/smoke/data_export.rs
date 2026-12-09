@@ -694,6 +694,21 @@ fn data_export_runs_without_a_backup() {
         data_export::start_refusal(&alone, None, None, false, 0),
         None
     );
+    // The planner reads the queues, and asks for their scopes and the Secrets Store (the
+    // export's key), for an export alone as for a backup: else the queues read as absent.
+    assert!(data_store::queued(&both) && data_store::queued(&alone));
+    assert!(!data_store::queued(&neither));
+    let scopes = |r| -> Vec<&str> {
+        pigeon_capabilities::linked::needed_scopes(r)
+            .iter()
+            .map(|c| c.capability)
+            .collect()
+    };
+    for scope in [data_store::BACKUP_SCOPES, "secrets"] {
+        assert!(scopes(&alone).contains(&scope), "{scope}");
+        assert!(scopes(&both).contains(&scope), "{scope}");
+    }
+    assert!(!scopes(&neither).contains(&data_store::BACKUP_SCOPES));
 
     // The queue's generation.
     for rescan in [0, 2] {

@@ -1218,10 +1218,12 @@ impl Instances {
             .and_then(|l| l.scope);
         let mut wanted = vec![crate::data_store::NAME];
         let backup = crate::data_store::backup(instance);
-        if backup.is_some() {
+        // An export alone runs on the backup queue and keeps its key in the Secrets Store.
+        let queued = crate::data_store::queued(instance);
+        if queued {
             wanted.push(crate::data_store::BACKUP_SCOPES);
         }
-        if backup.is_some() || crate::ingest::connections::uses_owned_credentials(instance) {
+        if queued || crate::ingest::connections::uses_owned_credentials(instance) {
             wanted.push("secrets");
         }
         if data_mint::wanted(instance) && backup.is_none() {
@@ -1274,7 +1276,7 @@ impl Instances {
             .bearer
             .as_deref()
             .ok_or_else(|| bad("the instance's account is not a linked one"))?;
-        if backup.is_some() || crate::data_store::mail_import_audit_bucket(instance).is_some() {
+        if queued || crate::data_store::mail_import_audit_bucket(instance).is_some() {
             crate::data_store::verify_data_jobs_audit(account, instance).await?;
         }
         // The linked store is read for the B2 backup key and for source keys kept in the
@@ -1284,7 +1286,7 @@ impl Instances {
             && !catalog_cleanup
             && backup.is_none()
             && (owned_sources || data_mint::mints(instance));
-        let secrets_store = if backup.is_some() || owned_sources || can_create_store {
+        let secrets_store = if queued || owned_sources || can_create_store {
             match crate::secrets::linked_store(account).await? {
                 Some(store) => store,
                 None if can_create_store => {
@@ -1983,7 +1985,7 @@ impl Instances {
         } else {
             None
         };
-        let secrets_store = if (crate::data_store::backup(instance).is_some()
+        let secrets_store = if (crate::data_store::queued(instance)
             || !crate::ingest::connections::owned_bindings(instance)?.is_empty())
             && steps
                 .iter()

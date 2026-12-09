@@ -252,9 +252,10 @@ pub async fn observe(
     if seen.worker_exists && data_ingest_runtime::configured(instance).is_some() {
         seen.ingest_container = data_ingest_runtime::installed(token, a, &name).await?;
     }
-    // Only consult optional Queues and Secrets Store scopes on a linked account with backup.
+    // Only consult optional Queues and Secrets Store scopes on a linked account with a backup,
+    // or an export, which runs on the backup queue: else its queues and consumer read as absent.
     let backup_read = instance.account == crate::instances::record::AccountRef::Home
-        || crate::data_store::settings(instance).is_some_and(|s| s.backup.is_some());
+        || crate::data_store::queued(instance);
     if backup_read {
         observe_backup(token, a, secrets_store, instance, &name, &mut seen).await?;
     }

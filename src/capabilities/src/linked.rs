@@ -696,11 +696,12 @@ pub fn needed_scopes(record: &instances::record::Instance) -> Vec<&'static Capab
     let mut wanted: Vec<&str> = Vec::new();
     if crate::data_store::enabled(record) {
         wanted.push(crate::data_store::NAME);
-        let backup = crate::data_store::backup(record).is_some();
-        if backup {
+        // A backup, or an export alone, which runs on the backup queue with its key in the store.
+        let queued = crate::data_store::queued(record);
+        if queued {
             wanted.push(crate::data_store::BACKUP_SCOPES);
         }
-        if backup
+        if queued
             || crate::ingest::connections::uses_owned_credentials(record)
             || data_mint::wanted(record)
         {
