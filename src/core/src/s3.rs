@@ -237,8 +237,21 @@ fn signature(canonical: &str, keys: &Keys, amz_date: &str, region: &str) -> Stri
     ))
 }
 
+/// A header value in SigV4's canonical form: trimmed, each run of spaces inside it one space.
+pub fn canonical_header_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.trim().chars() {
+        if !(c == ' ' && out.ends_with(' ')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Signs a request. `path` is the already-encoded request path. Answers the headers to send:
-/// `headers` plus `host`, `x-amz-date`, `x-amz-content-sha256` and `authorization`.
+/// `headers` plus `host`, `x-amz-date`, `x-amz-content-sha256` and `authorization`, each value
+/// in the canonical form it was signed in ([`canonical_header_value`]), so what is sent is
+/// what was signed.
 /// `payload_sha256` is the body's hash, or [`UNSIGNED_PAYLOAD`].
 #[allow(clippy::too_many_arguments)]
 pub fn sign(
@@ -253,7 +266,7 @@ pub fn sign(
 ) -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = headers
         .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+        .map(|(k, v)| (k.to_ascii_lowercase(), canonical_header_value(v)))
         .collect();
     all.push(("host".into(), endpoint.host().into()));
     all.push(("x-amz-date".into(), amz_date.into()));

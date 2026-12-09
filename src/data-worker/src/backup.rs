@@ -239,8 +239,8 @@ impl Target {
     }
 
     /// `b2_authorize_account` with the key: its answer, for the key's scope and the native
-    /// API's address and token.
-    async fn authorize(&self) -> Outcome<serde_json::Value> {
+    /// API's address and token. A refusal keeps the native error's `code`.
+    pub(crate) async fn authorize(&self) -> Outcome<serde_json::Value> {
         let credentials = format!(
             "{}:{}",
             self.keys.access_key_id, self.keys.secret_access_key
@@ -261,7 +261,7 @@ impl Target {
         .send()
         .await
         .map_err(unavailable)?;
-        require_ok(&mut res).await?;
+        require_native_ok(&mut res).await?;
         res.json().await.map_err(unavailable)
     }
 
@@ -459,6 +459,57 @@ impl Target {
                 "an existing backup at this object key has a different checksum or size",
             ));
         }
+        self.require_retention(key).await?;
+        Ok(true)
+    }
+
+    /// The Data export's check of an object, as [`Target::exists`] but by a `GET` of its first
+    /// byte (`Range: bytes=0-0`) instead of a `HEAD`, so a refusal carries B2's error `<Code>`
+    /// (a `HEAD` answer has no body). 404 is not there; else its `x-amz-meta-sha256` and its
+    /// size (the `Content-Range` total) must match, and it must hold an active retention. An
+    /// empty object has no first byte: on 416 it is read whole, which is nothing.
+    pub(crate) async fn export_exists(&self, key: &str, sha: &str, size: u64) -> Outcome<bool> {
+        let range = [("range".to_string(), "bytes=0-0".to_string())];
+        let mut res = self.request(Method::Get, key, &[], &range, None).await?;
+        if res.status_code() == 416 {
+            res = self.request(Method::Get, key, &[], &[], None).await?;
+        }
+        let status = res.status_code();
+        if status == 404 {
+            return Ok(false);
+        }
+        require_ok(&mut res).await?;
+        let headers = res.headers();
+        let checksum = headers.get("x-amz-meta-sha256")?;
+        let length = pigeon_ingest::export::native::ranged_size(
+            status,
+            headers.get("content-range")?.as_deref(),
+            headers
+                .get("content-length")?
+                .and_then(|n| n.parse::<u64>().ok()),
+        );
+        let Some(length) = length else {
+            return Err(Failure {
+                reason: FailureReason {
+                    category: FailureCategory::B2Refused,
+                    status: Some(status),
+                    code: None,
+                },
+                detail: "B2 gave no size for the exported object".into(),
+            });
+        };
+        if checksum.as_deref() != Some(sha) || length != size {
+            return Err(fail(
+                FailureCategory::ExistingDiffers,
+                "an existing export at this object key has a different checksum or size",
+            ));
+        }
+        self.require_retention(key).await?;
+        Ok(true)
+    }
+
+    /// An active retention lock on the object at `key`, by `GET ?retention`.
+    async fn require_retention(&self, key: &str) -> Outcome<()> {
         let mut retention = self
             .request(
                 Method::Get,
@@ -478,7 +529,7 @@ impl Target {
                 "the backup object has no active retention lock",
             ));
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn verified(env: &Env) -> Outcome<Self> {
@@ -741,6 +792,20 @@ pub(crate) async fn require_ok(response: &mut Response) -> Outcome<()> {
     Err(Failure {
         reason: backup_upload::b2_failure(status, &body),
         detail: format!("B2 refused the backup request ({status})"),
+    })
+}
+
+/// A 2xx from B2's native API, or the redacted reason: the status and the JSON error's
+/// `code`, never its `message`.
+pub(crate) async fn require_native_ok(response: &mut Response) -> Outcome<()> {
+    let status = response.status_code();
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let body = response.text().await.unwrap_or_default();
+    Err(Failure {
+        reason: pigeon_ingest::export::native::native_failure(status, &body),
+        detail: format!("B2 refused the native request ({status})"),
     })
 }
 

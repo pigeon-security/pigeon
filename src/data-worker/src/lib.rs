@@ -540,7 +540,13 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
                         Ok(()) => message.ack(),
                         Err(err) => {
                             console_log!("a Data export step failed: {err}");
-                            message.retry();
+                            let delay =
+                                pigeon_ingest::export::retry_delay_seconds(message.attempts());
+                            message.retry_with_options(
+                                &worker::QueueRetryOptionsBuilder::new()
+                                    .with_delay_seconds(delay)
+                                    .build(),
+                            );
                         }
                     }
                 },

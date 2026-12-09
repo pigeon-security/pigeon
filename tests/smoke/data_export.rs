@@ -374,6 +374,9 @@ fn data_export_index_rows_headers_and_large_ranges() {
         upload_id: None,
         etags: Vec::new(),
         digest: Default::default(),
+        native: false,
+        file_id: None,
+        part_sha1s: Vec::new(),
     };
     assert_eq!(large.parts(), 3);
     assert_eq!(large.next_range(), Some((0, export::PART_BYTES)));
@@ -913,4 +916,391 @@ fn data_export_failure_reasons_keep_the_status_and_code_b2_gave() {
     };
     assert_eq!(failure_reason(&odd), "b2_refused:403");
     assert_ne!(ABSENT_AFTER_PUT, "b2_refused");
+}
+
+#[test]
+fn data_export_failure_keys_name_the_stage_interface_and_name_traits_never_the_name() {
+    use pigeon_ingest::backup_upload::b2_failure;
+    use pigeon_ingest::export::{failure_key, name_traits, stage, via};
+
+    assert_eq!(name_traits("jpg/IMG_0001.jpg"), "plain");
+    assert_eq!(name_traits("pdf/My Report.pdf"), "space");
+    assert_eq!(name_traits("jpg/photo (1).jpg"), "space+punct");
+    assert_eq!(name_traits("docx/Résumé.docx"), "non_ascii");
+    // "e" followed by a combining acute accent: how macOS stores it.
+    assert_eq!(
+        name_traits("docx/Re\u{301}sume.docx"),
+        "non_ascii+decomposed"
+    );
+    assert_eq!(name_traits(&format!("txt/{}.txt", "a".repeat(160))), "long");
+    let body = "<Error><Code>SignatureDoesNotMatch</Code><Message>x</Message></Error>";
+    let key = failure_key(
+        stage::CHECK,
+        via::S3,
+        &b2_failure(403, body),
+        "jpg/photo (1).jpg",
+    );
+    assert_eq!(
+        key,
+        "check:s3:b2_refused:403:SignatureDoesNotMatch|space+punct"
+    );
+    assert!(!key.contains("photo"));
+}
+
+#[test]
+fn data_export_signs_header_values_with_runs_of_spaces_collapsed() {
+    use pigeon_core::s3::{self, Endpoint, Keys};
+
+    let keys = Keys {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+    };
+    let b2 = Endpoint {
+        base: ENDPOINT.into(),
+        region: "ca-east-006".into(),
+    };
+    let date = "20261201T000000Z";
+    let path = s3::object_path("example-export-bucket", "Documents/report.pdf");
+    let sign = |headers: &[(String, String)]| {
+        s3::sign("PUT", &b2, &path, &[], headers, SHA_A, &keys, date)
+    };
+    let header = |signed: &[(String, String)], name: &str| {
+        signed
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+
+    // SigV4's canonical value: trimmed, and every run of spaces inside it one space.
+    assert_eq!(
+        s3::canonical_header_value("  attachment;  filename=\"a   b.pdf\"  "),
+        "attachment; filename=\"a b.pdf\""
+    );
+    assert_eq!(s3::canonical_header_value("AES256"), "AES256");
+    assert_eq!(s3::canonical_header_value("   "), "");
+
+    // A file name with runs of spaces: the value sent is the one signed, and it signs as the
+    // collapsed value does.
+    let spaced = export::object_headers("application/pdf", "Documents/a   b  c.pdf", SHA_A, None);
+    let sent = sign(&spaced);
+    let disposition = header(&sent, "content-disposition");
+    assert!(
+        disposition.starts_with("attachment; filename=\"a b c.pdf\";"),
+        "{disposition}"
+    );
+    assert!(!disposition.contains("  "));
+    // The real name survives in the encoded form.
+    assert!(
+        disposition.ends_with("filename*=UTF-8''a%20%20%20b%20%20c.pdf"),
+        "{disposition}"
+    );
+    let collapsed: Vec<(String, String)> = spaced
+        .iter()
+        .map(|(k, v)| (k.clone(), s3::canonical_header_value(v)))
+        .collect();
+    assert_eq!(
+        header(&sent, "authorization"),
+        header(&sign(&collapsed), "authorization")
+    );
+
+    // The backup's headers have no runs of spaces: they are sent as given and sign exactly as
+    // before the change (the signature pinned from the trim-only signer).
+    let backup = pigeon_ingest::backup_upload::put_headers("ingest/runs/a1/file", SHA_A, b"body");
+    let signed = sign(&backup);
+    for (k, v) in &backup {
+        assert_eq!(&header(&signed, k), v);
+    }
+    assert_eq!(
+        header(&signed, "authorization"),
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261201/ca-east-006/s3/aws4_request,\
+SignedHeaders=content-md5;host;x-amz-acl;x-amz-content-sha256;x-amz-date;\
+x-amz-meta-pigeon-r2-key;x-amz-meta-sha256;x-amz-server-side-encryption,\
+Signature=fd188a5c7a9234b19d7891b6273af0e6c07ed7ca88b9f4c490a5d528f0655e73"
+    );
+}
+
+#[test]
+fn data_export_retries_transient_b2_refusals_later_each_time() {
+    use pigeon_ingest::audit::FailureCategory;
+    use pigeon_ingest::backup_upload::b2_failure;
+
+    // A 400 whose body arrived short or too slowly is B2 being unavailable: retried.
+    for code in ["IncompleteBody", "RequestTimeout"] {
+        let reason = b2_failure(400, &format!("<Error><Code>{code}</Code></Error>"));
+        assert_eq!(reason.category, FailureCategory::B2Unavailable, "{code}");
+        assert_eq!(reason.status, Some(400));
+        assert_eq!(reason.code.as_deref(), Some(code));
+    }
+    // Any other 400, or one without a code, stays refused; so does that code on a 403.
+    for body in ["<Error><Code>InvalidRequest</Code></Error>", ""] {
+        assert_eq!(b2_failure(400, body).category, FailureCategory::B2Refused);
+    }
+    assert_eq!(
+        b2_failure(403, "<Error><Code>IncompleteBody</Code></Error>").category,
+        FailureCategory::B2Refused
+    );
+
+    // A failed export step waits 30 s per delivery so far, at most 5 minutes.
+    assert_eq!(export::retry_delay_seconds(0), 30);
+    assert_eq!(export::retry_delay_seconds(1), 30);
+    assert_eq!(export::retry_delay_seconds(2), 60);
+    assert_eq!(export::retry_delay_seconds(6), 180);
+    assert_eq!(export::retry_delay_seconds(10), 300);
+    assert_eq!(export::retry_delay_seconds(u32::MAX), 300);
+
+    // Four lanes, two export steps of a batch at once.
+    assert_eq!(export::COPY_LANES, 4);
+    assert_eq!(export::BATCH_CONCURRENCY, 2);
+}
+
+#[test]
+fn data_export_checks_by_a_one_byte_range_and_reads_the_total_size() {
+    use pigeon_ingest::export::native::{content_range_total, ranged_size};
+
+    assert_eq!(content_range_total("bytes 0-0/1234"), Some(1234));
+    assert_eq!(content_range_total("bytes */0"), Some(0));
+    assert_eq!(content_range_total("bytes 0-0/*"), None);
+    assert_eq!(content_range_total("bytes 0-0"), None);
+    assert_eq!(content_range_total("items 0-0/5"), None);
+    assert_eq!(content_range_total("bytes 0-x/5"), None);
+    // A 206 gives the total; a 200 (an empty object answers whole) its length.
+    assert_eq!(ranged_size(206, Some("bytes 0-0/17"), Some(1)), Some(17));
+    assert_eq!(ranged_size(206, None, Some(1)), None);
+    assert_eq!(ranged_size(200, None, Some(0)), Some(0));
+    assert_eq!(ranged_size(200, Some("bytes */0"), Some(0)), Some(0));
+    assert_eq!(ranged_size(416, Some("bytes */0"), None), None);
+}
+
+#[test]
+fn data_export_native_names_are_percent_encoded_and_keep_slashes() {
+    use pigeon_ingest::export::native::{b2_url, encode};
+
+    assert_eq!(encode("jpg/photo (1).jpg"), "jpg/photo%20%281%29.jpg");
+    assert_eq!(encode("jpg/IMG_0001.jpg"), "jpg/IMG_0001.jpg");
+    // "e" and a combining acute accent, as macOS stores it: its own bytes, not recomposed.
+    assert_eq!(encode("docx/Re\u{301}sume.docx"), "docx/Re%CC%81sume.docx");
+    assert_eq!(
+        encode("docx/R\u{e9}sum\u{e9}.docx"),
+        "docx/R%C3%A9sum%C3%A9.docx"
+    );
+    assert_eq!(encode("a+b&c=d~e"), "a%2Bb%26c%3Dd~e");
+    assert!(b2_url("https://api000.backblazeb2.com"));
+    assert!(b2_url(
+        "https://pod-000-1000-00.backblaze.com/b2api/v4/b2_upload_file/x/y"
+    ));
+    assert!(!b2_url("http://api000.backblazeb2.com"));
+    assert!(!b2_url("https://backblazeb2.com.example.test/"));
+    assert!(!b2_url("https://api000.backblazeb2.com:8443/"));
+}
+
+#[test]
+fn data_export_native_errors_keep_status_and_code_never_the_message() {
+    use pigeon_ingest::audit::FailureCategory;
+    use pigeon_ingest::export::native::native_failure;
+    use pigeon_ingest::export::{failure_key, stage, via};
+
+    let body = r#"{"status":403,"code":"unauthorized","message":"no access to jpg/photo (1).jpg"}"#;
+    let reason = native_failure(403, body);
+    assert_eq!(reason.category, FailureCategory::B2Refused);
+    assert_eq!(reason.status, Some(403));
+    assert_eq!(reason.code.as_deref(), Some("unauthorized"));
+    let key = failure_key(stage::PUT, via::NATIVE, &reason, "jpg/photo (1).jpg");
+    assert_eq!(key, "put:native:b2_refused:403:unauthorized|space+punct");
+    assert!(!key.contains("photo") && !key.contains("access"));
+
+    let busy = native_failure(
+        503,
+        r#"{"status":503,"code":"service_unavailable","message":"x"}"#,
+    );
+    assert_eq!(busy.category, FailureCategory::B2Unavailable);
+    assert_eq!(
+        native_failure(400, r#"{"code":"service_unavailable"}"#).category,
+        FailureCategory::B2Unavailable
+    );
+    assert_eq!(
+        native_failure(429, "").category,
+        FailureCategory::B2Unavailable
+    );
+    assert_eq!(
+        native_failure(408, "not json").category,
+        FailureCategory::B2Unavailable
+    );
+    let odd = native_failure(400, r#"{"code":"bad name/with space","message":"m"}"#);
+    assert_eq!((odd.status, odd.code), (Some(400), None));
+}
+
+#[test]
+fn data_export_falls_back_to_the_native_api_only_on_a_403_or_an_absent_put() {
+    use pigeon_ingest::audit::{FailureCategory, FailureReason};
+    use pigeon_ingest::backup_upload::b2_failure;
+    use pigeon_ingest::export::native::{absent_after_put, falls_back};
+    use pigeon_ingest::export::{failure_key, stage, via};
+
+    // The HEAD's code-less 403, and a GET's with B2's code.
+    assert!(falls_back(&b2_failure(403, "")));
+    let signature = "<Error><Code>SignatureDoesNotMatch</Code></Error>";
+    assert!(falls_back(&b2_failure(403, signature)));
+    assert!(falls_back(&absent_after_put()));
+    assert_eq!(
+        failure_key(stage::VERIFY, via::S3, &absent_after_put(), "jpg/a.jpg"),
+        "verify:s3:b2_refused:absent_after_put|plain"
+    );
+    assert!(!falls_back(&b2_failure(400, "")));
+    assert!(!falls_back(&b2_failure(404, "")));
+    assert!(!falls_back(&b2_failure(503, "")));
+    for category in [
+        FailureCategory::ExistingDiffers,
+        FailureCategory::NoRetention,
+        FailureCategory::ChecksumMismatch,
+        FailureCategory::SourceChanged,
+        FailureCategory::Config,
+    ] {
+        assert!(!falls_back(&FailureReason::new(category)));
+    }
+    let not_refused = FailureReason {
+        category: FailureCategory::B2Unavailable,
+        status: Some(403),
+        code: None,
+    };
+    assert!(!falls_back(&not_refused));
+}
+
+#[test]
+fn data_export_native_files_are_found_by_exact_name_and_checked_like_s3_objects() {
+    use pigeon_ingest::audit::FailureCategory;
+    use pigeon_ingest::export::native::{
+        authorized_bucket_id, check_file, has_retention, listed_bucket_id, listed_file,
+    };
+
+    let auth = json!({"apiInfo": {"storageApi": {"allowed": {
+        "buckets": [{"id": "bucket-id-1", "name": "example-export-bucket"}]}}}});
+    assert_eq!(
+        authorized_bucket_id(&auth, "example-export-bucket").as_deref(),
+        Some("bucket-id-1")
+    );
+    assert_eq!(authorized_bucket_id(&auth, "example-backup-bucket"), None);
+    let open = json!({"apiInfo": {"storageApi": {"allowed": {"buckets": null}}}});
+    assert_eq!(authorized_bucket_id(&open, "example-export-bucket"), None);
+    let listed = json!({"buckets": [{"bucketId": "bucket-id-2",
+        "bucketName": "example-export-bucket"}]});
+    assert_eq!(
+        listed_bucket_id(&listed, "example-export-bucket").as_deref(),
+        Some("bucket-id-2")
+    );
+
+    let now = 1_700_000_000_000u64;
+    let file = json!({
+        "fileName": "jpg/photo (1).jpg", "fileId": "f1", "action": "upload",
+        "contentLength": 5, "fileInfo": {"sha256": SHA_A},
+        "fileRetention": {"isClientAuthorizedToRead": true,
+            "value": {"mode": "governance", "retainUntilTimestamp": now + 1}},
+    });
+    let list = json!({ "files": [file.clone()] });
+    assert!(listed_file(&list, "jpg/photo (1).jpg").is_some());
+    // The next name along is not this one.
+    assert!(listed_file(&list, "jpg/photo (1).jp").is_none());
+    let started = json!({"files": [{"fileName": "jpg/photo (1).jpg", "action": "start"}]});
+    assert!(listed_file(&started, "jpg/photo (1).jpg").is_none());
+    assert!(has_retention(&file));
+    assert!(!has_retention(&json!({"fileName": "x"})));
+
+    assert_eq!(check_file(&file, SHA_A, 5, now), Ok(()));
+    assert_eq!(
+        check_file(&file, SHA_B, 5, now),
+        Err(FailureCategory::ExistingDiffers)
+    );
+    assert_eq!(
+        check_file(&file, SHA_A, 6, now),
+        Err(FailureCategory::ExistingDiffers)
+    );
+    assert_eq!(
+        check_file(&file, SHA_A, 5, now + 1),
+        Err(FailureCategory::NoRetention)
+    );
+    let mut hidden = file.clone();
+    hidden["fileRetention"] = json!({"isClientAuthorizedToRead": false, "value": null});
+    assert_eq!(
+        check_file(&hidden, SHA_A, 5, now),
+        Err(FailureCategory::NoRetention)
+    );
+}
+
+#[test]
+fn data_export_native_uploads_carry_the_s3_puts_type_name_and_checksum() {
+    use pigeon_ingest::export::native::{start_large_body, upload_headers};
+
+    let s3 = export::object_headers(
+        "image/jpeg",
+        "jpg/photo (1).jpg",
+        SHA_A,
+        Some("2025-03-14T10:00:00Z"),
+    );
+    let sha1 = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    let headers = upload_headers("jpg/photo (1).jpg", &s3, sha1);
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("X-Bz-File-Name"), Some("jpg/photo%20%281%29.jpg"));
+    assert_eq!(get("Content-Type"), Some("image/jpeg"));
+    assert_eq!(get("X-Bz-Content-Sha1"), Some(sha1));
+    assert_eq!(get("X-Bz-Server-Side-Encryption"), Some("AES256"));
+    assert_eq!(get("X-Bz-Info-sha256"), Some(SHA_A));
+    assert_eq!(get("X-Bz-Info-modified"), Some("2025-03-14T10%3A00%3A00Z"));
+    let disposition = get("X-Bz-Info-b2-content-disposition").unwrap();
+    assert!(disposition.starts_with("attachment%3B%20filename%3D%22photo%20%281%29.jpg%22"));
+    // No retention header: the bucket's default applies.
+    assert!(
+        !headers
+            .iter()
+            .any(|(n, _)| n.to_ascii_lowercase().contains("retention"))
+    );
+    let bare = export::object_headers("", "txt/a.txt", SHA_A, Some("not ascii \u{e9}"));
+    let bare = upload_headers("txt/a.txt", &bare, sha1);
+    assert!(!bare.iter().any(|(n, _)| n == "X-Bz-Info-modified"));
+    assert!(bare.contains(&("Content-Type".into(), "application/octet-stream".into())));
+
+    let body = start_large_body("bucket-id-1", "mov/clip (2).mov", &s3);
+    assert_eq!(body["fileName"], "mov/clip (2).mov");
+    assert_eq!(body["contentType"], "image/jpeg");
+    assert_eq!(body["fileInfo"]["sha256"], SHA_A);
+    assert_eq!(body["fileInfo"]["modified"], "2025-03-14T10:00:00Z");
+    assert!(
+        body["fileInfo"]["b2-content-disposition"]
+            .as_str()
+            .unwrap()
+            .starts_with("attachment; filename=\"photo (1).jpg\"")
+    );
+    assert_eq!(body["serverSideEncryption"]["mode"], "SSE-B2");
+}
+
+#[test]
+fn data_export_large_steps_from_older_messages_still_parse_and_go_native_from_part_one() {
+    let old = json!({
+        "sha256": SHA_A, "path": "mov/clip.mov", "r2_key": format!("blobs/sha256/{SHA_A}"),
+        "size": export::PART_BYTES * 2 + 5, "content_type": "video/quicktime",
+        "upload_id": "upload-1", "etags": ["0123456789abcdef0123456789abcdef"],
+    });
+    let mut large: Large = serde_json::from_value(old).unwrap();
+    assert!(!large.native && large.file_id.is_none() && large.part_sha1s.is_empty());
+    assert_eq!(
+        large.next_range(),
+        Some((export::PART_BYTES, export::PART_BYTES))
+    );
+    // An S3 copy's message carries none of the native fields.
+    let text = serde_json::to_string(&large).unwrap();
+    assert!(!text.contains("native") && !text.contains("file_id") && !text.contains("part_sha1s"));
+
+    large.go_native();
+    assert!(large.native && large.upload_id.is_none() && large.etags.is_empty());
+    assert_eq!(large.next_range(), Some((0, export::PART_BYTES)));
+    large.file_id = Some("file-1".into());
+    large.part_sha1s = vec!["a".repeat(40), "b".repeat(40)];
+    assert_eq!(large.next_range(), Some((export::PART_BYTES * 2, 5)));
+    let step = export::Step::Large(Box::new(large));
+    let text = serde_json::to_string(&step).unwrap();
+    assert_eq!(serde_json::from_str::<export::Step>(&text).unwrap(), step);
 }

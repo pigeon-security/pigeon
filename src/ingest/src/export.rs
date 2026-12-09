@@ -12,6 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod native;
+
 /// The plain-text binding the plan gives the Data Worker: the approved export, as JSON.
 pub const BINDING: &str = "EXPORT";
 /// The Secrets Store binding of the export bucket's B2 key.
@@ -57,9 +59,22 @@ CREATE TABLE IF NOT EXISTS export_lanes (
 )";
 
 /// Copy lanes running at once, each its own chain of pages on the backup queue.
-pub const COPY_LANES: u32 = 8;
+pub const COPY_LANES: u32 = 4;
 /// Export steps of one queue batch run at most this many at once.
-pub const BATCH_CONCURRENCY: usize = 4;
+pub const BATCH_CONCURRENCY: usize = 2;
+/// A retried export step waits this long per delivery so far ...
+pub const RETRY_DELAY_STEP_S: u32 = 30;
+/// ... up to this long, so a busy B2 gets room to recover.
+pub const RETRY_DELAY_MAX_S: u32 = 300;
+
+/// How long a failed export step waits before its next delivery, after `attempts` deliveries
+/// (counted from 1): [`RETRY_DELAY_STEP_S`] each, at most [`RETRY_DELAY_MAX_S`].
+pub fn retry_delay_seconds(attempts: u32) -> u32 {
+    attempts
+        .max(1)
+        .saturating_mul(RETRY_DELAY_STEP_S)
+        .min(RETRY_DELAY_MAX_S)
+}
 /// The export's tables: one row per distinct content to write (`export_objects`), and the zips
 /// that have members (`export_parents`), filled once per naming pass.
 pub const SCHEMA: &str = "\
@@ -885,6 +900,17 @@ pub struct Large {
     pub etags: Vec<String>,
     #[serde(default)]
     pub digest: crate::backup_digest::BackupDigest,
+    /// Copied through B2's native API ([`native`]), the S3 path having been refused with a
+    /// 403. Absent from older messages: those copy through S3.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
+    /// The native large file's ID, once `b2_start_large_file` gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    /// The SHA-1 of each native part uploaded, in order (`b2_finish_large_file`'s
+    /// `partSha1Array`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_sha1s: Vec<String>,
 }
 
 impl Large {
@@ -893,10 +919,30 @@ impl Large {
         self.size.div_ceil(PART_BYTES)
     }
 
+    /// The parts uploaded so far, through the interface it copies by.
+    pub fn parts_done(&self) -> usize {
+        if self.native {
+            self.part_sha1s.len()
+        } else {
+            self.etags.len()
+        }
+    }
+
     /// The next part's range `(offset, length)`, none once every part is up.
     pub fn next_range(&self) -> Option<(u64, u64)> {
-        let offset = self.etags.len() as u64 * PART_BYTES;
+        let offset = self.parts_done() as u64 * PART_BYTES;
         (offset < self.size).then(|| (offset, (self.size - offset).min(PART_BYTES)))
+    }
+
+    /// Starts the copy again from its first part through B2's native API, the S3 path having
+    /// been refused: any S3 upload is forgotten (its caller aborts it first).
+    pub fn go_native(&mut self) {
+        self.native = true;
+        self.upload_id = None;
+        self.etags.clear();
+        self.digest = Default::default();
+        self.file_id = None;
+        self.part_sha1s.clear();
     }
 }
 
@@ -997,6 +1043,71 @@ pub fn failure_reason(reason: &crate::audit::FailureReason) -> String {
         key.push_str(&code);
     }
     key
+}
+
+/// The request of a copy that failed: the check before it, the single put, a multipart
+/// part, the multipart completion, or the check after it.
+pub mod stage {
+    pub const CHECK: &str = "check";
+    pub const PUT: &str = "put";
+    pub const PART: &str = "part";
+    pub const COMPLETE: &str = "complete";
+    pub const VERIFY: &str = "verify";
+}
+
+/// The B2 interface a request went through: the S3-compatible one, or B2's own (native) one.
+pub mod via {
+    pub const S3: &str = "s3";
+    pub const NATIVE: &str = "native";
+}
+
+/// The longest name, in bytes, that [`name_traits`] does not call `long`.
+pub const LONG_NAME: usize = 150;
+
+/// What kind of name a path's last segment is, never the name itself: `space`, `punct` (any
+/// of `!'()*+,;=&@$[]#%`), `non_ascii`, `decomposed` (a combining mark, as macOS stores
+/// accents, so not in Unicode NFC) and `long` (over [`LONG_NAME`] bytes), joined with `+` in
+/// that order; `plain` when none applies.
+pub fn name_traits(path: &str) -> String {
+    use unicode_normalization::is_nfc;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut traits: Vec<&str> = Vec::new();
+    if name.contains(' ') {
+        traits.push("space");
+    }
+    if name.chars().any(|c| "!'()*+,;=&@$[]#%".contains(c)) {
+        traits.push("punct");
+    }
+    if !name.is_ascii() {
+        traits.push("non_ascii");
+    }
+    if !is_nfc(name) {
+        traits.push("decomposed");
+    }
+    if name.len() > LONG_NAME {
+        traits.push("long");
+    }
+    if traits.is_empty() {
+        "plain".into()
+    } else {
+        traits.join("+")
+    }
+}
+
+/// A failed row's full reason: the [`stage`] and [`via`] of the request that failed, then
+/// [`failure_reason`], then `|` and the [`name_traits`] of `path`, as
+/// `check:s3:b2_refused:403:SignatureDoesNotMatch|space+decomposed`. It names no file.
+pub fn failure_key(
+    stage: &str,
+    via: &str,
+    reason: &crate::audit::FailureReason,
+    path: &str,
+) -> String {
+    format!(
+        "{stage}:{via}:{}|{}",
+        failure_reason(reason),
+        name_traits(path)
+    )
 }
 
 /// A put B2 accepted whose object a `HEAD` then did not find.

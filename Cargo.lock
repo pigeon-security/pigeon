@@ -1226,6 +1226,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
+ "sha1",
  "sha2",
  "tokio",
  "worker",

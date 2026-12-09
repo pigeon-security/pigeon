@@ -18,18 +18,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pigeon_ingest::audit::FailureCategory;
+use pigeon_ingest::audit::{FailureCategory, FailureReason};
 use pigeon_ingest::backup_inventory::Message;
 use pigeon_ingest::export::{
     self, Binding, Blob, IndexCursor, IndexFile, IndexRow, Large, Mode, Named, Progress, Report,
-    Sighting, Step, Tally, state,
+    Sighting, Step, Tally, stage, state, via,
 };
 use pigeon_ingest::index::Statement;
 use serde_json::{Value, json};
 use worker::{Env, MessageBuilder, Range, Result};
 
-use crate::backup::{Failure, Target};
+use crate::backup::{Failure, Outcome, Target};
 use crate::store;
+use native::Native;
+
+mod native;
 
 fn fail(why: impl Into<String>) -> worker::Error {
     worker::Error::RustError(why.into())
@@ -368,10 +371,6 @@ async fn set_state(env: &Env, sha: &str, state: &str, reason: Option<&str>) -> R
     .await
 }
 
-fn reason_of(failure: &Failure) -> String {
-    export::failure_reason(&failure.reason)
-}
-
 /// Reads `length` bytes of a blob from `offset`: from R2, or, R2 not holding it, from the
 /// backup's B2 copy. `None` when neither holds it.
 async fn read(
@@ -514,15 +513,124 @@ async fn copy_lane(
     send(env, b, next, None).await
 }
 
+/// A copy that did not end copied: the request that failed ([`stage`]), the interface it went
+/// through ([`via`]) and why.
+struct Staged {
+    stage: &'static str,
+    via: &'static str,
+    failure: Failure,
+}
+
+impl Staged {
+    /// The row's reason: [`export::failure_key`], which names no file.
+    fn key(&self, path: &str) -> String {
+        export::failure_key(self.stage, self.via, &self.failure.reason, path)
+    }
+
+    fn unavailable(&self) -> bool {
+        self.failure.reason.category == FailureCategory::B2Unavailable
+    }
+}
+
+/// Tags a failure with the request it came from.
+fn at(stage: &'static str, via: &'static str) -> impl FnOnce(Failure) -> Staged {
+    move |failure| Staged {
+        stage,
+        via,
+        failure,
+    }
+}
+
+/// A put B2 accepted whose object the check after it did not find.
+fn absent() -> Failure {
+    Failure {
+        reason: export::native::absent_after_put(),
+        detail: "B2 did not find the object it had just accepted".into(),
+    }
+}
+
+/// The native API of one copy page (or large copy delivery), opened on the first file the
+/// S3 path refuses: one authorization and one upload URL for all of them. A refused opening
+/// is kept, so each later file fails with it rather than authorize again.
+type NativeSlot = Option<std::result::Result<Native, FailureReason>>;
+
+async fn open_native<'a>(
+    target: &Target,
+    slot: &'a mut NativeSlot,
+) -> std::result::Result<&'a mut Native, Failure> {
+    if slot.is_none() {
+        match Native::open(target).await {
+            Ok(native) => *slot = Some(Ok(native)),
+            Err(f) if f.reason.category == FailureCategory::B2Unavailable => return Err(f),
+            Err(f) => {
+                worker::console_log!("export: B2's native API refused this page: {f}");
+                *slot = Some(Err(f.reason));
+            }
+        }
+    }
+    match slot {
+        Some(Ok(native)) => Ok(native),
+        Some(Err(reason)) => Err(Failure {
+            reason: reason.clone(),
+            detail: "B2's native API refused this page".into(),
+        }),
+        None => Err(crate::backup::fail(
+            FailureCategory::Internal,
+            "no native API",
+        )),
+    }
+}
+
+/// One small row to copy.
+struct Small<'a> {
+    sha: &'a str,
+    path: &'a str,
+    size: u64,
+    r2_key: &'a str,
+    headers: Vec<(String, String)>,
+}
+
+/// What one small row came to.
+enum Row {
+    Copied,
+    Missing,
+    Failed(Staged),
+}
+
+/// The row's bytes, from R2 or the backup, checked against its SHA-256: else the row is
+/// missing, or failed as a changed source (charged to the put `via` would make). A read that
+/// fails retries the delivery.
+async fn load(
+    env: &Env,
+    backup: &mut Option<Option<Target>>,
+    o: &Small<'_>,
+    via: &'static str,
+) -> Result<std::result::Result<Vec<u8>, Row>> {
+    let bytes = match read(env, backup, o.r2_key, o.sha, o.size, 0, o.size).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(Err(Row::Missing)),
+        Err(f) => return Err(b2(f)),
+    };
+    if pigeon_ingest::datastore::sha256_hex(&bytes) != o.sha {
+        let failure = crate::backup::fail(
+            FailureCategory::ChecksumMismatch,
+            "the blob does not hash to its SHA-256",
+        );
+        return Ok(Err(Row::Failed(at(stage::PUT, via)(failure))));
+    }
+    Ok(Ok(bytes))
+}
+
 /// Copy the rows still to copy: a small object here, verified; a large one queued as its own
 /// step. B2 being unavailable fails the delivery, to be tried again; anything else marks the
-/// row and goes on.
+/// row and goes on. A file the S3 path refuses with a 403 goes through B2's native API.
 async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
     if !rows.iter().any(|r| export::copy_wanted(&text(r, "state"))) {
         return Ok(());
     }
     let target = Target::verified_export(env).await.map_err(b2)?;
     let mut backup = None;
+    let mut native: NativeSlot = None;
     for row in rows {
         if !export::copy_wanted(&text(row, "state")) {
             continue;
@@ -535,7 +643,9 @@ async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
         let modified = opt(row, "modified");
         if size > export::SINGLE_MAX {
             if size.div_ceil(export::PART_BYTES) > export::MAX_PARTS {
-                set_state(env, &sha, state::FAILED, Some("unsupported")).await?;
+                let unsupported = FailureReason::new(FailureCategory::Unsupported);
+                let key = export::failure_key(stage::PUT, via::S3, &unsupported, &path);
+                set_state(env, &sha, state::FAILED, Some(&key)).await?;
                 continue;
             }
             let large = Large {
@@ -549,68 +659,185 @@ async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
                 upload_id: None,
                 etags: Vec::new(),
                 digest: Default::default(),
+                native: false,
+                file_id: None,
+                part_sha1s: Vec::new(),
             };
             send(env, b, Step::Large(Box::new(large)), None).await?;
             set_state(env, &sha, state::QUEUED, None).await?;
             continue;
         }
-        match target.exists(&path, &sha, size).await {
-            Ok(true) => {
-                set_state(env, &sha, state::COPIED, None).await?;
-                continue;
-            }
-            Ok(false) => {}
-            Err(f) if f.reason.category == FailureCategory::B2Unavailable => return Err(b2(f)),
-            Err(f) => {
-                set_state(env, &sha, state::FAILED, Some(&reason_of(&f))).await?;
-                continue;
-            }
-        }
-        let bytes = match read(env, &mut backup, &r2_key, &sha, size, 0, size).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                set_state(env, &sha, state::MISSING, None).await?;
-                continue;
-            }
-            Err(f) => return Err(b2(f)),
+        let small = Small {
+            sha: &sha,
+            path: &path,
+            size,
+            r2_key: &r2_key,
+            headers: export::object_headers(&content_type, &path, &sha, modified.as_deref()),
         };
-        if pigeon_ingest::datastore::sha256_hex(&bytes) != sha {
-            set_state(env, &sha, state::FAILED, Some("checksum_mismatch")).await?;
-            continue;
-        }
-        let headers = export::object_headers(&content_type, &path, &sha, modified.as_deref());
-        let written = match target.put_with(&path, &headers, &bytes).await {
-            Ok(()) => target.exists(&path, &sha, size).await,
-            Err(f) => Err(f),
-        };
-        match written {
-            Ok(true) => set_state(env, &sha, state::COPIED, None).await?,
-            Ok(false) => {
-                set_state(env, &sha, state::FAILED, Some(export::ABSENT_AFTER_PUT)).await?
+        match copy_small(env, &target, &mut native, &mut backup, &small).await? {
+            Row::Copied => set_state(env, &sha, state::COPIED, None).await?,
+            Row::Missing => set_state(env, &sha, state::MISSING, None).await?,
+            Row::Failed(staged) => {
+                set_state(env, &sha, state::FAILED, Some(&staged.key(&path))).await?
             }
-            Err(f) if f.reason.category == FailureCategory::B2Unavailable => return Err(b2(f)),
-            Err(f) => set_state(env, &sha, state::FAILED, Some(&reason_of(&f))).await?,
         }
     }
     Ok(())
 }
 
-/// A few parts of one large object's copy.
+/// One small row through S3: checked, put, checked again. A 403 at any of the three (or a
+/// put the check after it does not find) sends it to [`copy_small_native`].
+async fn copy_small(
+    env: &Env,
+    target: &Target,
+    native: &mut NativeSlot,
+    backup: &mut Option<Option<Target>>,
+    o: &Small<'_>,
+) -> Result<Row> {
+    let checked = match target.export_exists(o.path, o.sha, o.size).await {
+        Ok(true) => return Ok(Row::Copied),
+        Ok(false) => None,
+        Err(f) => Some(at(stage::CHECK, via::S3)(f)),
+    };
+    let mut bytes = None;
+    let refused = match checked {
+        Some(refused) => refused,
+        None => {
+            let loaded = match load(env, backup, o, via::S3).await? {
+                Ok(loaded) => loaded,
+                Err(row) => return Ok(row),
+            };
+            let refused = match target.put_with(o.path, &o.headers, &loaded).await {
+                Err(f) => at(stage::PUT, via::S3)(f),
+                Ok(()) => match target.export_exists(o.path, o.sha, o.size).await {
+                    Ok(true) => return Ok(Row::Copied),
+                    Ok(false) => at(stage::VERIFY, via::S3)(absent()),
+                    Err(f) => at(stage::VERIFY, via::S3)(f),
+                },
+            };
+            bytes = Some(loaded);
+            refused
+        }
+    };
+    if refused.unavailable() {
+        return Err(b2(refused.failure));
+    }
+    if !export::native::falls_back(&refused.failure.reason) {
+        return Ok(Row::Failed(refused));
+    }
+    worker::console_log!(
+        "export: S3 refused a file ({}); trying B2's native API",
+        refused.key(o.path)
+    );
+    copy_small_native(env, target, native, backup, o, refused.stage, bytes).await
+}
+
+/// One small row through B2's native API, after S3 refused it at `refused_at`: checked (a
+/// put S3 accepted may be there), uploaded, and counted copied only once the check after it
+/// finds the same file under an active retention.
+async fn copy_small_native(
+    env: &Env,
+    target: &Target,
+    slot: &mut NativeSlot,
+    backup: &mut Option<Option<Target>>,
+    o: &Small<'_>,
+    refused_at: &'static str,
+    bytes: Option<Vec<u8>>,
+) -> Result<Row> {
+    let failed = |stage: &'static str, f: Failure| {
+        let staged = at(stage, via::NATIVE)(f);
+        if staged.unavailable() {
+            Err(b2(staged.failure))
+        } else {
+            Ok(Row::Failed(staged))
+        }
+    };
+    let first = if refused_at == stage::VERIFY {
+        stage::VERIFY
+    } else {
+        stage::CHECK
+    };
+    let native = match open_native(target, slot).await {
+        Ok(native) => native,
+        Err(f) => return failed(first, f),
+    };
+    match native.exists(o.path, o.sha, o.size).await {
+        Ok(true) => return Ok(Row::Copied),
+        Ok(false) => {}
+        Err(f) => return failed(first, f),
+    }
+    let bytes = match bytes {
+        Some(bytes) => bytes,
+        None => match load(env, backup, o, via::NATIVE).await? {
+            Ok(bytes) => bytes,
+            Err(row) => return Ok(row),
+        },
+    };
+    if let Err(f) = native.upload(o.path, &o.headers, &bytes).await {
+        return failed(stage::PUT, f);
+    }
+    match native.exists(o.path, o.sha, o.size).await {
+        Ok(true) => Ok(Row::Copied),
+        Ok(false) => failed(stage::VERIFY, absent()),
+        Err(f) => failed(stage::VERIFY, f),
+    }
+}
+
+/// A few parts of one large object's copy. A 403 from the S3 path starts it again through
+/// B2's native API, on the next delivery.
 async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: bool) -> Result<()> {
-    match copy_large_parts(env, &mut large).await {
+    let mut native: NativeSlot = None;
+    match copy_large_parts(env, &mut large, &mut native).await {
         Ok(None) => set_state(env, &large.sha256, state::COPIED, None).await,
         Ok(Some(missing)) if missing => set_state(env, &large.sha256, state::MISSING, None).await,
         Ok(Some(_)) => send(env, b, Step::Large(Box::new(large)), None).await,
-        Err(f) if f.reason.category == FailureCategory::B2Unavailable && !final_attempt => {
-            Err(b2(f))
-        }
-        Err(f) => {
-            if let (Some(id), Ok(target)) = (&large.upload_id, Target::open_export(env).await) {
-                let _ = target.abort_multipart(&large.path, id).await;
+        Err(staged) if staged.unavailable() && !final_attempt => Err(b2(staged.failure)),
+        Err(staged) => {
+            if let Ok(target) = Target::open_export(env).await {
+                if let Some(id) = &large.upload_id {
+                    let _ = target.abort_multipart(&large.path, id).await;
+                }
+                if let Some(file_id) = &large.file_id
+                    && let Ok(native) = open_native(&target, &mut native).await
+                {
+                    let _ = native.cancel_large(file_id).await;
+                }
             }
-            set_state(env, &large.sha256, state::FAILED, Some(&reason_of(&f))).await
+            if !large.native
+                && staged.via == via::S3
+                && export::native::falls_back(&staged.failure.reason)
+            {
+                worker::console_log!(
+                    "export: S3 refused a large file ({}); trying B2's native API",
+                    staged.key(&large.path)
+                );
+                large.go_native();
+                return send(env, b, Step::Large(Box::new(large)), None).await;
+            }
+            let key = staged.key(&large.path);
+            set_state(env, &large.sha256, state::FAILED, Some(&key)).await
         }
     }
+}
+
+/// Hashes the part at `offset` of `large` into its SHA-256 state; the last part must end on
+/// its SHA-256.
+fn hash_part(large: &mut Large, offset: u64, length: u64, bytes: &[u8]) -> Outcome<()> {
+    if offset + length == large.size {
+        let got = large.digest.clone().finish(bytes);
+        if got.as_deref() != Some(large.sha256.as_str()) {
+            return Err(crate::backup::fail(
+                FailureCategory::ChecksumMismatch,
+                "the blob does not hash to its SHA-256",
+            ));
+        }
+    } else if large.digest.update(bytes).is_none() {
+        return Err(crate::backup::fail(
+            FailureCategory::Internal,
+            "a part did not end on a hash block",
+        ));
+    }
+    Ok(())
 }
 
 /// `Ok(None)`: copied and verified. `Ok(Some(true))`: neither R2 nor the backup holds it.
@@ -618,13 +845,20 @@ async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: boo
 async fn copy_large_parts(
     env: &Env,
     large: &mut Large,
-) -> std::result::Result<Option<bool>, Failure> {
-    let target = Target::verified_export(env).await?;
+    native: &mut NativeSlot,
+) -> std::result::Result<Option<bool>, Staged> {
+    let target = Target::verified_export(env)
+        .await
+        .map_err(at(stage::CHECK, via::S3))?;
+    if large.native {
+        return copy_large_native(env, &target, large, native).await;
+    }
     let mut backup = None;
     if large.upload_id.is_none() {
         if target
-            .exists(&large.path, &large.sha256, large.size)
-            .await?
+            .export_exists(&large.path, &large.sha256, large.size)
+            .await
+            .map_err(at(stage::CHECK, via::S3))?
         {
             return Ok(None);
         }
@@ -634,7 +868,12 @@ async fn copy_large_parts(
             &large.sha256,
             large.modified.as_deref(),
         );
-        large.upload_id = Some(target.begin_with(&large.path, &headers).await?);
+        large.upload_id = Some(
+            target
+                .begin_with(&large.path, &headers)
+                .await
+                .map_err(at(stage::PUT, via::S3))?,
+        );
     }
     let id = large.upload_id.clone().unwrap_or_default();
     for _ in 0..export::PARTS_PER_DELIVERY {
@@ -650,28 +889,18 @@ async fn copy_large_parts(
             offset,
             length,
         )
-        .await?
+        .await
+        .map_err(at(stage::PART, via::S3))?
         else {
             let _ = target.abort_multipart(&large.path, &id).await;
             return Ok(Some(true));
         };
-        let last = offset + length == large.size;
-        if last {
-            let got = large.digest.clone().finish(&bytes);
-            if got.as_deref() != Some(large.sha256.as_str()) {
-                return Err(crate::backup::fail(
-                    FailureCategory::ChecksumMismatch,
-                    "the blob does not hash to its SHA-256",
-                ));
-            }
-        } else if large.digest.update(&bytes).is_none() {
-            return Err(crate::backup::fail(
-                FailureCategory::Internal,
-                "a part did not end on a hash block",
-            ));
-        }
+        hash_part(large, offset, length, &bytes).map_err(at(stage::PART, via::S3))?;
         let number = large.etags.len() + 1;
-        let etag = target.put_part(&large.path, &id, number, &bytes).await?;
+        let etag = target
+            .put_part(&large.path, &id, number, &bytes)
+            .await
+            .map_err(at(stage::PART, via::S3))?;
         large.etags.push(etag);
     }
     if large.next_range().is_some() {
@@ -679,15 +908,98 @@ async fn copy_large_parts(
     }
     target
         .complete_multipart(&large.path, &id, &large.etags)
-        .await?;
+        .await
+        .map_err(at(stage::COMPLETE, via::S3))?;
     if !target
-        .exists(&large.path, &large.sha256, large.size)
-        .await?
+        .export_exists(&large.path, &large.sha256, large.size)
+        .await
+        .map_err(at(stage::VERIFY, via::S3))?
     {
-        return Err(crate::backup::fail(
-            FailureCategory::B2Refused,
-            "B2 did not confirm the exported object",
-        ));
+        return Err(at(stage::VERIFY, via::S3)(absent()));
+    }
+    Ok(None)
+}
+
+/// A few parts of a large copy through B2's native API: checked, started
+/// (`b2_start_large_file`), its parts uploaded with their SHA-1s, finished, and verified as a
+/// small one is.
+async fn copy_large_native(
+    env: &Env,
+    target: &Target,
+    large: &mut Large,
+    slot: &mut NativeSlot,
+) -> std::result::Result<Option<bool>, Staged> {
+    let first = if large.file_id.is_none() {
+        stage::CHECK
+    } else {
+        stage::PART
+    };
+    let native = open_native(target, slot)
+        .await
+        .map_err(at(first, via::NATIVE))?;
+    if large.file_id.is_none() {
+        if native
+            .exists(&large.path, &large.sha256, large.size)
+            .await
+            .map_err(at(stage::CHECK, via::NATIVE))?
+        {
+            return Ok(None);
+        }
+        let headers = export::object_headers(
+            &large.content_type,
+            &large.path,
+            &large.sha256,
+            large.modified.as_deref(),
+        );
+        large.file_id = Some(
+            native
+                .start_large(&large.path, &headers)
+                .await
+                .map_err(at(stage::PUT, via::NATIVE))?,
+        );
+    }
+    let file_id = large.file_id.clone().unwrap_or_default();
+    let mut backup = None;
+    for _ in 0..export::PARTS_PER_DELIVERY {
+        let Some((offset, length)) = large.next_range() else {
+            break;
+        };
+        let Some(bytes) = read(
+            env,
+            &mut backup,
+            &large.r2_key,
+            &large.sha256,
+            large.size,
+            offset,
+            length,
+        )
+        .await
+        .map_err(at(stage::PART, via::NATIVE))?
+        else {
+            let _ = native.cancel_large(&file_id).await;
+            return Ok(Some(true));
+        };
+        hash_part(large, offset, length, &bytes).map_err(at(stage::PART, via::NATIVE))?;
+        let number = large.part_sha1s.len() + 1;
+        let sha1 = native
+            .upload_part(&file_id, number, &bytes)
+            .await
+            .map_err(at(stage::PART, via::NATIVE))?;
+        large.part_sha1s.push(sha1);
+    }
+    if large.next_range().is_some() {
+        return Ok(Some(false));
+    }
+    native
+        .finish_large(&file_id, &large.part_sha1s)
+        .await
+        .map_err(at(stage::COMPLETE, via::NATIVE))?;
+    if !native
+        .exists(&large.path, &large.sha256, large.size)
+        .await
+        .map_err(at(stage::VERIFY, via::NATIVE))?
+    {
+        return Err(at(stage::VERIFY, via::NATIVE)(absent()));
     }
     Ok(None)
 }

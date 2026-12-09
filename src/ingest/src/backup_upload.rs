@@ -52,10 +52,18 @@ pub fn error_code(xml: &str) -> Option<String> {
     FailureReason::clean_code(&xml[start..start + len])
 }
 
-/// The reason for a B2 answer outside 2xx: unavailable for 408, 429 and 5xx, else refused,
-/// with the status and the error body's code.
+/// The `<Code>`s of a 400 that are transient: the body arrived short, or too slowly.
+pub const TRANSIENT_400_CODES: &[&str] = &["IncompleteBody", "RequestTimeout"];
+
+/// The reason for a B2 answer outside 2xx: unavailable for 408, 429, 5xx and a 400 whose code
+/// is in [`TRANSIENT_400_CODES`], else refused, with the status and the error body's code.
 pub fn b2_failure(status: u16, body: &str) -> FailureReason {
-    let category = if status == 408 || status == 429 || status >= 500 {
+    let code = error_code(body);
+    let transient_400 = status == 400
+        && code
+            .as_deref()
+            .is_some_and(|c| TRANSIENT_400_CODES.contains(&c));
+    let category = if status == 408 || status == 429 || status >= 500 || transient_400 {
         FailureCategory::B2Unavailable
     } else {
         FailureCategory::B2Refused
@@ -63,7 +71,7 @@ pub fn b2_failure(status: u16, body: &str) -> FailureReason {
     FailureReason {
         category,
         status: (100..=599).contains(&status).then_some(status),
-        code: error_code(body),
+        code,
     }
 }
 

@@ -60,7 +60,7 @@ eml/2025-03-14-01234567-89ab-8def-8123-456789abcdef.eml
 - **Objects** are private (`x-amz-acl: private`), encrypted (`AES256`), carry
   `x-amz-meta-sha256` and, when it is plain ASCII, the source's time as `x-amz-meta-modified`.
   Every put sends `Content-MD5` (Object Lock requires it), and each object is read back
-  (`HEAD`: size, SHA-256, retention) before it counts as copied.
+  (a one-byte `GET`: size, SHA-256, retention) before it counts as copied.
 
 ## The bucket
 
@@ -116,28 +116,33 @@ and queues the next:
    the paths it may take against those stored (`export_objects.path_key` is unique) and inserts
    them. Naming is sequential, so the order and every name are deterministic; a page delivered
    twice inserts nothing new. A dry run ends here and writes its report.
-2. **Copy** (`Step::Copy`), in **8 lanes side by side**. The first copy step (with no lane)
+2. **Copy** (`Step::Copy`), in **4 lanes side by side**. The first copy step (with no lane)
    fans out: it makes each lane's cursor in D1 (`export_lanes`, migration
    `0016_export_lanes`) after its `after_seq` and queues each lane's first page; delivered
    again, it finds them made and queues nothing. Lane `n` copies the rows with
-   `seq % 8 == n`, a page at a time (up to 48 rows, or 64 MiB of small objects). A page is
+   `seq % 4 == n`, a page at a time (up to 48 rows, or 64 MiB of small objects). A page is
    fixed by `seq` and size, never by state, so the same message always reads the same page;
    once its rows are copied it moves the lane's cursor by compare-and-swap and queues the next
    page, and a copy of the message that finds the cursor elsewhere queues nothing: a lane
    never forks. A lane with nothing left is done; the last one done claims the index in one
-   statement, so it is queued once. The Data Worker runs up to 4 export steps of one queue
-   batch at once.
+   statement, so it is queued once. The Data Worker runs up to 2 export steps of one queue
+   batch at once (4 lanes and 2 at a time, down from 8 and 4, to spare B2's rate limits). A
+   new run makes its lanes afresh, so the count applies from the next run; a run already
+   copying when the change deploys finishes its upper lanes empty and may leave rows `named`
+   for the next round or a restart.
 
    A row already in B2, verified, is marked copied; else its bytes are read from R2 (or the
    backup's copy, if R2 no longer has them), their SHA-256 checked, put and verified. A file
    over 16 MiB becomes its own **Large** step: a multipart upload of 16 MiB parts, 4 parts per
    delivery, the SHA-256 state carried in the message, completed then verified, aborted on
-   failure. B2 being unavailable retries the delivery (on the last one, the page's rows stay
-   `named` and the lane goes on); anything else marks the row `failed` with its reason, or
-   `missing` when neither R2 nor the backup has it. A reason is the failure's category, then
-   B2's HTTP status and error code when it gave them (`b2_refused:403:AccessDenied`); a put B2
-   accepted whose object a `HEAD` then does not find is `b2_absent_after_put`. A new run (round or restart) resets the
-   lanes, and a large copy left queued is copied again.
+   failure. B2 being unavailable (408, 429, 5xx, or a 400 whose code is `IncompleteBody` or
+   `RequestTimeout`) retries the delivery (on the last one, the page's rows stay `named` and
+   the lane goes on); a failed export step's retry waits 30 s per delivery so far, at most
+   5 minutes (`export::retry_delay_seconds`). Anything else marks the row `failed` with its
+   reason, or `missing` when neither R2 nor the backup has it ([failure keys](#failure-keys)).
+   A file the S3 path refuses with a 403 is copied again through B2's native API
+   ([below](#when-s3-refuses-a-file)). A new run (round or restart) resets the lanes, and a
+   large copy left queued is copied again.
 3. **Index** (`Step::Index`): waits (5 minutes at a time, at most a day) for large copies to
    finish, then writes `INDEX.csv`, `INDEX.jsonl` and `SHA256SUMS` in parts of at least
    6 MiB.
@@ -152,6 +157,74 @@ and failures by reason.
 The naming lives in the store's own D1 (`export_objects`, `export_parents`, migration
 `0015_export`). A new round keeps every name and copies again only what is not yet verified in
 B2.
+
+### The check, by a one-byte range
+
+Before a put and after it, the copy checks the object with `GET` and `Range: bytes=0-0`
+(`Target::export_exists`), not `HEAD`: a `HEAD` answer has no body, so a refusal of one carries
+no error code, while a `GET`'s carries B2's `<Code>`. 404 is "not there". A 206 gives the size
+as the `Content-Range` total (`bytes 0-0/<total>`), a 200 (an answer in whole) its
+`Content-Length`; an empty object has no first byte, so a 416 is read again without the range,
+which returns nothing. The size and `x-amz-meta-sha256` must match (else `existing_differs`),
+then `GET ?retention` must show an active lock (else `no_retention`). The backup keeps its
+`HEAD` (`Target::exists`): its keys are hex only.
+
+### When S3 refuses a file
+
+About a third of one store's files were refused every time with a code-less 403 from the
+`HEAD`, while the same key copied the rest: the likeliest cause is a file name (spaces,
+punctuation, non-ASCII, decomposed accents) whose SigV4 canonical path B2 computes
+differently. So a file the S3 path refuses with **a 403, with any code or none, at the check,
+the put or the check after it** (or a put the check after it does not find) is copied again
+through **B2's native API** with the same key (its S3 access key ID is the B2 key ID, its
+secret the application key; `src/data-worker/src/export/native.rs`). Nothing else falls back:
+unavailable retries the delivery as before, and any other failure stays the S3 path's.
+
+- One authorization (`b2_authorize_account`) per copy page or large-copy delivery, opened on
+  its first refused file, and one upload URL for the page; a refused authorization fails the
+  page's later fallbacks with its reason rather than ask again. The bucket's ID is the key's
+  own `allowed.buckets` entry, else `b2_list_buckets` by name.
+- **Check**: `b2_list_file_names` from the path, one file, exact name; then
+  `b2_get_file_info` when the list does not carry the retention.
+- **A file of at most 16 MiB**: `b2_get_upload_url`, then one upload with `X-Bz-File-Name` (the
+  path's UTF-8 bytes percent-encoded but `A-Z a-z 0-9 - . _ ~ /`), its `Content-Type`,
+  `X-Bz-Content-Sha1`, `X-Bz-Server-Side-Encryption: AES256`, and as file info `sha256` (an S3
+  read shows `x-amz-meta-sha256`), `b2-content-disposition` (the S3 put's value) and `modified`
+  when the S3 put sends it, each value percent-encoded the same way.
+- **A larger file**: its Large step restarts from part 1 natively, on the next delivery (any
+  S3 upload aborted): `b2_start_large_file` (the same type, info and encryption),
+  `b2_get_upload_part_url`, `b2_upload_part` with each part's SHA-1 (16 MiB parts, 4 per
+  delivery), `b2_finish_large_file` with `partSha1Array`. The message carries `native`,
+  `file_id` and `part_sha1s`, absent from S3 copies so older messages still parse; a failure
+  cancels the unfinished file (`b2_cancel_large_file`).
+- **Retention**: no retention header is sent (the key has no `writeFileRetentions`), so
+  Object Lock's bucket default, Governance 30 days, applies as to an S3 put.
+- **Verified** like the S3 path: the file found by the check above must have the size, the
+  `sha256` info and an active `fileRetention` (mode `governance`, `retainUntilTimestamp` in the
+  future; the key has `readFileRetentions`). Only a verified file counts as copied.
+- Native errors are JSON `{status, code, message}`: the reason keeps the status and the
+  cleaned `code`, never the `message` (it can name the file). 408, 429, 5xx and
+  `service_unavailable` are `b2_unavailable`.
+
+### Failure keys
+
+A failed row's reason is `stage:via:category[:status][:code]|traits`
+(`export::failure_key`), naming no file:
+
+- **stage**: `check` (before the put), `put` (the single put, or a multipart start),
+  `part`, `complete`, `verify` (the check after it).
+- **via**: `s3`, or `native` when the fallback failed too (its failure is the one kept).
+- **category**, **status**, **code**: the failure's category (`b2_refused`, `b2_unavailable`,
+  `existing_differs`, `no_retention`, `checksum_mismatch`, `unsupported`, …), then B2's HTTP
+  status and error code when it gave them. A put whose check after it finds nothing is
+  `b2_refused:absent_after_put`.
+- **traits**: what kind of name the path's last segment is (`export::name_traits`): `space`,
+  `punct` (any of `!'()*+,;=&@$[]#%`), `non_ascii`, `decomposed` (a combining mark, not NFC),
+  `long` (over 150 bytes), joined with `+` in that order, or `plain`.
+
+For example `check:s3:b2_refused:403:SignatureDoesNotMatch|space+punct`, or
+`put:native:b2_refused:403:unauthorized|non_ascii+decomposed`. The report counts failures by
+this key.
 
 ## Tools
 

@@ -81,7 +81,8 @@ A failed receipt says why, in `job.reason`:
 ```
 
 `category` is one of `b2_refused` (a 4xx, or an answer the copy cannot use), `b2_unavailable`
-(B2 unreachable, or 408, 429 or 5xx), `source_changed`, `checksum_mismatch` (a blob that does not
+(B2 unreachable, or 408, 429, 5xx, or a 400 whose code is `IncompleteBody` or `RequestTimeout`,
+so the copy is retried), `source_changed`, `checksum_mismatch` (a blob that does not
 hash to its key), `existing_differs`, `no_retention`, `config` (the destination, its key or its
 checks), `unsupported` (a key too long, or too many parts) and `internal` (a Data, D1 or Queue
 call). `status` is the HTTP status and `code` B2's `<Code>` from the error body, letters, digits,
