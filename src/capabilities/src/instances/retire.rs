@@ -627,6 +627,18 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
         .collect()
 }
 
+/// The ids of the consumers of a queue (`GET …/queues/{id}/consumers`, as the API answers)
+/// that are Worker `script`: what deleting the Worker must remove first.
+pub fn consumers_of(answer: &Value, script: &str) -> Vec<String> {
+    answer
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["script_name"].as_str().or_else(|| c["script"].as_str()) == Some(script))
+        .filter_map(|c| c["consumer_id"].as_str().map(str::to_string))
+        .collect()
+}
+
 /// Whether the plan counts bucket `bucket` to the end: only the Data store's bucket while its
 /// B2 copy is `verified`, whose freshness check compares the whole count with the verify
 /// run's. Any other bucket is counted one list page at a time, so a plan stays one request

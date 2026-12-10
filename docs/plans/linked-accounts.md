@@ -623,6 +623,13 @@ so nothing writes there any more, and R2 empties the bucket on its own, usually 
 Calling `instance_retire_apply` again with the same plan resumes there: once a page holds the
 rest, it deletes them and goes on to delete the bucket and the rest of the plan.
 
+**A Worker that consumes a queue.** Cloudflare refuses to delete a Worker while it is a queue's
+consumer, and the queues are deleted after the Workers. So the Worker step first takes the
+Worker off every queue in the account whose consumer it is (matched by script name; another
+Worker's or a pull consumer is never touched). If Cloudflare still refuses but the Worker is no
+longer there (it was deleted by hand, and Cloudflare kept a stale consumer record for its name),
+the step counts it deleted: "Worker <name> was already gone".
+
 The Cloudflare calls go straight from core: in the linked account with the link's OAuth grant,
 whose scopes (`linked::PERMISSIONS`: Workers Scripts Write, Workers R2 Storage Write) cover
 deleting a script, its workers.dev address, a custom domain, objects and a bucket; in the

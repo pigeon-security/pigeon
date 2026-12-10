@@ -447,8 +447,30 @@ impl Instances {
                 format!("{name}'s workers.dev address is off")
             }
             Step::DeleteWorker { name } => {
-                workers::delete(linked()?, name).await?;
-                format!("deleted Worker {name}")
+                let a = linked()?;
+                // Cloudflare refuses to delete a queue's consumer: take it off its queues first.
+                let freed = free_queue_consumers(a, name).await?;
+                let deleted = match workers::delete(a, name).await {
+                    Ok(_) => true,
+                    // Cloudflare can keep refusing a name whose Worker is gone (a stale
+                    // consumer record): a Worker that is not there is deleted.
+                    Err(e) => {
+                        if workers::exists(a, name).await? {
+                            return Err(e);
+                        }
+                        false
+                    }
+                };
+                let freed = if freed == 0 {
+                    String::new()
+                } else {
+                    format!(", after taking it off {freed} queue consumer(s)")
+                };
+                if deleted {
+                    format!("deleted Worker {name}{freed}")
+                } else {
+                    format!("Worker {name} was already gone{freed}")
+                }
             }
             Step::EmptyBucket {
                 name, jurisdiction, ..
@@ -541,6 +563,43 @@ async fn keep_journal(env: &worker::Env, key: &str, j: &Journal) -> worker::Resu
 // ---- a Shared Sites tenant (docs/plans/shared-sites-accounts.md, "Retiring a tenant") ----
 
 /// A Cloudflare DELETE that counts a thing already gone as done.
+/// Removes Worker `script` from the consumers of every queue in the account, so it can be
+/// deleted; answers how many it removed. An account whose queues the link cannot list (a link
+/// without the Queues scope, which then made none) has none to remove.
+async fn free_queue_consumers(account: &Account, script: &str) -> worker::Result<usize> {
+    let token = account.bearer.as_deref().unwrap_or_default();
+    let mut removed = 0;
+    let mut page = 1;
+    loop {
+        let path = format!("/accounts/{}/queues?per_page=100&page={page}", account.id);
+        let queues =
+            match pigeon_core::cloudflare::call(token, worker::Method::Get, &path, None).await {
+                Ok(q) => q,
+                Err(e) if page == 1 && e.to_string().contains(": 403:") => return Ok(0),
+                Err(e) => return Err(e),
+            };
+        let listed = queues.as_array().map_or(0, Vec::len);
+        for id in queues
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|q| q["queue_id"].as_str())
+        {
+            let base = format!("/accounts/{}/queues/{id}/consumers", account.id);
+            let consumers =
+                pigeon_core::cloudflare::call(token, worker::Method::Get, &base, None).await?;
+            for consumer in retire::consumers_of(&consumers, script) {
+                delete_gone(token, &format!("{base}/{consumer}")).await?;
+                removed += 1;
+            }
+        }
+        if listed < 100 {
+            return Ok(removed);
+        }
+        page += 1;
+    }
+}
+
 async fn delete_gone(token: &str, path: &str) -> worker::Result<bool> {
     match pigeon_core::cloudflare::call(token, worker::Method::Delete, path, None).await {
         Ok(_) => Ok(true),

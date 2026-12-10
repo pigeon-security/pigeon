@@ -7978,3 +7978,21 @@ fn plan_adopts_a_domain_served_by_pigeons_own_worker() {
             .any(|s| matches!(s, Step::AdoptDomain { .. }))
     );
 }
+
+/// Retiring a Worker that consumes a queue: Cloudflare refuses to delete it until it is taken
+/// off the queue, so the step removes exactly its consumers (by `script_name`, or the older
+/// `script`), never another Worker's or a pull consumer.
+#[test]
+fn instance_retire_frees_a_workers_queue_consumers_before_deleting_it() {
+    use pigeon_capabilities::instances::retire::consumers_of;
+    let answer = serde_json::json!([
+        { "consumer_id": "c1", "type": "worker", "script_name": "tenant-a-data" },
+        { "consumer_id": "c2", "type": "worker", "script": "tenant-a-data" },
+        { "consumer_id": "c3", "type": "worker", "script_name": "tenant-b-data" },
+        { "consumer_id": "c4", "type": "http_pull" },
+        { "type": "worker", "script_name": "tenant-a-data" }
+    ]);
+    assert_eq!(consumers_of(&answer, "tenant-a-data"), ["c1", "c2"]);
+    assert!(consumers_of(&answer, "tenant-c").is_empty());
+    assert!(consumers_of(&serde_json::json!({}), "tenant-a-data").is_empty());
+}
