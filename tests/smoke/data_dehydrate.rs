@@ -1247,6 +1247,7 @@ fn data_dehydrate_retire_needs_a_verified_copy_or_discard_data() {
             jurisdiction: None,
             exists,
             objects,
+            more: false,
         }],
         linked: true,
         ..Seen::default()
@@ -1449,6 +1450,137 @@ fn data_dehydrate_retire_needs_a_verified_copy_or_discard_data() {
     assert!(steps.iter().any(|s| matches!(s, R::DeleteBucket { .. })));
 }
 
+/// A bucket too large to count or empty in one call: the plan counts one list page (to the end
+/// only for a verified Data store's freshness check), says so, and the apply's step sets a
+/// lifecycle rule and waits at that step. A small bucket's step is as before, byte for byte, so
+/// approvals of plans made before keep their digest.
+#[test]
+fn data_dehydrate_retire_counts_a_large_bucket_one_page_and_empties_it_by_lifecycle() {
+    use pigeon_capabilities::instances::retire::{
+        self, DataCopy, Seen, SeenBucket, SeenData, Step as R,
+    };
+    use pigeon_capabilities::instances::tenancy::retiring as tenant;
+    let (verified, _, _) = verified_fixture(false);
+    let frozen_rec = record(false, Some(frozen()));
+    let bare = record(false, None);
+
+    // Counted to the end only for the store's bucket while verified.
+    assert!(retire::exact_count(&verified, "tenant-a-data"));
+    assert!(!retire::exact_count(&verified, "tenant-a-site"));
+    assert!(!retire::exact_count(&frozen_rec, "tenant-a-data"));
+    assert!(!retire::exact_count(&bare, "tenant-a-data"));
+
+    let ledger = Ledger {
+        buckets: vec!["tenant-a-data".into()],
+        ..Ledger::default()
+    };
+    let seen = |objects: u64, more: bool| Seen {
+        account_id: Some("00000000000000000000000000000001".into()),
+        buckets: vec![SeenBucket {
+            name: "tenant-a-data".into(),
+            jurisdiction: None,
+            exists: true,
+            objects,
+            more,
+        }],
+        ..Seen::default()
+    };
+    let plan = |s: &Seen, discard| {
+        retire::plan_with(&bare, s, &ledger, &[], false, &SeenData::default(), discard)
+    };
+
+    // A store with more than a page and no verified copy still stops without discard_data.
+    let steps = plan(&seen(1000, true), false);
+    assert!(steps.iter().any(R::stops), "{steps:#?}");
+
+    let steps = plan(&seen(1000, true), true);
+    assert!(!steps.iter().any(R::stops), "{steps:#?}");
+    let empty = steps
+        .iter()
+        .find(|s| matches!(s, R::EmptyBucket { .. }))
+        .expect("an empty step");
+    assert!(matches!(
+        empty,
+        R::EmptyBucket {
+            objects: 1000,
+            more: true,
+            data: Some(DataCopy::Discarded),
+            ..
+        }
+    ));
+    let line = retire::describe(std::slice::from_ref(empty))[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        line.starts_with("delete every object in R2 bucket tenant-a-data (more than 1000)"),
+        "{line}"
+    );
+    assert!(line.contains("lifecycle rule"), "{line}");
+    assert!(
+        line.contains("discarded, as asked (discard_data)"),
+        "{line}"
+    );
+    assert!(serde_json::to_value(empty).unwrap()["more"] == json!(true));
+    // The flag is part of what the approval binds.
+    let small = plan(&seen(1000, false), true);
+    assert_ne!(
+        retire::digest(&bare, Some("00000000000000000000000000000001"), &steps),
+        retire::digest(&bare, Some("00000000000000000000000000000001"), &small)
+    );
+
+    // A bucket within one page: the step and its text as before, with no `more` key.
+    let empty = small
+        .iter()
+        .find(|s| matches!(s, R::EmptyBucket { .. }))
+        .unwrap();
+    let value = serde_json::to_value(empty).unwrap();
+    assert!(value.get("more").is_none(), "{value}");
+    let back: R = serde_json::from_value(value).unwrap();
+    assert_eq!(&back, empty);
+    assert_eq!(
+        retire::empty_text("tenant-a-data", 6, false),
+        "delete the 6 objects in R2 bucket tenant-a-data"
+    );
+
+    // The tenant's step carries the same flag and text.
+    let t = tenant::Step::EmptyBucket {
+        name: "tenant-a-data".into(),
+        jurisdiction: None,
+        objects: 1000,
+        more: true,
+        proof: "claim".into(),
+        data: None,
+    };
+    let line = tenant::describe(std::slice::from_ref(&t))[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        line.starts_with("delete every object in R2 bucket tenant-a-data (more than 1000)"),
+        "{line}"
+    );
+
+    // The rule the apply sets: every object a day old, the bucket's other rules kept.
+    use pigeon_core::r2;
+    let others = json!([{ "id": "multipart", "enabled": true, "conditions": { "prefix": "" } }]);
+    let set = r2::with_expiry_rule(&others, r2::RETIRE_EXPIRY_RULE, "", r2::RETIRE_EXPIRY_SECS);
+    let rules = &set["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 2);
+    assert!(r2::has_expiry_rule(
+        rules,
+        r2::RETIRE_EXPIRY_RULE,
+        "",
+        r2::RETIRE_EXPIRY_SECS
+    ));
+    assert!(!r2::has_expiry_rule(
+        &others,
+        r2::RETIRE_EXPIRY_RULE,
+        "",
+        r2::RETIRE_EXPIRY_SECS
+    ));
+}
+
 /// The same for a shared account tenant: its own Data bucket only with a verified copy or
 /// `discard_data`, and its B2 key slot kept, never deleted.
 #[test]
@@ -1494,6 +1626,7 @@ fn data_dehydrate_tenant_retire_needs_a_verified_copy_or_discard_data() {
             jurisdiction: None,
             exists: true,
             objects,
+            more: false,
         }],
         secrets: vec![SeenNamed {
             name: "DATA_B2_TENANT_A_DATA".into(),

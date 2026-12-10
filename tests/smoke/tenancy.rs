@@ -4018,6 +4018,7 @@ fn shared_tenant_retire_removes_owned_resources_by_receipt() {
         jurisdiction: None,
         exists: true,
         objects,
+        more: false,
     };
     let mut seen = linked_seen();
     seen.provider_read = true;

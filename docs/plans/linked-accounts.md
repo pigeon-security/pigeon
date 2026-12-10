@@ -612,6 +612,17 @@ idempotent (a thing already gone is not an error) and is recorded in a journal
 resumes at the failed step, against the same account. `instance_apply` refuses a retire
 approval, and `instance_retire_apply` an apply one.
 
+**A large bucket.** The plan counts each bucket with one list page (up to 1,000 objects), so it
+stays one request per bucket however large the bucket is; a bucket with more reads "delete
+every object in R2 bucket <name> (more than 1000)". (The Data store's bucket is counted to the
+end only while its B2 copy is `verified`, whose freshness check needs the whole count.) The
+apply's empty step deletes the objects itself only when one page holds them all. Past that it
+sets lifecycle rule `pigeon-retire-empty` on the bucket (delete every object a day old, the
+bucket's other rules kept) and stops at that step, saying so: the Worker is already deleted,
+so nothing writes there any more, and R2 empties the bucket on its own, usually within a day.
+Calling `instance_retire_apply` again with the same plan resumes there: once a page holds the
+rest, it deletes them and goes on to delete the bucket and the rest of the plan.
+
 The Cloudflare calls go straight from core: in the linked account with the link's OAuth grant,
 whose scopes (`linked::PERMISSIONS`: Workers Scripts Write, Workers R2 Storage Write) cover
 deleting a script, its workers.dev address, a custom domain, objects and a bucket; in the

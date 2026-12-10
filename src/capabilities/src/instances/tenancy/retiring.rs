@@ -115,6 +115,9 @@ pub enum Step {
         name: String,
         jurisdiction: Option<String>,
         objects: u64,
+        /// More than `objects`, as the dedicated step's `more`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
         proof: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<crate::instances::retire::DataCopy>,
@@ -530,6 +533,7 @@ pub fn plan_with(
                         name: name.clone(),
                         jurisdiction: b.jurisdiction.clone(),
                         objects: b.objects,
+                        more: b.more,
                         proof: proof(r),
                         data,
                     });
@@ -807,11 +811,13 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 Step::EmptyBucket {
                     name,
                     objects,
+                    more,
                     proof,
                     data,
                     ..
                 } => format!(
-                    "delete the {objects} objects in R2 bucket {name}{} ({proof})",
+                    "{}{} ({proof})",
+                    crate::instances::retire::empty_text(name, *objects, *more),
                     crate::instances::retire::copy_text(data)
                 ),
                 Step::DeleteBucket { name, proof, .. } => {

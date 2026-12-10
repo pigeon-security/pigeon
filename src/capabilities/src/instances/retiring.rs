@@ -123,16 +123,17 @@ impl Instances {
                 };
                 let exists = r2::bucket_exists(account, &b).await?;
                 // Only pigeon's own bucket is listed.
-                let objects = if exists && ledger.buckets.contains(&name) {
-                    r2::list(account, &b, "").await?.len() as u64
+                let (objects, more) = if exists && ledger.buckets.contains(&name) {
+                    count(instance, account, &b).await?
                 } else {
-                    0
+                    (0, false)
                 };
                 seen.buckets.push(SeenBucket {
                     name,
                     jurisdiction,
                     exists,
                     objects,
+                    more,
                 });
             }
             data = retire_data(token, &account.id, instance, &seen.buckets).await?;
@@ -456,8 +457,19 @@ impl Instances {
                     name: name.clone(),
                     jurisdiction: jurisdiction.clone(),
                 };
-                let n = r2::empty_bucket(linked()?, &b).await?;
-                format!("deleted {n} objects in bucket {name}")
+                match r2::empty_or_expire(linked()?, &b).await? {
+                    r2::Emptied::Deleted(n) => format!("deleted {n} objects in bucket {name}"),
+                    r2::Emptied::Expiring { listed } => {
+                        return Err(bad(&format!(
+                            "R2 bucket {name} still holds more than {listed} objects, too many \
+                             to delete in one call: lifecycle rule {} now deletes every object \
+                             (Cloudflare usually runs it within a day). Call \
+                             instance_retire_apply again with the same plan once the bucket is \
+                             empty; it resumes here",
+                            r2::RETIRE_EXPIRY_RULE
+                        )));
+                    }
+                }
             }
             Step::DeleteBucket { name, jurisdiction } => {
                 let b = r2::Bucket {
@@ -623,16 +635,17 @@ impl Instances {
                         // Only a bucket pigeon holds a receipt for is listed.
                         let receipted = ledger.buckets.iter().any(|x| x == name)
                             || ledger.jobs_audit_buckets.iter().any(|x| x == name);
-                        let objects = if exists && receipted {
-                            r2::list(&acc, &b, "").await?.len() as u64
+                        let (objects, more) = if exists && receipted {
+                            count(instance, &acc, &b).await?
                         } else {
-                            0
+                            (0, false)
                         };
                         seen.buckets.push(SeenBucket {
                             name: name.into(),
                             jurisdiction,
                             exists,
                             objects,
+                            more,
                         });
                     }
                     Kind::Database => {
@@ -999,12 +1012,14 @@ impl Instances {
                 name,
                 jurisdiction,
                 objects,
+                more,
                 data,
                 ..
             } => Some(Step::EmptyBucket {
                 name: name.clone(),
                 jurisdiction: jurisdiction.clone(),
                 objects: *objects,
+                more: *more,
                 data: data.clone(),
             }),
             T::DeleteBucket {
@@ -1123,6 +1138,20 @@ async fn keep_tenant_journal(
 
 /// What retiring needs of the Data store (docs/plans/data-dehydrate.md): a `verified` store's
 /// report and its bucket's newest upload, read only then.
+/// How many objects bucket `b` holds, and whether there are more than counted
+/// (`retire::exact_count`): to the end only for a verified Data store's bucket, else one page.
+async fn count(
+    instance: &record::Instance,
+    account: &Account,
+    b: &r2::Bucket,
+) -> worker::Result<(u64, bool)> {
+    if retire::exact_count(instance, &b.name) {
+        Ok((r2::list(account, b, "").await?.len() as u64, false))
+    } else {
+        r2::count_upto(account, b).await
+    }
+}
+
 async fn retire_data(
     token: &str,
     account_id: &str,

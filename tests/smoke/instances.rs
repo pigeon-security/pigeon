@@ -3124,6 +3124,7 @@ fn instance_retire_removes_only_what_pigeon_made() {
             jurisdiction: Some("eu".into()),
             exists: true,
             objects: 12,
+            more: false,
         }],
         domains: vec![SeenDomain {
             hostname: "canary.example".into(),

@@ -32,8 +32,12 @@ pub struct SeenBucket {
     pub name: String,
     pub jurisdiction: Option<String>,
     pub exists: bool,
-    /// How many objects it holds; counted only for a bucket pigeon made.
+    /// How many objects it holds; counted only for a bucket pigeon made. Past one list page,
+    /// counted to the end only when [`exact_count`] says so; otherwise one page's worth, with
+    /// `more` set.
     pub objects: u64,
+    /// Whether it holds more than `objects`: only one list page was counted.
+    pub more: bool,
 }
 
 /// A Directory site user of one of the instance's hosts (kind `site:{host}`).
@@ -204,6 +208,10 @@ pub enum Step {
         name: String,
         jurisdiction: Option<String>,
         objects: u64,
+        /// It holds more than `objects`: too many to delete in one call, so the run sets a
+        /// lifecycle rule and stops at this step until R2 has emptied the bucket.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<DataCopy>,
     },
@@ -509,6 +517,7 @@ pub fn plan_with(
                 name: b.name.clone(),
                 jurisdiction: b.jurisdiction.clone(),
                 objects: b.objects,
+                more: b.more,
                 data,
             });
         }
@@ -599,12 +608,10 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
                 Step::EmptyBucket {
                     name,
                     objects,
+                    more,
                     data,
                     ..
-                } => format!(
-                    "delete the {objects} objects in R2 bucket {name}{}",
-                    copy_text(data)
-                ),
+                } => format!("{}{}", empty_text(name, *objects, *more), copy_text(data)),
                 Step::DeleteBucket { name, .. } => format!("delete R2 bucket {name}"),
                 Step::RemoveSiteUser { id, host } =>
                     format!("remove site user {id} of {host}, with their passkeys and sessions"),
@@ -618,6 +625,30 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Whether the plan counts bucket `bucket` to the end: only the Data store's bucket while its
+/// B2 copy is `verified`, whose freshness check compares the whole count with the verify
+/// run's. Any other bucket is counted one list page at a time, so a plan stays one request
+/// per bucket however large it is.
+pub fn exact_count(instance: &Instance, bucket: &str) -> bool {
+    crate::data_store::enabled(instance)
+        && crate::data_store::store_name(instance) == bucket
+        && crate::data_store::dehydrate(instance)
+            .is_some_and(|d| d.state == pigeon_ingest::dehydrate::State::Verified)
+}
+
+/// The start of an `EmptyBucket` line: how many objects go, and how, for a bucket with more
+/// than one list page.
+pub fn empty_text(name: &str, objects: u64, more: bool) -> String {
+    if more {
+        format!(
+            "delete every object in R2 bucket {name} (more than {objects}): a lifecycle rule \
+             deletes them, and the run waits at this step until the bucket is empty"
+        )
+    } else {
+        format!("delete the {objects} objects in R2 bucket {name}")
+    }
 }
 
 /// What an `EmptyBucket` of the Data store adds to its line.

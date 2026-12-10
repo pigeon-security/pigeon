@@ -641,29 +641,49 @@ pub async fn delete(account: &Account, bucket: &Bucket, key: &str) -> Result<()>
     token.finish(result).await
 }
 
-/// Deletes every object in the bucket, four at a time with one token. Answers how many were
-/// deleted; a missing bucket has none. Only for a bucket pigeon's ledger says pigeon created.
-pub async fn empty_bucket(account: &Account, bucket: &Bucket) -> Result<usize> {
+/// The lifecycle rule retiring sets on a bucket too large to empty in one call.
+pub const RETIRE_EXPIRY_RULE: &str = "pigeon-retire-empty";
+/// Its age: a day, so every object goes once Cloudflare runs the rule (usually within a day).
+pub const RETIRE_EXPIRY_SECS: u64 = 86_400;
+
+/// How many objects one list page found, and whether there are more: `(count, more)`. One
+/// request, however large the bucket.
+pub async fn count_upto(account: &Account, bucket: &Bucket) -> Result<(u64, bool)> {
+    let (keys, next) = list_page(account, bucket, "", None, 1000).await?;
+    Ok((keys.len() as u64, next.is_some()))
+}
+
+/// What [`empty_or_expire`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Emptied {
+    /// The bucket is empty now: it deleted this many objects (none for a missing bucket).
+    Deleted(usize),
+    /// More than one page of objects: rule [`RETIRE_EXPIRY_RULE`] now deletes every object a
+    /// day old, and the bucket still held at least `listed` objects.
+    Expiring { listed: usize },
+}
+
+/// Empties the bucket when one list page holds all its objects, deleting them four at a time;
+/// otherwise sets rule [`RETIRE_EXPIRY_RULE`] so R2 deletes them on its own, and answers
+/// [`Emptied::Expiring`]: call it again once the rule has run. Safe to run twice. Only for a
+/// bucket pigeon's ledger says pigeon created.
+pub async fn empty_or_expire(account: &Account, bucket: &Bucket) -> Result<Emptied> {
+    if !bucket_exists(account, bucket).await? {
+        return Ok(Emptied::Deleted(0));
+    }
+    let (keys, next) = list_page(account, bucket, "", None, 1000).await?;
+    if next.is_some() {
+        ensure_expiry(account, bucket, RETIRE_EXPIRY_RULE, "", RETIRE_EXPIRY_SECS).await?;
+        return Ok(Emptied::Expiring { listed: keys.len() });
+    }
     let token = open(account, "r2 empty bucket").await?;
     let bearer = token.value();
-    let result = async {
-        let headers = bucket_headers(bucket);
-        let path = bucket_path(&account.id, bucket);
-        match call_with(bearer, Method::Get, &path, &headers, None).await {
-            Err(error) if has_status(&error, 404) => return Ok(0),
-            Err(error) => return Err(error),
-            Ok(_) => {}
-        }
-        let keys = list_with(bearer, &account.id, bucket, "").await?;
-        let count = keys.len();
-        put_in_batches(keys, |key| async move {
-            delete_with(bearer, &account.id, bucket, &key).await
-        })
-        .await?;
-        Ok(count)
-    }
+    let count = keys.len();
+    let result = put_in_batches(keys, |key| async move {
+        delete_with(bearer, &account.id, bucket, &key).await
+    })
     .await;
-    token.finish(result).await
+    token.finish(result.map(|_| Emptied::Deleted(count))).await
 }
 
 /// Deletes an empty bucket. Answers false when it was already gone. Only for a bucket pigeon's

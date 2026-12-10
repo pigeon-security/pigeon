@@ -234,6 +234,9 @@ shared account tenant alike, decides the Data store's bucket by what is known of
   (discard_data)". The approval binds the steps, so it binds which of these it is; the apply
   plans again with the same `discard_data`.
 - An empty bucket has nothing to lose and is deleted as before.
+- Unless `verified`, the plan counts the bucket with one list page; a larger bucket's step reads
+  "delete every object in R2 bucket <bucket> (more than 1000)" and is emptied by a lifecycle
+  rule ([linked-accounts.md](linked-accounts.md), "A large bucket").
 
 B2 is never touched. With a backup, the plan lists as kept the B2 bucket, the key's Secrets
 Store slot (a tenant's claimed slot is no longer deleted) and, once known, the manifest.
@@ -283,8 +286,10 @@ the tenant's B2 key slot kept.
 - Whether Email Routing answers the sending server with a 4xx (rather than a 5xx bounce) when
   the email handler fails was not checked live. If it bounces, the frozen Worker needs another
   way to defer mail.
-- The freshness check lists the whole bucket in the plan (as retire's emptying does): a very
-  large bucket makes for a slow plan.
+- The freshness check lists the whole bucket in the plan: a very large verified bucket makes
+  for a slow plan. Retire counts every other bucket with one list page, and empties a bucket
+  of more than a page with a lifecycle rule, resuming once R2 has run it
+  ([linked-accounts.md](linked-accounts.md), "A large bucket").
 - Nothing here ran against a live instance.
 - The large-object hashing (`verify_large`) is tested through its pure parts only (what a
   page defers, the checkpointed hashing, the counts); the ranged R2 reads and the queue
