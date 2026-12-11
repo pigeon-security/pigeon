@@ -349,8 +349,9 @@ fn linked_secret_resources(record: &Instance) -> Vec<Resource> {
     if let Some(slot) = tenant_backup_slot(record) {
         out.push(Resource::new(Kind::Secret, &slot));
     }
-    // A tenant's Data export key, in its own `DATA_B2X_{STORE}` slot (docs/plans/data-export.md).
-    if let Some(slot) = tenant_export_slot(record) {
+    // A tenant's Data export key, in its own `DATA_B2X_{STORE}` slot (docs/plans/data-export.md),
+    // and so the incumbent's, which reserves it at its re-review.
+    if let Some(slot) = tenant_export_slot(record).or_else(|| incumbent_export_slot(record)) {
         out.push(Resource::new(Kind::Secret, &slot));
     }
     if !out.is_empty() {
@@ -372,6 +373,14 @@ pub fn tenant_backup_slot(record: &Instance) -> Option<String> {
 /// `{STORE}_B2_EXPORT_KEY` of a store with its own name (`data_store::export_slot`).
 pub fn tenant_export_slot(record: &Instance) -> Option<String> {
     (record.shared_sites && crate::data_store::export(record).is_some())
+        .then(|| crate::data_store::export_slot(record))
+}
+
+/// The same slot for a shared account's incumbent (a record without `shared_sites`) whose record
+/// names an export: the incumbent reserves it at its re-review, as a tenant does at admission,
+/// so no tenant can take it (docs/plans/data-export.md).
+pub fn incumbent_export_slot(record: &Instance) -> Option<String> {
+    (!record.shared_sites && crate::data_store::export(record).is_some())
         .then(|| crate::data_store::export_slot(record))
 }
 
@@ -666,7 +675,11 @@ pub fn incumbent_resources(record: &Instance) -> Vec<Resource> {
                 &pigeon_ingest::datastore::catalog_name(&data),
             ));
         }
-        if crate::data_store::backup(record).is_some() {
+        // The backup queues, for a backup or an export: the export runs on the same queue
+        // (docs/plans/data-export.md).
+        if crate::data_store::backup(record).is_some()
+            || crate::data_store::export(record).is_some()
+        {
             wanted.extend([
                 Resource::new(Kind::Queue, &pigeon_ingest::datastore::backup_queue(&data)),
                 Resource::new(Kind::Queue, &pigeon_ingest::datastore::backup_dlq(&data)),
@@ -1492,6 +1505,40 @@ impl Group {
         true
     }
 
+    /// Release what the active apply of incumbent `instance` gave up
+    /// (docs/plans/tenant-zone-ownership.md): its claim on custom domain `hostname`, or zone
+    /// `zone` (`zone_id`) from its reviewed zones. Answers whether the apply is that
+    /// instance's and the incumbent held them.
+    pub fn release(
+        &mut self,
+        instance: &str,
+        token: &str,
+        hostname: Option<&str>,
+        zone: Option<(&str, &str)>,
+    ) -> bool {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.instance == instance && active.token == token)
+        {
+            return false;
+        }
+        let Some(owner) = self.entry_mut(instance) else {
+            return false;
+        };
+        if let Some((name, zone_id)) = zone {
+            owner.zones.remove(zone_id);
+            owner.zone_names.remove(name);
+        }
+        if let Some(hostname) = hostname {
+            let resource = Resource::new(Kind::Domain, hostname);
+            owner.resources.retain(|held| held != &resource);
+            self.claims
+                .retain(|claim| !(claim.resource == resource && claim.owner == instance));
+        }
+        true
+    }
+
     pub fn verify_observed(
         &self,
         record: &Instance,
@@ -2057,11 +2104,29 @@ fn permit_incumbent_step(
             ..
         } => {
             use super::data_ingest_runtime as runtime;
-            if export.is_some() {
-                // No Data export for a shared account's incumbent yet (docs/plans/data-export.md):
-                // its tenants have theirs.
+            // A Data export (docs/plans/data-export.md) only as the record approves it, from the
+            // incumbent's own Data Worker, on its own backup queues, with its key in its own
+            // reviewed slot and its report in its own Jobs audit bucket.
+            let export_ok = export.as_deref().is_none_or(|bound| {
+                crate::data_store::export_binding(record).as_ref() == Some(bound)
+                    && name == &data_bucket
+                    && owns(
+                        Kind::Queue,
+                        &pigeon_ingest::datastore::backup_queue(&data_bucket),
+                    )
+                    && owns(
+                        Kind::Queue,
+                        &pigeon_ingest::datastore::backup_dlq(&data_bucket),
+                    )
+                    && owns(Kind::Secret, &crate::data_store::export_slot(record))
+                    && crate::data_store::export_audit_bucket(record)
+                        .is_some_and(|audit| owns(Kind::Bucket, audit))
+            });
+            if !export_ok {
                 return Err(
-                    "a Data export is not offered to a shared account's incumbent yet".into(),
+                    "The Data export is not the incumbent's approved one, on its own Data Worker, \
+                     backup queues, key slot and Jobs audit bucket."
+                        .into(),
                 );
             }
             let app = runtime::application_name(name);
@@ -2164,6 +2229,22 @@ fn permit_incumbent_step(
                         && owner.zones.contains(&domain.zone_id)
                         && pigeon_core::workers::valid_segment(&domain.provider_id)
                 })
+        }
+        // What it gives up, only of its own, and nothing its record still names (the planner
+        // refuses those, `release::wanted`).
+        Step::ReleaseDomain {
+            hostname,
+            attachment,
+        } => {
+            owns(Kind::Domain, hostname)
+                && attachment.as_ref().is_none_or(|release| {
+                    owns(Kind::Worker, &release.worker)
+                        && cloudflare_id(&release.zone_id)
+                        && pigeon_core::workers::valid_segment(&release.provider_id)
+                })
+        }
+        Step::ReleaseMailZone { zone, zone_id } => {
+            owner.zone_names.contains(zone) && cloudflare_id(zone_id)
         }
         Step::RegisterSiteMount { mount } if owner.review.is_some() => {
             owns(Kind::Bucket, &mount.bucket)

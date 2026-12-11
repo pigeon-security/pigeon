@@ -4533,3 +4533,327 @@ fn finished_container_runs_do_not_block_a_freeze_or_a_retire() {
     assert!(!mark_ended(&mut live, &mut asked));
     assert!(!live.vm_deleted);
 }
+
+/// A shared account's incumbent whose record names a Data export (docs/plans/data-export.md):
+/// at its re-review it reserves the backup queues and its own export key slot, and its Data
+/// Worker upload binds exactly its approved export, only on its own Worker, queues, slot and
+/// Jobs audit bucket. Before the re-review, or with anything else, it is refused.
+#[test]
+fn incumbent_data_export_binds_only_its_reviewed_queues_slot_and_audit() {
+    use pigeon_capabilities::data_store;
+    use pigeon_capabilities::instances::tenancy::{
+        Group, IncumbentReview, Kind, Resource, incumbent_export_slot, incumbent_resources,
+        secret_resources,
+    };
+
+    let account = "1".repeat(32);
+    let mut value = serde_json::to_value(tenant(
+        "incumbent-a",
+        &account,
+        "incumbent-a",
+        "incumbent-a-site",
+        "incumbent-a.example.test",
+    ))
+    .unwrap();
+    value["data"] = json!({"placement": "own_worker",
+        "export": {"bucket": "example-backup-bucket",
+            "endpoint": "https://s3.ca-east-006.backblazeb2.com", "region": "ca-east-006",
+            "mode": "dry_run"}});
+    value["jobs"] = json!({"audit_bucket": "incumbent-a-jobs-audit"});
+    let incumbent: Instance = serde_json::from_value(value).unwrap();
+    let owned = Ledger {
+        workers: vec![
+            ("incumbent-a".into(), "site".into()),
+            ("incumbent-a-data".into(), "data".into()),
+        ],
+        buckets: vec!["incumbent-a-site".into(), "incumbent-a-data".into()],
+        databases: vec!["incumbent-a-data".into(), "incumbent-a-data-catalog".into()],
+        domains: vec!["incumbent-a.example.test".into()],
+        ..Ledger::default()
+    };
+    let slot = data_store::export_slot(&incumbent);
+    assert_eq!(incumbent_export_slot(&incumbent), Some(slot.clone()));
+    // A tenant's slot only: the incumbent's own export key is reserved at its re-review.
+    assert!(secret_resources(&incumbent).is_empty());
+    let wanted = incumbent_resources(&incumbent);
+    for resource in [
+        Resource {
+            kind: Kind::Queue,
+            id: "incumbent-a-data-backup".to_string(),
+        },
+        Resource {
+            kind: Kind::Queue,
+            id: "incumbent-a-data-backup-dlq".to_string(),
+        },
+        Resource {
+            kind: Kind::Secret,
+            id: slot.clone(),
+        },
+        Resource {
+            kind: Kind::Bucket,
+            id: "incumbent-a-jobs-audit".to_string(),
+        },
+    ] {
+        assert!(wanted.contains(&resource), "{}", resource.id);
+    }
+
+    let export = serde_json::to_value(data_store::export_binding(&incumbent).unwrap()).unwrap();
+    let upload = json!({"step": "upload_data_worker", "name": "incumbent-a-data",
+        "artifact": "a", "bucket": "incumbent-a-data", "database": "incumbent-a-data",
+        "catalog": "incumbent-a-data-catalog", "export": export, "module": "m",
+        "replaces": true});
+    let mut group = Group::with_incumbent(&incumbent, &owned, None).unwrap();
+    // Not reviewed: its queues, slot and audit bucket are not reserved yet.
+    assert!(
+        group
+            .prepare(&incumbent, &[data_step(upload.clone())])
+            .is_err()
+    );
+    group.incumbent.as_mut().unwrap().review = Some(IncumbentReview {
+        linked_ms: 1,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 1,
+    });
+    assert!(
+        group
+            .prepare(&incumbent, &[data_step(upload.clone())])
+            .is_ok()
+    );
+    assert!(group.permits_secret(&incumbent, &slot));
+
+    // Another bucket, mode or generation than the approved one, or another Worker.
+    for (path, field) in [
+        ("/export/bucket", json!("example-source-bucket")),
+        ("/export/mode", json!("run")),
+        ("/export/generation", json!("other")),
+        ("/name", json!("tenant-a-data")),
+    ] {
+        assert!(
+            group
+                .prepare(&incumbent, &[with_field(upload.clone(), path, field)])
+                .is_err(),
+            "{path}"
+        );
+    }
+    // A record without the export binds none.
+    let mut plain = serde_json::to_value(&incumbent).unwrap();
+    plain["data"].as_object_mut().unwrap().remove("export");
+    let plain: Instance = serde_json::from_value(plain).unwrap();
+    assert!(group.prepare(&plain, &[data_step(upload.clone())]).is_err());
+
+    // A queue or the slot held by another instance is a conflict.
+    let mut taken = group.clone();
+    taken
+        .claims
+        .push(pigeon_capabilities::instances::tenancy::Claim {
+            resource: Resource {
+                kind: Kind::Secret,
+                id: slot.clone(),
+            },
+            owner: "tenant-a".into(),
+            provider_id: None,
+        });
+    assert!(
+        taken
+            .prepare(&incumbent, &[data_step(upload.clone())])
+            .is_err()
+    );
+    assert!(!taken.permits_secret(&incumbent, &slot));
+}
+
+fn released_incumbent() -> (Instance, Ledger) {
+    let account = "1".repeat(32);
+    let mut value = serde_json::to_value(tenant(
+        "incumbent-a",
+        &account,
+        "incumbent-a",
+        "incumbent-a-site",
+        "www.example.org",
+    ))
+    .unwrap();
+    value["data"] = json!({"placement": "own_worker"});
+    let incumbent: Instance = serde_json::from_value(value).unwrap();
+    let ledger = Ledger {
+        workers: vec![
+            ("incumbent-a".into(), "site".into()),
+            ("incumbent-a-data".into(), "data".into()),
+        ],
+        buckets: vec!["incumbent-a-site".into(), "incumbent-a-data".into()],
+        databases: vec!["incumbent-a-data".into()],
+        domains: vec!["www.example.org".into(), "example.test".into()],
+        email_zones: vec!["example.test".into()],
+        email_rules: vec![("2".repeat(32), "r".into()), ("3".repeat(32), "s".into())],
+        ..Ledger::default()
+    };
+    (incumbent, ledger)
+}
+
+/// An instance gives up a custom domain and a mail zone its record no longer names
+/// (docs/plans/tenant-zone-ownership.md): the plan deletes exactly the custom domain still
+/// serving its Worker, and only forgets the mail zone; nothing the record still names, nothing
+/// it does not hold, and no zone whose custom domains it keeps can be released. In a shared
+/// account the incumbent's claim and reviewed zone go with them, under its own apply only.
+#[test]
+fn incumbent_releases_only_an_unnamed_domain_and_mail_zone() {
+    use pigeon_capabilities::instances::release;
+    use pigeon_capabilities::instances::tenancy::{Group, IncumbentReview, Kind, Resource};
+
+    let (incumbent, ledger) = released_incumbent();
+    let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+    // Refused: the record still serves it, it holds no such name, or a kept domain is in the
+    // zone.
+    for (list, why) in [
+        (names(&["www.example.org"]), "still serves"),
+        (names(&["other.example.test"]), "neither"),
+        (names(&["example.test", "www.example.org"]), "still serves"),
+        (names(&["not a host"]), "not a host"),
+    ] {
+        let err = release::wanted(&incumbent, &ledger, &list).unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
+    let mut kept_inside = ledger.clone();
+    kept_inside.domains.push("mail.example.test".into());
+    let err = release::wanted(&incumbent, &kept_inside, &names(&["example.test"])).unwrap_err();
+    assert!(err.contains("mail.example.test"), "{err}");
+    // A record that still takes the zone's mail keeps it.
+    let mut mailing = serde_json::to_value(&incumbent).unwrap();
+    mailing["data"]["email"] = json!({"domain": "example.test"});
+    let mailing: Instance = serde_json::from_value(mailing).unwrap();
+    assert!(release::wanted(&mailing, &ledger, &names(&["example.test"])).is_err());
+
+    // The apex is both a custom domain and the mail zone: both are released.
+    let wanted = release::wanted(&incumbent, &ledger, &names(&["Example.test"])).unwrap();
+    let zone_id = "2".repeat(32);
+    let domain_id = "4".repeat(32);
+    let attached = json!({"hostname": "example.test", "service": "incumbent-a",
+        "zone_id": zone_id, "id": domain_id, "environment": "production"});
+    let live = release::Live {
+        domains: vec![("example.test".into(), vec![attached.clone()])],
+        zones: vec![("example.test".into(), zone_id.clone())],
+    };
+    let steps = release::steps(&ledger, &wanted, &live).unwrap();
+    assert_eq!(
+        serde_json::to_value(&steps).unwrap(),
+        json!([
+            {"step": "release_domain", "hostname": "example.test",
+             "attachment": {"worker": "incumbent-a", "zone_id": zone_id,
+                 "provider_id": domain_id}},
+            {"step": "release_mail_zone", "zone": "example.test", "zone_id": zone_id},
+        ])
+    );
+    assert!(steps.iter().all(Step::changes));
+    // Served by another platform's Worker now: only forgotten, never deleted.
+    let foreign = json!({"hostname": "example.test", "service": "elsewhere",
+        "zone_id": zone_id, "id": "5".repeat(32)});
+    let moved = release::Live {
+        domains: vec![("example.test".into(), vec![foreign.clone()])],
+        ..live.clone()
+    };
+    let forgotten = release::steps(&ledger, &wanted, &moved).unwrap();
+    assert_eq!(
+        serde_json::to_value(&forgotten[0]).unwrap(),
+        json!({"step": "release_domain", "hostname": "example.test"})
+    );
+    // The apply deletes only the approved attachment.
+    let approved = plan::Release {
+        worker: "incumbent-a".into(),
+        zone_id: zone_id.clone(),
+        provider_id: domain_id.clone(),
+    };
+    assert!(release::unchanged(
+        "example.test",
+        Some(&approved),
+        std::slice::from_ref(&attached),
+        &ledger
+    ));
+    assert!(!release::unchanged(
+        "example.test",
+        Some(&approved),
+        std::slice::from_ref(&foreign),
+        &ledger
+    ));
+    assert!(!release::unchanged(
+        "example.test",
+        None,
+        std::slice::from_ref(&attached),
+        &ledger
+    ));
+    assert!(release::unchanged(
+        "example.test",
+        None,
+        &[foreign],
+        &ledger
+    ));
+
+    // The ledger forgets them and the zone's literal rules; a retire no longer reaches them.
+    let mut after = ledger.clone();
+    for step in &steps {
+        plan::record(&mut after, step);
+    }
+    assert_eq!(after.domains, vec!["www.example.org".to_string()]);
+    assert!(after.email_zones.is_empty());
+    assert_eq!(after.email_rules, vec![("3".repeat(32), "s".into())]);
+
+    // In a shared account: the reviewed incumbent's own steps pass; a tenant's never.
+    let mut group = Group::with_incumbent(&incumbent, &ledger, None).unwrap();
+    let owner = group.incumbent.as_mut().unwrap();
+    owner.review = Some(IncumbentReview {
+        linked_ms: 1,
+        ledger_digest: "ledger".into(),
+        evidence_digest: "evidence".into(),
+        reviewed_ms: 1,
+    });
+    owner.zones.insert(zone_id.clone());
+    assert!(group.prepare(&incumbent, &steps).is_ok());
+    let wrong_zone = data_step(json!({"step": "release_mail_zone", "zone": "other.test",
+        "zone_id": zone_id}));
+    assert!(group.prepare(&incumbent, &[wrong_zone]).is_err());
+    let foreign_worker = data_step(json!({"step": "release_domain", "hostname": "example.test",
+        "attachment": {"worker": "tenant-a", "zone_id": zone_id, "provider_id": domain_id}}));
+    assert!(group.prepare(&incumbent, &[foreign_worker]).is_err());
+    group.admit("tenant-a", group.revision).unwrap();
+    let tenant_a = tenant(
+        "tenant-a",
+        &"1".repeat(32),
+        "tenant-a",
+        "tenant-a-site",
+        "tenant-a.example.test",
+    );
+    assert!(group.prepare(&shared(tenant_a), &steps).is_err());
+
+    // The release goes with the incumbent's own active apply only.
+    let domain = Resource {
+        kind: Kind::Domain,
+        id: "example.test".to_string(),
+    };
+    assert!(!group.release("incumbent-a", "apply", Some("example.test"), None));
+    let proof = group.prepare(&incumbent, &steps).unwrap();
+    group.reserve(&incumbent, &proof, "apply").unwrap();
+    assert!(!group.release("tenant-a", "apply", Some("example.test"), None));
+    assert!(!group.release("incumbent-a", "other", Some("example.test"), None));
+    assert!(group.release("incumbent-a", "apply", Some("example.test"), None));
+    assert!(group.release(
+        "incumbent-a",
+        "apply",
+        None,
+        Some(("example.test", zone_id.as_str()))
+    ));
+    assert!(group.finish("apply"));
+    let owner = group.entry("incumbent-a").unwrap();
+    assert!(!owner.resources.contains(&domain));
+    assert!(!owner.zones.contains(&zone_id));
+    assert!(!owner.zone_names.contains("example.test"));
+    assert!(group.owner(&domain).is_none());
+    // What it keeps is still its own, and its next plan still passes.
+    assert!(
+        group
+            .owner(&Resource {
+                kind: Kind::Domain,
+                id: "www.example.org".to_string()
+            })
+            .is_some_and(|claim| claim.owner == "incumbent-a")
+    );
+    assert!(group.prepare(&incumbent, &[]).is_ok());
+}

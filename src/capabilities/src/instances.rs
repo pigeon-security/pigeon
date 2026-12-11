@@ -20,6 +20,7 @@ pub mod plan;
 pub(crate) mod publishing;
 pub mod record;
 pub mod redirects;
+pub mod release;
 pub mod rename;
 mod renaming;
 pub mod retire;
@@ -928,6 +929,48 @@ fn rescan_planned(steps: &[plan::Step]) -> Result<()> {
     ))
 }
 
+/// `instance_plan`'s `release`: the custom domains and mail zones to give up, or none.
+fn release_arg(value: &Value) -> Result<Vec<String>> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(names) => names
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("release lists host names and zones, as strings."))
+            })
+            .collect(),
+        _ => Err(bad("release lists host names and zones, as strings.")),
+    }
+}
+
+impl Instances {
+    /// The steps that release `names` (docs/plans/tenant-zone-ownership.md), read from what
+    /// the account has now.
+    async fn release_steps(
+        &self,
+        account: &pigeon_core::Account,
+        instance: &Instance,
+        kept: &plan::Ledger,
+        names: &[String],
+    ) -> Result<Vec<plan::Step>> {
+        let names = release::wanted(instance, kept, names).map_err(|why| bad(&why))?;
+        let mut live = release::Live::default();
+        for name in &names {
+            if kept.domains.contains(name) {
+                let listed = pigeon_core::workers::custom_domains(account, name).await?;
+                live.domains.push((name.clone(), listed));
+            }
+            if kept.email_zones.contains(name) {
+                let zone = pigeon_core::zones::active(account, name).await?;
+                live.zones.push((name.clone(), zone.id));
+            }
+        }
+        release::steps(kept, &names, &live).map_err(|why| bad(&why))
+    }
+}
+
 async fn keep_ledger(env: &Env, id: &str, l: &plan::Ledger) -> Result<()> {
     directory(
         env,
@@ -940,6 +983,7 @@ async fn keep_ledger(env: &Env, id: &str, l: &plan::Ledger) -> Result<()> {
 
 impl Instances {
     /// A linked instance, its account (refreshed), what is there and the plan for it.
+    #[allow(clippy::too_many_arguments)]
     async fn planned(
         &self,
         cx: &Context<'_>,
@@ -947,6 +991,7 @@ impl Instances {
         browse_backfill: bool,
         catalog_cleanup: bool,
         backup_rescan: bool,
+        release: &[String],
         stable: bool,
     ) -> Result<(
         Instance,
@@ -1130,6 +1175,12 @@ impl Instances {
         }
         if backup_rescan {
             rescan_planned(&steps)?;
+        }
+        if !release.is_empty() {
+            steps.extend(
+                self.release_steps(&account, &instance, &kept, release)
+                    .await?,
+            );
         }
         if let Some(step) = jobs_audit {
             steps.insert(0, step);
@@ -1643,11 +1694,24 @@ impl Instances {
                 "Request a backup rescan in its own plan, apart from catalog replay or cleanup.",
             ));
         }
+        let release = release_arg(&args["release"])?;
+        if !release.is_empty() && (backup_rescan || browse_backfill || catalog_cleanup) {
+            return Err(bad(
+                "Request a release in its own plan, apart from catalog replay, cleanup or a \
+                 backup rescan.",
+            ));
+        }
         if browse_backfill || catalog_cleanup {
             crate::data_browse::require_backfill_owner(cx.env, person, id).await?;
         }
         let (instance, account_id, steps, digest) = match one(cx.env, id).await? {
             Some(home) if home.account == record::AccountRef::Home => {
+                if !release.is_empty() {
+                    return Err(bad(
+                        "A release is for an instance in a linked account; the home instance \
+                         keeps its zones.",
+                    ));
+                }
                 if browse_backfill || catalog_cleanup {
                     return Err(bad(
                         "Catalog replay and cleanup currently use a linked standalone Data Worker.",
@@ -1678,6 +1742,7 @@ impl Instances {
                         browse_backfill,
                         catalog_cleanup,
                         backup_rescan,
+                        &release,
                         true,
                     )
                     .await?;
@@ -1758,7 +1823,7 @@ impl Instances {
                 "summary": { "instance": id, "account_id": account_id,
                              "version": instance.version, "plan": lines,
                              "steps": kinds, "unchanged": unchanged },
-                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup, "data_catalog_cleanup_background": catalog_cleanup, "data_backup_rescan": backup_rescan, "fingerprint_version": 2 },
+                "payload": { "steps": steps, "data_browse_backfill": browse_backfill, "data_catalog_cleanup": catalog_cleanup, "data_catalog_cleanup_background": catalog_cleanup, "data_backup_rescan": backup_rescan, "release": release, "fingerprint_version": 2 },
                 "caller_id": caller.user.id,
                 "approver_id": person.id,
             }),
@@ -1801,6 +1866,7 @@ impl Instances {
         let browse_backfill = got["payload"]["data_browse_backfill"] == true;
         let catalog_cleanup = got["payload"]["data_catalog_cleanup"] == true;
         let backup_rescan = got["payload"]["data_backup_rescan"] == true;
+        let release = release_arg(&got["payload"]["release"])?;
         let stable = got["payload"]["fingerprint_version"] == 2;
         if browse_backfill || catalog_cleanup {
             let person = crate::users::person_of(caller)
@@ -1863,6 +1929,7 @@ impl Instances {
                 browse_backfill,
                 catalog_cleanup,
                 backup_rescan,
+                &release,
                 stable,
             )
             .await?;
@@ -2370,6 +2437,56 @@ impl Instances {
                     }
                     format!("{hostname} is recorded as served by Worker {worker}")
                 }
+                plan::Step::ReleaseDomain {
+                    hostname,
+                    attachment,
+                } => {
+                    // Exactly the approved attachment, or still none of the instance's.
+                    let listed = workers::custom_domains(account, hostname).await?;
+                    if !release::unchanged(hostname, attachment.as_ref(), &listed, &l) {
+                        return Err(bad(&format!(
+                            "{hostname}'s custom domain changed since the approved plan; plan \
+                             again"
+                        )));
+                    }
+                    let outcome = match attachment {
+                        Some(plan::Release { worker, .. }) => {
+                            pigeon_core::custom_domain::detach(account, hostname, worker).await?;
+                            format!("{hostname} is no longer served by Worker {worker}")
+                        }
+                        None => format!("{hostname} is forgotten"),
+                    };
+                    if let Some(token) = shared_token {
+                        tenancy::success(
+                            directory(
+                                cx.env,
+                                "cf.tenancy.release",
+                                json!({
+                                    "account": account.id, "instance": id, "token": token,
+                                    "hostname": hostname,
+                                }),
+                            )
+                            .await?,
+                        )?;
+                    }
+                    outcome
+                }
+                plan::Step::ReleaseMailZone { zone, zone_id } => {
+                    if let Some(token) = shared_token {
+                        tenancy::success(
+                            directory(
+                                cx.env,
+                                "cf.tenancy.release",
+                                json!({
+                                    "account": account.id, "instance": id, "token": token,
+                                    "zone": zone, "zone_id": zone_id,
+                                }),
+                            )
+                            .await?,
+                        )?;
+                    }
+                    format!("{zone}'s mail is released; its Email Routing is left as it is")
+                }
                 plan::Step::AttachSubdomain {
                     hostname,
                     zone_id,
@@ -2663,6 +2780,7 @@ impl Capability for Instances {
                         "data_browse_backfill": {"type":"boolean","description":"With the instance owner's approval, replay retained ingest manifests into the catalog in bounded slices."},
                         "data_catalog_cleanup": {"type":"boolean","description":"After catalog cutover, separately review starting background cleanup of the old derived tables in the main database."},
                         "data_backup_rescan": {"type":"boolean","description":"With the owner's passkey, run the Data backup's inventory again under a new generation: the plan re-uploads the Data Worker binding it, then queues the kickoff. It re-lists every object and copies only what B2 does not already hold. Refused without a backup, its B2 key, or with another consumer on the backup queue. Follow it with data_backup_status."},
+                        "release": {"type":"array","items":{"type":"string"},"description":"Host names and zones to give up, in their own plan: a custom domain the instance attached (its custom domain is deleted, so Cloudflare removes its DNS record and certificate) or a mail zone it took (nothing in the account changes; its Email Routing and catch-all stay for whoever takes the zone). Each must be one the instance holds and its record no longer names: change the record first. A shared account's incumbent also gives up its claim on them."},
                         "instance": { "type": "string" }
                     },
                     "required": ["instance"]

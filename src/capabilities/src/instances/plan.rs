@@ -226,6 +226,23 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attachment: Option<super::tenancy::evidence::DomainEvidence>,
     },
+    /// Stop serving a hostname the instance holds and its record no longer names
+    /// (`instance_plan {release: [...]}`; docs/plans/tenant-zone-ownership.md): delete exactly
+    /// the custom domain `provider_id`, which still serves the instance's `worker` in `zone_id`,
+    /// then forget it. With no attachment, none of the instance's Workers serves it any more:
+    /// it is only forgotten.
+    ReleaseDomain {
+        hostname: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment: Option<Release>,
+    },
+    /// Give up a mail zone the instance holds and its record no longer names: nothing in the
+    /// account changes (its Email Routing and catch-all stay for whoever takes the zone), and
+    /// the instance stops holding it, with its literal rules.
+    ReleaseMailZone {
+        zone: String,
+        zone_id: String,
+    },
     /// Serve a platform subdomain, in the platform's own account, from the sites Worker, which
     /// passes it through to the instance Worker's workers.dev address.
     AttachSubdomain {
@@ -465,6 +482,15 @@ pub enum Step {
     },
 }
 
+/// The custom domain a [`Step::ReleaseDomain`] deletes: the instance's Worker it serves, its
+/// zone and Cloudflare's id for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub worker: String,
+    pub zone_id: String,
+    pub provider_id: String,
+}
+
 /// The data store an instance Worker runs inline (docs/plans/linked-data.md): the data
 /// Worker's build (`artifact`, its digest), its bucket, D1 database and backup bucket.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -558,6 +584,8 @@ impl Step {
                 | Step::AttachDomain { .. }
                 | Step::AdoptDomain { .. }
                 | Step::AttachSubdomain { .. }
+                | Step::ReleaseDomain { .. }
+                | Step::ReleaseMailZone { .. }
         )
     }
 
@@ -1557,6 +1585,12 @@ pub fn record(ledger: &mut Ledger, step: &Step) {
         {
             ledger.domains.push(hostname.clone());
         }
+        Step::ReleaseDomain { hostname, .. } => ledger.domains.retain(|d| d != hostname),
+        Step::ReleaseMailZone { zone, zone_id } => {
+            ledger.email_zones.retain(|z| z != zone);
+            ledger.email_rules.retain(|(z, _)| z != zone_id);
+            ledger.tenant_catch_alls.retain(|z| z != zone_id);
+        }
         Step::AttachSubdomain { hostname, .. } if !ledger.subdomains.contains(hostname) => {
             ledger.subdomains.push(hostname.clone());
         }
@@ -1715,6 +1749,23 @@ pub fn describe(steps: &[Step]) -> Vec<Value> {
             Step::AdoptDomain { hostname, worker, .. } => json!(format!(
                 "record {hostname}, already served by Worker {worker}, as pigeon's custom domain; \
                  nothing in the account changes"
+            )),
+            Step::ReleaseDomain {
+                hostname,
+                attachment: Some(Release { worker, .. }),
+            } => json!(format!(
+                "stop serving {hostname} from Worker {worker}: delete its custom domain, so \
+                 Cloudflare removes its DNS record and certificate, and forget it"
+            )),
+            Step::ReleaseDomain {
+                hostname,
+                attachment: None,
+            } => json!(format!(
+                "forget {hostname}: none of the instance's Workers serves it any more"
+            )),
+            Step::ReleaseMailZone { zone, .. } => json!(format!(
+                "stop holding {zone}'s mail: its Email Routing and catch-all are left as they \
+                 are for whoever takes the zone; nothing in the account changes"
             )),
             Step::AttachSubdomain {
                 hostname,

@@ -99,7 +99,12 @@ The Data Worker checks all three before every copy page and stops on any failure
   is not exported this way. A shared account tenant's record claims its export key's slot, and
   its backup queues, with or without a backup (`tenancy::tenant_export_slot`,
   `tenancy::tenant_backup_queues`), and `tenancy::permit_step` binds an export only on
-  its own Data Worker with that slot; the incumbent of a shared account is not offered one yet.
+  its own Data Worker with that slot. The incumbent of a shared account reserves the same
+  slot and queues at its re-review (`tenancy::incumbent_export_slot`,
+  `tenancy::incumbent_resources`), and its `UploadDataWorker` binds only its record's export,
+  on its own Data Worker, with its backup queues, that slot and its Jobs audit bucket
+  reserved; before the re-review the plan is refused. Its key is saved with
+  `data-export-key-set` like a tenant's.
 - Its **generation** is 16 hex digits of SHA-256 over `export-v1`, the bucket, the endpoint,
   the mode and `round`. A new mode or round is a new run; the same is the same run.
 - The plan's `UploadDataWorker` step carries the binding, and the module digest covers it, so

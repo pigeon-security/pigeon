@@ -2234,7 +2234,7 @@ impl Directory {
                 json!(true)
             }
             "cf.tenancy.reserve" | "cf.tenancy.finish" | "cf.tenancy.domain"
-            | "cf.tenancy.store" | "cf.tenancy.token" => {
+            | "cf.tenancy.store" | "cf.tenancy.token" | "cf.tenancy.release" => {
                 use crate::instances::{self, tenancy};
                 let proof: Option<tenancy::Proof> = if op == "cf.tenancy.reserve" {
                     Some(serde_json::from_value(a["proof"].clone())?)
@@ -2275,6 +2275,11 @@ impl Directory {
                         s("hostname"),
                         s("provider_id"),
                     ) {
+                        return Ok(json!(false));
+                    }
+                } else if op == "cf.tenancy.release" {
+                    let zone = a["zone"].as_str().zip(a["zone_id"].as_str());
+                    if !group.release(s("instance"), s("token"), a["hostname"].as_str(), zone) {
                         return Ok(json!(false));
                     }
                 } else if op == "cf.tenancy.store" {
