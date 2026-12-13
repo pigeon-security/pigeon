@@ -429,17 +429,45 @@ async fn read(
 /// the cursors made and queues nothing.
 async fn fan_out(env: &Env, b: &Binding, after_seq: i64) -> Result<()> {
     progress(env, b, "copying", 0).await?;
+    // Every cursor first, then the pages: no lane runs (and so none splits) before all are
+    // made.
+    let mut made = Vec::new();
     for lane in 0..export::COPY_LANES {
-        let made = store::rows(
-            env,
-            &stmt(export::FAN_OUT_LANE, vec![json!(lane), json!(after_seq)]),
-        )
-        .await?;
-        if !made.is_empty() {
+        if make_lane(env, lane, after_seq).await? {
+            made.push(lane);
+        }
+    }
+    for lane in made {
+        let first = Step::Copy {
+            after_seq,
+            page: 0,
+            lane: Some(lane),
+        };
+        send(env, b, first, None).await?;
+    }
+    Ok(())
+}
+
+/// Make lane `lane`'s cursor at `after_seq`, unless it is there: whether this made it.
+async fn make_lane(env: &Env, lane: u32, after_seq: i64) -> Result<bool> {
+    let made = store::rows(
+        env,
+        &stmt(export::FAN_OUT_LANE, vec![json!(lane), json!(after_seq)]),
+    )
+    .await?;
+    Ok(!made.is_empty())
+}
+
+/// A lane of a run made with fewer lanes ([`export::split_lanes`]): the lanes that now share
+/// its rows, made where it stands and each sent its page. In a run made with every lane, they
+/// are all there and nothing happens.
+async fn split(env: &Env, b: &Binding, lane: u32, after_seq: i64, page: u64) -> Result<()> {
+    for other in export::split_lanes(lane) {
+        if make_lane(env, other, after_seq).await? {
             let first = Step::Copy {
                 after_seq,
-                page: 0,
-                lane: Some(lane),
+                page,
+                lane: Some(other),
             };
             send(env, b, first, None).await?;
         }
@@ -459,6 +487,7 @@ async fn copy_lane(
     page: u64,
     final_attempt: bool,
 ) -> Result<()> {
+    split(env, b, lane, after_seq, page).await?;
     progress(
         env,
         b,

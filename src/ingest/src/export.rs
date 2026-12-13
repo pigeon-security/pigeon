@@ -106,7 +106,24 @@ pub fn redact_detail(detail: &str, path: &str) -> String {
 }
 
 /// Copy lanes running at once, each its own chain of pages on the backup queue.
-pub const COPY_LANES: u32 = 4;
+pub const COPY_LANES: u32 = 16;
+/// The lane count runs made before [`COPY_LANES`] rose to 16. A run copying in that many
+/// lanes when the change deploys splits each lane into the lanes that now share its rows
+/// ([`split_lanes`]), so no row is left behind.
+pub const EARLIER_COPY_LANES: u32 = 4;
+
+/// The lanes lane `lane` of a run made with [`EARLIER_COPY_LANES`] splits into, besides
+/// itself: lane `l` held the rows with `seq % 4 == l`, which under [`COPY_LANES`] are lanes
+/// `l`, `l + 4`, `l + 8` and `l + 12`. Each is made where `l` stands, unless it is there
+/// already (a run made with all its lanes, or a split done before): none for a higher lane.
+pub fn split_lanes(lane: u32) -> Vec<u32> {
+    if lane >= EARLIER_COPY_LANES || !COPY_LANES.is_multiple_of(EARLIER_COPY_LANES) {
+        return Vec::new();
+    }
+    (1..COPY_LANES / EARLIER_COPY_LANES)
+        .map(|k| lane + k * EARLIER_COPY_LANES)
+        .collect()
+}
 /// Export steps of one queue batch run at most this many at once.
 pub const BATCH_CONCURRENCY: usize = 2;
 /// A retried export step waits this long per delivery so far ...

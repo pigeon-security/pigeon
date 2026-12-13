@@ -130,20 +130,24 @@ and queues the next:
    the paths it may take against those stored (`export_objects.path_key` is unique) and inserts
    them. Naming is sequential, so the order and every name are deterministic; a page delivered
    twice inserts nothing new. A dry run ends here and writes its report.
-2. **Copy** (`Step::Copy`), in **4 lanes side by side**. The first copy step (with no lane)
+2. **Copy** (`Step::Copy`), in **16 lanes side by side**. The first copy step (with no lane)
    fans out: it makes each lane's cursor in D1 (`export_lanes`, migration
    `0016_export_lanes`) after its `after_seq` and queues each lane's first page; delivered
    again, it finds them made and queues nothing. Lane `n` copies the rows with
-   `seq % 4 == n`, a page at a time (up to 48 rows, or 64 MiB of small objects). A page is
+   `seq % 16 == n`, a page at a time (up to 48 rows, or 64 MiB of small objects). A page is
    fixed by `seq` and size, never by state, so the same message always reads the same page;
    once its rows are copied it moves the lane's cursor by compare-and-swap and queues the next
    page, and a copy of the message that finds the cursor elsewhere queues nothing: a lane
    never forks. A lane with nothing left is done; the last one done claims the index in one
    statement, so it is queued once. The Data Worker runs up to 2 export steps of one queue
-   batch at once (4 lanes and 2 at a time, down from 8 and 4, to spare B2's rate limits). A
-   new run makes its lanes afresh, so the count applies from the next run; a run already
-   copying when the change deploys finishes its upper lanes empty and may leave rows `named`
-   for the next round or a restart.
+   batch at once. Lanes went from 8 to 4 (to spare B2's rate limits, while the refusals
+   [below](#when-s3-refuses-a-file) were still unexplained), then to 16 once those proved to be
+   signatures, not load: each lane is about one file a second, its time in round trips to B2.
+   A new run makes its lanes afresh. A run copying in 4 lanes when 16 deploy splits each
+   lane, at its next page, into the lanes that now share its rows (`l`, `l + 4`, `l + 8`,
+   `l + 12`), each made where `l` stands (`export::split_lanes`); the fan-out makes every
+   lane's cursor before it queues any page, so a run made with 16 splits nothing. B2 answering
+   429 or 503 under the load retries the delivery like any other unavailability.
 
    A row already in B2, verified, is marked copied; else its bytes are read from R2 (or the
    backup's copy, if R2 no longer has them), their SHA-256 checked, put and verified. A file
