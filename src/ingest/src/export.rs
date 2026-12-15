@@ -1218,10 +1218,14 @@ WHERE s.decision IN {INDEXED_DECISIONS} AND s.id > ?1 ORDER BY s.id LIMIT ?2"
 }
 
 /// The index's messages, each with its object.
+///
+/// The unary `+` keeps SQLite off `items_parent`: on `parent_id IS NULL` it would take every
+/// top-level item and sort them all for each page. Without it, a page walks the primary key from
+/// the cursor and stops at `?2` messages.
 pub const SELECT_MAIL_ROWS: &str = "SELECT i.item_id, i.sha256, i.size, e.message_id, e.date, \
 o.path, o.state FROM items i LEFT JOIN emails e ON e.item_id = i.item_id \
 LEFT JOIN export_objects o ON o.sha256 = i.sha256 \
-WHERE i.media_type = 'message/rfc822' AND i.parent_id IS NULL AND i.item_id > ?1 \
+WHERE +i.media_type = 'message/rfc822' AND +i.parent_id IS NULL AND i.item_id > ?1 \
 ORDER BY i.item_id LIMIT ?2";
 
 /// `SHA256SUMS`'s rows: the objects written.

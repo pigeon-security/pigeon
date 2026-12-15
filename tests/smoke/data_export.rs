@@ -1768,3 +1768,46 @@ fn data_export_lanes_keep_their_run_count_and_resume_where_they_stand() {
     );
     assert!(copies.values().all(|n| *n == 1), "{copies:?}");
 }
+
+#[test]
+fn data_export_mail_index_pages_walk_the_key_and_never_sort_every_item() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    for m in pigeon_ingest::datastore::MIGRATIONS {
+        db.execute_batch(m.sql).unwrap();
+    }
+    let plan: Vec<String> = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", export::SELECT_MAIL_ROWS))
+        .unwrap()
+        .query_map(rusqlite::params!["", 2000], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter()
+            .all(|step| !step.contains("TEMP B-TREE") && !step.contains("items_parent")),
+        "{plan:?}"
+    );
+    let insert = "INSERT INTO items (item_id, sha256, size, media_type, kind, parent_id, first_seen, \
+status, version) VALUES (?1, ?1, 1, ?2, 'file', ?3, '2026-01-01', 'ok', 1)";
+    for n in 0..30 {
+        let id = format!("i{n:03}");
+        let (media, parent) = match n % 3 {
+            0 => ("message/rfc822", None),
+            1 => ("message/rfc822", Some("i000")),
+            _ => ("image/jpeg", None),
+        };
+        db.execute(insert, rusqlite::params![id, media, parent])
+            .unwrap();
+    }
+    let page = |after: &str| -> Vec<String> {
+        db.prepare(export::SELECT_MAIL_ROWS)
+            .unwrap()
+            .query_map(rusqlite::params![after, 4], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(page(""), ["i000", "i003", "i006", "i009"]);
+    assert_eq!(page("i009"), ["i012", "i015", "i018", "i021"]);
+    assert_eq!(page("i027"), Vec::<String>::new());
+}
