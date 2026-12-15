@@ -44,14 +44,18 @@ pub fn tools() -> Vec<Tool> {
                 root. A dry_run export names every file and reports, copying nothing. Refused \
                 unless the record names data.export and an approved plan has bound it (the \
                 Worker drops any other generation). Refused while the same export is running, \
-                unless restart is true and it has not moved for a day. Follow it with \
-                data_export_status.",
+                unless restart is true and it has not moved for a day. With resume, a copy \
+                stalled for two hours with lanes still open (data_export_status lists them) \
+                has each open lane queued again where it stands, copying nothing twice. \
+                Follow it with data_export_status.",
             input_schema: json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
                     "instance": {"type": "string"},
                     "restart": {"type": "boolean",
-                        "description": "Start again an export that stalled (no progress for a day)."}
+                        "description": "Start again an export that stalled (no progress for a day)."},
+                    "resume": {"type": "boolean",
+                        "description": "Queue again the open copy lanes of a copy stalled for two hours."}
                 },
                 "required": ["instance"]
             }),
@@ -63,7 +67,8 @@ pub fn tools() -> Vec<Tool> {
                 finished) and, once finished, its report: objects and bytes, by origin (file, \
                 member, zip_whole, mail, unpacked), by state (named, copied, missing, failed), \
                 the largest type folders, names changed, extensions added, index rows and \
-                failures by reason. Never names a file.",
+                failures by reason. A copy with no progress for two hours lists its open \
+                lanes (lane and position, never a file). Never names a file.",
             input_schema: json!({
                 "type": "object", "additionalProperties": false,
                 "properties": { "instance": {"type": "string"} },
@@ -144,6 +149,61 @@ pub fn first_step(generation: &str, export: &str) -> Message {
             page: 0,
         },
     }
+}
+
+/// Whether `progress` is a copy that has not moved for [`export::STALLED_MS`]: every lane
+/// writes progress at each page, so its open lanes, if any, have no step queued.
+pub fn stalled(progress: Option<&Progress>, now_ms: u64) -> bool {
+    progress.is_some_and(|p| {
+        p.phase == "copying" && now_ms.saturating_sub(p.updated_ms) >= export::STALLED_MS
+    })
+}
+
+/// Why `data_export_start` with `resume` may not queue `record`'s open lanes now, if it may
+/// not: the current export must have been started and be copying, stalled
+/// ([`stalled`]).
+pub fn resume_refusal(
+    record: &Instance,
+    run: Option<&Run>,
+    progress: Option<&Progress>,
+    now_ms: u64,
+) -> Option<String> {
+    let Some(binding) = crate::data_store::export_binding(record) else {
+        return Some("The record names no Data export.".into());
+    };
+    if run.is_none_or(|r| r.generation != binding.generation) {
+        return Some("This export was not started: start it with data_export_start.".into());
+    }
+    let progress = progress.filter(|p| p.generation == binding.generation);
+    if progress.is_none_or(|p| p.phase != "copying") {
+        return Some("Only a copy can be resumed, and this export is not copying.".into());
+    }
+    (!stalled(progress, now_ms)).then(|| {
+        "This copy moved within the last two hours: its lanes are still running, so none is \
+         queued again."
+            .to_string()
+    })
+}
+
+/// A resumed lane's message, under the backup queue's `generation` and the export's own.
+pub fn resume_messages(generation: &str, export: &str, open: &[(u32, i64)]) -> Vec<Message> {
+    export::resume_steps(open)
+        .into_iter()
+        .map(|step| Message::Export {
+            generation: generation.into(),
+            export: export.into(),
+            step,
+        })
+        .collect()
+}
+
+/// The note for a stalled copy with `open` lanes.
+pub fn stalled_note(open: usize) -> String {
+    format!(
+        "Stalled: {open} copy lane(s) are open and nothing has moved for two hours or more, so \
+         their steps are no longer queued (most likely in the backup queue's dead-letter \
+         queue). data_export_start with resume: true queues each again where it stands."
+    )
 }
 
 /// `data_export_status`'s answer: counts, times and the bucket, never a file name.
@@ -247,6 +307,37 @@ async fn audit(
     Ok((progress, report))
 }
 
+/// The running copy's open lanes, read from the store's main database.
+async fn open_lanes(cx: &Context<'_>, record: &Instance) -> Result<Vec<(u32, i64)>> {
+    let account = account(cx.env, record).await?;
+    let token = account
+        .bearer
+        .as_deref()
+        .ok_or_else(|| bad("The instance's account is not a linked one."))?;
+    let name = crate::data_store::store_name(record);
+    let db =
+        crate::instances::data_apply::database_id(token, &account.id, &name, &mut None).await?;
+    let rows = crate::instances::data_apply::d1(
+        token,
+        &account.id,
+        &db,
+        &pigeon_ingest::index::Statement {
+            sql: export::OPEN_LANES.into(),
+            params: Vec::new(),
+        },
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                u32::try_from(r["lane"].as_i64()?).ok()?,
+                r["after_seq"].as_i64()?,
+            ))
+        })
+        .collect())
+}
+
 /// `data_export_start`.
 pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let instance = args["instance"]
@@ -259,6 +350,15 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
             .as_bool()
             .ok_or_else(|| bad("restart must be true or false."))?,
     };
+    let resume = match &args["resume"] {
+        Value::Null => false,
+        v => v
+            .as_bool()
+            .ok_or_else(|| bad("resume must be true or false."))?,
+    };
+    if resume && restart {
+        return Err(bad("Choose restart or resume, not both."));
+    }
     let record = crate::data_backup::authorized(cx, instance).await?;
     let binding = crate::data_store::export_binding(&record);
     let run = latest_run(cx, &record.id).await?;
@@ -267,6 +367,12 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
         None => (None, None),
     };
     let now = worker::js_sys::Date::now() as u64;
+    if resume {
+        if let Some(why) = resume_refusal(&record, run.as_ref(), progress.as_ref(), now) {
+            return Err(bad(why));
+        }
+        return resume_lanes(cx, &record).await;
+    }
     if let Some(why) = start_refusal(&record, run.as_ref(), progress.as_ref(), restart, now) {
         return Err(bad(why));
     }
@@ -313,6 +419,46 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
+/// Queue each open lane of `record`'s stalled copy again, where it stands.
+async fn resume_lanes(cx: &Context<'_>, record: &Instance) -> Result<Value> {
+    let binding = crate::data_store::export_binding(record)
+        .ok_or_else(|| bad("The record names no Data export."))?;
+    let open = open_lanes(cx, record).await?;
+    if open.is_empty() {
+        return Err(bad(
+            "Every copy lane is done: the export is waiting on its large copies or its index, \
+             not on a lane. Nothing is queued.",
+        ));
+    }
+    let ledger = crate::instances::ledger(cx.env, &record.id).await?;
+    let generation =
+        crate::instances::data_plan::queue_generation_at(record, ledger.backup_rescans)
+            .ok_or_else(|| bad("The record names no Data export."))?;
+    let account = account(cx.env, record).await?;
+    let token = account
+        .bearer
+        .as_deref()
+        .ok_or_else(|| bad("The instance's account is not a linked one."))?;
+    let queue = datastore::backup_queue(&crate::data_store::store_name(record));
+    let id = crate::instances::data_apply::backup_queue_id(token, &account.id, &queue).await?;
+    for message in resume_messages(&generation, &binding.generation, &open) {
+        pigeon_core::cloudflare::call_fresh(
+            token,
+            Method::Post,
+            &format!("/accounts/{}/queues/{id}/messages", account.id),
+            Some(&json!({ "body": message, "content_type": "json" })),
+        )
+        .await?;
+    }
+    Ok(json!({
+        "instance": record.id,
+        "generation": binding.generation,
+        "resumed": open.iter().map(|(lane, after_seq)| json!({"lane": lane, "after_seq": after_seq})).collect::<Vec<_>>(),
+        "note": "Each open lane was queued again where it stands. Follow it with \
+                 data_export_status: its progress moves within minutes.",
+    }))
+}
+
 /// `data_export_status`.
 pub(crate) async fn status(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let instance = args["instance"]
@@ -325,10 +471,28 @@ pub(crate) async fn status(cx: &Context<'_>, args: &Value) -> Result<Value> {
         Some(b) => audit(cx, &record, &b.generation).await?,
         None => (None, None),
     };
-    Ok(status_answer(
-        &record,
-        run.as_ref(),
-        progress.as_ref(),
-        report.as_ref(),
-    ))
+    let mut answer = status_answer(&record, run.as_ref(), progress.as_ref(), report.as_ref());
+    let current = progress.as_ref().filter(|p| {
+        crate::data_store::export_binding(&record).is_some_and(|b| b.generation == p.generation)
+    });
+    if report.is_none() && stalled(current, worker::js_sys::Date::now() as u64) {
+        let note = match open_lanes(cx, &record).await {
+            Ok(open) if open.is_empty() => "No progress for two hours, but every copy lane is \
+                done: the export is waiting on its large copies or its index."
+                .to_string(),
+            Ok(open) => {
+                answer["open_lanes"] = json!(
+                    open.iter()
+                        .map(|(lane, after_seq)| json!({"lane": lane, "after_seq": after_seq}))
+                        .collect::<Vec<_>>()
+                );
+                stalled_note(open.len())
+            }
+            Err(e) => format!("No progress for two hours; its lanes could not be read: {e}"),
+        };
+        if let Some(notes) = answer["notes"].as_array_mut() {
+            notes.push(json!(note));
+        }
+    }
+    Ok(answer)
 }

@@ -130,24 +130,30 @@ and queues the next:
    the paths it may take against those stored (`export_objects.path_key` is unique) and inserts
    them. Naming is sequential, so the order and every name are deterministic; a page delivered
    twice inserts nothing new. A dry run ends here and writes its report.
-2. **Copy** (`Step::Copy`), in **16 lanes side by side**. The first copy step (with no lane)
+2. **Copy** (`Step::Copy`), in **8 lanes side by side**. The first copy step (with no lane)
    fans out: it makes each lane's cursor in D1 (`export_lanes`, migration
    `0016_export_lanes`) after its `after_seq` and queues each lane's first page; delivered
    again, it finds them made and queues nothing. Lane `n` copies the rows with
-   `seq % 16 == n`, a page at a time (up to 48 rows, or 64 MiB of small objects). A page is
+   `seq % lanes == n`, a page at a time (up to 48 rows, or 64 MiB of small objects). A page is
    fixed by `seq` and size, never by state, so the same message always reads the same page;
    once its rows are copied it moves the lane's cursor by compare-and-swap and queues the next
    page, and a copy of the message that finds the cursor elsewhere queues nothing: a lane
    never forks. A lane with nothing left is done; the last one done claims the index in one
    statement, so it is queued once. The Data Worker runs up to 2 export steps of one queue
    batch at once. Lanes went from 8 to 4 (to spare B2's rate limits, while the refusals
-   [below](#when-s3-refuses-a-file) were still unexplained), then to 16 once those proved to be
-   signatures, not load: each lane is about one file a second, its time in round trips to B2.
-   A new run makes its lanes afresh. A run copying in 4 lanes when 16 deploy splits each
-   lane, at its next page, into the lanes that now share its rows (`l`, `l + 4`, `l + 8`,
-   `l + 12`), each made where `l` stands (`export::split_lanes`); the fan-out makes every
-   lane's cursor before it queues any page, so a run made with 16 splits nothing. B2 answering
-   429 or 503 under the load retries the delivery like any other unavailability.
+   [below](#when-s3-refuses-a-file) were still unexplained), to 16 once those proved to be
+   signatures, and back to 8 after 16 lost five lanes to the dead-letter queue in a day (their
+   pages failing five times in a row, most likely the store's database overloaded by sixteen
+   lanes' writes). A run keeps the lane count it was made with: each page reads it from its
+   cursors (`export::RUN_LANES`), so a change deployed mid-run applies from the next run.
+
+   A lane whose step goes to the dead-letter queue stops, and the run with it: the index is
+   claimed only once every lane is done. Every page writes progress, so a copy with no progress
+   for two hours (`export::STALLED_MS`) has no lane running. `data_export_status` then reads the
+   open lanes (`export::OPEN_LANES`: lane and cursor, never a file) and says so, and
+   `data_export_start {resume: true}` queues each open lane again at its cursor
+   (`export::resume_steps`). A page is fixed by its cursor and moves its lane by
+   compare-and-swap, so a resumed lane copies nothing twice.
 
    A row already in B2, verified, is marked copied; else its bytes are read from R2 (or the
    backup's copy, if R2 no longer has them), their SHA-256 checked, put and verified. A file
@@ -269,8 +275,12 @@ sample, at most 100; a receipt still keeps only the code.
 - `data_export_start {instance, restart?}`: refused without an approved `data.export`, and
   while the same generation was started and has not finished. With `restart: true`, a run that
   has not moved for a day starts again (naming and copies resume; nothing is copied twice).
+- `data_export_start {instance, resume: true}`: a copy with no progress for two hours and
+  lanes still open has each open lane queued again where it stands. Refused for any other
+  phase, for another generation, and while the copy moved within two hours.
 - `data_export_status {instance}`: the approved bucket, mode and generation, the key slot, the
-  run's phase and pages, the report, and notes on what to do next.
+  run's phase and pages, the report, and notes on what to do next; for a copy stalled two
+  hours, its open lanes (`open_lanes`: lane and cursor).
 
 ## Runbook
 

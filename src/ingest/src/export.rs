@@ -105,23 +105,42 @@ pub fn redact_detail(detail: &str, path: &str) -> String {
     out.chars().take(SAMPLE_MAX).collect()
 }
 
-/// Copy lanes running at once, each its own chain of pages on the backup queue.
-pub const COPY_LANES: u32 = 16;
-/// The lane count runs made before [`COPY_LANES`] rose to 16. A run copying in that many
-/// lanes when the change deploys splits each lane into the lanes that now share its rows
-/// ([`split_lanes`]), so no row is left behind.
-pub const EARLIER_COPY_LANES: u32 = 4;
+/// Copy lanes a new run makes, each its own chain of pages on the backup queue. A run keeps
+/// the count it was made with ([`RUN_LANES`]), so a change deployed mid-run applies from the
+/// next run.
+pub const COPY_LANES: u32 = 8;
+/// A copying run with lanes still open and no progress for this long has lost them: their
+/// steps went to the dead-letter queue, or were never queued. `data_export_start` with
+/// `resume` queues each open lane again where it stands ([`resume_steps`]).
+pub const STALLED_MS: u64 = 2 * 3_600_000;
 
-/// The lanes lane `lane` of a run made with [`EARLIER_COPY_LANES`] splits into, besides
-/// itself: lane `l` held the rows with `seq % 4 == l`, which under [`COPY_LANES`] are lanes
-/// `l`, `l + 4`, `l + 8` and `l + 12`. Each is made where `l` stands, unless it is there
-/// already (a run made with all its lanes, or a split done before): none for a higher lane.
-pub fn split_lanes(lane: u32) -> Vec<u32> {
-    if lane >= EARLIER_COPY_LANES || !COPY_LANES.is_multiple_of(EARLIER_COPY_LANES) {
-        return Vec::new();
-    }
-    (1..COPY_LANES / EARLIER_COPY_LANES)
-        .map(|k| lane + k * EARLIER_COPY_LANES)
+/// How many lanes the running copy was made with: its lane cursors (lane `-1` marks the
+/// index's claim, not a lane). Every cursor is made before any page is queued, so the count
+/// does not change while the run copies.
+pub const RUN_LANES: &str = "SELECT COUNT(*) AS n FROM export_lanes WHERE lane >= 0";
+/// The lanes not yet done, with where each stands.
+pub const OPEN_LANES: &str =
+    "SELECT lane, after_seq FROM export_lanes WHERE lane >= 0 AND done = 0 ORDER BY lane";
+
+/// The lane count a page reads with: the run's ([`RUN_LANES`]), or [`COPY_LANES`] when the
+/// run has none recorded.
+pub fn run_lanes(counted: i64) -> u32 {
+    u32::try_from(counted)
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(COPY_LANES)
+}
+
+/// The copy steps that resume a stalled run's open lanes, each at its cursor. A lane's page
+/// is fixed by its cursor, and a page moves its lane by compare-and-swap, so a lane resumed
+/// this way copies nothing twice; its page count restarts from 0 (it only labels progress).
+pub fn resume_steps(open: &[(u32, i64)]) -> Vec<Step> {
+    open.iter()
+        .map(|(lane, after_seq)| Step::Copy {
+            after_seq: *after_seq,
+            page: 0,
+            lane: Some(*lane),
+        })
         .collect()
 }
 /// Export steps of one queue batch run at most this many at once.

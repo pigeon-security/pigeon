@@ -168,7 +168,12 @@ impl datastore::PacedD1 for AccountD1<'_> {
 }
 
 /// Runs one D1 query and answers its rows.
-async fn d1(token: &str, account_id: &str, db: &str, s: &Statement) -> Result<Vec<Value>> {
+pub(crate) async fn d1(
+    token: &str,
+    account_id: &str,
+    db: &str,
+    s: &Statement,
+) -> Result<Vec<Value>> {
     let out = call(
         token,
         Method::Post,

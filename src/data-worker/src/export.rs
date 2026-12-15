@@ -429,7 +429,7 @@ async fn read(
 /// the cursors made and queues nothing.
 async fn fan_out(env: &Env, b: &Binding, after_seq: i64) -> Result<()> {
     progress(env, b, "copying", 0).await?;
-    // Every cursor first, then the pages: no lane runs (and so none splits) before all are
+    // Every cursor first, then the pages: no page reads the run's lane count before all are
     // made.
     let mut made = Vec::new();
     for lane in 0..export::COPY_LANES {
@@ -458,21 +458,10 @@ async fn make_lane(env: &Env, lane: u32, after_seq: i64) -> Result<bool> {
     Ok(!made.is_empty())
 }
 
-/// A lane of a run made with fewer lanes ([`export::split_lanes`]): the lanes that now share
-/// its rows, made where it stands and each sent its page. In a run made with every lane, they
-/// are all there and nothing happens.
-async fn split(env: &Env, b: &Binding, lane: u32, after_seq: i64, page: u64) -> Result<()> {
-    for other in export::split_lanes(lane) {
-        if make_lane(env, other, after_seq).await? {
-            let first = Step::Copy {
-                after_seq,
-                page,
-                lane: Some(other),
-            };
-            send(env, b, first, None).await?;
-        }
-    }
-    Ok(())
+/// The lane count of the running copy ([`export::RUN_LANES`]).
+async fn run_lanes(env: &Env) -> Result<u32> {
+    let rows = store::rows(env, &stmt(export::RUN_LANES, vec![])).await?;
+    Ok(export::run_lanes(rows.first().map_or(0, |r| int(r, "n"))))
 }
 
 /// One page of copy lane `lane`: its rows after `after_seq`, the same rows however often the
@@ -487,14 +476,8 @@ async fn copy_lane(
     page: u64,
     final_attempt: bool,
 ) -> Result<()> {
-    split(env, b, lane, after_seq, page).await?;
-    progress(
-        env,
-        b,
-        "copying",
-        page * u64::from(export::COPY_LANES) + u64::from(lane),
-    )
-    .await?;
+    let lanes = run_lanes(env).await?;
+    progress(env, b, "copying", page * u64::from(lanes) + u64::from(lane)).await?;
     let rows = store::rows(
         env,
         &stmt(
@@ -502,7 +485,7 @@ async fn copy_lane(
             vec![
                 json!(after_seq),
                 json!(export::COPY_PAGE),
-                json!(export::COPY_LANES),
+                json!(lanes),
                 json!(lane),
             ],
         ),

@@ -626,6 +626,43 @@ fn data_export_record_plan_binding_and_tools() {
         None
     );
 
+    // Resuming: only the current run's copy, once it has not moved for two hours.
+    let copying = Progress {
+        phase: "copying".into(),
+        updated_ms: NOW - 3 * HOUR,
+        ..moving.clone()
+    };
+    assert!(data_export::stalled(Some(&copying), NOW));
+    assert!(!data_export::stalled(Some(&copying), NOW - 2 * HOUR));
+    assert!(
+        !data_export::stalled(Some(&moving), NOW + 9 * HOUR),
+        "naming is not a copy"
+    );
+    assert_eq!(
+        data_export::resume_refusal(&dry, Some(&started), Some(&copying), NOW),
+        None
+    );
+    assert!(
+        data_export::resume_refusal(&dry, Some(&started), Some(&copying), NOW - 2 * HOUR).is_some()
+    );
+    assert!(
+        data_export::resume_refusal(&dry, Some(&started), Some(&moving), NOW + 9 * HOUR).is_some()
+    );
+    assert!(data_export::resume_refusal(&dry, Some(&started), Some(&finished), NOW).is_some());
+    assert!(data_export::resume_refusal(&dry, None, Some(&copying), NOW).is_some());
+    assert!(data_export::resume_refusal(&dry, Some(&older), Some(&copying), NOW).is_some());
+    assert!(data_export::resume_refusal(&plain, Some(&started), Some(&copying), NOW).is_some());
+    let resumed = data_export::resume_messages("backup-gen", &binding.generation, &[(3, 502_595)]);
+    let value = serde_json::to_value(&resumed[0]).unwrap();
+    assert_eq!(value["pigeon_backup"], "export");
+    assert_eq!(value["generation"], "backup-gen");
+    assert_eq!(value["export"], binding.generation.as_str());
+    assert_eq!(
+        value["step"],
+        serde_json::json!({"step": "copy", "after_seq": 502_595, "page": 0, "lane": 3})
+    );
+    assert!(data_export::stalled_note(5).contains("resume: true"));
+
     // The status: counts only.
     let mut report = Report {
         schema_version: 1,
@@ -1234,9 +1271,8 @@ fn data_export_retries_transient_b2_refusals_later_each_time() {
     assert_eq!(export::retry_delay_seconds(10), 300);
     assert_eq!(export::retry_delay_seconds(u32::MAX), 300);
 
-    // Sixteen lanes, two export steps of a batch at once.
-    assert_eq!(export::COPY_LANES, 16);
-    assert_eq!(export::EARLIER_COPY_LANES, 4);
+    // Eight lanes for a new run, two export steps of a batch at once.
+    assert_eq!(export::COPY_LANES, 8);
     assert_eq!(export::BATCH_CONCURRENCY, 2);
 }
 
@@ -1628,16 +1664,15 @@ fn data_export_large_steps_from_older_messages_still_parse_and_go_native_from_pa
     assert_eq!(serde_json::from_str::<export::Step>(&text).unwrap(), step);
 }
 
-/// A run copying in 4 lanes when 16 deploy: each old lane, at its next page, makes the three
-/// lanes that now share its rows where it stands, so every row is still copied exactly once
-/// and the index claimed once. A run made with 16 lanes splits nothing.
+/// A run keeps the lane count it was made with, whatever a later Worker's: its pages read
+/// `RUN_LANES`. Lanes whose steps were lost (dead-lettered) stall the run; their cursors read
+/// as open, and resuming each where it stands copies every row once and claims the index once.
 #[test]
-fn data_export_widens_a_four_lane_run_to_sixteen_without_skipping_a_row() {
+fn data_export_lanes_keep_their_run_count_and_resume_where_they_stand() {
     use std::collections::BTreeMap;
-    assert_eq!(export::split_lanes(0), vec![4, 8, 12]);
-    assert_eq!(export::split_lanes(3), vec![7, 11, 15]);
-    assert!(export::split_lanes(4).is_empty());
-    assert!(export::split_lanes(15).is_empty());
+    assert_eq!(export::run_lanes(16), 16);
+    assert_eq!(export::run_lanes(0), export::COPY_LANES);
+    assert_eq!(export::run_lanes(-1), export::COPY_LANES);
 
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(export::SCHEMA).unwrap();
@@ -1652,75 +1687,84 @@ fn data_export_widens_a_four_lane_run_to_sixteen_without_skipping_a_row() {
         )
         .unwrap();
     }
-    let make = |db: &rusqlite::Connection, lane: u32, after: i64| -> bool {
-        db.prepare(export::FAN_OUT_LANE)
+    // A run made with 16 lanes, by an earlier Worker.
+    for lane in 0..16_u32 {
+        db.query_row(export::FAN_OUT_LANE, rusqlite::params![lane, 0], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    }
+    let counted: i64 = db.query_row(export::RUN_LANES, [], |r| r.get(0)).unwrap();
+    let lanes = export::run_lanes(counted);
+    assert_eq!(lanes, 16, "the run's count, not this Worker's");
+    let open = |db: &rusqlite::Connection| -> Vec<(u32, i64)> {
+        db.prepare(export::OPEN_LANES)
             .unwrap()
-            .query_map(rusqlite::params![lane, after], |r| r.get::<_, i64>(0))
+            .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))
             .unwrap()
-            .count()
-            > 0
+            .map(Result::unwrap)
+            .collect()
     };
+    assert_eq!(open(&db).len(), 16);
 
-    // The earlier Worker: 4 lanes, each a different number of pages along.
+    // Every lane runs; lanes 0, 3 and 12 lose their step after a few pages.
+    let lost = [0_u32, 3, 12];
     let mut copies: BTreeMap<i64, u32> = BTreeMap::new();
-    let mut cursors: Vec<(u32, i64)> = Vec::new();
-    for lane in 0..export::EARLIER_COPY_LANES {
-        assert!(make(&db, lane, 0));
-        let mut after = 0;
-        for _ in 0..=lane * 3 {
-            match deliver_in(&db, export::EARLIER_COPY_LANES, lane, after, &mut copies) {
-                Delivered::Next(last) => after = last,
-                _ => panic!("the earlier lanes have rows left"),
-            }
-        }
-        cursors.push((lane, after));
-    }
-
-    // The new Worker: an old lane's next page first splits it where it stands, then copies.
-    let mut rounds = 0;
+    let cursors: Vec<(u32, i64, u32)> = (0..16).map(|l| (l, 0, 0)).collect();
     let mut claims = 0;
-    let mut finished = 0;
-    while !cursors.is_empty() {
-        rounds += 1;
-        assert!(rounds < 1_000, "the lanes never finish");
-        let mut next = Vec::new();
-        for (lane, after) in cursors {
-            for other in export::split_lanes(lane) {
-                if make(&db, other, after) {
-                    next.push((other, after));
+    let run = |db: &rusqlite::Connection,
+               cursors: Vec<(u32, i64, u32)>,
+               copies: &mut BTreeMap<i64, u32>,
+               claims: &mut usize,
+               lose: bool| {
+        let mut cursors = cursors;
+        let mut rounds = 0;
+        while !cursors.is_empty() {
+            rounds += 1;
+            assert!(rounds < 1_000, "the lanes never finish");
+            let mut next = Vec::new();
+            for (lane, after, pages) in cursors {
+                if lose && lost.contains(&lane) && pages == 2 {
+                    continue; // its step went to the dead-letter queue
+                }
+                match deliver_in(db, lanes, lane, after, copies) {
+                    Delivered::Next(last) => next.push((lane, last, pages + 1)),
+                    Delivered::Finished { claimed } => *claims += usize::from(claimed),
+                    Delivered::Dropped => panic!("a lane's own message was dropped"),
                 }
             }
-            match deliver(&db, lane, after, &mut copies) {
-                Delivered::Next(last) => next.push((lane, last)),
-                Delivered::Finished { claimed } => {
-                    finished += 1;
-                    claims += usize::from(claimed);
-                }
-                Delivered::Dropped => panic!("a lane's own message was dropped"),
-            }
+            cursors = next;
         }
-        cursors = next;
-    }
-    assert_eq!(finished, export::COPY_LANES as usize);
+    };
+    run(&db, cursors, &mut copies, &mut claims, true);
+    assert_eq!(claims, 0, "a run with lost lanes never claims its index");
+    let stuck = open(&db);
+    assert_eq!(stuck.iter().map(|(l, _)| *l).collect::<Vec<_>>(), lost);
+    assert!(stuck.iter().all(|(_, after)| *after > 0));
+
+    // Resuming queues each open lane where it stands.
+    let steps = export::resume_steps(&stuck);
+    let resumed: Vec<(u32, i64, u32)> = steps
+        .iter()
+        .map(|s| match s {
+            export::Step::Copy {
+                after_seq,
+                page: 0,
+                lane: Some(lane),
+            } => (*lane, *after_seq, 0),
+            other => panic!("not a lane's page: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        resumed.iter().map(|(l, a, _)| (*l, *a)).collect::<Vec<_>>(),
+        stuck
+    );
+    run(&db, resumed, &mut copies, &mut claims, false);
     assert_eq!(claims, 1);
+    assert!(open(&db).is_empty());
     assert_eq!(
         copies.keys().copied().collect::<Vec<_>>(),
         (1..=3_000).collect::<Vec<_>>()
     );
     assert!(copies.values().all(|n| *n == 1), "{copies:?}");
-
-    // A run made with 16 lanes: every split finds its lanes there.
-    for sql in export::RESET_LANES {
-        db.execute(sql, []).unwrap();
-    }
-    for lane in 0..export::COPY_LANES {
-        assert!(make(&db, lane, 0));
-    }
-    for lane in 0..export::EARLIER_COPY_LANES {
-        assert!(
-            export::split_lanes(lane)
-                .into_iter()
-                .all(|o| !make(&db, o, 500))
-        );
-    }
 }
