@@ -1857,9 +1857,33 @@ fn data_export_retry_copies_only_what_a_finished_run_left_and_names_nothing() {
         data_export::retry_refusal(&dry, Some(&dry_run), Some(&dry_done)).is_some(),
         "a dry run copies nothing"
     );
-    assert_eq!(data_export::unnamed_refusal(0), None);
+    // Mail still coming in: refused.
+    let mut mailing = run_record.clone();
+    mailing.capabilities.insert(
+        data_store::MAIL_IMPORT.into(),
+        mailing.capabilities["data"].clone(),
+    );
     assert!(
-        data_export::unnamed_refusal(3)
+        data_export::retry_refusal(&mailing, Some(&started), Some(&at("finished")))
+            .unwrap()
+            .contains("mail")
+    );
+    // More stored blobs than the run named (mail rows aside): refused.
+    let mut named = Report::default();
+    for (origin, n) in [("file", 5_u64), ("member", 2), ("unpacked", 1), ("mail", 4)] {
+        named.by_origin.insert(
+            origin.into(),
+            Tally {
+                objects: n,
+                bytes: 0,
+            },
+        );
+    }
+    assert_eq!(export::named_blobs(&named), 8);
+    assert_eq!(data_export::unnamed_refusal(8, &named), None);
+    assert_eq!(data_export::unnamed_refusal(7, &named), None);
+    assert!(
+        data_export::unnamed_refusal(11, &named)
             .unwrap()
             .contains("round + 1")
     );
@@ -1931,21 +1955,9 @@ fn data_export_retry_copies_only_what_a_finished_run_left_and_names_nothing() {
     db.execute(export::RECORD_SAMPLE, rusqlite::params!["r", "d"])
         .unwrap();
 
-    // Nothing unnamed, until a blob arrives that the run did not name.
-    let unnamed = |db: &rusqlite::Connection| -> i64 {
-        db.query_row(export::COUNT_UNNAMED, [], |r| r.get(0))
-            .unwrap()
-    };
-    assert_eq!(unnamed(&db), 0);
-    db.execute(
-        "INSERT INTO index_blobs (sha256, blake3, size, mime, kind, r2_key, first_run, \
-         first_seen_ms) VALUES ('new', 'new', 1, 'text/plain', 'file', 'k', 'r', 9999)",
-        [],
-    )
-    .unwrap();
-    assert_eq!(unnamed(&db), 1);
-    db.execute("DELETE FROM index_blobs WHERE sha256 = 'new'", [])
-        .unwrap();
+    // The count a retry compares with the report.
+    let blobs: i64 = db.query_row(export::COUNT_BLOBS, [], |r| r.get(0)).unwrap();
+    assert_eq!(blobs, 700);
 
     // The start: only the retry's lane open, samples gone, queued counted as still to copy.
     for sql in export::RETRY_START {

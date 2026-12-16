@@ -193,7 +193,8 @@ pub fn resume_refusal(
 
 /// Why `data_export_start` with `retry` may not retry `record`'s export now, if it may not:
 /// the current export must be a run, started and finished. (Whether the store holds files it
-/// has not named is checked in the store itself, [`unnamed_refusal`].)
+/// has not named is checked in the store itself, [`unnamed_refusal`].) A record that still
+/// receives or imports mail is refused too: its new messages would not be named.
 pub fn retry_refusal(
     record: &Instance,
     run: Option<&Run>,
@@ -207,6 +208,16 @@ pub fn retry_refusal(
     }
     if run.is_none_or(|r| r.generation != binding.generation) {
         return Some("This export was not started: start it with data_export_start.".into());
+    }
+    if [crate::data_store::MAIL_IMPORT, "data-email"]
+        .iter()
+        .any(|c| record.capabilities.contains_key(*c))
+    {
+        return Some(
+            "This store still receives or imports mail, so a retry could leave new messages \
+             out: propose data.export.round + 1, plan, apply and start."
+                .into(),
+        );
     }
     let progress = progress.filter(|p| p.generation == binding.generation);
     match progress {
@@ -222,8 +233,10 @@ pub fn retry_refusal(
     }
 }
 
-/// Why a retry is refused when the store holds `unnamed` files the export has not named.
-pub fn unnamed_refusal(unnamed: i64) -> Option<String> {
+/// Why a retry is refused when the store holds `blobs` stored files and the run's last
+/// `report` named fewer ([`export::named_blobs`]).
+pub fn unnamed_refusal(blobs: i64, report: &Report) -> Option<String> {
+    let unnamed = blobs - export::named_blobs(report);
     (unnamed > 0).then(|| {
         format!(
             "The store holds {unnamed} file(s) this export has not named, so a retry would \
@@ -443,7 +456,7 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let record = crate::data_backup::authorized(cx, instance).await?;
     let binding = crate::data_store::export_binding(&record);
     let run = latest_run(cx, &record.id).await?;
-    let (progress, _) = match &binding {
+    let (progress, report) = match &binding {
         Some(b) => audit(cx, &record, &b.generation).await?,
         None => (None, None),
     };
@@ -458,7 +471,9 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
         if let Some(why) = retry_refusal(&record, run.as_ref(), progress.as_ref()) {
             return Err(bad(why));
         }
-        return retry_run(cx, &record).await;
+        let report =
+            report.ok_or_else(|| bad("This finished export has no report to retry from."))?;
+        return retry_run(cx, &record, &report).await;
     }
     if let Some(why) = start_refusal(&record, run.as_ref(), progress.as_ref(), restart, now) {
         return Err(bad(why));
@@ -548,15 +563,15 @@ async fn resume_lanes(cx: &Context<'_>, record: &Instance) -> Result<Value> {
 
 /// Retry `record`'s finished run: refused while the store holds unnamed files; else its lanes
 /// start afresh with the retry's own and the retry's first page is queued.
-async fn retry_run(cx: &Context<'_>, record: &Instance) -> Result<Value> {
+async fn retry_run(cx: &Context<'_>, record: &Instance, report: &Report) -> Result<Value> {
     let binding = crate::data_store::export_binding(record)
         .ok_or_else(|| bad("The record names no Data export."))?;
-    let unnamed = store_sql(cx, record, &[export::COUNT_UNNAMED])
+    let blobs = store_sql(cx, record, &[export::COUNT_BLOBS])
         .await?
         .first()
         .and_then(|r| r["n"].as_i64())
-        .ok_or_else(|| bad("The store did not answer how many files are unnamed."))?;
-    if let Some(why) = unnamed_refusal(unnamed) {
+        .ok_or_else(|| bad("The store did not answer how many files it holds."))?;
+    if let Some(why) = unnamed_refusal(blobs, report) {
         return Err(bad(why));
     }
     if !open_lanes(cx, record).await?.is_empty() {

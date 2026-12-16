@@ -178,8 +178,10 @@ A new round names every file again before it copies, which on a store of a milli
 takes most of a day, though every name is kept. `data_export_start {retry: true}` skips that
 for a finished run: no record change, no re-review and no plan. It is refused unless the
 current generation is a run whose progress is `finished`, while a copy lane is still open (a
-retry already queued), and while the store holds a stored blob or received message the run
-has not named (`export::COUNT_UNNAMED`); those need `data.export.round + 1`.
+retry already queued), while the record still receives or imports mail, and while the store
+holds more blobs (`export::COUNT_BLOBS`) than the last report's rows not from mail
+(`export::named_blobs`): those need `data.export.round + 1`. It is a count, not a join of every
+blob against its row, which is more than D1 lets one query use.
 
 It starts the lanes afresh with one, `export::RETRY_LANE` (`export::RETRY_START`: failure
 samples cleared, a large copy left `queued` counted as still to copy), and queues

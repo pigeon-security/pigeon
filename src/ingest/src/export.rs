@@ -160,13 +160,21 @@ pub const RETRY_START: &[&str] = &[
 pub const SELECT_RETRY: &str = "SELECT seq, sha256, path, r2_key, size, content_type, modified, \
 state FROM export_objects WHERE state IN ('named', 'failed', 'missing') AND seq > ?1 \
 ORDER BY seq LIMIT ?2";
-/// The stored blobs and received messages this export has not named: a retry copies only
-/// named rows, so it is refused while any are left (a new round names them).
-pub const COUNT_UNNAMED: &str = "SELECT \
-(SELECT COUNT(*) FROM index_blobs b \
-WHERE NOT EXISTS (SELECT 1 FROM export_objects o WHERE o.sha256 = b.sha256)) + \
-(SELECT COUNT(*) FROM items i WHERE i.parent_id IS NULL AND i.media_type = 'message/rfc822' \
-AND NOT EXISTS (SELECT 1 FROM export_objects o WHERE o.sha256 = i.sha256)) AS n";
+/// The stored blobs. Every blob a run names has one row, so more blobs than the last report's
+/// rows not from mail ([`named_blobs`]) means some arrived after the naming: a retry, which
+/// copies only named rows, is refused then. A count, not a join: one join of a million blobs
+/// against their rows is more than D1 lets one query use.
+pub const COUNT_BLOBS: &str = "SELECT COUNT(*) AS n FROM index_blobs";
+
+/// The blobs a finished run named: its report's rows of every origin but mail.
+pub fn named_blobs(report: &Report) -> i64 {
+    report
+        .by_origin
+        .iter()
+        .filter(|(origin, _)| origin.as_str() != "mail")
+        .map(|(_, t)| t.objects as i64)
+        .sum()
+}
 
 /// Export steps of one queue batch run at most this many at once.
 pub const BATCH_CONCURRENCY: usize = 2;
