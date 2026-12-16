@@ -47,7 +47,11 @@ pub fn tools() -> Vec<Tool> {
                 unless restart is true and it has not moved for a day. With resume, a copy \
                 stalled for two hours with lanes still open (data_export_status lists them) \
                 has each open lane queued again where it stands, copying nothing twice. \
-                Follow it with data_export_status.",
+                With retry, a finished run copies again only its files not copied (failed, \
+                missing, or left uncopied when B2 was busy), with no naming, then writes the \
+                index and the report again: no new round, plan or approval. Refused while the \
+                store holds a file the export has not named. Follow it with \
+                data_export_status.",
             input_schema: json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -55,7 +59,9 @@ pub fn tools() -> Vec<Tool> {
                     "restart": {"type": "boolean",
                         "description": "Start again an export that stalled (no progress for a day)."},
                     "resume": {"type": "boolean",
-                        "description": "Queue again the open copy lanes of a copy stalled for two hours."}
+                        "description": "Queue again the open copy lanes of a copy stalled for two hours."},
+                    "retry": {"type": "boolean",
+                        "description": "Copy again only a finished run's files not copied, then rewrite its index and report."}
                 },
                 "required": ["instance"]
             }),
@@ -185,6 +191,60 @@ pub fn resume_refusal(
     })
 }
 
+/// Why `data_export_start` with `retry` may not retry `record`'s export now, if it may not:
+/// the current export must be a run, started and finished. (Whether the store holds files it
+/// has not named is checked in the store itself, [`unnamed_refusal`].)
+pub fn retry_refusal(
+    record: &Instance,
+    run: Option<&Run>,
+    progress: Option<&Progress>,
+) -> Option<String> {
+    let Some(binding) = crate::data_store::export_binding(record) else {
+        return Some("The record names no Data export.".into());
+    };
+    if binding.mode != export::Mode::Run {
+        return Some("A dry run copies nothing, so it has nothing to retry.".into());
+    }
+    if run.is_none_or(|r| r.generation != binding.generation) {
+        return Some("This export was not started: start it with data_export_start.".into());
+    }
+    let progress = progress.filter(|p| p.generation == binding.generation);
+    match progress {
+        Some(p) if p.phase == "finished" => None,
+        Some(p) if p.phase == "retrying" => {
+            Some("This export is already retrying: follow it with data_export_status.".into())
+        }
+        _ => Some(
+            "Only a finished export can be retried, and this one has not finished: follow it \
+             with data_export_status."
+                .into(),
+        ),
+    }
+}
+
+/// Why a retry is refused when the store holds `unnamed` files the export has not named.
+pub fn unnamed_refusal(unnamed: i64) -> Option<String> {
+    (unnamed > 0).then(|| {
+        format!(
+            "The store holds {unnamed} file(s) this export has not named, so a retry would \
+             leave them out: propose data.export.round + 1, plan, apply and start, which names \
+             them and keeps every other name."
+        )
+    })
+}
+
+/// A retry's first message, under the backup queue's `generation` and the export's own.
+pub fn retry_message(generation: &str, export: &str) -> Message {
+    Message::Export {
+        generation: generation.into(),
+        export: export.into(),
+        step: Step::Retry {
+            after_seq: 0,
+            page: 0,
+        },
+    }
+}
+
 /// A resumed lane's message, under the backup queue's `generation` and the export's own.
 pub fn resume_messages(generation: &str, export: &str, open: &[(u32, i64)]) -> Vec<Message> {
     export::resume_steps(open)
@@ -230,6 +290,11 @@ pub fn status_answer(
              may bind another export: plan and apply, then start again."
                 .into(),
         ),
+        (Some(_), Some(_), Some(p), Some(_)) if p.phase != "finished" => notes.push(
+            "Retrying: the files not copied are being copied again, then the index and the \
+             report are written again. The report shown is the last one, from before the retry."
+                .into(),
+        ),
         (Some(b), Some(_), _, Some(r)) => {
             if b.mode == export::Mode::DryRun {
                 notes.push(
@@ -246,8 +311,9 @@ pub fn status_answer(
                     .is_some_and(|t| t.objects > 0)
             {
                 notes.push(
-                    "Some files failed or are missing: see failed_by_reason. A new round \
-                     (data.export.round + 1) tries the failed ones again and keeps every name."
+                    "Some files failed or are missing: see failed_by_reason. \
+                     data_export_start with retry: true copies them again, with no naming and \
+                     no new round."
                         .into(),
                 );
             }
@@ -307,8 +373,8 @@ async fn audit(
     Ok((progress, report))
 }
 
-/// The running copy's open lanes, read from the store's main database.
-async fn open_lanes(cx: &Context<'_>, record: &Instance) -> Result<Vec<(u32, i64)>> {
+/// Runs each of `sqls` in turn on the store's main database: the last one's rows.
+async fn store_sql(cx: &Context<'_>, record: &Instance, sqls: &[&str]) -> Result<Vec<Value>> {
     let account = account(cx.env, record).await?;
     let token = account
         .bearer
@@ -317,16 +383,25 @@ async fn open_lanes(cx: &Context<'_>, record: &Instance) -> Result<Vec<(u32, i64
     let name = crate::data_store::store_name(record);
     let db =
         crate::instances::data_apply::database_id(token, &account.id, &name, &mut None).await?;
-    let rows = crate::instances::data_apply::d1(
-        token,
-        &account.id,
-        &db,
-        &pigeon_ingest::index::Statement {
-            sql: export::OPEN_LANES.into(),
-            params: Vec::new(),
-        },
-    )
-    .await?;
+    let mut rows = Vec::new();
+    for sql in sqls {
+        rows = crate::instances::data_apply::d1(
+            token,
+            &account.id,
+            &db,
+            &pigeon_ingest::index::Statement {
+                sql: (*sql).into(),
+                params: Vec::new(),
+            },
+        )
+        .await?;
+    }
+    Ok(rows)
+}
+
+/// The running copy's open lanes, read from the store's main database.
+async fn open_lanes(cx: &Context<'_>, record: &Instance) -> Result<Vec<(u32, i64)>> {
+    let rows = store_sql(cx, record, &[export::OPEN_LANES]).await?;
     Ok(rows
         .iter()
         .filter_map(|r| {
@@ -356,8 +431,14 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
             .as_bool()
             .ok_or_else(|| bad("resume must be true or false."))?,
     };
-    if resume && restart {
-        return Err(bad("Choose restart or resume, not both."));
+    let retry = match &args["retry"] {
+        Value::Null => false,
+        v => v
+            .as_bool()
+            .ok_or_else(|| bad("retry must be true or false."))?,
+    };
+    if [restart, resume, retry].iter().filter(|x| **x).count() > 1 {
+        return Err(bad("Choose one of restart, resume or retry."));
     }
     let record = crate::data_backup::authorized(cx, instance).await?;
     let binding = crate::data_store::export_binding(&record);
@@ -372,6 +453,12 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
             return Err(bad(why));
         }
         return resume_lanes(cx, &record).await;
+    }
+    if retry {
+        if let Some(why) = retry_refusal(&record, run.as_ref(), progress.as_ref()) {
+            return Err(bad(why));
+        }
+        return retry_run(cx, &record).await;
     }
     if let Some(why) = start_refusal(&record, run.as_ref(), progress.as_ref(), restart, now) {
         return Err(bad(why));
@@ -456,6 +543,53 @@ async fn resume_lanes(cx: &Context<'_>, record: &Instance) -> Result<Value> {
         "resumed": open.iter().map(|(lane, after_seq)| json!({"lane": lane, "after_seq": after_seq})).collect::<Vec<_>>(),
         "note": "Each open lane was queued again where it stands. Follow it with \
                  data_export_status: its progress moves within minutes.",
+    }))
+}
+
+/// Retry `record`'s finished run: refused while the store holds unnamed files; else its lanes
+/// start afresh with the retry's own and the retry's first page is queued.
+async fn retry_run(cx: &Context<'_>, record: &Instance) -> Result<Value> {
+    let binding = crate::data_store::export_binding(record)
+        .ok_or_else(|| bad("The record names no Data export."))?;
+    let unnamed = store_sql(cx, record, &[export::COUNT_UNNAMED])
+        .await?
+        .first()
+        .and_then(|r| r["n"].as_i64())
+        .ok_or_else(|| bad("The store did not answer how many files are unnamed."))?;
+    if let Some(why) = unnamed_refusal(unnamed) {
+        return Err(bad(why));
+    }
+    if !open_lanes(cx, record).await?.is_empty() {
+        return Err(bad(
+            "A copy lane is still open, so a retry is already queued or running: follow it \
+             with data_export_status.",
+        ));
+    }
+    store_sql(cx, record, export::RETRY_START).await?;
+    let ledger = crate::instances::ledger(cx.env, &record.id).await?;
+    let generation =
+        crate::instances::data_plan::queue_generation_at(record, ledger.backup_rescans)
+            .ok_or_else(|| bad("The record names no Data export."))?;
+    let account = account(cx.env, record).await?;
+    let token = account
+        .bearer
+        .as_deref()
+        .ok_or_else(|| bad("The instance's account is not a linked one."))?;
+    let queue = datastore::backup_queue(&crate::data_store::store_name(record));
+    let id = crate::instances::data_apply::backup_queue_id(token, &account.id, &queue).await?;
+    pigeon_core::cloudflare::call_fresh(
+        token,
+        Method::Post,
+        &format!("/accounts/{}/queues/{id}/messages", account.id),
+        Some(&json!({ "body": retry_message(&generation, &binding.generation), "content_type": "json" })),
+    )
+    .await?;
+    Ok(json!({
+        "instance": record.id,
+        "generation": binding.generation,
+        "queued": true,
+        "note": "Retrying: the files not copied are copied again, with no naming, then the \
+                 index and the report are written again. Follow it with data_export_status.",
     }))
 }
 

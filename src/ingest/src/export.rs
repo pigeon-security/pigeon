@@ -143,6 +143,31 @@ pub fn resume_steps(open: &[(u32, i64)]) -> Vec<Step> {
         })
         .collect()
 }
+
+/// A retry's one lane: [`Step::Retry`] pages move it like a copy lane, and the index is
+/// claimed once it is done.
+pub const RETRY_LANE: u32 = 0;
+/// A finished run's retry ([`Step::Retry`]) starts here: the lanes afresh with only the retry's
+/// own, the failure samples cleared, and a large copy left queued counted as still to copy.
+pub const RETRY_START: &[&str] = &[
+    "DELETE FROM export_lanes",
+    "DELETE FROM export_failure_samples",
+    "UPDATE export_objects SET state = 'named' WHERE state = 'queued'",
+    "INSERT INTO export_lanes (lane, after_seq, done) VALUES (0, 0, 0)",
+];
+/// A retry page's rows: those still to copy ([`copy_wanted`]) after `?1`, at most `?2`, found
+/// through `export_objects_state` so the copied ones are never read.
+pub const SELECT_RETRY: &str = "SELECT seq, sha256, path, r2_key, size, content_type, modified, \
+state FROM export_objects WHERE state IN ('named', 'failed', 'missing') AND seq > ?1 \
+ORDER BY seq LIMIT ?2";
+/// The stored blobs and received messages this export has not named: a retry copies only
+/// named rows, so it is refused while any are left (a new round names them).
+pub const COUNT_UNNAMED: &str = "SELECT \
+(SELECT COUNT(*) FROM index_blobs b \
+WHERE NOT EXISTS (SELECT 1 FROM export_objects o WHERE o.sha256 = b.sha256)) + \
+(SELECT COUNT(*) FROM items i WHERE i.parent_id IS NULL AND i.media_type = 'message/rfc822' \
+AND NOT EXISTS (SELECT 1 FROM export_objects o WHERE o.sha256 = i.sha256)) AS n";
+
 /// Export steps of one queue batch run at most this many at once.
 pub const BATCH_CONCURRENCY: usize = 2;
 /// A retried export step waits this long per delivery so far ...
@@ -964,6 +989,9 @@ pub enum Step {
     },
     /// The README and the report.
     Finish,
+    /// A finished run's retry page: the rows still to copy ([`SELECT_RETRY`]) after
+    /// `after_seq`, on [`RETRY_LANE`]; the lane done, the index is written again.
+    Retry { after_seq: i64, page: u64 },
 }
 
 /// A large object's copy so far: the upload, its parts' ETags and the SHA-256 state after them.

@@ -1811,3 +1811,226 @@ status, version) VALUES (?1, ?1, 1, ?2, 'file', ?3, '2026-01-01', 'ok', 1)";
     assert_eq!(page("i009"), ["i012", "i015", "i018", "i021"]);
     assert_eq!(page("i027"), Vec::<String>::new());
 }
+
+#[test]
+fn data_export_retry_copies_only_what_a_finished_run_left_and_names_nothing() {
+    const NOW: u64 = 1_796_083_200_000;
+    let run_record = record(Some(export_value("run", 1)));
+    let dry = record(Some(export_value("dry_run", 0)));
+    let generation = data_store::export_binding(&run_record).unwrap().generation;
+    let started = Run {
+        generation: generation.clone(),
+        mode: "run".into(),
+        started_ms: NOW - 3_600_000,
+    };
+    let at = |phase: &str| Progress {
+        generation: generation.clone(),
+        phase: phase.into(),
+        pages: 0,
+        updated_ms: NOW,
+    };
+    // Only a finished run, of this generation, retries.
+    assert_eq!(
+        data_export::retry_refusal(&run_record, Some(&started), Some(&at("finished"))),
+        None
+    );
+    for phase in ["naming", "copying", "indexing", "retrying"] {
+        assert!(
+            data_export::retry_refusal(&run_record, Some(&started), Some(&at(phase))).is_some(),
+            "{phase}"
+        );
+    }
+    assert!(data_export::retry_refusal(&run_record, None, Some(&at("finished"))).is_some());
+    assert!(data_export::retry_refusal(&run_record, Some(&started), None).is_some());
+    assert!(data_export::retry_refusal(&record(None), Some(&started), None).is_some());
+    let dry_generation = data_store::export_binding(&dry).unwrap().generation;
+    let dry_run = Run {
+        generation: dry_generation.clone(),
+        mode: "dry_run".into(),
+        ..started.clone()
+    };
+    let dry_done = Progress {
+        generation: dry_generation,
+        ..at("finished")
+    };
+    assert!(
+        data_export::retry_refusal(&dry, Some(&dry_run), Some(&dry_done)).is_some(),
+        "a dry run copies nothing"
+    );
+    assert_eq!(data_export::unnamed_refusal(0), None);
+    assert!(
+        data_export::unnamed_refusal(3)
+            .unwrap()
+            .contains("round + 1")
+    );
+
+    // Its message: a retry page from the start, under both generations.
+    let value =
+        serde_json::to_value(data_export::retry_message("backup-gen", &generation)).unwrap();
+    assert_eq!(value["generation"], "backup-gen");
+    assert_eq!(value["export"], generation.as_str());
+    assert_eq!(
+        value["step"],
+        json!({"step": "retry", "after_seq": 0, "page": 0})
+    );
+    let back: Message = serde_json::from_value(value).unwrap();
+    assert_eq!(back.generation(), "backup-gen");
+
+    // While it runs, the status says so over the last report.
+    let report = Report {
+        schema_version: 1,
+        generation: generation.clone(),
+        mode: "run".into(),
+        ..Report::default()
+    };
+    let answer = data_export::status_answer(
+        &run_record,
+        Some(&started),
+        Some(&at("retrying")),
+        Some(&report),
+    );
+    let notes = answer["notes"].to_string();
+    assert!(notes.contains("Retrying"), "{notes}");
+    assert!(!notes.contains("failed or are missing"), "{notes}");
+
+    // In the store: every migration, a finished run's rows and lanes.
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    for m in pigeon_ingest::datastore::MIGRATIONS {
+        db.execute_batch(m.sql).unwrap();
+    }
+    let states = [
+        "copied", "failed", "copied", "named", "missing", "queued", "skipped",
+    ];
+    for seq in 1..=700_i64 {
+        let sha = format!("{seq:064}");
+        let state = states[(seq as usize) % states.len()];
+        db.execute(
+            "INSERT INTO export_objects (sha256, seq, path, path_key, folder, r2_key, size, \
+             content_type, origin, renamed, ext_added, state) \
+             VALUES (?1, ?2, ?3, ?3, 'pdf', 'k', 10, 'application/pdf', 'file', 0, 0, ?4)",
+            rusqlite::params![sha, seq, format!("pdf/{seq}.pdf"), state],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO index_blobs (sha256, blake3, size, mime, kind, r2_key, first_run, \
+             first_seen_ms) VALUES (?1, ?1, 10, 'application/pdf', 'file', 'k', 'r', ?2)",
+            rusqlite::params![sha, seq],
+        )
+        .unwrap();
+    }
+    for lane in 0..8_u32 {
+        db.query_row(export::FAN_OUT_LANE, rusqlite::params![lane, 700], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+        db.execute(export::FINISH_LANE, rusqlite::params![lane, 700])
+            .unwrap();
+    }
+    db.query_row(export::CLAIM_INDEX, [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    db.execute(export::RECORD_SAMPLE, rusqlite::params!["r", "d"])
+        .unwrap();
+
+    // Nothing unnamed, until a blob arrives that the run did not name.
+    let unnamed = |db: &rusqlite::Connection| -> i64 {
+        db.query_row(export::COUNT_UNNAMED, [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(unnamed(&db), 0);
+    db.execute(
+        "INSERT INTO index_blobs (sha256, blake3, size, mime, kind, r2_key, first_run, \
+         first_seen_ms) VALUES ('new', 'new', 1, 'text/plain', 'file', 'k', 'r', 9999)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(unnamed(&db), 1);
+    db.execute("DELETE FROM index_blobs WHERE sha256 = 'new'", [])
+        .unwrap();
+
+    // The start: only the retry's lane open, samples gone, queued counted as still to copy.
+    for sql in export::RETRY_START {
+        db.execute_batch(sql).unwrap();
+    }
+    let open: Vec<(i64, i64)> = db
+        .prepare(export::OPEN_LANES)
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(open, [(i64::from(export::RETRY_LANE), 0)]);
+    let counted: i64 = db.query_row(export::RUN_LANES, [], |r| r.get(0)).unwrap();
+    assert_eq!(counted, 1);
+    let samples: i64 = db
+        .query_row("SELECT COUNT(*) FROM export_failure_samples", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(samples, 0);
+
+    // The pages read through the state index and walk only the rows still to copy.
+    let plan: Vec<String> = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", export::SELECT_RETRY))
+        .unwrap()
+        .query_map(rusqlite::params![0, 48], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter().any(|s| s.contains("export_objects_state")),
+        "{plan:?}"
+    );
+    let mut seen = Vec::new();
+    let mut after = 0_i64;
+    loop {
+        let page: Vec<(i64, String)> = db
+            .prepare(export::SELECT_RETRY)
+            .unwrap()
+            .query_map(rusqlite::params![after, export::COPY_PAGE], |r| {
+                Ok((r.get(0)?, r.get(7)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let Some(last) = page.last() else {
+            db.execute(
+                export::FINISH_LANE,
+                rusqlite::params![export::RETRY_LANE, after],
+            )
+            .unwrap();
+            break;
+        };
+        let last = last.0;
+        assert!(page.iter().all(|(_, s)| export::copy_wanted(s)), "{page:?}");
+        seen.extend(page.iter().map(|(seq, _)| *seq));
+        let moved: Vec<i64> = db
+            .prepare(export::ADVANCE_LANE)
+            .unwrap()
+            .query_map(rusqlite::params![export::RETRY_LANE, after, last], |r| {
+                r.get(0)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(moved.len(), 1);
+        after = last;
+    }
+    let wanted: Vec<i64> = (1..=700_i64)
+        .filter(|seq| {
+            matches!(
+                states[(*seq as usize) % states.len()],
+                "failed" | "named" | "missing" | "queued"
+            )
+        })
+        .collect();
+    assert_eq!(seen, wanted);
+    // Its lane done, the index is claimed once.
+    let claimed: Vec<i64> = db
+        .prepare(export::CLAIM_INDEX)
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(claimed, [-1]);
+}

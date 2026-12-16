@@ -14,6 +14,9 @@
 //!    and `SHA256SUMS`, each a multipart upload of at least 6 MiB per part.
 //! 4. **Finishing** (`Step::Finish`): `README.txt` and the report in the Jobs audit.
 //!
+//! A finished run can be retried (`Step::Retry`): one lane over only the rows still to copy,
+//! then the index and the finish again, with no naming.
+//!
 //! Names travel only in queue messages, D1 and the export bucket; the Jobs audit holds counts.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,7 +146,10 @@ pub async fn step(env: &Env, generation: &str, step: Step, final_attempt: bool) 
             after_seq,
             page,
             lane: Some(lane),
-        } => copy_lane(env, &b, lane, after_seq, page, final_attempt).await,
+        } => copy_lane(env, &b, Pass::Lane(lane), after_seq, page, final_attempt).await,
+        Step::Retry { after_seq, page } => {
+            copy_lane(env, &b, Pass::Retry, after_seq, page, final_attempt).await
+        }
         Step::Large(large) => copy_large(env, &b, *large, final_attempt).await,
         Step::Index {
             file,
@@ -464,6 +470,14 @@ async fn run_lanes(env: &Env) -> Result<u32> {
     Ok(export::run_lanes(rows.first().map_or(0, |r| int(r, "n"))))
 }
 
+/// Which rows a copy page walks: one lane's share of every row, or (a finished run's retry)
+/// only the rows still to copy, on [`export::RETRY_LANE`].
+#[derive(Clone, Copy)]
+enum Pass {
+    Lane(u32),
+    Retry,
+}
+
 /// One page of copy lane `lane`: its rows after `after_seq`, the same rows however often the
 /// message comes ([`export::lane_page`]). Its rows copied, it moves the lane's cursor and
 /// queues the lane's next page, unless a copy of this message already moved it elsewhere. A
@@ -471,26 +485,36 @@ async fn run_lanes(env: &Env) -> Result<u32> {
 async fn copy_lane(
     env: &Env,
     b: &Binding,
-    lane: u32,
+    pass: Pass,
     after_seq: i64,
     page: u64,
     final_attempt: bool,
 ) -> Result<()> {
-    let lanes = run_lanes(env).await?;
-    progress(env, b, "copying", page * u64::from(lanes) + u64::from(lane)).await?;
-    let rows = store::rows(
-        env,
-        &stmt(
-            export::SELECT_LANE,
-            vec![
-                json!(after_seq),
-                json!(export::COPY_PAGE),
-                json!(lanes),
-                json!(lane),
-            ],
-        ),
-    )
-    .await?;
+    let (lane, query) = match pass {
+        Pass::Lane(lane) => {
+            let lanes = run_lanes(env).await?;
+            progress(env, b, "copying", page * u64::from(lanes) + u64::from(lane)).await?;
+            let query = stmt(
+                export::SELECT_LANE,
+                vec![
+                    json!(after_seq),
+                    json!(export::COPY_PAGE),
+                    json!(lanes),
+                    json!(lane),
+                ],
+            );
+            (lane, query)
+        }
+        Pass::Retry => {
+            progress(env, b, "retrying", page).await?;
+            let query = stmt(
+                export::SELECT_RETRY,
+                vec![json!(after_seq), json!(export::COPY_PAGE)],
+            );
+            (export::RETRY_LANE, query)
+        }
+    };
+    let rows = store::rows(env, &query).await?;
     if rows.is_empty() {
         store::batch(
             env,
@@ -535,10 +559,16 @@ async fn copy_lane(
     if moved.is_empty() {
         return Ok(());
     }
-    let next = Step::Copy {
-        after_seq: last,
-        page: page + 1,
-        lane: Some(lane),
+    let next = match pass {
+        Pass::Lane(lane) => Step::Copy {
+            after_seq: last,
+            page: page + 1,
+            lane: Some(lane),
+        },
+        Pass::Retry => Step::Retry {
+            after_seq: last,
+            page: page + 1,
+        },
     };
     send(env, b, next, None).await
 }

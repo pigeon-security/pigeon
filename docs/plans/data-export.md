@@ -172,6 +172,23 @@ and queues the next:
    6 MiB.
 4. **Finish**: a run writes `README.txt`; both modes write the report.
 
+### Retry, without a new round
+
+A new round names every file again before it copies, which on a store of a million files
+takes most of a day, though every name is kept. `data_export_start {retry: true}` skips that
+for a finished run: no record change, no re-review and no plan. It is refused unless the
+current generation is a run whose progress is `finished`, while a copy lane is still open (a
+retry already queued), and while the store holds a stored blob or received message the run
+has not named (`export::COUNT_UNNAMED`); those need `data.export.round + 1`.
+
+It starts the lanes afresh with one, `export::RETRY_LANE` (`export::RETRY_START`: failure
+samples cleared, a large copy left `queued` counted as still to copy), and queues
+`Step::Retry`. Each retry page reads only the rows still to copy, `named`, `failed` or
+`missing` (`export::SELECT_RETRY`, through `export_objects_state`, so the copied rows are
+never read), copies them as a lane page does and moves the lane by compare-and-swap. The lane
+done, the index is claimed, written again and the run finishes again with a new report.
+Progress shows `retrying` (its pages) until the index starts.
+
 The job writes `progress.json` and `report.json` under
 `audit/v1/instances/<instance>/export/<generation>/` in the Jobs audit bucket. The report
 holds counts only, never a name: objects and bytes, by origin (`file`, `member`, `zip_whole`,
@@ -278,6 +295,10 @@ sample, at most 100; a receipt still keeps only the code.
 - `data_export_start {instance, resume: true}`: a copy with no progress for two hours and
   lanes still open has each open lane queued again where it stands. Refused for any other
   phase, for another generation, and while the copy moved within two hours.
+- `data_export_start {instance, retry: true}`: a finished run copies again only its rows not
+  copied, then writes the index and the report again ([Retry](#retry-without-a-new-round)).
+  Refused before the run finishes, for a dry run, while a retry is queued, and while the store
+  holds a file the run has not named.
 - `data_export_status {instance}`: the approved bucket, mode and generation, the key slot, the
   run's phase and pages, the report, and notes on what to do next; for a copy stalled two
   hours, its open lanes (`open_lanes`: lane and cursor).
@@ -296,6 +317,7 @@ sample, at most 100; a receipt still keeps only the code.
 6. `instance_propose` `data.export.mode: "run"`; approve; plan and apply; `data_export_start`.
 7. When the report shows every object copied, check a sample by hand and run
    `sha256sum -c SHA256SUMS` over a download. Failed or missing rows: fix the cause, then
+   `data_export_start {retry: true}`. A store that gained files since needs
    `data.export.round + 1`, plan, apply, start.
 8. Remove `data.export` from the record when done; plan and apply unbind it. The bucket and its
    key stay with their owner.
