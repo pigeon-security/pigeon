@@ -354,6 +354,10 @@ CREATE INDEX IF NOT EXISTS deliveries_outcome ON email_deliveries (outcome, at)"
         id: crate::export::SAMPLES_MIGRATION,
         sql: crate::export::SAMPLES_SCHEMA,
     },
+    Migration {
+        id: crate::export::LARGE_MIGRATION,
+        sql: crate::export::LARGE_SCHEMA,
+    },
 ];
 
 /// The authoritative schema applied to standalone Data's primary database.

@@ -51,8 +51,10 @@ pub fn tools() -> Vec<Tool> {
                 With retry, a finished run copies again only its files not copied (failed, \
                 missing, or left uncopied when B2 was busy), with no naming, then writes the \
                 index and the report again: no new round, plan or approval. Refused while the \
-                store holds a file the export has not named. Follow it with \
-                data_export_status.",
+                store holds a file the export has not named. With requeue, a large upload that \
+                has not moved for 20 minutes is queued again from its first part (its earlier \
+                one stops itself), while the export copies, retries or waits on its index. \
+                Follow it with data_export_status.",
             input_schema: json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -62,7 +64,9 @@ pub fn tools() -> Vec<Tool> {
                     "resume": {"type": "boolean",
                         "description": "Queue again a copy, retry or index wait stalled for two hours, where it stands."},
                     "retry": {"type": "boolean",
-                        "description": "Copy again only a finished run's files not copied, then rewrite its index and report."}
+                        "description": "Copy again only a finished run's files not copied, then rewrite its index and report."},
+                    "requeue": {"type": "boolean",
+                        "description": "Queue again each large upload that has not moved for 20 minutes, from its first part."}
                 },
                 "required": ["instance"]
             }),
@@ -75,7 +79,10 @@ pub fn tools() -> Vec<Tool> {
                 member, zip_whole, mail, unpacked), by state (named, copied, missing, failed), \
                 the largest type folders, names changed, extensions added, index rows and \
                 failures by reason. A copy with no progress for two hours lists its open \
-                lanes (lane and position, never a file). Never names a file.",
+                lanes (lane and position, never a file). While the index waits on large \
+                uploads, lists each (its sequence number, type folder, size, parts up, waits \
+                for B2, times queued again and minutes since it last moved). Never names a \
+                file.",
             input_schema: json!({
                 "type": "object", "additionalProperties": false,
                 "properties": { "instance": {"type": "string"} },
@@ -253,6 +260,64 @@ pub fn unnamed_refusal(blobs: i64, report: &Report) -> Option<String> {
     })
 }
 
+/// Why `data_export_start` with `requeue` may not queue `record`'s large uploads again now, if
+/// it may not: the current export must be started and copying, retrying or waiting on its
+/// index ([`export::RESUMABLE`]), the phases a large upload runs in.
+pub fn requeue_refusal(
+    record: &Instance,
+    run: Option<&Run>,
+    progress: Option<&Progress>,
+) -> Option<String> {
+    let Some(binding) = crate::data_store::export_binding(record) else {
+        return Some("The record names no Data export.".into());
+    };
+    if run.is_none_or(|r| r.generation != binding.generation) {
+        return Some("This export was not started: start it with data_export_start.".into());
+    }
+    let progress = progress.filter(|p| p.generation == binding.generation);
+    progress
+        .is_none_or(|p| !export::RESUMABLE.contains(&p.phase.as_str()))
+        .then(|| {
+            "Large uploads run only while the export copies, retries or waits on its index, \
+             and this export is doing none of them."
+                .into()
+        })
+}
+
+/// The large uploads still queued, from rows of [`export::SELECT_QUEUED`] at `now_ms`: each
+/// one's sequence number, type folder, size, parts, waits and quiet minutes. Never its path.
+pub fn large_uploads(rows: &[Value], now_ms: i64) -> Vec<Value> {
+    rows.iter()
+        .map(|r| {
+            let size = r["size"].as_f64().unwrap_or(0.0) as u64;
+            let touched = r["touched_ms"].as_f64().map(|t| t as i64);
+            json!({
+                "seq": r["seq"].as_f64().map(|n| n as i64),
+                "folder": r["folder"],
+                "bytes": size,
+                "parts": size.div_ceil(export::PART_BYTES),
+                "parts_up": r["parts"].as_f64().map(|n| n as i64),
+                "b2_waits": r["deferrals"].as_f64().map(|n| n as i64),
+                "requeued": r["requeues"].as_f64().map_or(0, |n| n as i64),
+                "quiet_minutes": touched.map(|t| (now_ms - t).max(0) / 60_000),
+                "quiet": export::requeue_wanted(touched, now_ms),
+            })
+        })
+        .collect()
+}
+
+/// The note on `uploads` ([`large_uploads`]) that have gone quiet, if any.
+pub fn quiet_note(uploads: &[Value]) -> Option<String> {
+    let quiet = uploads.iter().filter(|u| u["quiet"] == true).count();
+    (quiet > 0).then(|| {
+        format!(
+            "{quiet} of the large uploads have not moved for 20 minutes or more (or were \
+             queued before uploads were tracked). The index wait queues each again once it \
+             has been quiet for 45 minutes; data_export_start with requeue: true does it now."
+        )
+    })
+}
+
 /// A retry's first message, under the backup queue's `generation` and the export's own.
 pub fn retry_message(generation: &str, export: &str) -> Message {
     Message::Export {
@@ -408,6 +473,22 @@ async fn audit(
 
 /// Runs each of `sqls` in turn on the store's main database: the last one's rows.
 async fn store_sql(cx: &Context<'_>, record: &Instance, sqls: &[&str]) -> Result<Vec<Value>> {
+    let statements: Vec<pigeon_ingest::index::Statement> = sqls
+        .iter()
+        .map(|sql| pigeon_ingest::index::Statement {
+            sql: (*sql).into(),
+            params: Vec::new(),
+        })
+        .collect();
+    store_statements(cx, record, &statements).await
+}
+
+/// Runs each of `statements` in turn on the store's main database: the last one's rows.
+async fn store_statements(
+    cx: &Context<'_>,
+    record: &Instance,
+    statements: &[pigeon_ingest::index::Statement],
+) -> Result<Vec<Value>> {
     let account = account(cx.env, record).await?;
     let token = account
         .bearer
@@ -417,17 +498,8 @@ async fn store_sql(cx: &Context<'_>, record: &Instance, sqls: &[&str]) -> Result
     let db =
         crate::instances::data_apply::database_id(token, &account.id, &name, &mut None).await?;
     let mut rows = Vec::new();
-    for sql in sqls {
-        rows = crate::instances::data_apply::d1(
-            token,
-            &account.id,
-            &db,
-            &pigeon_ingest::index::Statement {
-                sql: (*sql).into(),
-                params: Vec::new(),
-            },
-        )
-        .await?;
+    for statement in statements {
+        rows = crate::instances::data_apply::d1(token, &account.id, &db, statement).await?;
     }
     Ok(rows)
 }
@@ -470,8 +542,19 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
             .as_bool()
             .ok_or_else(|| bad("retry must be true or false."))?,
     };
-    if [restart, resume, retry].iter().filter(|x| **x).count() > 1 {
-        return Err(bad("Choose one of restart, resume or retry."));
+    let requeue = match &args["requeue"] {
+        Value::Null => false,
+        v => v
+            .as_bool()
+            .ok_or_else(|| bad("requeue must be true or false."))?,
+    };
+    if [restart, resume, retry, requeue]
+        .iter()
+        .filter(|x| **x)
+        .count()
+        > 1
+    {
+        return Err(bad("Choose one of restart, resume, retry or requeue."));
     }
     let record = crate::data_backup::authorized(cx, instance).await?;
     let binding = crate::data_store::export_binding(&record);
@@ -487,6 +570,12 @@ pub(crate) async fn start(cx: &Context<'_>, args: &Value) -> Result<Value> {
         }
         let phase = progress.map(|p| p.phase).unwrap_or_default();
         return resume_lanes(cx, &record, &phase).await;
+    }
+    if requeue {
+        if let Some(why) = requeue_refusal(&record, run.as_ref(), progress.as_ref()) {
+            return Err(bad(why));
+        }
+        return requeue_large(cx, &record, now as i64).await;
     }
     if retry {
         if let Some(why) = retry_refusal(&record, run.as_ref(), progress.as_ref()) {
@@ -631,6 +720,107 @@ async fn retry_run(cx: &Context<'_>, record: &Instance, report: &Report) -> Resu
     }))
 }
 
+/// The large uploads still queued, with how each last moved; an error names the plan that adds
+/// the tracking when the store has not had it applied.
+async fn queued_rows(cx: &Context<'_>, record: &Instance) -> Result<Vec<Value>> {
+    store_sql(cx, record, &[export::SELECT_QUEUED])
+        .await
+        .map_err(|e| {
+            bad(format!(
+                "The large uploads could not be read ({e}); if the store lacks export_large, \
+                 plan and apply the Data Worker that adds it."
+            ))
+        })
+}
+
+/// Queue again `record`'s large uploads quiet for [`export::REQUEUE_IDLE_MS`], each from its
+/// first part on a new chain, so its earlier one stops itself.
+async fn requeue_large(cx: &Context<'_>, record: &Instance, now: i64) -> Result<Value> {
+    let binding = crate::data_store::export_binding(record)
+        .ok_or_else(|| bad("The record names no Data export."))?;
+    let rows = queued_rows(cx, record).await?;
+    if rows.is_empty() {
+        return Err(bad(
+            "No large upload is queued, so there is nothing to queue again: follow the export \
+             with data_export_status.",
+        ));
+    }
+    let quiet: Vec<&Value> = rows
+        .iter()
+        .filter(|r| export::requeue_wanted(r["touched_ms"].as_f64().map(|t| t as i64), now))
+        .collect();
+    if quiet.is_empty() {
+        return Err(bad(format!(
+            "All {} large upload(s) moved within the last 20 minutes, so none is queued again: \
+             follow them with data_export_status.",
+            rows.len()
+        )));
+    }
+    let ledger = crate::instances::ledger(cx.env, &record.id).await?;
+    let generation =
+        crate::instances::data_plan::queue_generation_at(record, ledger.backup_rescans)
+            .ok_or_else(|| bad("The record names no Data export."))?;
+    let account = account(cx.env, record).await?;
+    let token = account
+        .bearer
+        .as_deref()
+        .ok_or_else(|| bad("The instance's account is not a linked one."))?;
+    let queue = datastore::backup_queue(&crate::data_store::store_name(record));
+    let id = crate::instances::data_apply::backup_queue_id(token, &account.id, &queue).await?;
+    let mut requeued = Vec::new();
+    for row in quiet {
+        let sha = row["sha256"].as_str().unwrap_or_default();
+        let again = store_statements(
+            cx,
+            record,
+            &[pigeon_ingest::index::Statement {
+                sql: export::REQUEUE_LARGE.into(),
+                params: vec![json!(sha), json!(now)],
+            }],
+        )
+        .await?;
+        let chain = again
+            .first()
+            .and_then(|r| r["chain"].as_f64())
+            .unwrap_or(0.0) as u32;
+        let text = |f: &str| row[f].as_str().unwrap_or_default().to_string();
+        let large = export::Large::fresh(
+            sha,
+            &text("path"),
+            &text("r2_key"),
+            row["size"].as_f64().unwrap_or(0.0) as u64,
+            &text("content_type"),
+            row["modified"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+            chain,
+        );
+        let message = Message::Export {
+            generation: generation.clone(),
+            export: binding.generation.clone(),
+            step: Step::Large(Box::new(large)),
+        };
+        pigeon_core::cloudflare::call_fresh(
+            token,
+            Method::Post,
+            &format!("/accounts/{}/queues/{id}/messages", account.id),
+            Some(&json!({ "body": message, "content_type": "json" })),
+        )
+        .await?;
+        requeued
+            .push(json!({ "seq": row["seq"].as_f64().map(|n| n as i64), "folder": row["folder"] }));
+    }
+    Ok(json!({
+        "instance": record.id,
+        "generation": binding.generation,
+        "requeued": requeued,
+        "moving": rows.len() - requeued.len(),
+        "note": "Queued again from the first part; an earlier upload of the same file stops \
+                 itself at its next step. Follow them with data_export_status.",
+    }))
+}
+
 /// `data_export_status`.
 pub(crate) async fn status(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let instance = args["instance"]
@@ -647,6 +837,25 @@ pub(crate) async fn status(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let current = progress.as_ref().filter(|p| {
         crate::data_store::export_binding(&record).is_some_and(|b| b.generation == p.generation)
     });
+    if current.is_some_and(|p| p.phase == "waiting") {
+        let now = worker::js_sys::Date::now() as i64;
+        match queued_rows(cx, &record).await {
+            Ok(rows) => {
+                let uploads = large_uploads(&rows, now);
+                if let (Some(note), Some(notes)) =
+                    (quiet_note(&uploads), answer["notes"].as_array_mut())
+                {
+                    notes.push(json!(note));
+                }
+                answer["large_uploads"] = json!(uploads);
+            }
+            Err(e) => {
+                if let Some(notes) = answer["notes"].as_array_mut() {
+                    notes.push(json!(e.to_string()));
+                }
+            }
+        }
+    }
     if stalled(current, worker::js_sys::Date::now() as u64) {
         let phase = current.map(|p| p.phase.as_str()).unwrap_or_default();
         let note = match open_lanes(cx, &record).await {

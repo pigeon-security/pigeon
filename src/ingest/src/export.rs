@@ -76,6 +76,80 @@ WHERE reason IN (SELECT reason FROM export_objects WHERE state = 'failed') ORDER
 /// The longest sample detail kept, in characters.
 pub const SAMPLE_MAX: usize = 240;
 
+/// Each large copy's chain and when it last moved ([`LARGE_SCHEMA`]).
+pub const LARGE_MIGRATION: &str = "0018_export_large";
+/// One row per large copy queued: its `chain` (raised each time it is queued, so a copy queued
+/// again stops the earlier one: [`TOUCH_LARGE`]), how often the index wait queued it again
+/// (`requeues`), when a delivery last moved it (`touched_ms`), how often it waited out B2 and
+/// how many parts are up. The index wait reads it to find a copy that went quiet.
+pub const LARGE_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS export_large (
+  sha256 TEXT PRIMARY KEY,
+  chain INTEGER NOT NULL DEFAULT 0,
+  requeues INTEGER NOT NULL DEFAULT 0,
+  touched_ms INTEGER NOT NULL DEFAULT 0,
+  deferrals INTEGER NOT NULL DEFAULT 0,
+  parts INTEGER NOT NULL DEFAULT 0
+)";
+/// A copy pass queues large copy `?1` at `?2`: a new chain, nothing requeued. Answers `chain`.
+pub const START_LARGE: &str = "INSERT INTO export_large (sha256, chain, requeues, touched_ms, \
+deferrals, parts) VALUES (?1, 1, 0, ?2, 0, 0) ON CONFLICT(sha256) DO UPDATE SET \
+chain = export_large.chain + 1, requeues = 0, touched_ms = ?2, deferrals = 0, parts = 0 \
+RETURNING chain";
+/// A large copy queued again (`?1` at `?2`), its earlier chain stopped: answers `chain` and
+/// `requeues`.
+pub const REQUEUE_LARGE: &str = "INSERT INTO export_large (sha256, chain, requeues, touched_ms, \
+deferrals, parts) VALUES (?1, 1, 1, ?2, 0, 0) ON CONFLICT(sha256) DO UPDATE SET \
+chain = export_large.chain + 1, requeues = export_large.requeues + 1, touched_ms = ?2, \
+deferrals = 0, parts = 0 RETURNING chain, requeues";
+/// A delivery of large copy `?1` on chain `?2` moved it at `?3` (`?4` deferrals, `?5` parts
+/// up). Answers its `chain` when it is still the copy's own; no row when it was queued again,
+/// so this one stops. A copy queued before chains (chain 0, no row) is its own.
+pub const TOUCH_LARGE: &str = "INSERT INTO export_large (sha256, chain, requeues, touched_ms, \
+deferrals, parts) VALUES (?1, ?2, 0, ?3, ?4, ?5) ON CONFLICT(sha256) DO UPDATE SET \
+touched_ms = excluded.touched_ms, deferrals = excluded.deferrals, parts = excluded.parts \
+WHERE export_large.chain = excluded.chain RETURNING chain";
+/// The large copies still queued, with how each last moved (no row: queued before chains),
+/// through `export_objects_state`.
+pub const SELECT_QUEUED: &str = "SELECT o.seq, o.sha256, o.path, o.r2_key, o.size, \
+o.content_type, o.modified, o.folder, l.chain, l.requeues, l.touched_ms, l.deferrals, l.parts \
+FROM export_objects o LEFT JOIN export_large l ON l.sha256 = o.sha256 \
+WHERE o.state = 'queued' ORDER BY o.seq LIMIT 100";
+/// A large copy that has not moved for this long is stuck: three times the longest a live one
+/// rests ([`DEFER_SECONDS`]).
+pub const LARGE_IDLE_MS: i64 = 45 * 60_000;
+/// The index wait queues a stuck copy again this many times, then counts it as lost.
+pub const LARGE_REQUEUES: i64 = 2;
+/// `data_export_start` with `requeue` queues again a copy that has not moved for this long: a
+/// live one rests at most [`DEFER_SECONDS`].
+pub const REQUEUE_IDLE_MS: i64 = 20 * 60_000;
+
+/// What the index wait does with a large copy still queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It moved within [`LARGE_IDLE_MS`]: wait on.
+    Moving,
+    /// Quiet: queue it again, a new chain.
+    Requeue,
+    /// Quiet after [`LARGE_REQUEUES`]: mark it failed (`lost`), for a retry.
+    Lose,
+}
+
+/// The index wait's verdict on a queued copy last moved at `touched_ms` (none: queued before
+/// chains, so never seen to move) and queued again `requeues` times, at `now_ms`.
+pub fn large_verdict(touched_ms: Option<i64>, requeues: i64, now_ms: i64) -> Verdict {
+    match touched_ms {
+        Some(t) if now_ms - t < LARGE_IDLE_MS => Verdict::Moving,
+        _ if requeues < LARGE_REQUEUES => Verdict::Requeue,
+        _ => Verdict::Lose,
+    }
+}
+
+/// Whether `requeue` takes a queued copy last moved at `touched_ms`, at `now_ms`.
+pub fn requeue_wanted(touched_ms: Option<i64>, now_ms: i64) -> bool {
+    touched_ms.is_none_or(|t| now_ms - t >= REQUEUE_IDLE_MS)
+}
+
 /// A failure's log detail fit for the report: every form of `path` B2 could echo (the whole
 /// path, as is and percent-encoded, each segment of three bytes or more, and the name without
 /// its extension) becomes `<name>`, then it is cut to [`SAMPLE_MAX`] characters. The report
@@ -1067,6 +1141,10 @@ pub struct Large {
     /// [`DEFER_SECONDS`] and go on where it stood ([`LARGE_DEFERRALS`] at most).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deferrals: u32,
+    /// Its chain in `export_large` ([`TOUCH_LARGE`]): a delivery of an older chain stops.
+    /// Absent from messages queued before chains.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub chain: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -1079,6 +1157,35 @@ pub const DEFER_SECONDS: u32 = 900;
 pub const LARGE_DEFERRALS: u32 = 8;
 
 impl Large {
+    /// A large copy from its first part, on `chain`.
+    pub fn fresh(
+        sha256: &str,
+        path: &str,
+        r2_key: &str,
+        size: u64,
+        content_type: &str,
+        modified: Option<String>,
+        chain: u32,
+    ) -> Self {
+        Self {
+            sha256: sha256.into(),
+            path: path.into(),
+            r2_key: r2_key.into(),
+            size,
+            content_type: content_type.into(),
+            modified,
+            from_backup: false,
+            upload_id: None,
+            etags: Vec::new(),
+            digest: Default::default(),
+            native: false,
+            file_id: None,
+            part_sha1s: Vec::new(),
+            deferrals: 0,
+            chain,
+        }
+    }
+
     /// The parts it has, counting from 0.
     pub fn parts(&self) -> u64 {
         self.size.div_ceil(PART_BYTES)

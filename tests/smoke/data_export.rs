@@ -378,6 +378,7 @@ fn data_export_index_rows_headers_and_large_ranges() {
         file_id: None,
         part_sha1s: Vec::new(),
         deferrals: 0,
+        chain: 0,
     };
     assert_eq!(large.parts(), 3);
     assert_eq!(large.next_range(), Some((0, export::PART_BYTES)));
@@ -1007,11 +1008,12 @@ fn data_export_copy_lanes_copy_every_row_once_and_claim_the_index_once() {
         .map(|m| m.id)
         .collect();
     assert_eq!(
-        &ids[ids.len() - 3..],
+        &ids[ids.len() - 4..],
         [
             export::MIGRATION,
             export::LANES_MIGRATION,
-            export::SAMPLES_MIGRATION
+            export::SAMPLES_MIGRATION,
+            export::LARGE_MIGRATION
         ]
     );
     // 500 rows; the first 100 copied before the lanes (the earlier Worker's single chain),
@@ -1466,7 +1468,7 @@ fn data_export_keeps_one_sample_per_reason_and_reports_the_ones_still_failing() 
         .iter()
         .map(|m| m.id)
         .collect();
-    assert_eq!(ids.last(), Some(&export::SAMPLES_MIGRATION));
+    assert!(ids.contains(&export::SAMPLES_MIGRATION));
     for (seq, state, reason) in [
         (
             1,
@@ -2152,4 +2154,199 @@ fn data_export_stalled_retries_and_index_waits_resume_and_large_copies_wait_out_
     large.deferrals = 3;
     assert_eq!(serde_json::to_value(&*large).unwrap()["deferrals"], 3);
     assert_eq!(export::DEFER_SECONDS * export::LARGE_DEFERRALS, 2 * 3_600);
+}
+
+#[test]
+fn data_export_quiet_large_uploads_are_listed_requeued_on_a_new_chain_or_lost() {
+    const NOW: i64 = 1_796_083_200_000;
+    const MIN: i64 = 60_000;
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(export::SCHEMA).unwrap();
+    db.execute_batch(export::LARGE_SCHEMA).unwrap();
+    let ids: Vec<&str> = pigeon_ingest::datastore::MIGRATIONS
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.last(), Some(&export::LARGE_MIGRATION));
+    for (seq, sha, state) in [
+        (1, SHA_A, "queued"),
+        (2, SHA_B, "queued"),
+        (3, SHA_C, "copied"),
+    ] {
+        db.execute(
+            "INSERT INTO export_objects (sha256, seq, path, path_key, folder, r2_key, size, \
+             content_type, origin, renamed, ext_added, state) VALUES (?1, ?2, ?3, ?3, 'mov', \
+             ?4, 796081404, 'video/quicktime', 'file', 0, 0, ?5)",
+            rusqlite::params![
+                sha,
+                seq,
+                format!("mov/clip-{seq}.mov"),
+                format!("k{seq}"),
+                state
+            ],
+        )
+        .unwrap();
+    }
+    let returning = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<(i64, Option<i64>)> {
+        let mut st = db.prepare(sql).unwrap();
+        let names: Vec<String> = st.column_names().iter().map(|c| c.to_string()).collect();
+        st.query_map(params, |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                if names.len() > 1 { r.get(1)? } else { None },
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+
+    // The copy pass starts a chain; its deliveries move it.
+    assert_eq!(returning(export::START_LARGE, &[&SHA_A, &NOW]), [(1, None)]);
+    let touch = |chain: i64, at: i64| {
+        returning(export::TOUCH_LARGE, &[&SHA_A, &chain, &at, &2_i64, &5_i64]).len()
+    };
+    assert_eq!(touch(1, NOW + MIN), 1);
+    // Queued again: a new chain, so the older one's next delivery finds no row and stops.
+    assert_eq!(
+        returning(export::REQUEUE_LARGE, &[&SHA_A, &(NOW + 2 * MIN)]),
+        [(2, Some(1))]
+    );
+    assert_eq!(touch(1, NOW + 3 * MIN), 0);
+    assert_eq!(touch(2, NOW + 3 * MIN), 1);
+    let (touched, parts, deferrals): (i64, i64, i64) = db
+        .query_row(
+            "SELECT touched_ms, parts, deferrals FROM export_large WHERE sha256 = ?1",
+            [SHA_A],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((touched, parts, deferrals), (NOW + 3 * MIN, 5, 2));
+    // A new copy pass (a retry) starts its own chain, its requeues back to none.
+    assert_eq!(returning(export::START_LARGE, &[&SHA_A, &NOW]), [(3, None)]);
+    // A copy queued before chains (chain 0, no row) is its own.
+    assert_eq!(
+        returning(export::TOUCH_LARGE, &[&SHA_C, &0_i64, &NOW, &0_i64, &0_i64]).len(),
+        1
+    );
+
+    // The queued ones, each with how it last moved (none for one queued before chains),
+    // found through the state index.
+    let plan: String = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", export::SELECT_QUEUED))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(plan.contains("export_objects_state"), "{plan}");
+    let mut st = db.prepare(export::SELECT_QUEUED).unwrap();
+    let names: Vec<String> = st.column_names().iter().map(|c| c.to_string()).collect();
+    let rows: Vec<Value> = st
+        .query_map([], |r| {
+            let mut row = serde_json::Map::new();
+            for (i, name) in names.iter().enumerate() {
+                let v: rusqlite::types::Value = r.get(i)?;
+                row.insert(
+                    name.clone(),
+                    match v {
+                        rusqlite::types::Value::Integer(n) => json!(n),
+                        rusqlite::types::Value::Text(t) => json!(t),
+                        _ => Value::Null,
+                    },
+                );
+            }
+            Ok(Value::Object(row))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["chain"], 3);
+    assert_eq!(rows[1]["touched_ms"], Value::Null);
+
+    // The index wait: moving, quiet (queued again), quiet too often (lost).
+    use export::Verdict;
+    assert_eq!(
+        export::large_verdict(Some(NOW - 44 * MIN), 0, NOW),
+        Verdict::Moving
+    );
+    assert_eq!(
+        export::large_verdict(Some(NOW - 46 * MIN), 0, NOW),
+        Verdict::Requeue
+    );
+    assert_eq!(export::large_verdict(None, 1, NOW), Verdict::Requeue);
+    assert_eq!(
+        export::large_verdict(None, export::LARGE_REQUEUES, NOW),
+        Verdict::Lose
+    );
+    assert_eq!(
+        export::large_verdict(Some(NOW - MIN), export::LARGE_REQUEUES, NOW),
+        Verdict::Moving
+    );
+    // Quiet means longer than a live upload ever rests between deliveries.
+    const { assert!(export::REQUEUE_IDLE_MS > export::DEFER_SECONDS as i64 * 1_000) };
+    const { assert!(export::LARGE_IDLE_MS > export::REQUEUE_IDLE_MS) };
+    assert!(export::requeue_wanted(None, NOW));
+    assert!(export::requeue_wanted(Some(NOW - 21 * MIN), NOW));
+    assert!(!export::requeue_wanted(Some(NOW - 19 * MIN), NOW));
+
+    // Status lists them by sequence number and type folder, never by path.
+    let uploads = data_export::large_uploads(&rows, NOW + 30 * MIN);
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0]["seq"], 1);
+    assert_eq!(uploads[0]["folder"], "mov");
+    assert_eq!(
+        uploads[0]["parts"],
+        796_081_404_u64.div_ceil(export::PART_BYTES)
+    );
+    assert_eq!(uploads[0]["quiet_minutes"], 30);
+    assert_eq!(uploads[0]["quiet"], true);
+    assert_eq!(uploads[1]["quiet_minutes"], Value::Null);
+    let listed = serde_json::to_string(&uploads).unwrap();
+    assert!(!listed.contains("clip"), "{listed}");
+    assert!(!listed.contains(SHA_A), "{listed}");
+    let note = data_export::quiet_note(&uploads).unwrap();
+    assert!(note.contains("2 of the large uploads"), "{note}");
+    assert!(data_export::quiet_note(&data_export::large_uploads(&rows[..1], NOW)).is_none());
+
+    // Requeue runs while large uploads can: copying, retrying or waiting, of a started run.
+    let run_record = record(Some(export_value("run", 1)));
+    let generation = data_store::export_binding(&run_record).unwrap().generation;
+    let started = Run {
+        generation: generation.clone(),
+        mode: "run".into(),
+        started_ms: NOW as u64,
+    };
+    let at = |phase: &str| Progress {
+        generation: generation.clone(),
+        phase: phase.into(),
+        pages: 3,
+        updated_ms: NOW as u64,
+    };
+    for phase in export::RESUMABLE {
+        assert_eq!(
+            data_export::requeue_refusal(&run_record, Some(&started), Some(&at(phase))),
+            None,
+            "{phase}"
+        );
+    }
+    for phase in ["naming", "indexing", "finished"] {
+        assert!(
+            data_export::requeue_refusal(&run_record, Some(&started), Some(&at(phase))).is_some(),
+            "{phase}"
+        );
+    }
+    assert!(data_export::requeue_refusal(&run_record, None, Some(&at("waiting"))).is_some());
+
+    // A requeued copy carries its chain; one queued before chains has none.
+    let large = Large::fresh(SHA_A, "mov/a.mov", "k", 9, "video/quicktime", None, 4);
+    let v = serde_json::to_value(&large).unwrap();
+    assert_eq!(v["chain"], 4);
+    assert_eq!(v["upload_id"], Value::Null);
+    let older = Large::fresh(SHA_A, "mov/a.mov", "k", 9, "video/quicktime", None, 0);
+    let v = serde_json::to_value(&older).unwrap();
+    assert!(v.get("chain").is_none());
+    assert_eq!(serde_json::from_value::<Large>(v).unwrap().chain, 0);
 }

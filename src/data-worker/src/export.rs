@@ -25,7 +25,7 @@ use pigeon_ingest::audit::{FailureCategory, FailureReason};
 use pigeon_ingest::backup_inventory::Message;
 use pigeon_ingest::export::{
     self, Binding, Blob, IndexCursor, IndexFile, IndexRow, Large, Mode, Named, Progress, Report,
-    Sighting, Step, Tally, stage, state, via,
+    Sighting, Step, Tally, Verdict, stage, state, via,
 };
 use pigeon_ingest::index::Statement;
 use serde_json::{Value, json};
@@ -708,22 +708,13 @@ async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
                 set_state(env, &sha, state::FAILED, Some(&key)).await?;
                 continue;
             }
-            let large = Large {
-                sha256: sha.clone(),
-                path,
-                r2_key,
-                size,
-                content_type,
-                modified,
-                from_backup: false,
-                upload_id: None,
-                etags: Vec::new(),
-                digest: Default::default(),
-                native: false,
-                file_id: None,
-                part_sha1s: Vec::new(),
-                deferrals: 0,
-            };
+            let started = store::rows(
+                env,
+                &stmt(export::START_LARGE, vec![json!(sha), json!(now_ms())]),
+            )
+            .await?;
+            let chain = started.first().map_or(0, |r| int(r, "chain")) as u32;
+            let large = Large::fresh(&sha, &path, &r2_key, size, &content_type, modified, chain);
             send(env, b, Step::Large(Box::new(large)), None).await?;
             set_state(env, &sha, state::QUEUED, None).await?;
             continue;
@@ -846,6 +837,13 @@ async fn copy_small_native(
 /// B2's native API, on the next delivery.
 async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: bool) -> Result<()> {
     let mut native: NativeSlot = None;
+    if !touch(env, &large).await? {
+        // Queued again since (`requeue`, or the index wait finding it quiet): the newer chain
+        // copies it, so this one gives up its upload and stops.
+        worker::console_log!("export: a large copy was queued again; its older chain stops");
+        abandon(env, &large, &mut native).await;
+        return Ok(());
+    }
     match copy_large_parts(env, &mut large, &mut native).await {
         Ok(None) => set_state(env, &large.sha256, state::COPIED, None).await,
         Ok(Some(missing)) if missing => set_state(env, &large.sha256, state::MISSING, None).await,
@@ -859,16 +857,7 @@ async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: boo
             send(env, b, Step::Large(Box::new(large)), delay).await
         }
         Err(staged) => {
-            if let Ok(target) = Target::open_export(env).await {
-                if let Some(id) = &large.upload_id {
-                    let _ = target.abort_multipart(&large.path, id).await;
-                }
-                if let Some(file_id) = &large.file_id
-                    && let Ok(native) = open_native(&target, &mut native).await
-                {
-                    let _ = native.cancel_large(file_id).await;
-                }
-            }
+            abandon(env, &large, &mut native).await;
             if !large.native
                 && staged.via == via::S3
                 && export::native::falls_back(staged.stage, &staged.failure.reason)
@@ -883,6 +872,84 @@ async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: boo
             set_failed(env, &large.sha256, &large.path, &staged).await
         }
     }
+}
+
+/// Marks `large` as moved now, on its chain: false when it was queued again since, so this
+/// delivery is an older chain's and stops.
+async fn touch(env: &Env, large: &Large) -> Result<bool> {
+    let rows = store::rows(
+        env,
+        &stmt(
+            export::TOUCH_LARGE,
+            vec![
+                json!(large.sha256),
+                json!(large.chain),
+                json!(now_ms()),
+                json!(large.deferrals),
+                json!(large.parts_done()),
+            ],
+        ),
+    )
+    .await?;
+    Ok(!rows.is_empty())
+}
+
+/// Gives up `large`'s upload in B2, if it has one, so no unfinished file is left behind.
+async fn abandon(env: &Env, large: &Large, native: &mut NativeSlot) {
+    if let Ok(target) = Target::open_export(env).await {
+        if let Some(id) = &large.upload_id {
+            let _ = target.abort_multipart(&large.path, id).await;
+        }
+        if let Some(file_id) = &large.file_id
+            && let Ok(native) = open_native(&target, native).await
+        {
+            let _ = native.cancel_large(file_id).await;
+        }
+    }
+}
+
+/// Queues `row` (of [`export::SELECT_QUEUED`]) again from its first part, on a new chain.
+async fn requeue(env: &Env, b: &Binding, row: &Value) -> Result<()> {
+    let sha = text(row, "sha256");
+    let again = store::rows(
+        env,
+        &stmt(export::REQUEUE_LARGE, vec![json!(sha), json!(now_ms())]),
+    )
+    .await?;
+    let chain = again.first().map_or(0, |r| int(r, "chain")) as u32;
+    let large = Large::fresh(
+        &sha,
+        &text(row, "path"),
+        &text(row, "r2_key"),
+        int(row, "size") as u64,
+        &text(row, "content_type"),
+        opt(row, "modified"),
+        chain,
+    );
+    worker::console_log!("export: a large copy went quiet; queued again (chain {chain})");
+    send(env, b, Step::Large(Box::new(large)), None).await
+}
+
+/// The large copies still queued after the index wait looked at each ([`export::large_verdict`]):
+/// a quiet one queued again, or, quiet too often, marked lost.
+async fn tend_queued(env: &Env, b: &Binding) -> Result<i64> {
+    let rows = store::rows(env, &stmt(export::SELECT_QUEUED, vec![])).await?;
+    let now = now_ms() as i64;
+    let mut still = 0;
+    for row in &rows {
+        let touched = row["touched_ms"].as_f64().map(|t| t as i64);
+        match export::large_verdict(touched, int(row, "requeues"), now) {
+            Verdict::Moving => still += 1,
+            Verdict::Requeue => {
+                requeue(env, b, row).await?;
+                still += 1;
+            }
+            Verdict::Lose => {
+                set_state(env, &text(row, "sha256"), state::FAILED, Some("lost")).await?;
+            }
+        }
+    }
+    Ok(still)
 }
 
 /// Hashes the part at `offset` of `large` into its SHA-256 state; the last part must end on
@@ -1186,7 +1253,12 @@ async fn index(
 ) -> Result<()> {
     if file == IndexFile::Csv && upload_id.is_none() {
         let queued = store::rows(env, &stmt(export::COUNT_QUEUED, vec![])).await?;
-        let waiting = queued.first().map_or(0, |r| int(r, "n"));
+        let mut waiting = queued.first().map_or(0, |r| int(r, "n"));
+        if waiting > 0 {
+            // A copy quiet for long is queued again, or (too often) lost, rather than waited on
+            // for the whole day.
+            waiting = tend_queued(env, b).await?;
+        }
         if waiting > 0 {
             if waits < export::WAIT_MAX {
                 // The large copies still running, so a wait shows it is alive.

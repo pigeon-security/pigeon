@@ -204,6 +204,30 @@ and waits `export::DEFER_SECONDS` (15 minutes) before going on where it stood, a
 `export::LARGE_DEFERRALS` times (two hours); only then is it aborted and marked failed, for a
 retry.
 
+### Quiet large copies
+
+A large copy is a chain of its own messages, and one that is lost (acknowledged with nothing
+queued after it) never reaches the dead-letter queue. So each is tracked in `export_large`
+(migration `0018_export_large`): its `chain`, how often it was queued again, when a delivery
+last moved it, its waits for B2 and its parts up. The copy pass starts a chain
+(`export::START_LARGE`) and each delivery marks it moved on its chain
+(`export::TOUCH_LARGE`); a delivery whose chain is no longer the row's was queued again since,
+so it gives up its upload and stops. Two chains never copy one file.
+
+At each check the index wait reads the copies still queued (`export::SELECT_QUEUED`) and judges
+each (`export::large_verdict`): moved within `export::LARGE_IDLE_MS` (45 minutes, three times
+the longest a live one rests), it waits on; quiet, it is queued again from its first part on a
+new chain (`export::REQUEUE_LARGE`), at most `export::LARGE_REQUEUES` (2) times; quiet after
+that, it is marked `failed` (`lost`) and the index goes on, for a retry. A copy queued before
+chains has no row and counts as quiet. The day's wait (`export::WAIT_MAX`) stays as a last
+bound.
+
+`data_export_status` lists the copies an index wait waits on (`large_uploads`): sequence
+number, type folder, bytes, parts and parts up, waits for B2, times queued again and minutes
+quiet, never a path. `data_export_start {requeue: true}` queues again, now, each one quiet for
+`export::REQUEUE_IDLE_MS` (20 minutes, longer than a live one rests), while the run copies,
+retries or waits.
+
 The job writes `progress.json` and `report.json` under
 `audit/v1/instances/<instance>/export/<generation>/` in the Jobs audit bucket. The report
 holds counts only, never a name: objects and bytes, by origin (`file`, `member`, `zip_whole`,
@@ -314,9 +338,13 @@ sample, at most 100; a receipt still keeps only the code.
   copied, then writes the index and the report again ([Retry](#retry-without-a-new-round)).
   Refused before the run finishes, for a dry run, while a retry is queued, and while the store
   holds a file the run has not named.
+- `data_export_start {instance, requeue: true}`: each large copy still queued and quiet for
+  20 minutes is queued again from its first part ([Quiet large copies](#quiet-large-copies)).
+  Refused unless the run copies, retries or waits on its index.
 - `data_export_status {instance}`: the approved bucket, mode and generation, the key slot, the
   run's phase and pages, the report, and notes on what to do next; for a copy stalled two
-  hours, its open lanes (`open_lanes`: lane and cursor).
+  hours, its open lanes (`open_lanes`: lane and cursor); while the index waits, the large
+  copies it waits on (`large_uploads`, never a path).
 
 ## Runbook
 
