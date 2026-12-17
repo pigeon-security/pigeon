@@ -2350,3 +2350,46 @@ fn data_export_quiet_large_uploads_are_listed_requeued_on_a_new_chain_or_lost() 
     assert!(v.get("chain").is_none());
     assert_eq!(serde_json::from_value::<Large>(v).unwrap().chain, 0);
 }
+
+#[test]
+fn data_export_pages_start_at_most_four_large_copies_and_cut_the_same_when_delivered_again() {
+    const BIG: u64 = export::SINGLE_MAX + 1;
+    const SMALL: u64 = 1_024;
+    // small, large, small, large, large, small, large
+    let page = [
+        (SMALL, true),
+        (BIG, true),
+        (SMALL, true),
+        (BIG, true),
+        (BIG, true),
+        (SMALL, true),
+        (BIG, true),
+    ];
+    assert_eq!(
+        export::large_cap(&page, export::LARGE_CONCURRENCY),
+        page.len()
+    );
+    assert_eq!(export::large_cap(&page, 2), 4);
+    assert_eq!(export::large_cap(&page, 1), 3);
+    // No slot: the rows before the first large copy, or none when it leads.
+    assert_eq!(export::large_cap(&page, 0), 1);
+    assert_eq!(export::large_cap(&page[1..], 0), 0);
+    // Every slot taken by others counts below zero the same.
+    assert_eq!(export::large_cap(&page, -3), 1);
+    // Delivered again after its first two large copies were queued (no longer wanted, and now
+    // filling two of the slots): the page cuts at the same row.
+    let again = [
+        (SMALL, false),
+        (BIG, false),
+        (SMALL, false),
+        (BIG, false),
+        (BIG, true),
+        (SMALL, true),
+        (BIG, true),
+    ];
+    assert_eq!(export::large_cap(&again, 0), export::large_cap(&page, 2));
+    // A page of small copies, or of large ones copied already, never waits on the cap.
+    assert_eq!(export::large_cap(&[(SMALL, true); 5], 0), 5);
+    assert_eq!(export::large_cap(&[(BIG, false); 3], 0), 3);
+    const { assert!(export::LARGE_CAP_WAIT_SECONDS < export::DEFER_SECONDS) };
+}

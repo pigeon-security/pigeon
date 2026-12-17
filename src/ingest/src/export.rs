@@ -1271,6 +1271,28 @@ pub fn lane_page(sizes: &[u64]) -> usize {
     sizes.len()
 }
 
+/// Large copies (over [`SINGLE_MAX`]) running at once, across every lane: B2 answers more with
+/// `503 SlowDown` and `429`, for them and the small copies beside them.
+pub const LARGE_CONCURRENCY: i64 = 4;
+/// A page that would start a large copy with none free waits this long, then tries again.
+pub const LARGE_CAP_WAIT_SECONDS: u32 = 60;
+
+/// How many of a page's rows (`(size, wanted)`, `wanted` when [`copy_wanted`]) it takes with
+/// `free` large copies left to start: the rows before the large one that would pass the cap.
+/// The large ones already queued are not wanted, so a page delivered again cuts at the same row.
+pub fn large_cap(rows: &[(u64, bool)], free: i64) -> usize {
+    let mut started = 0;
+    for (i, (size, wanted)) in rows.iter().enumerate() {
+        if *wanted && *size > SINGLE_MAX {
+            if started >= free {
+                return i;
+            }
+            started += 1;
+        }
+    }
+    rows.len()
+}
+
 /// Make each lane's cursor, starting after `?2`, unless it is there already (a fan-out
 /// delivered twice): answers the lane when it was made.
 pub const FAN_OUT_LANE: &str = "INSERT OR IGNORE INTO export_lanes (lane, after_seq, done) \

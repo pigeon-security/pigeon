@@ -79,8 +79,8 @@ pub fn tools() -> Vec<Tool> {
                 member, zip_whole, mail, unpacked), by state (named, copied, missing, failed), \
                 the largest type folders, names changed, extensions added, index rows and \
                 failures by reason. A copy with no progress for two hours lists its open \
-                lanes (lane and position, never a file). While the index waits on large \
-                uploads, lists each (its sequence number, type folder, size, parts up, waits \
+                lanes (lane and position, never a file). While large uploads run (at most \
+                4 at once), lists each (its sequence number, type folder, size, parts up, waits \
                 for B2, times queued again and minutes since it last moved). Never names a \
                 file.",
             input_schema: json!({
@@ -837,7 +837,7 @@ pub(crate) async fn status(cx: &Context<'_>, args: &Value) -> Result<Value> {
     let current = progress.as_ref().filter(|p| {
         crate::data_store::export_binding(&record).is_some_and(|b| b.generation == p.generation)
     });
-    if current.is_some_and(|p| p.phase == "waiting") {
+    if current.is_some_and(|p| export::RESUMABLE.contains(&p.phase.as_str())) {
         let now = worker::js_sys::Date::now() as i64;
         match queued_rows(cx, &record).await {
             Ok(rows) => {

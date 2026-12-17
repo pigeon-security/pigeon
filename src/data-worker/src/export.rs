@@ -539,6 +539,19 @@ async fn copy_lane(
     }
     let sizes: Vec<u64> = rows.iter().map(|r| int(r, "size") as u64).collect();
     let rows = &rows[..export::lane_page(&sizes)];
+    let rows = &rows[..cap_large(env, b, rows).await?];
+    if rows.is_empty() {
+        // Its next row is a large copy and every slot is taken: try this page again later.
+        let again = match pass {
+            Pass::Lane(lane) => Step::Copy {
+                after_seq,
+                page,
+                lane: Some(lane),
+            },
+            Pass::Retry => Step::Retry { after_seq, page },
+        };
+        return send(env, b, again, Some(export::LARGE_CAP_WAIT_SECONDS)).await;
+    }
     let last = rows.last().map_or(after_seq, |r| int(r, "seq"));
     // On its last delivery a page that still cannot reach B2 leaves its rows uncopied (shown
     // `named` in the report, tried again by a new round) rather than stall the lane.
@@ -571,6 +584,34 @@ async fn copy_lane(
         },
     };
     send(env, b, next, None).await
+}
+
+/// How many of a page's `rows` it copies now: up to the large copy that would pass
+/// [`export::LARGE_CONCURRENCY`] ([`export::large_cap`]). With no slot free, the running ones
+/// are tended first (a quiet one queued again or lost, [`tend_queued`]), so a lost copy never
+/// holds its slot.
+async fn cap_large(env: &Env, b: &Binding, rows: &[Value]) -> Result<usize> {
+    let page: Vec<(u64, bool)> = rows
+        .iter()
+        .map(|r| {
+            (
+                int(r, "size") as u64,
+                export::copy_wanted(&text(r, "state")),
+            )
+        })
+        .collect();
+    if export::large_cap(&page, i64::MAX) == export::large_cap(&page, 0) {
+        return Ok(page.len());
+    }
+    let queued = store::rows(env, &stmt(export::COUNT_QUEUED, vec![])).await?;
+    let mut running = queued.first().map_or(0, |r| int(r, "n"));
+    if running >= export::LARGE_CONCURRENCY {
+        running = tend_queued(env, b).await?;
+    }
+    Ok(export::large_cap(
+        &page,
+        export::LARGE_CONCURRENCY - running,
+    ))
 }
 
 /// A copy that did not end copied: the request that failed ([`stage`]), the interface it went

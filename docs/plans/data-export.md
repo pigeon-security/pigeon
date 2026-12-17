@@ -204,6 +204,18 @@ and waits `export::DEFER_SECONDS` (15 minutes) before going on where it stood, a
 `export::LARGE_DEFERRALS` times (two hours); only then is it aborted and marked failed, for a
 retry.
 
+### At most four large copies at once
+
+Large copies run on their own deliveries, beside the pages, so a pass with many of them (a
+retry of the videos B2 refused) started them all at once, and B2 refused more of them, and of
+the small copies beside them, with `503 SlowDown` and `429`. A page now starts a large copy
+only while fewer than `export::LARGE_CONCURRENCY` (4) are queued, across every lane: it takes
+its rows up to the large one that would pass the cap (`export::large_cap`) and, with none
+free, waits `export::LARGE_CAP_WAIT_SECONDS` (a minute) and tries the same page again. With no
+slot free it tends the running ones first ([below](#quiet-large-copies)), so a lost copy never
+holds its slot. A copy already queued is not wanted again, so a page delivered again cuts at
+the same row.
+
 ### Quiet large copies
 
 A large copy is a chain of its own messages, and one that is lost (acknowledged with nothing
@@ -222,7 +234,7 @@ that, it is marked `failed` (`lost`) and the index goes on, for a retry. A copy 
 chains has no row and counts as quiet. The day's wait (`export::WAIT_MAX`) stays as a last
 bound.
 
-`data_export_status` lists the copies an index wait waits on (`large_uploads`): sequence
+`data_export_status` lists the large copies running while the run copies, retries or waits (`large_uploads`): sequence
 number, type folder, bytes, parts and parts up, waits for B2, times queued again and minutes
 quiet, never a path. `data_export_start {requeue: true}` queues again, now, each one quiet for
 `export::REQUEUE_IDLE_MS` (20 minutes, longer than a live one rests), while the run copies,
@@ -343,8 +355,8 @@ sample, at most 100; a receipt still keeps only the code.
   Refused unless the run copies, retries or waits on its index.
 - `data_export_status {instance}`: the approved bucket, mode and generation, the key slot, the
   run's phase and pages, the report, and notes on what to do next; for a copy stalled two
-  hours, its open lanes (`open_lanes`: lane and cursor); while the index waits, the large
-  copies it waits on (`large_uploads`, never a path).
+  hours, its open lanes (`open_lanes`: lane and cursor); while large copies run, each of them
+  (`large_uploads`, never a path).
 
 ## Runbook
 
