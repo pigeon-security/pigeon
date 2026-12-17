@@ -377,6 +377,7 @@ fn data_export_index_rows_headers_and_large_ranges() {
         native: false,
         file_id: None,
         part_sha1s: Vec::new(),
+        deferrals: 0,
     };
     assert_eq!(large.parts(), 3);
     assert_eq!(large.next_range(), Some((0, export::PART_BYTES)));
@@ -652,7 +653,12 @@ fn data_export_record_plan_binding_and_tools() {
     assert!(data_export::resume_refusal(&dry, None, Some(&copying), NOW).is_some());
     assert!(data_export::resume_refusal(&dry, Some(&older), Some(&copying), NOW).is_some());
     assert!(data_export::resume_refusal(&plain, Some(&started), Some(&copying), NOW).is_some());
-    let resumed = data_export::resume_messages("backup-gen", &binding.generation, &[(3, 502_595)]);
+    let resumed = data_export::resume_messages(
+        "backup-gen",
+        &binding.generation,
+        "copying",
+        &[(3, 502_595)],
+    );
     let value = serde_json::to_value(&resumed[0]).unwrap();
     assert_eq!(value["pigeon_backup"], "export");
     assert_eq!(value["generation"], "backup-gen");
@@ -2045,4 +2051,105 @@ fn data_export_retry_copies_only_what_a_finished_run_left_and_names_nothing() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(claimed, [-1]);
+}
+
+#[test]
+fn data_export_stalled_retries_and_index_waits_resume_and_large_copies_wait_out_b2() {
+    const NOW: u64 = 1_796_083_200_000;
+    const HOUR: u64 = 3_600_000;
+    let run_record = record(Some(export_value("run", 1)));
+    let generation = data_store::export_binding(&run_record).unwrap().generation;
+    let started = Run {
+        generation: generation.clone(),
+        mode: "run".into(),
+        started_ms: NOW - 9 * HOUR,
+    };
+    let at = |phase: &str, updated_ms: u64| Progress {
+        generation: generation.clone(),
+        phase: phase.into(),
+        pages: 2,
+        updated_ms,
+    };
+    // A retry and an index wait stall like a copy; naming, indexing and a finish never do.
+    for phase in export::RESUMABLE {
+        assert!(
+            data_export::stalled(Some(&at(phase, NOW - 3 * HOUR)), NOW),
+            "{phase}"
+        );
+        assert!(
+            !data_export::stalled(Some(&at(phase, NOW - HOUR)), NOW),
+            "{phase}"
+        );
+        assert_eq!(
+            data_export::resume_refusal(
+                &run_record,
+                Some(&started),
+                Some(&at(phase, NOW - 3 * HOUR)),
+                NOW
+            ),
+            None,
+            "{phase}"
+        );
+    }
+    for phase in ["naming", "indexing", "finished"] {
+        assert!(
+            !data_export::stalled(Some(&at(phase, NOW - 9 * HOUR)), NOW),
+            "{phase}"
+        );
+        assert!(
+            data_export::resume_refusal(
+                &run_record,
+                Some(&started),
+                Some(&at(phase, NOW - 9 * HOUR)),
+                NOW
+            )
+            .is_some()
+        );
+    }
+
+    // What each picks up: a retry its lane, or (done) the index; a wait the index.
+    let step = |m: &Message| serde_json::to_value(m).unwrap()["step"].clone();
+    let retry = data_export::resume_messages("g", &generation, "retrying", &[(0, 4_021)]);
+    assert_eq!(
+        retry.iter().map(step).collect::<Vec<_>>(),
+        [json!({"step": "retry", "after_seq": 4_021, "page": 0})]
+    );
+    for (phase, open) in [
+        ("retrying", &[][..]),
+        ("waiting", &[][..]),
+        ("waiting", &[(0, 9)][..]),
+    ] {
+        let index = data_export::resume_messages("g", &generation, phase, open);
+        assert_eq!(index.len(), 1, "{phase}");
+        assert_eq!(step(&index[0])["step"], "index", "{phase}");
+        assert_eq!(step(&index[0])["file"], "csv", "{phase}");
+    }
+    assert!(export::resume_plan("copying", &[]).is_empty());
+    assert!(export::resume_plan("naming", &[(0, 1)]).is_empty());
+
+    // A wait says how many large uploads it waits on.
+    let answer =
+        data_export::status_answer(&run_record, Some(&started), Some(&at("waiting", NOW)), None);
+    let notes = answer["notes"].to_string();
+    assert!(notes.contains("Waiting for 2 large upload(s)"), "{notes}");
+
+    // A large copy carries how often it waited out B2; older messages have none.
+    let older = json!({"step": "large", "sha256": "ab", "path": "mov/a.mov", "r2_key": "k",
+        "size": 1, "content_type": "video/quicktime", "from_backup": false, "etags": [],
+        "digest": {"state": [1779033703, 3144134277u32, 1013904242, 2773480762u32, 1359893119,
+            2600822924u32, 528734635, 1541459225], "bytes": 0}});
+    let export::Step::Large(mut large) = serde_json::from_value::<export::Step>(older).unwrap()
+    else {
+        panic!("not a large step");
+    };
+    assert_eq!(large.deferrals, 0);
+    assert!(
+        serde_json::to_value(&*large)
+            .unwrap()
+            .get("deferrals")
+            .is_none()
+    );
+    large.deferrals = 3;
+    assert_eq!(serde_json::to_value(&*large).unwrap()["deferrals"], 3);
+    assert_eq!(export::DEFER_SECONDS * export::LARGE_DEFERRALS, 2 * 3_600);
 }

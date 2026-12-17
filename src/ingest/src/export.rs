@@ -144,6 +144,36 @@ pub fn resume_steps(open: &[(u32, i64)]) -> Vec<Step> {
         .collect()
 }
 
+/// The steps that pick a stalled run up again, by the phase its progress shows: a copy's open
+/// lanes at their cursors ([`resume_steps`]); a retry's open lane, or (its lane done) the
+/// index; and an index wait, the index again. Empty when there is nothing to queue.
+pub fn resume_plan(phase: &str, open: &[(u32, i64)]) -> Vec<Step> {
+    let index = || Step::Index {
+        file: IndexFile::Csv,
+        cursor: IndexCursor::default(),
+        upload_id: None,
+        etags: Vec::new(),
+        waits: 0,
+    };
+    match phase {
+        "copying" => resume_steps(open),
+        "retrying" if open.is_empty() => vec![index()],
+        "retrying" => open
+            .iter()
+            .map(|(_, after_seq)| Step::Retry {
+                after_seq: *after_seq,
+                page: 0,
+            })
+            .collect(),
+        "waiting" => vec![index()],
+        _ => Vec::new(),
+    }
+}
+
+/// The phases [`resume_plan`] picks up, each writing progress at every step, so two hours
+/// without any means nothing of the run is queued.
+pub const RESUMABLE: [&str; 3] = ["copying", "retrying", "waiting"];
+
 /// A retry's one lane: [`Step::Retry`] pages move it like a copy lane, and the index is
 /// claimed once it is done.
 pub const RETRY_LANE: u32 = 0;
@@ -1033,7 +1063,20 @@ pub struct Large {
     /// `partSha1Array`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_sha1s: Vec<String>,
+    /// How often B2, still unavailable on a delivery's last attempt, sent it to wait
+    /// [`DEFER_SECONDS`] and go on where it stood ([`LARGE_DEFERRALS`] at most).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deferrals: u32,
 }
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A large copy B2 keeps refusing as unavailable waits this long ...
+pub const DEFER_SECONDS: u32 = 900;
+/// ... at most this many times (two hours) before it is marked failed for a retry.
+pub const LARGE_DEFERRALS: u32 = 8;
 
 impl Large {
     /// The parts it has, counting from 0.

@@ -168,7 +168,7 @@ and queues the next:
    again through B2's native API ([below](#when-s3-refuses-a-file)). A new run (round or restart) resets the lanes, and a
    large copy left queued is copied again.
 3. **Index** (`Step::Index`): waits (5 minutes at a time, at most a day) for large copies to
-   finish, then writes `INDEX.csv`, `INDEX.jsonl` and `SHA256SUMS` in parts of at least
+   finish, showing `waiting` with the count still running at each check, then writes `INDEX.csv`, `INDEX.jsonl` and `SHA256SUMS` in parts of at least
    6 MiB.
 4. **Finish**: a run writes `README.txt`; both modes write the report.
 
@@ -190,6 +190,19 @@ samples cleared, a large copy left `queued` counted as still to copy), and queue
 never read), copies them as a lane page does and moves the lane by compare-and-swap. The lane
 done, the index is claimed, written again and the run finishes again with a new report.
 Progress shows `retrying` (its pages) until the index starts.
+
+### Stalls, and B2 being busy
+
+A copy, a retry and an index wait (`export::RESUMABLE`) write progress at every step, so two
+hours without any (`export::STALLED_MS`) means nothing of them is queued: most likely a step
+in the dead-letter queue. `data_export_status` says so, and `data_export_start {resume: true}`
+picks it up where it stands (`export::resume_plan`): a copy's open lanes at their cursors, a
+retry's lane at its cursor or (its lane done) the index, and an index wait the index again.
+
+A large copy that B2 still refuses as unavailable on a delivery's last attempt keeps its upload
+and waits `export::DEFER_SECONDS` (15 minutes) before going on where it stood, at most
+`export::LARGE_DEFERRALS` times (two hours); only then is it aborted and marked failed, for a
+retry.
 
 The job writes `progress.json` and `report.json` under
 `audit/v1/instances/<instance>/export/<generation>/` in the Jobs audit bucket. The report

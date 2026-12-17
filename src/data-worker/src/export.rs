@@ -722,6 +722,7 @@ async fn copy_rows(env: &Env, b: &Binding, rows: &[Value]) -> Result<()> {
                 native: false,
                 file_id: None,
                 part_sha1s: Vec::new(),
+                deferrals: 0,
             };
             send(env, b, Step::Large(Box::new(large)), None).await?;
             set_state(env, &sha, state::QUEUED, None).await?;
@@ -850,6 +851,13 @@ async fn copy_large(env: &Env, b: &Binding, mut large: Large, final_attempt: boo
         Ok(Some(missing)) if missing => set_state(env, &large.sha256, state::MISSING, None).await,
         Ok(Some(_)) => send(env, b, Step::Large(Box::new(large)), None).await,
         Err(staged) if staged.unavailable() && !final_attempt => Err(b2(staged.failure)),
+        // Still unavailable on the last attempt: wait longer and go on where it stood, its
+        // upload kept, rather than fail the file or the delivery.
+        Err(staged) if staged.unavailable() && large.deferrals < export::LARGE_DEFERRALS => {
+            large.deferrals += 1;
+            let delay = Some(export::DEFER_SECONDS);
+            send(env, b, Step::Large(Box::new(large)), delay).await
+        }
         Err(staged) => {
             if let Ok(target) = Target::open_export(env).await {
                 if let Some(id) = &large.upload_id {
@@ -1178,8 +1186,11 @@ async fn index(
 ) -> Result<()> {
     if file == IndexFile::Csv && upload_id.is_none() {
         let queued = store::rows(env, &stmt(export::COUNT_QUEUED, vec![])).await?;
-        if queued.first().is_some_and(|r| int(r, "n") > 0) {
+        let waiting = queued.first().map_or(0, |r| int(r, "n"));
+        if waiting > 0 {
             if waits < export::WAIT_MAX {
+                // The large copies still running, so a wait shows it is alive.
+                progress(env, b, "waiting", waiting as u64).await?;
                 let again = Step::Index {
                     file,
                     cursor,
